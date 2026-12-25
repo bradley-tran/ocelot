@@ -14,9 +14,88 @@ pub fn cache_dir() -> Result<PathBuf, String> {
     user_dir("XDG_CACHE_HOME", ".cache")
 }
 
+/// Types of files and how their names end. The first ending of a type is the usual one.
+pub const KINDS: [(&str, &str); 50] = [
+    ("application/epub+zip", "epub"),
+    ("application/gzip", "gz"),
+    ("application/gzip", "tgz"),
+    ("application/json", "json"),
+    ("application/msword", "doc"),
+    ("application/pdf", "pdf"),
+    ("application/rtf", "rtf"),
+    ("application/vnd.ms-excel", "xls"),
+    ("application/vnd.ms-powerpoint", "ppt"),
+    ("application/vnd.oasis.opendocument.presentation", "odp"),
+    ("application/vnd.oasis.opendocument.spreadsheet", "ods"),
+    ("application/vnd.oasis.opendocument.text", "odt"),
+    (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "pptx",
+    ),
+    (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xlsx",
+    ),
+    (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "docx",
+    ),
+    ("application/x-7z-compressed", "7z"),
+    ("application/x-gzip", "gz"),
+    ("application/x-tar", "tar"),
+    ("application/x-zip-compressed", "zip"),
+    ("application/zip", "zip"),
+    ("audio/flac", "flac"),
+    ("audio/mp4", "m4a"),
+    ("audio/mpeg", "mp3"),
+    ("audio/ogg", "ogg"),
+    ("audio/wav", "wav"),
+    ("image/avif", "avif"),
+    ("image/bmp", "bmp"),
+    ("image/gif", "gif"),
+    ("image/heic", "heic"),
+    ("image/jpeg", "jpg"),
+    ("image/jpeg", "jpeg"),
+    ("image/png", "png"),
+    ("image/svg+xml", "svg"),
+    ("image/tiff", "tiff"),
+    ("image/tiff", "tif"),
+    ("image/webp", "webp"),
+    ("image/x-icon", "ico"),
+    ("text/calendar", "ics"),
+    ("text/css", "css"),
+    ("text/csv", "csv"),
+    ("text/html", "html"),
+    ("text/html", "htm"),
+    ("text/javascript", "js"),
+    ("text/markdown", "md"),
+    ("text/plain", "txt"),
+    ("text/xml", "xml"),
+    ("video/mp4", "mp4"),
+    ("video/quicktime", "mov"),
+    ("video/webm", "webm"),
+    ("video/x-matroska", "mkv"),
+];
+
+/// The type of a file with this name. Empty if it is not known.
+pub fn kind_of(name: &str) -> &'static str {
+    // These have two names, and nobody uses the other one for files.
+    const OLD: [&str; 2] = ["application/x-gzip", "application/x-zip-compressed"];
+    let Some((_, ending)) = name.rsplit_once('.') else {
+        return "";
+    };
+    let mut kinds = KINDS.iter().filter(|(kind, _)| !OLD.contains(kind));
+    let kind = kinds.find(|(_, other)| ending.eq_ignore_ascii_case(other));
+    kind.map_or("", |(kind, _)| kind)
+}
+
+pub fn home() -> Option<PathBuf> {
+    named_dir("HOME")
+}
+
 /// The folder where the user wants to have downloads. Its name depends on their language.
 pub fn downloads_dir() -> Result<PathBuf, String> {
-    let home = named_dir("HOME").ok_or("there is no home folder")?;
+    let home = home().ok_or("there is no home folder")?;
     let config = named_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
     let config = read(&config.join("user-dirs.dirs")).ok().flatten();
     let config = String::from_utf8(config.unwrap_or_default()).unwrap_or_default();
@@ -44,15 +123,14 @@ fn downloads_in(config: &str, home: &Path) -> Option<PathBuf> {
 
 /// A path as people write it, with `~` for their home folder.
 pub fn readable(path: &Path) -> String {
-    let home = named_dir("HOME");
-    match home.and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
+    match home().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
         Some(rest) => Path::new("~").join(rest).display().to_string(),
         None => path.display().to_string(),
     }
 }
 
 fn user_dir(variable: &str, usual: &str) -> Result<PathBuf, String> {
-    let dir = named_dir(variable).or_else(|| Some(named_dir("HOME")?.join(usual)));
+    let dir = named_dir(variable).or_else(|| Some(home()?.join(usual)));
     Ok(dir.ok_or("there is no home folder")?.join("ocelot"))
 }
 

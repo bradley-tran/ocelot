@@ -9,7 +9,9 @@ use blitz_dom::NodeId;
 
 use super::{STACK, run};
 use crate::paint::Action;
-use crate::wire::{self, Answer, Fetch, Focus, FromPage, Start, ToPage, Typed, View};
+use crate::wire::{
+    self, Answer, Fetch, FileWish, Focus, FromPage, Start, ToPage, Typed, Upload, View,
+};
 
 const URL: &str = "https://a.test/dir/page?q=1";
 
@@ -511,6 +513,122 @@ fn forms_can_be_used_by_scripts_and_people() {
     };
     assert_eq!(open.url, "https://a.test/send?a=1y&c=on&s=2&t=long&go=yes");
     assert_eq!((open.form.is_none(), open.is_replacement), (true, false));
+}
+
+/// What the page wants the user to choose.
+fn wishes(page: &mut Running) -> Vec<FileWish> {
+    let said = std::mem::take(&mut page.said).into_iter();
+    let wishes = said.filter_map(|message| match message {
+        FromPage::Pick(wish) => Some(wish),
+        _ => None,
+    });
+    wishes.collect()
+}
+
+fn upload(name: &str, content: &[u8]) -> Upload {
+    Upload {
+        name: name.into(),
+        kind: crate::files::kind_of(name).into(),
+        modified: 1_700_000_000_000,
+        content: content.into(),
+    }
+}
+
+#[test]
+fn scripts_get_the_files_that_people_choose() {
+    let html = r#"
+        <form id=f action=/send method=post enctype=multipart/form-data><input type=file id=i name=up multiple accept="image/*">|</form>
+        <button id=b>Open</button> <button id=c>Copy</button> <button id=r>Reset</button> <button id=e>Empty</button> <button id=s>Send</button>
+        <script>
+            const show = (what) => console.log(what, i.files.length, i.value, [...i.files].map((file) => file.name).join());
+            show('none');
+            for (const type of ['input', 'change', 'click']) i.addEventListener(type, (e) => console.log(type, i.files.length, e.isTrusted));
+            i.onchange = async () => {
+                const [file] = i.files;
+                console.log(file instanceof File, file === i.files[0], i.files.item(1), file.type, file.size, file.lastModified, new Uint8Array(await file.arrayBuffer()).join());
+                const reader = new FileReader();
+                reader.onload = () => console.log(reader.result);
+                reader.readAsDataURL(file);
+                console.log(await (await fetch('/echo', { method: 'POST', body: new FormData(f) })).text());
+            };
+            b.onclick = () => {
+                const own = document.createElement('input');
+                own.type = 'file';
+                own.onchange = async () => console.log('own', await own.files[0].text(), own.isConnected);
+                own.click();
+            };
+            c.onclick = () => {
+                const data = new DataTransfer();
+                data.items.add(new File(['made'], 'made.txt'));
+                i.files = data.files;
+                show('copied');
+            };
+            r.onclick = () => { f.reset(); show('reset'); };
+            e.onclick = () => { try { i.value = 'x'; } catch {} show('kept'); i.value = ''; show('empty'); };
+            s.onclick = () => f.submit();
+        </script>"#;
+    let mut page = Running::start(html);
+    assert_eq!(page.log, ["log: none 0  "]);
+    page.log.clear();
+    page.click("No file chosen");
+    let [wish] = &wishes(&mut page)[..] else {
+        panic!("the page did not ask")
+    };
+    assert_eq!((wish.several, &*wish.accept), (true, "image/*"));
+    page.tell(ToPage::Attach {
+        field: wish.field,
+        files: vec![upload("a.png", b"\x89\xff\0")],
+    });
+    page.settle();
+    assert!(page.text().contains("a.png "), "{}", page.text());
+    let sent = page.log.pop().unwrap();
+    assert!(sent.contains("name=\"up\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n\u{fffd}\u{fffd}\0\r\n"), "{sent}");
+    page.log.sort();
+    assert_eq!(
+        page.log,
+        [
+            "log: change 1 true",
+            "log: click 0 true",
+            "log: data:image/png;base64,if8A",
+            "log: input 1 true",
+            "log: true true null image/png 3 1700000000000 137,255,0",
+        ]
+    );
+    page.log.clear();
+    page.click("Send");
+    let Some(FromPage::Open(open)) = page.said.last() else {
+        panic!("{:?}", page.log)
+    };
+    let form = open.form.as_ref().unwrap();
+    assert!(form.1.windows(3).any(|part| part == b"\x89\xff\0"));
+    wishes(&mut page);
+
+    // The field does not have to be on the page, or to be kept by the script.
+    page.click("Open");
+    let [wish] = &wishes(&mut page)[..] else {
+        panic!("the page did not ask")
+    };
+    assert!(!wish.several);
+    let files = vec![upload("b.txt", b"hello")];
+    page.tell(ToPage::Attach {
+        field: wish.field,
+        files,
+    });
+    page.settle();
+    for button in ["Empty", "Copy", "Reset"] {
+        page.click(button);
+    }
+    assert_eq!(
+        page.log,
+        [
+            "log: own hello false",
+            r"log: kept 1 C:\fakepath\a.png a.png",
+            "log: empty 0  ",
+            r"log: copied 1 C:\fakepath\made.txt made.txt",
+            "log: reset 0  ",
+        ]
+    );
+    assert!(page.text().contains("No file chosen"));
 }
 
 #[test]

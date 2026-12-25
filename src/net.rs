@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use blitz_traits::net::{Body as Content, Bytes, Request};
 use cookie_store::{Cookie, CookieDomain, CookieStore};
@@ -40,6 +41,12 @@ const REQUESTS_PER_HOST: usize = 6;
 const REQUESTS_PER_FAST_HOST: usize = 32;
 /// How many servers can send a request on before one answers it.
 pub const MAX_REDIRECTS: usize = 20;
+
+/// How long it may take to send this many bytes. Slower connections than this are of no use.
+pub fn sending_time(bytes: usize) -> Duration {
+    const BYTES_PER_SECOND: usize = 50_000;
+    Duration::from_secs((bytes / BYTES_PER_SECOND) as u64)
+}
 
 /// Connections to servers, which pages and their parts share. Redirects and cookies are up to who
 /// uses them, because the rules differ.

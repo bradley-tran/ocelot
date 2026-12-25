@@ -10,6 +10,7 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use blitz_traits::net::Request;
 use encoding_rs::UTF_8;
@@ -66,6 +67,8 @@ pub struct Live {
     row: usize,
     /// How many things that the user did the page has been told of.
     pub told: u32,
+    /// When the user last clicked or typed something on the page.
+    touched: Option<Instant>,
 }
 
 /// Does what a page asks for.
@@ -164,6 +167,7 @@ impl Live {
             is_shown: true,
             row: 0,
             told: 0,
+            touched: None,
         })
     }
 
@@ -190,6 +194,9 @@ impl Live {
         if message.is_input() {
             self.told = self.told.wrapping_add(1);
         }
+        if matches!(message, ToPage::Click(_) | ToPage::Type(_)) {
+            self.touched = Some(Instant::now());
+        }
         self.office.tell(message);
     }
 
@@ -198,6 +205,14 @@ impl Live {
             self.size = (cols, rows);
             self.tell(ToPage::Resize { cols, rows });
         }
+    }
+
+    /// Whether the user has just done something, so that the page may ask for a file. It can only
+    /// do that once, or the user could not get away from it.
+    pub fn take_touch(&mut self) -> bool {
+        const RECENT: Duration = Duration::from_secs(5);
+        let touched = self.touched.take();
+        touched.is_some_and(|time| time.elapsed() < RECENT)
     }
 
     /// Pages that nobody looks at stand still.

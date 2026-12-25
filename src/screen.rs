@@ -64,6 +64,24 @@ impl Drop for Screen {
     }
 }
 
+/// Shortens a name in the middle, because the end shows what kind of file it is.
+pub fn shorten_middle(name: &str, cols: usize) -> String {
+    if width(name) <= cols {
+        return name.to_owned();
+    }
+    let end = cols.saturating_sub(1) / 2;
+    let mut tail = name;
+    while width(tail) > end {
+        let mut chars = tail.chars();
+        chars.next();
+        tail = chars.as_str();
+    }
+    format!(
+        "{}…{tail}",
+        fit(name, cols.saturating_sub(1 + end)).trim_end()
+    )
+}
+
 /// Cuts or pads text to an exact number of cells. Control characters are dropped, because titles
 /// and addresses come from web pages and could otherwise send commands to the terminal.
 pub fn fit(text: &str, cols: usize) -> String {

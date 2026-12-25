@@ -548,7 +548,11 @@ hide(HTMLFormElement.prototype, {
   [Symbol.iterator]() { return controlsOf(this)[Symbol.iterator](); },
   submit() { sendForm(this, null); },
   requestSubmit(submitter = null) { submitForm(this, submitter); },
-  reset() { if (dispatch(this, new Event("reset", { bubbles: true, cancelable: true }))) host.reset(this[ID]); },
+  reset() {
+    if (!dispatch(this, new Event("reset", { bubbles: true, cancelable: true }))) return;
+    host.reset(this[ID]);
+    for (const el of controlsOf(this)) if (el[KEPT]?.files) el[KEPT].files = new FileList();
+  },
   checkValidity() { return checkAll(controlsOf(this)).length === 0; },
   reportValidity() { return complain(checkAll(controlsOf(this))); },
 });
@@ -673,7 +677,7 @@ const accessors = (made, members) => {
 accessors(HTMLInputElement, {
   get value() {
     const { type } = this;
-    if (type === "file") return "";
+    if (type === "file") return this.files.length ? `C:\\fakepath\\${this.files[0].name}` : "";
     if (FIXED_VALUES.has(type)) return host.attr(this[ID], "value") ?? (type === "checkbox" || type === "radio" ? "on" : "");
     return host.value(this[ID]);
   },
@@ -681,7 +685,10 @@ accessors(HTMLInputElement, {
     value = value === null || value === undefined ? "" : String(value);
     const { type } = this;
     if (FIXED_VALUES.has(type)) setAttr(this, "value", value);
-    else if (type !== "file") {
+    else if (type === "file") {
+      // Pages empty the field this way. Only the user can put something in it.
+      if (value === "") setFiles(this, []);
+    } else {
       host.set_value(this[ID], value.replace(/[\r\n]/g, ""));
       if (this[KEPT]?.selection) this[KEPT].selection = undefined;
     }
@@ -704,8 +711,38 @@ reflect(HTMLInputElement, "number", "maxLength minLength", -1);
 reflect(HTMLInputElement, "number", "size", 20);
 hide(HTMLInputElement.prototype, textMembers);
 hide(HTMLInputElement.prototype, givenSize);
-class FileList { get length() { return 0; } item() { return null; } *[Symbol.iterator]() {} }
-expose({ FileList });
+class FileList {
+  #files;
+  constructor(files = []) { this.#files = files; Object.assign(this, files); }
+  get length() { return this.#files.length; }
+  item(index) { return this.#files[index] ?? null; }
+  *[Symbol.iterator]() { yield* this.#files; }
+}
+/** Only holds files, which pages use to change what is in a field. Nothing can be dragged. */
+class DataTransfer {
+  #files = [];
+  constructor() {
+    const files = this.#files;
+    this.items = {
+      add(file) { if (file instanceof File) files.push(file); },
+      remove(index) { files.splice(index, 1); },
+      clear() { files.length = 0; },
+      get length() { return files.length; },
+    };
+  }
+  get files() { return new FileList([...this.#files]); }
+  get types() { return this.#files.length ? ["Files"] : []; }
+  getData() { return ""; } setData() {} clearData() {} setDragImage() {}
+}
+expose({ FileList, DataTransfer });
+const setFiles = (input, files) => {
+  keep(input, "files", () => null);
+  input[KEPT].files = new FileList(files);
+  host.set_files(input[ID], files.map((file) => [file.name, file.type, file.lastModified, file[BYTES]]));
+};
+/** The field that the user is choosing files for. Pages often do not keep it themselves. */
+let picking = null;
+const pickFile = (input) => { picking = input; host.pick_file(input[ID]); };
 const step = (el, count) => {
   const size = Number(el.step) || 1, least = parseFloat(el.min), most = parseFloat(el.max);
   let value = (Number(el.value) || 0) + size * count;
@@ -714,10 +751,11 @@ const step = (el, count) => {
   el.value = Number(value.toPrecision(12));
 };
 hide(HTMLInputElement.prototype, {
-  get files() { return this.type === "file" ? keep(this, "files", () => new FileList()) : null; }, set files(_) {},
+  get files() { return this.type === "file" ? keep(this, "files", () => new FileList()) : null; },
+  set files(files) { if (this.type === "file" && files instanceof FileList) setFiles(this, [...files]); },
   get list() { const id = OWN.getAttribute.call(this, "list"); return id ? document.getElementById(id) : null; },
   stepUp(count = 1) { step(this, count); }, stepDown(count = 1) { step(this, -count); },
-  showPicker() {},
+  showPicker() { if (this.type === "file") pickFile(this); },
 });
 const HTMLTextAreaElement = control("HTMLTextAreaElement", "textarea");
 accessors(HTMLTextAreaElement, {
@@ -936,6 +974,7 @@ const afterClick = (el, target, event) => {
       return;
     }
     const { form, type } = el;
+    if (name === "input" && type === "file") return pickFile(el);
     if (!form) return;
     if (type === "submit" || type === "image") submitForm(form, el);
     else if (type === "reset") form.reset();

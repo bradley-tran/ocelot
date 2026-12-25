@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use blitz_dom::{BaseDocument, DocumentConfig, FontContext, NodeId, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
-use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
+use blitz_traits::net::{Body, Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use encoding_rs::UTF_8;
 use image::ImageDecoder;
@@ -34,11 +34,11 @@ use crate::files;
 use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::live::{self, Live, Scripts};
-use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock};
+use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time};
 use crate::paint::{self, Area, Field, Painting, Start};
 use crate::policy::{Asker, Gate};
 use crate::storage::{Sites, Storage};
-use crate::wire::{FromPage, Kind, Reuse, ToPage, View};
+use crate::wire::{FileWish, FromPage, Kind, Reuse, ToPage, Upload, View};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pictures that take longer than this are not shown, but can still be saved.
@@ -388,6 +388,32 @@ impl Page {
         self.field(select).is_some_and(|field| field.takes_several)
     }
 
+    /// What to choose for a file field on a page without scripts.
+    pub fn file_wish(&self, field: NodeId) -> Option<FileWish> {
+        let node = self.still()?.doc.get_node(field)?;
+        Some(FileWish::of(node))
+    }
+
+    /// Whether the user has just used this page, so that it may ask for files.
+    pub fn take_touch(&mut self) -> bool {
+        match &mut self.source {
+            Source::Live(live) => live.take_touch(),
+            Source::Still(_) => false,
+        }
+    }
+
+    /// Puts the files that the user has chosen in a field.
+    pub fn attach(&mut self, field: NodeId, files: Vec<Upload>) -> Result<(), String> {
+        match &mut self.source {
+            Source::Live(live) => live.tell(ToPage::Attach { field, files }),
+            Source::Still(still) => {
+                still.entered.set_files(field, files);
+                self.repaint()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn choose(&mut self, select: NodeId, option: NodeId) -> Result<(), String> {
         match &mut self.source {
             Source::Live(live) => live.tell(ToPage::Choose { select, option }),
@@ -621,7 +647,7 @@ impl Loader {
     /// Fetches a file as it is.
     pub async fn load_file(self, url: Url) -> Result<Vec<u8>, String> {
         let request = Request::get(url.clone());
-        in_time(&url, async {
+        in_time(&url, PAGE_TIMEOUT, async {
             let response = self.gate.client.open(request, false).await?;
             match response.problem {
                 Some(status) => Err(format!("the server answered {status}")),
@@ -726,7 +752,12 @@ impl Loader {
             let value = HeaderValue::from_static("no-cache");
             request.headers.insert(CACHE_CONTROL, value);
         }
-        let (response, bytes) = match in_time(&url, self.ask(request)).await? {
+        let sending = match &request.body {
+            Body::Bytes(body) => sending_time(body.len()),
+            _ => Duration::ZERO,
+        };
+        let limit = PAGE_TIMEOUT + sending;
+        let (response, bytes) = match in_time(&url, limit, self.ask(request)).await? {
             Sent::Text(response, bytes) => (response, bytes),
             Sent::Picture(response, bytes) => {
                 let html = picture_page(*response, bytes, reuse);
@@ -973,8 +1004,12 @@ pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
 }
 
 /// Waits for something from a server that the user wants to see.
-async fn in_time<T>(url: &Url, work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
-    let result = timeout(PAGE_TIMEOUT, work).await;
+async fn in_time<T>(
+    url: &Url,
+    limit: Duration,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let result = timeout(limit, work).await;
     let result = result.unwrap_or_else(|_| Err("the server took too long".into()));
     result.map_err(|reason| format!("Could not load {}: {reason}", readable(url)))
 }

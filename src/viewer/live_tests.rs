@@ -627,3 +627,49 @@ fn pictures_can_be_saved() {
     session.press("L");
     assert!(screen(&session.viewer).contains("y:save"));
 }
+
+#[test]
+fn files_can_be_given_to_scripts() {
+    const PAGE: &str = "200 OK\r\nContent-Type: text/html\r\n\r\n\
+        <input type=file id=i hidden multiple><button id=b>Send files</button><button id=l>Later</button><p id=p><script>\
+        b.onclick = () => i.click();\
+        l.onclick = () => { p.textContent = 'later'; i.click(); i.click(); };\
+        i.onchange = async () => {\
+            const body = new FormData();\
+            for (const file of i.files) body.append('f', file);\
+            i.click();\
+            p.textContent = await (await fetch('/up', { method: 'POST', body })).text();\
+        };\
+        i.click(); setTimeout(() => { i.click(); p.textContent = 'ready'; }, 50);</script>";
+    let (server, _requests) = serve_with(|request| {
+        if !request.starts_with("POST") {
+            return PAGE.to_owned();
+        }
+        let names = request.matches("filename=\"").count();
+        let content = request.matches("some text").count();
+        format!("200 OK\r\n\r\ngot {names} files and {content} texts")
+    });
+    let temp = files::Temp::new("give");
+    std::fs::create_dir_all(&temp.0).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(temp.0.join(name), "some text").unwrap();
+    }
+    let mut session = Session::open(&server);
+    session.viewer.source = format!("{}/", temp.0.display());
+    session.until_shown("ready");
+    // Pages cannot ask for files by themselves.
+    assert!(matches!(session.viewer.mode, Mode::Normal));
+    session.pick("Send files");
+    session.until_shown(" File: ");
+    session.press("a\nb\n");
+    assert!(screen(&session.viewer).contains(" • b.txt"));
+    session.press("\x1b");
+    session.until_shown("got 2 files and 2 texts");
+    // It wanted more, but the user has not asked for that.
+    assert!(matches!(session.viewer.mode, Mode::Normal));
+    session.pick("Later");
+    session.until_shown(" File: ");
+    session.press("\x1b");
+    session.until_shown("later");
+    assert!(matches!(session.viewer.mode, Mode::Normal));
+}

@@ -58,11 +58,20 @@ pub fn find(grid: &Grid, text: &str) -> Vec<Found> {
 
 /// Whether a text has all of these words, or words that they are a part of.
 pub fn has_words(text: &str, words: &str) -> bool {
+    let mut words = words.split_whitespace();
+    words.all(|word| place_in(text, word).is_some())
+}
+
+/// Where a part of a text starts, and how much of the text comes after it.
+pub fn place_in(text: &str, part: &str) -> Option<(usize, usize)> {
     let text: Vec<char> = simplify(text).collect();
-    words.split_whitespace().all(|word| {
-        let word: Vec<char> = simplify(word).collect();
-        let mut starts = 0..text.len();
-        starts.any(|start| match_length(text[start..].iter().copied(), &word).is_some())
+    let part: Vec<char> = simplify(part).collect();
+    if part.is_empty() {
+        return Some((0, text.len()));
+    }
+    (0..text.len()).find_map(|start| {
+        let length = match_length(text[start..].iter().copied(), &part)?;
+        Some((start, text.len() - start - length))
     })
 }
 
@@ -122,7 +131,7 @@ fn place(letters: &[Letter]) -> Found {
 
 /// Takes letters apart into a small letter and its marks. Characters that keyboards do not have
 /// become the ones that people type instead.
-fn simplify(text: &str) -> impl Iterator<Item = char> {
+pub fn simplify(text: &str) -> impl Iterator<Item = char> {
     /// Strokes are not marks in Unicode, but people leave them out in the same way.
     const STROKE: Option<char> = Some('\u{335}');
     let small = text.chars().flat_map(char::to_lowercase);

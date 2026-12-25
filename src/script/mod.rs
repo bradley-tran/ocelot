@@ -21,7 +21,7 @@ use crate::cell_font::CELL_H;
 use crate::dom::plain_text;
 use crate::page;
 use crate::wire::{self, Focus, FromPage, ToPage, View};
-use document::{Document, text_field};
+use document::{Document, Files, text_field};
 use engine::{Delivered, Engine, Inbox, Outbox, Progress, Resources, Shared, answer_values};
 
 /// Scripts and layout both call themselves for each level of a page. Memory that they do not use
@@ -258,6 +258,12 @@ impl Running {
                 self.engine.call::<_, ()>("pick", |ctx| {
                     let ids = [select, option].map(|id| (id.as_u64() as f64).into_js(ctx));
                     ids.into_iter().collect()
+                });
+            }
+            ToPage::Attach { field, files } => {
+                self.engine.call::<_, ()>("attach", |ctx| {
+                    let field = (field.as_u64() as f64).into_js(ctx)?;
+                    Ok(vec![field, Files(files).into_js(ctx)?])
                 });
             }
             ToPage::Visit { entry, url } => {

@@ -285,7 +285,10 @@ class FormData {
       if (!name || host.is_disabled(el[ID]) || ["fieldset", "output", "object", "reset", "image"].includes(type) || el.closest("datalist")) continue;
       if ((["submit", "button"].includes(type) && el !== submitter) || ((type === "checkbox" || type === "radio") && !el.checked)) continue;
       if (type === "select") for (const option of el.selectedOptions) this.append(name, option.value);
-      else if (type === "file") this.append(name, new File([], ""));
+      else if (type === "file") {
+        const none = [new File([], "", { type: "application/octet-stream" })];
+        for (const file of el.files.length ? el.files : none) this.append(name, file);
+      }
       else this.append(name, el.value);
     }
     dispatch(form, new g.FormDataEvent("formdata", { bubbles: true, formData: this }));

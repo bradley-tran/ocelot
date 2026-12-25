@@ -17,7 +17,7 @@ use blitz_dom::{
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::net::Request;
 use kurbo::{Point, Vec2};
-use rquickjs::{Array, Ctx, FromJs, Function, IntoJs, Object, Result, Value};
+use rquickjs::{Array, Ctx, FromJs, Function, IntoJs, Object, Result, TypedArray, Value};
 use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpace;
 use style::values::specified::box_::{DisplayInside, DisplayOutside, Float, Overflow};
@@ -30,8 +30,9 @@ use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
 use crate::page::{guarded, viewport};
 use crate::paint::{self, Painting};
+use crate::wire::{FileWish, Upload};
 
-use super::engine::Shared;
+use super::engine::{Shared, bytes_of};
 
 /// A number for each part of a page with floating boxes, which changes when something moves that can
 /// be beside them.
@@ -195,6 +196,10 @@ impl Document {
         let button = Some(button.0).filter(|id| self.doc.get_node(*id).is_some());
         let page = (&page, self.charset);
         self.entered.request(&self.doc, page, form.0, button).ok()
+    }
+
+    pub fn file_wish(&self, field: Id) -> Option<FileWish> {
+        self.doc.get_node(field.0).map(FileWish::of)
     }
 
     pub fn touch(&mut self) {
@@ -982,6 +987,41 @@ impl<'js> FromJs<'js> for Text {
     }
 }
 
+/// Files as lists of their name, type, time and content.
+pub struct Files(pub Vec<Upload>);
+
+impl<'js> FromJs<'js> for Files {
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        let files = Array::from_js(ctx, value)?;
+        let files = files.iter::<Array>().map(|file| {
+            let file = file?;
+            let content = file.get::<TypedArray<u8>>(3)?;
+            Ok(Upload {
+                name: file.get::<Text>(0)?.0,
+                kind: file.get::<Text>(1)?.0,
+                modified: file.get::<f64>(2)? as u64,
+                content: bytes_of(&content),
+            })
+        });
+        Ok(Self(files.collect::<Result<_>>()?))
+    }
+}
+
+impl<'js> IntoJs<'js> for Files {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        let files = Array::new(ctx.clone())?;
+        for (index, file) in self.0.into_iter().enumerate() {
+            let parts = Array::new(ctx.clone())?;
+            parts.set(0, file.name)?;
+            parts.set(1, file.kind)?;
+            parts.set(2, file.modified as f64)?;
+            parts.set(3, TypedArray::<u8>::new(ctx.clone(), file.content)?)?;
+            files.set(index, parts)?;
+        }
+        Ok(files.into_value())
+    }
+}
+
 /// Defines functions that scripts' interfaces are built from.
 macro_rules! steps {
     ($ctx:ident, $host:ident, $page:ident;
@@ -1254,6 +1294,10 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Shared>) -> Res
         value = |it, id: Id| it.node(id).map_or(String::new(), |node| it.entered.text(node));
         set_value = |it, id: Id, text: Text| {
             it.entered.set_text(id.0, text.0);
+            it.has_changed = true;
+        };
+        set_files = |it, id: Id, files: Files| {
+            it.entered.set_files(id.0, files.0);
             it.has_changed = true;
         };
         is_checked = |it, id: Id| match it.checks.get(&id.0) {

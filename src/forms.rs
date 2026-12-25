@@ -12,6 +12,7 @@ use url::{Url, form_urlencoded};
 use crate::charset::Charset;
 use crate::dom::{around, attr, inside, plain_text, tag};
 use crate::page::resolve;
+use crate::wire::{FileWish, Upload};
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Control {
@@ -63,7 +64,10 @@ pub fn target(doc: &BaseDocument, node: &Node) -> Option<NodeId> {
             Some(id) => doc.get_node(doc.get_element_by_id(id)?)?,
             None => inside(doc, node.id).find(|node| Control::of(node).is_some())?,
         };
-        let is_box = matches!(Control::of(control), Some(Control::Check | Control::Radio));
+        let is_box = matches!(
+            Control::of(control),
+            Some(Control::Check | Control::Radio | Control::File)
+        );
         return (is_box && !is_disabled(doc, control)).then_some(control.id);
     }
     let usable = match Control::of(node)? {
@@ -209,8 +213,19 @@ pub fn is_choosable(doc: &BaseDocument, option: NodeId) -> bool {
             .any(is_disabled)
 }
 
-pub fn takes_several(select: &Node) -> bool {
-    attr(select, "multiple").is_some()
+pub fn takes_several(control: &Node) -> bool {
+    attr(control, "multiple").is_some()
+}
+
+impl FileWish {
+    /// What a file field wants.
+    pub fn of(field: &Node) -> Self {
+        Self {
+            field: field.id,
+            several: takes_several(field),
+            accept: attr(field, "accept").unwrap_or_default().to_owned(),
+        }
+    }
 }
 
 /// What the user has entered, for each control that no longer has its original value. Blitz keeps
@@ -219,14 +234,19 @@ pub fn takes_several(select: &Node) -> bool {
 pub struct Entered {
     texts: HashMap<NodeId, String>,
     chosen: HashMap<NodeId, Vec<NodeId>>,
+    files: HashMap<NodeId, Vec<Upload>>,
 }
 
 /// One name and value that a form sends.
-#[derive(PartialEq, Debug)]
-struct Pair {
+struct Pair<'a> {
     name: String,
-    value: String,
-    is_file: bool,
+    value: Value<'a>,
+}
+
+enum Value<'a> {
+    Text(String),
+    /// Nothing if the user has not chosen any.
+    File(Option<&'a Upload>),
 }
 
 impl Entered {
@@ -283,10 +303,20 @@ impl Entered {
         self.chosen.insert(select, options);
     }
 
+    /// The files that the user has chosen in a field.
+    pub fn files(&self, field: &Node) -> &[Upload] {
+        self.files.get(&field.id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn set_files(&mut self, field: NodeId, files: Vec<Upload>) {
+        self.files.insert(field, files);
+    }
+
     /// Forgets the controls that no longer exist.
     pub fn forget(&mut self, doc: &BaseDocument) {
         self.texts.retain(|id, _| doc.get_node(*id).is_some());
         self.chosen.retain(|id, _| doc.get_node(*id).is_some());
+        self.files.retain(|id, _| doc.get_node(*id).is_some());
     }
 
     /// Chooses an option, or takes it back if the menu allows several and has it already.
@@ -310,6 +340,7 @@ impl Entered {
             };
             self.texts.remove(&node.id);
             self.chosen.remove(&node.id);
+            self.files.remove(&node.id);
             if matches!(control, Control::Check | Control::Radio) {
                 changes.push((node.id, attr(node, "checked").is_some()));
             }
@@ -380,8 +411,7 @@ impl Entered {
         let is_multipart =
             setting("formenctype", "enctype").eq_ignore_ascii_case("multipart/form-data");
         let (content_type, body) = if is_multipart {
-            let (content_type, body) = multipart(&pairs);
-            (content_type, charset.encode(&body).0.into_owned())
+            multipart(&pairs, charset)?
         } else {
             (
                 "application/x-www-form-urlencoded".into(),
@@ -397,7 +427,7 @@ impl Entered {
         form: NodeId,
         button: Option<NodeId>,
         charset: Charset,
-    ) -> Vec<Pair> {
+    ) -> Vec<Pair<'_>> {
         let mut pairs = Vec::new();
         for node in inside(doc, doc.root_node().id) {
             let is_control = matches!(tag(node), "input" | "button" | "select" | "textarea");
@@ -414,8 +444,7 @@ impl Entered {
             let mut add = |name: &str, value: &str| {
                 pairs.push(Pair {
                     name: with_crlf(name),
-                    value: with_crlf(value),
-                    is_file: is_kind("file"),
+                    value: Value::Text(with_crlf(value)),
                 });
             };
             // A picture used as a button sends where it was clicked, whether it has a name or not.
@@ -452,7 +481,16 @@ impl Entered {
                 Some(Control::Submit) if button == Some(node.id) => {
                     add(name, value.unwrap_or_default());
                 }
-                Some(Control::File) => add(name, ""),
+                Some(Control::File) => {
+                    let mut files: Vec<_> = self.files(node).iter().map(Some).collect();
+                    if files.is_empty() {
+                        files.push(None);
+                    }
+                    pairs.extend(files.into_iter().map(|file| Pair {
+                        name: with_crlf(name),
+                        value: Value::File(file),
+                    }));
+                }
                 None if is_kind("hidden") && name.eq_ignore_ascii_case("_charset_") => {
                     add(name, charset.name());
                 }
@@ -486,38 +524,54 @@ fn url_encoded(pairs: &[Pair], charset: Charset) -> String {
     // Letters that the character set lacks become their number, as in HTML.
     form_urlencoded::Serializer::new(String::new())
         .encoding_override(Some(&|text| charset.encode(text).0))
-        .extend_pairs(pairs.iter().map(|pair| (&pair.name, &pair.value)))
+        .extend_pairs(pairs.iter().map(|pair| {
+            let value = match &pair.value {
+                Value::Text(text) => text,
+                // This format has no place for what is in a file.
+                Value::File(file) => file.map_or("", |file| &file.name),
+            };
+            (&pair.name, value)
+        }))
         .finish()
 }
 
 /// The content type and body of a form in the format that forms with files use.
-fn multipart(pairs: &[Pair]) -> (String, String) {
-    let mut boundary = String::from("----OcelotForm");
-    while pairs.iter().any(|pair| pair.value.contains(&boundary)) {
-        boundary.push('x');
+fn multipart(pairs: &[Pair], charset: Charset) -> Result<(String, Vec<u8>), String> {
+    // Nothing in the form can be like this by chance.
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|_| "there is no randomness")?;
+    let boundary = format!("----OcelotForm{:032x}", u128::from_ne_bytes(random));
+    let quoted = |text: &str| {
+        let text = text.replace('\r', "%0D").replace('\n', "%0A");
+        text.replace('"', "%22")
+    };
+    let mut body = Vec::new();
+    for Pair { name, value } in pairs {
+        let (mut about, content) = (
+            String::new(),
+            match value {
+                Value::Text(text) => charset.encode(text).0,
+                Value::File(file) => file.map_or(&[][..], |file| &file.content).into(),
+            },
+        );
+        if let Value::File(file) = value {
+            let (name, kind) = file.map_or(("", ""), |file| (&file.name, &file.kind));
+            let kind = match kind {
+                "" => "application/octet-stream",
+                kind => kind,
+            };
+            about = format!("; filename=\"{}\"\r\nContent-Type: {kind}", quoted(name));
+        }
+        let head = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"{about}\r\n\r\n",
+            quoted(name)
+        );
+        body.extend_from_slice(&charset.encode(&head).0);
+        body.extend_from_slice(&content);
+        body.extend_from_slice(b"\r\n");
     }
-    let mut body = String::new();
-    for Pair {
-        name,
-        value,
-        is_file,
-    } in pairs
-    {
-        let name = name
-            .replace('\r', "%0D")
-            .replace('\n', "%0A")
-            .replace('"', "%22");
-        let file = if *is_file {
-            "; filename=\"\"\r\nContent-Type: application/octet-stream"
-        } else {
-            ""
-        };
-        body.push_str(&format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"{file}\r\n\r\n{value}\r\n"
-        ));
-    }
-    body.push_str(&format!("--{boundary}--\r\n"));
-    (format!("multipart/form-data; boundary={boundary}"), body)
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok((format!("multipart/form-data; boundary={boundary}"), body))
 }
 
 /// A request that sends a form.

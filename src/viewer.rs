@@ -31,10 +31,11 @@ use crate::live;
 use crate::net::lock;
 use crate::page::{Allow, Loader, Manner, Page, PictureFile, Visit};
 use crate::paint::Action;
+use crate::picker::{Picker, Row, Step};
 use crate::prompt::Prompt;
-use crate::screen::{Screen, fit, width};
+use crate::screen::{Screen, fit, shorten_middle, width};
 use crate::storage::site_name;
-use crate::wire::{Focus, FromPage, Reuse, ToPage, Typed, View};
+use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View};
 
 const KEYS: &str = "f:pick  Tab:type  /:find  i:image  o:open  s:scripts  H:back  q:quit";
 /// The same for a picture that the user has opened by itself.
@@ -81,6 +82,8 @@ pub struct Viewer {
     exports: Rc<RefCell<Exports>>,
     /// Where files go that the user saves.
     folder: Option<PathBuf>,
+    /// The folder where the user has last chosen a file for a page, as they would type it.
+    source: String,
     /// A file that the user has not been asked about yet.
     offer: Option<Box<Offer>>,
     downloads: Vec<Download>,
@@ -124,6 +127,8 @@ enum Mode {
         prompt: Prompt,
     },
     Choose(Menu),
+    /// Choosing files for the page. Shows a list of them instead of the page.
+    Files(Picker),
     /// Looking at the bookmarks instead of the page.
     Bookmarks {
         /// Only bookmarks with these words are shown.
@@ -341,6 +346,7 @@ impl Viewer {
             export: None,
             exports: Rc::default(),
             folder: None,
+            source: "~/".into(),
             offer: None,
             downloads: Vec::new(),
             bookmarks: Bookmarks::open(None),
@@ -362,7 +368,9 @@ impl Viewer {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
             Event::Paste(text) => {
                 let before = self.typed_text();
-                if let Mode::Address(prompt)
+                if let Mode::Files(picker) = &mut self.mode {
+                    picker.paste(&text);
+                } else if let Mode::Address(prompt)
                 | Mode::Find { prompt, .. }
                 | Mode::Bookmarks { filter: prompt, .. }
                 | Mode::Edit { prompt, .. }
@@ -404,6 +412,7 @@ impl Viewer {
             Mode::Find { prompt, scroll } => self.find_key(key, prompt, scroll),
             Mode::Edit { field, prompt } => self.edit_key(key, field, prompt),
             Mode::Choose(menu) => self.menu_key(key, menu),
+            Mode::Files(picker) => self.file_key(key, picker),
             Mode::Bookmarks { filter, picked } => self.bookmark_key(key, filter, picked),
             Mode::Question { text, reply } => self.question_key(key, text, reply),
             Mode::Confirm(what) => return self.confirm_key(key, what),
@@ -605,7 +614,12 @@ impl Viewer {
                 self.refresh();
             }
             Some(Control::Submit) => self.submit(control),
-            Some(Control::File) => self.message = Some("Files cannot be uploaded yet".into()),
+            Some(Control::File) => {
+                let wish = page.borrow().file_wish(control);
+                if let Some(wish) = wish {
+                    self.pick_files(wish);
+                }
+            }
             None => {}
         }
     }
@@ -651,6 +665,54 @@ impl Viewer {
             _ => self.list_key(key, &mut menu.filter, &mut menu.picked, count),
         }
         self.mode = Mode::Choose(menu);
+    }
+
+    /// Lets the user look for the files that go in a field of the page.
+    fn pick_files(&mut self, wish: FileWish) {
+        self.mode = Mode::Files(Picker::new(wish, &self.source));
+    }
+
+    fn file_key(&mut self, key: KeyEvent, mut picker: Picker) {
+        let step = match key.code {
+            KeyCode::Esc if picker.chosen.is_empty() => return,
+            KeyCode::Esc => Ok(picker.finish()),
+            KeyCode::Enter => picker.enter(),
+            KeyCode::Tab => {
+                picker.complete();
+                Ok(Step::Stay)
+            }
+            _ => {
+                let count = picker.shown().len();
+                self.list_key(key, &mut picker.prompt, &mut picker.picked, count);
+                picker.refresh();
+                Ok(Step::Stay)
+            }
+        };
+        match step {
+            Ok(Step::Done(files)) => {
+                self.source = picker.folder().to_owned();
+                self.attach(picker.wish.field, files);
+            }
+            Ok(Step::Stay) => self.mode = Mode::Files(picker),
+            Err(problem) => {
+                self.message = Some(problem);
+                self.mode = Mode::Files(picker);
+            }
+        }
+    }
+
+    fn attach(&mut self, field: NodeId, files: Vec<Upload>) {
+        let Some(page) = self.page() else { return };
+        // Many pages hide the field and only show a button.
+        self.message = match &files[..] {
+            [] => None,
+            [file] => Some(format!("Chosen: {}", file.name)),
+            several => Some(format!("Chosen: {} files", several.len())),
+        };
+        let result = page.borrow_mut().attach(field, files);
+        if result.is_err() {
+            self.report(result);
+        }
     }
 
     /// Moves in a list, or changes what is typed to search it.
@@ -1177,6 +1239,12 @@ impl Viewer {
                 }
             }
             Some(FromPage::Say(text)) => self.message = Some(one_line(&text)),
+            Some(FromPage::Pick(wish)) => {
+                let was_touched = page.borrow_mut().take_touch();
+                if was_touched && matches!(self.mode, Mode::Normal) {
+                    self.pick_files(wish);
+                }
+            }
             Some(FromPage::Ask {
                 question,
                 suggestion,
@@ -1643,11 +1711,11 @@ impl Viewer {
         let mut out = String::from("\x1b[?25l\x1b[0m");
         let entry = self.history.get(self.current);
         let page = self.page();
-        let bookmarks = self.bookmark_rows();
+        let list = self.bookmark_rows().or_else(|| self.file_rows());
         for row in 0..self.rows {
             let _ = write!(out, "\x1b[{};1H", row + 1);
             match (&page, entry) {
-                _ if let Some(rows) = &bookmarks => {
+                _ if let Some(rows) = &list => {
                     out.push_str(rows.get(row).map_or("\x1b[0m\x1b[K", String::as_str));
                 }
                 (Some(page), Some(entry)) => {
@@ -1710,12 +1778,30 @@ impl Viewer {
         Some(rows.collect())
     }
 
+    /// The part of the list of files that is on screen, if the user is choosing one.
+    fn file_rows(&self) -> Option<Vec<String>> {
+        let Mode::Files(picker) = &self.mode else {
+            return None;
+        };
+        let rows = picker.rows(self.cols, self.rows).into_iter().map(|row| {
+            let style = match row {
+                Row {
+                    is_picked: true, ..
+                } => ACTIVE,
+                Row { is_faint: true, .. } => "\x1b[0;2m",
+                Row { .. } => "\x1b[0m",
+            };
+            format!("{style}{}\x1b[0m", row.text)
+        });
+        Some(rows.collect())
+    }
+
     /// Marks what the user has searched for.
     fn write_found(&self, out: &mut String) {
         let (Some(find), Some(page)) = (&self.find, self.page()) else {
             return;
         };
-        if let Mode::Bookmarks { .. } = self.mode {
+        if let Mode::Bookmarks { .. } | Mode::Files(_) = self.mode {
             return;
         }
         let page = page.borrow();
@@ -1826,6 +1912,14 @@ impl Viewer {
                 };
                 Some((" Choose: ", &menu.filter, help))
             }
+            Mode::Files(picker) => {
+                let help = if picker.wish.several {
+                    "Tab: complete, Enter to add or remove, Esc: done "
+                } else {
+                    "Tab: complete, Enter to choose, Esc: cancel "
+                };
+                Some((" File: ", &picker.prompt, help))
+            }
             Mode::Bookmarks { filter, .. } => Some((
                 " Bookmarks: ",
                 filter,
@@ -1834,7 +1928,9 @@ impl Viewer {
             _ => None,
         };
         if let (Some((label, prompt, help)), None) = (prompt, &self.message) {
-            let help = if self.cols >= help.len() + 30 {
+            // What the user types is more important.
+            let typed = width(label) + width(prompt.text()) + 1;
+            let help = if self.cols >= help.len() + typed.max(30) {
                 help
             } else {
                 ""
@@ -1922,21 +2018,6 @@ fn yes_or_no(key: KeyEvent) -> Option<bool> {
         KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(false),
         _ => None,
     }
-}
-
-/// Shortens a name in the middle, because the end shows what kind of file it is.
-fn shorten_middle(name: &str, cols: usize) -> String {
-    if width(name) <= cols {
-        return name.to_owned();
-    }
-    let end = (cols - 1) / 2;
-    let mut tail = name;
-    while width(tail) > end {
-        let mut chars = tail.chars();
-        chars.next();
-        tail = chars.as_str();
-    }
-    format!("{}…{tail}", fit(name, cols - 1 - end).trim_end())
 }
 
 /// Text from a page for the status bar.

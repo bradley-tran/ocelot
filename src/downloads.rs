@@ -16,6 +16,7 @@ use tokio::time::{Instant, timeout};
 
 use crate::address::percent_decode;
 use crate::cell_font::{char_width, is_mark};
+use crate::files::KINDS;
 use crate::net::{Body, Response, lock};
 use crate::policy::Gate;
 
@@ -297,34 +298,10 @@ pub fn file_name(response: &Response) -> String {
 /// Adds the usual ending for a type of file if there is none, or if it is the one of a program
 /// that has made the file.
 fn with_ending(name: &str, kind: &str, may_be_program: bool) -> String {
-    const ENDINGS: [(&str, &str); 22] = [
-        ("application/epub+zip", "epub"),
-        ("application/gzip", "gz"),
-        ("application/json", "json"),
-        ("application/pdf", "pdf"),
-        ("application/x-7z-compressed", "7z"),
-        ("application/x-gzip", "gz"),
-        ("application/x-tar", "tar"),
-        ("application/x-zip-compressed", "zip"),
-        ("application/zip", "zip"),
-        ("audio/mpeg", "mp3"),
-        ("audio/ogg", "ogg"),
-        ("image/avif", "avif"),
-        ("image/gif", "gif"),
-        ("image/jpeg", "jpg"),
-        ("image/png", "png"),
-        ("image/svg+xml", "svg"),
-        ("image/webp", "webp"),
-        ("text/calendar", "ics"),
-        ("text/csv", "csv"),
-        ("text/plain", "txt"),
-        ("video/mp4", "mp4"),
-        ("video/webm", "webm"),
-    ];
     const PROGRAMS: [&str; 9] = [
         "asp", "aspx", "cgi", "do", "htm", "html", "jsp", "php", "pl",
     ];
-    let Some((_, usual)) = ENDINGS.iter().find(|(other, _)| *other == kind) else {
+    let Some((_, usual)) = KINDS.iter().find(|(other, _)| *other == kind) else {
         return name.to_owned();
     };
     let (stem, ending) = split_ending(name);

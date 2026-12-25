@@ -288,22 +288,97 @@ fn posted_forms_say_where_they_come_from() {
     assert_eq!(header(&send("http://a.test/"), "referer"), None);
 }
 
+/// The body of the form that a page's first button sends, with `X` in place of the boundary.
+fn parts(page: &Page) -> Vec<u8> {
+    let request = page.submit(*controls(page).last().unwrap()).unwrap();
+    let content_type = request.content_type.unwrap();
+    let boundary = content_type.strip_prefix("multipart/form-data; boundary=");
+    let boundary = boundary.unwrap().as_bytes();
+    let Body::Bytes(mut body) = request.body else {
+        panic!("nothing is sent")
+    };
+    let mut parts = Vec::new();
+    while let Some(at) = body.windows(boundary.len()).position(|p| p == boundary) {
+        parts.extend_from_slice(&body.split_to(at));
+        parts.push(b'X');
+        drop(body.split_to(boundary.len()));
+    }
+    parts.extend_from_slice(&body);
+    parts
+}
+
+fn upload(name: &str, content: &[u8]) -> Upload {
+    Upload {
+        name: name.into(),
+        kind: crate::files::kind_of(name).into(),
+        modified: 5,
+        content: content.into(),
+    }
+}
+
 #[test]
 fn forms_with_files_use_their_own_format() {
-    let page = open(
+    let mut page = open(
         "<form method=post enctype=multipart/form-data><input name='a\"b' value='----OcelotForm'>\
-         <input type=file name=f><button>Go",
+         <input type=file name=f multiple><button>Go",
     );
-    let request = page.submit(controls(&page)[0]).unwrap();
-    let content_type = "multipart/form-data; boundary=----OcelotFormx";
-    assert_eq!(request.content_type.as_deref(), Some(content_type));
-    let expected = "------OcelotFormx\r\n\
+    let expected = "--X\r\n\
         Content-Disposition: form-data; name=\"a%22b\"\r\n\r\n----OcelotForm\r\n\
-        ------OcelotFormx\r\n\
+        --X\r\n\
         Content-Disposition: form-data; name=\"f\"; filename=\"\"\r\n\
         Content-Type: application/octet-stream\r\n\r\n\r\n\
-        ------OcelotFormx--\r\n";
-    assert_eq!(submit(&page).1, expected);
+        --X--\r\n";
+    assert_eq!(String::from_utf8(parts(&page)).unwrap(), expected);
+
+    let field = controls(&page)[1];
+    let files = vec![upload("ö \"1\".PNG", b"\x89\xff\r\n\0"), upload("x", b"")];
+    page.attach(field, files).unwrap();
+    page.charset = encoding_rs::WINDOWS_1252;
+    let expected = b"--X\r\n\
+        Content-Disposition: form-data; name=\"f\"; filename=\"\xf6 %221%22.PNG\"\r\n\
+        Content-Type: image/png\r\n\r\n\x89\xff\r\n\0\r\n\
+        --X\r\n\
+        Content-Disposition: form-data; name=\"f\"; filename=\"x\"\r\n\
+        Content-Type: application/octet-stream\r\n\r\n\r\n\
+        --X--\r\n";
+    let sent = parts(&page);
+    assert!(sent.ends_with(expected), "{}", sent.escape_ascii());
+}
+
+#[test]
+fn chosen_files_are_shown() {
+    let mut page = open(
+        "<form><input type=file name=f multiple accept='.png, image/*'>|<br><input type=file disabled>|<br>\
+         <label>Send a picture<input type=file name=h style='display:none'></label> <button type=reset>Reset</button><button>Go",
+    );
+    let none = "No file chosen          |";
+    let shown = |page: &Page| text(page).lines().next().unwrap().to_owned();
+    assert_eq!(shown(&page), none);
+    // One of them cannot be used, and one is only reached by its label.
+    let all = controls(&page);
+    assert_eq!(all.len(), 4);
+    let wish = page.file_wish(all[0]).unwrap();
+    assert_eq!((wish.several, &*wish.accept), (true, ".png, image/*"));
+    let wish = page.file_wish(all[1]).unwrap();
+    assert!(!wish.several && wish.field != all[0]);
+    assert_eq!(page.control(all[1]), Some(Control::File));
+
+    let long = "a picture of something far away.png";
+    page.attach(all[0], vec![upload(long, b"1")]).unwrap();
+    assert_eq!(shown(&page), "a picture of…ar away.png|");
+    page.attach(all[0], vec![upload("\x1b[1m\u{9b}a", b"1")])
+        .unwrap();
+    assert_eq!(shown(&page), "[1ma                    |");
+    page.attach(all[0], vec![upload("a", b"1"), upload("b", b"2")])
+        .unwrap();
+    page.attach(all[1], vec![upload("c", b"3")]).unwrap();
+    assert_eq!(shown(&page), "2 files                 |");
+    // This format only has room for the names.
+    assert!(submit(&page).0.ends_with("?f=a&f=b&h=c"));
+    page.reset(all[2]);
+    page.refit(60, 40, 0).unwrap();
+    assert_eq!(shown(&page), none);
+    assert!(submit(&page).0.ends_with("?f=&h="));
 }
 
 #[test]
@@ -337,9 +412,5 @@ fn forms_use_the_letters_of_the_page() {
     let mut page =
         open("<form method=post enctype=multipart/form-data><input name=q value=ö><button>Go");
     page.charset = encoding_rs::WINDOWS_1252;
-    let request = page.submit(controls(&page)[0]).unwrap();
-    let Body::Bytes(body) = request.body else {
-        panic!("nothing is sent")
-    };
-    assert!(body.windows(5).any(|part| part == b"\n\xf6\r\n-"));
+    assert!(parts(&page).windows(5).any(|part| part == b"\n\xf6\r\n-"));
 }

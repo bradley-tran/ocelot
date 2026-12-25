@@ -19,7 +19,7 @@ use crate::cache::{Cache, Head, Slot};
 use crate::forms::referer;
 use crate::net::{
     Client, MAX_BODY, MAX_REDIRECTS, add_part, cause, comes_from_near, lock, loses_body,
-    redirect_target,
+    redirect_target, sending_time,
 };
 use crate::reach::is_local;
 use crate::storage::site_name;
@@ -650,7 +650,8 @@ impl<'a> Trip<'a> {
             Kind::Script => SCRIPT_PATIENCE,
             Kind::Data => DATA_PATIENCE,
         };
-        match timeout(limit, work).await {
+        // Before an answer can come, everything has to be sent.
+        match timeout(limit + sending_time(self.body.len()), work).await {
             Ok(result) => result.map_err(|error| cause(&error)),
             Err(_) => Err("the server took too long".into()),
         }

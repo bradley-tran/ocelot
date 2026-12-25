@@ -26,7 +26,7 @@ use crate::grid::{Grid, Id, Piece, Rgb, Style, blend};
 use crate::icons;
 use crate::picture::{Picture, Placement};
 use crate::prompt::{mask, wrap};
-use crate::screen::{fit, width};
+use crate::screen::{fit, shorten_middle, width};
 
 const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
@@ -332,7 +332,7 @@ impl<'a> Painter<'a> {
         }
         if matches!(
             Control::of(node),
-            Some(Control::Text { .. } | Control::Select)
+            Some(Control::Text { .. } | Control::Select | Control::File)
         ) {
             // All that is inside is the space that was reserved for the value.
             return;
@@ -392,8 +392,11 @@ impl<'a> Painter<'a> {
         }
         let mut style = self.text_style(computed);
         let middle = cell_row(border_box.center().y - CELL_H / 2.0);
-        let is_field = matches!(control, Some(Control::Text { .. } | Control::Select));
-        if is_field || control == Some(Control::File) {
+        let is_field = matches!(
+            control,
+            Some(Control::Text { .. } | Control::Select | Control::File)
+        );
+        if is_field {
             let [r, g, b, _] = srgb(&computed.clone_color());
             let area = whole_rows(border_box).intersect(clip);
             self.fill(area, [r, g, b, FIELD_SHADE]);
@@ -502,10 +505,10 @@ impl<'a> Painter<'a> {
             area,
             control: control?,
             is_usable: forms::target(self.doc, node).is_some(),
-            text: if is_menu {
-                String::new()
-            } else {
+            text: if matches!(control, Some(Control::Text { .. })) {
                 self.entered.text(node)
+            } else {
+                String::new()
             },
             choices,
             chosen: if is_menu {
@@ -525,6 +528,21 @@ impl<'a> Painter<'a> {
         area: &Area,
         style: &mut Style,
     ) -> Vec<String> {
+        let mut soften = || {
+            let [r, g, b] = style.fg.map(|channel| f32::from(channel) / 255.0);
+            style.fg = blend([r, g, b, 0.55], style.bg);
+        };
+        if control == Some(Control::File) {
+            let names = match self.entered.files(node) {
+                [] => {
+                    soften();
+                    "No file chosen".into()
+                }
+                [file] => shorten_middle(&file.name, area.cols.len()),
+                several => format!("{} files", several.len()),
+            };
+            return vec![names];
+        }
         let Some(Control::Text { multiline, masked }) = control else {
             let chosen = self.entered.chosen(self.doc, node);
             let labels: Vec<_> = forms::choices(self.doc, node)
@@ -537,8 +555,7 @@ impl<'a> Painter<'a> {
         };
         let mut text = self.entered.text(node);
         if text.is_empty() {
-            let [r, g, b] = style.fg.map(|channel| f32::from(channel) / 255.0);
-            style.fg = blend([r, g, b, 0.55], style.bg);
+            soften();
             text = attr(node, "placeholder")
                 .or(expected_format(node))
                 .unwrap_or_default()

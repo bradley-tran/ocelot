@@ -681,3 +681,45 @@ fn pages_cannot_offer_files_forever() {
     offer(&mut viewer, "a.pdf");
     assert!(matches!(viewer.mode, Mode::Confirm(_)));
 }
+
+#[test]
+fn files_can_be_put_in_forms() {
+    let temp = files::Temp::new("form");
+    std::fs::create_dir_all(temp.0.join("in")).unwrap();
+    for (name, size) in [("a.png", 1500), ("in/notes.txt", 3)] {
+        std::fs::write(temp.0.join(name), vec![b'x'; size]).unwrap();
+    }
+    let html = "<style>*{margin:0}</style><form action=/s method=post enctype=multipart/form-data>\
+        <input type=file name=f accept=image/*><br><button>Go";
+    let mut viewer = form(html);
+    viewer.source = format!("{}/", temp.0.display());
+    let status = |viewer: &Viewer| rows(viewer, 10).pop().unwrap();
+    let help = "Tab: complete, Enter to choose, Esc: cancel";
+    press(&mut viewer, "fs");
+    assert_eq!(rows(&viewer, 3), ["   in/", "   a.png       1.5 kB", ""]);
+    assert_eq!(status(&viewer), format!(" File: {}", viewer.source));
+    viewer.event(Event::Resize(130, 10));
+    assert!(status(&viewer).ends_with(help));
+    // The page is still there afterwards.
+    press(&mut viewer, "\x1b");
+    assert_eq!(rows(&viewer, 2), ["No file chosen", " Go"]);
+    press(&mut viewer, "fszz\n");
+    assert!(status(&viewer).contains("There is no file named /"));
+    press_key(&mut viewer, KeyCode::Backspace);
+    press_key(&mut viewer, KeyCode::Backspace);
+    press_key(&mut viewer, KeyCode::Down);
+    assert!(viewer.frame().contains(&format!("{ACTIVE}   a.png")));
+    press_key(&mut viewer, KeyCode::Up);
+    press_key(&mut viewer, KeyCode::Tab);
+    assert_eq!(rows(&viewer, 1), ["   notes.txt      3 bytes"]);
+    assert!(viewer.frame().contains(&format!("{ACTIVE}   notes.txt")));
+    press(&mut viewer, "no\n");
+    assert_eq!(rows(&viewer, 2), ["notes.txt", " Go"]);
+    assert!(status(&viewer).contains("Chosen: notes.txt"));
+    // The next search starts where this one ended.
+    press(&mut viewer, "fs");
+    assert!(status(&viewer).contains("/in/"));
+    viewer.event(Event::Paste(format!("{} ", temp.0.join("a.png").display())));
+    press(&mut viewer, "\n");
+    assert_eq!(rows(&viewer, 1), ["a.png"]);
+}

@@ -309,6 +309,14 @@ const pick = (id, optionId) => trusted(() => {
   dispatch(el, new Event("input", { bubbles: true, composed: true }));
   dispatch(el, new Event("change", { bubbles: true }));
 });
+const attach = (id, files) => trusted(() => {
+  const el = picking?.[ID] === id ? picking : wrap(id);
+  picking = null;
+  if (el?.type !== "file") return;
+  setFiles(el, files.map(([name, type, lastModified, bytes]) => new File([bytes], name, { type, lastModified })));
+  dispatch(el, new Event("input", { bubbles: true, composed: true }));
+  dispatch(el, new Event("change", { bubbles: true }));
+});
 const showPage = (isShown) => {
   if (isShown === isVisible) return;
   isVisible = isShown;
@@ -354,5 +362,5 @@ const endSweep = () => {
 return {
   start, stopped, answered, part: checkParts, modules: checkModules, rejected, failed: (error) => reportError(error, "microtask"), frame, isWatching,
   next_timer: () => nextTimer()?.time ?? -1, run_timer: runTimer,
-  click, type, leave, pick, visit, showPage, resized, scrolled, startSweep, endSweep,
+  click, type, leave, pick, attach, visit, showPage, resized, scrolled, startSweep, endSweep,
 };

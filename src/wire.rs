@@ -11,6 +11,8 @@ use crate::paint::Painting;
 
 /// No message is larger than this. A page that asks for more is broken or up to no good.
 pub const MAX_LENGTH: usize = 128 << 20;
+/// How much a page can send at once. This leaves room for everything else in the message.
+pub const MAX_SENT: usize = 120 << 20;
 
 /// What a page is told.
 #[derive(Serialize, Deserialize)]
@@ -46,6 +48,12 @@ pub enum ToPage {
         #[serde(with = "crate::dom::id")]
         option: NodeId,
     },
+    /// The user has chosen files after a [`FromPage::Pick`].
+    Attach {
+        #[serde(with = "crate::dom::id")]
+        field: NodeId,
+        files: Vec<Upload>,
+    },
     /// The user went back or forward to an address that the page itself added to the history.
     Visit {
         entry: u32,
@@ -58,9 +66,35 @@ impl ToPage {
     pub fn is_input(&self) -> bool {
         matches!(
             self,
-            Self::Click(_) | Self::Type(_) | Self::Leave(_) | Self::Choose { .. }
+            Self::Click(_)
+                | Self::Type(_)
+                | Self::Leave(_)
+                | Self::Choose { .. }
+                | Self::Attach { .. }
         )
     }
+}
+
+/// A file that the user gives to a page. This is all that the page learns about it.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Upload {
+    pub name: String,
+    /// Such as `image/png`. Empty if it is not known.
+    pub kind: String,
+    /// When it was last changed, in milliseconds since 1970.
+    pub modified: u64,
+    #[serde(with = "bytes")]
+    pub content: Vec<u8>,
+}
+
+/// What a page wants the user to choose.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct FileWish {
+    #[serde(with = "crate::dom::id")]
+    pub field: NodeId,
+    pub several: bool,
+    /// The kinds of files that the page can use, such as `.pdf, image/*`. Empty if it says nothing.
+    pub accept: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,6 +179,8 @@ pub enum FromPage {
         /// What to suggest as the answer. Nothing if it can only be yes or no.
         suggestion: Option<String>,
     },
+    /// Lets the user choose files of their own.
+    Pick(FileWish),
     /// Something went wrong in a script. Only people who write pages want to know.
     Report(String),
 }

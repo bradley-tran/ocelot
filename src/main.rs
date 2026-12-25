@@ -18,6 +18,7 @@ mod live;
 mod net;
 mod page;
 mod paint;
+mod picker;
 mod picture;
 mod policy;
 mod prompt;
@@ -78,6 +79,11 @@ In a text field:
   Enter              Send the form, or start a new line in a large field
   Tab, Shift+Tab     Go to the next or previous field
   Esc                Go back to the page and keep the text
+
+In the list of files that a page can get from you:
+  Tab                Complete the name of the file or folder
+  Enter              Open the folder, or choose the file
+  Esc                Cancel, or finish if the page takes several files
 
 Options for --dump:
   --cols <N>   Page width in columns (default: the terminal's width, or 120)

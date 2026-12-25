@@ -5,8 +5,8 @@ A terminal-based web browser with images, CSS and Javascript support.
 ## Status
 
 Early development. Pages are laid out with their own CSS and shown with their images. Links and forms
-work, including searches and logins, and files that are not pages can be saved. JavaScript runs on the
-sites where you turn it on, which so far only works on Linux. Files cannot be uploaded.
+work, including searches, logins and uploads, and files that are not pages can be saved. JavaScript runs
+on the sites where you turn it on, which so far only works on Linux.
 
 ## Usage
 
@@ -68,6 +68,20 @@ Files go to your downloads folder, which is the one in `~/.config/user-dirs.dirs
 that names none. A file never replaces another one: the second `report.pdf` becomes `report (1).pdf`.
 Until a file is complete, `.part` is added to its name. If you stop or quit before that, or if the
 connection breaks, Ocelot deletes the incomplete file.
+
+### Uploading files
+
+Pick a file field, or a button that a page has for this, to see a list of your files. Type to search the
+folder, or type a path such as `~/Pictures/`. Capital letters and accents work as in a search on a page.
+`Tab` completes the name, and `Enter` opens a folder or chooses a file. You can also drop a file on the
+terminal, if it then inserts the path as Alacritty does.
+
+Files that the page does not ask for are faint, but you can still choose them. Hidden files only appear
+when you type a dot. If a page takes several files, each `Enter` adds one or takes it back, and `Esc`
+finishes. To empty a field, delete the whole path and press `Enter`.
+
+A page learns the name, type, date and content of the files that you choose, and never where they are.
+All files that you choose at once can have up to 50 MB.
 
 ### Scripts
 

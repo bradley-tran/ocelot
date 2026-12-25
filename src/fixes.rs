@@ -333,6 +333,7 @@ fn control_labels(
     fixes: &Fixes,
 ) -> (Vec<(NodeId, String)>, HashMap<NodeId, String>) {
     const FIELD_WIDTH: usize = 20;
+    const FILE_WIDTH: usize = 24;
     const WIDEST_MENU: usize = 40;
     // Blitz makes room for these itself, but only if they are in lower case.
     const KNOWN_FIELDS: [&str; 7] = [
@@ -361,7 +362,7 @@ fn control_labels(
                 };
                 space(needed.min(WIDEST_MENU) + 2)
             }
-            Control::File => "No file chosen".into(),
+            Control::File => space(FILE_WIDTH),
             Control::Submit | Control::Reset if tag(node) == "input" => {
                 let has_label = node.children.iter().any(|id| !fixes.is_added(*id));
                 let default = if control == Control::Reset {

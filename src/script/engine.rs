@@ -26,7 +26,8 @@ use crate::charset::{self, Charset};
 use crate::net::{decode_data, for_layout};
 use crate::page::guarded;
 use crate::wire::{
-    self, Answer, Credentials, Fetch, FromPage, Kind, Purpose, Reuse, Start, Store, ToPage,
+    self, Answer, Credentials, Fetch, FromPage, Kind, MAX_SENT, Purpose, Reuse, Start, Store,
+    ToPage,
 };
 
 /// The web's interfaces, which are one program in several files.
@@ -669,15 +670,25 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
             let Some(request) = request else {
                 return;
             };
-            let body = match request.body {
+            let body: Vec<u8> = match request.body {
                 Body::Bytes(body) => body.into(),
                 _ => Vec::new(),
             };
+            if body.len() > MAX_SENT {
+                let problem = "This form is too large to send".into();
+                return it.outbox.send(&FromPage::Say(problem));
+            }
             it.outbox.send(&FromPage::Open(wire::Open {
                 url: request.url.into(),
                 form: request.content_type.map(|kind| (kind, body)),
                 is_replacement: false,
             }));
+        };
+        pick_file = |it, field: Id| {
+            let wish = it.page.borrow().file_wish(field);
+            if let Some(wish) = wish {
+                it.outbox.send(&FromPage::Pick(wish));
+            }
         };
         add_entry = |it, entry: u32, url: Text, is_replacement: bool| {
             if let Ok(url) = Url::parse(&url.0) {
@@ -939,7 +950,7 @@ fn decoder<'js>(
 }
 
 /// A copy of the bytes in an array.
-fn bytes_of(array: &TypedArray<u8>) -> Vec<u8> {
+pub fn bytes_of(array: &TypedArray<u8>) -> Vec<u8> {
     // SAFETY: no script can run and change the array before it has been copied.
     let bytes = unsafe { array.as_bytes() };
     bytes.unwrap_or_default().to_vec()
@@ -959,6 +970,9 @@ fn wanted<'js>(ctx: &Ctx<'js>, args: Vec<Value<'js>>) -> Result<Fetch> {
         .collect::<Result<Vec<_>>>()?;
     let (headers, _) = headers.as_chunks();
     let body = Option::<TypedArray<u8>>::from_js(ctx, next())?;
+    if body.as_ref().is_some_and(|body| body.len() > MAX_SENT) {
+        return Err(throw(ctx, "The request is too large"));
+    }
     let (purpose, kind) = match text(next())?.as_str() {
         "script" => (Purpose::Part, Kind::Script),
         "notice" => (Purpose::Notice, Kind::Notice),

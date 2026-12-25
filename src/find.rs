@@ -43,7 +43,8 @@ pub fn find(grid: &Grid, text: &str) -> Vec<Found> {
     for letters in pieces(grid).values() {
         let mut start = 0;
         while start < letters.len() {
-            if let Some(length) = match_length(&letters[start..], &wanted) {
+            let text = letters[start..].iter().map(|letter| letter.c);
+            if let Some(length) = match_length(text, &wanted) {
                 found.push(place(&letters[start..start + length]));
                 start += length;
             } else {
@@ -53,6 +54,16 @@ pub fn find(grid: &Grid, text: &str) -> Vec<Found> {
     }
     found.sort_by_key(|found: &Found| (found.row(), found.parts[0].1.start));
     found
+}
+
+/// Whether a text has all of these words, or words that they are a part of.
+pub fn has_words(text: &str, words: &str) -> bool {
+    let text: Vec<char> = simplify(text).collect();
+    words.split_whitespace().all(|word| {
+        let word: Vec<char> = simplify(word).collect();
+        let mut starts = 0..text.len();
+        starts.any(|start| match_length(text[start..].iter().copied(), &word).is_some())
+    })
 }
 
 /// The text of each paragraph and the like, with one space between words.
@@ -82,10 +93,10 @@ fn pieces(grid: &Grid) -> HashMap<Id, Vec<Letter>> {
 }
 
 /// How many letters at the start of a text are what the user wants, if they are.
-fn match_length(letters: &[Letter], wanted: &[char]) -> Option<usize> {
+fn match_length(text: impl Iterator<Item = char>, wanted: &[char]) -> Option<usize> {
     let mut rest = wanted.iter().peekable();
-    for (index, letter) in letters.iter().enumerate() {
-        if rest.next_if_eq(&&letter.c).is_none() && (index == 0 || char_width(letter.c) > 0) {
+    for (index, c) in text.enumerate() {
+        if rest.next_if_eq(&&c).is_none() && (index == 0 || char_width(c) > 0) {
             return None;
         }
         if rest.peek().is_none() {

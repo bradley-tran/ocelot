@@ -31,6 +31,8 @@ cargo run -- news.ycombinator.com
 | `R` | Load the page and all of its files again, without reusing any |
 | `s` | Turn scripts on or off for this site, and load the page again |
 | `t` | Allow or block ads and trackers on this site, and load the page again |
+| `m` | Save the page as a bookmark, or remove its bookmark |
+| `M` | Show the bookmarks |
 | `Esc` | Stop loading, or end the search |
 | `q` | Quit |
 
@@ -41,6 +43,9 @@ find `ha`. After you open another page, `n` searches there for the same text.
 While you type in a field, `Enter` sends the form, `Tab` and `Shift+Tab` go to the next or previous
 field, and `Esc` goes back to the page and keeps the text. In a menu, type to search, use the arrows
 to move, and press `Enter` to choose.
+
+In the bookmarks, type to search titles and addresses, use the arrows to move, press `Enter` to open one
+and `Delete` to remove it.
 
 To print a page as colored text instead, with `--js` to run its scripts first:
 
@@ -76,6 +81,7 @@ you can read them, and you can delete them at any time while Ocelot is not runni
 
 | File | Content |
 |---|---|
+| `bookmarks` | Your bookmarks, one per line: the address, a space and the title |
 | `cookies.json` | Logins and other cookies |
 | `script-sites` | The sites where scripts are on, one per line |
 | `tracker-sites` | The sites where ads and trackers are allowed, one per line |

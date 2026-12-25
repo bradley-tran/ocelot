@@ -487,3 +487,108 @@ fn found_places_move_with_the_page() {
     );
     assert!(marked(&viewer).contains(&"*words".to_owned()));
 }
+
+/// The first rows on screen, without colors and spaces at the end.
+fn rows(viewer: &Viewer, count: usize) -> Vec<String> {
+    let frame = viewer.frame();
+    let rows = frame.split(";1H").skip(1).take(count);
+    let plain = rows.map(|row| {
+        // The last command goes to the next row.
+        let row = row.rsplit_once("\x1b[").map_or(row, |(row, _)| row);
+        let mut text = String::new();
+        for part in row.split("\x1b[") {
+            let end = part.find(|c: char| c.is_ascii_alphabetic());
+            text.push_str(end.map_or(part, |end| &part[end + 1..]));
+        }
+        text.trim_end().to_owned()
+    });
+    plain.collect()
+}
+
+fn delete(viewer: &mut Viewer) {
+    viewer.event(Event::Key(KeyCode::Delete.into()));
+}
+
+#[test]
+fn bookmarks_lead_back_to_a_page() {
+    let mut viewer = viewer();
+    press(&mut viewer, "M");
+    assert!(viewer.message.as_ref().unwrap().contains("No bookmarks"));
+    press(&mut viewer, "m");
+    assert!(viewer.message.as_ref().unwrap().contains("Saved"));
+    show(&mut viewer, "http://b.test/", "<title>Hà Nội</title>Two");
+    press(&mut viewer, "mM");
+    // The newest is first.
+    let all = [" Hà Nội  http://b.test/", " One     a.test/one"];
+    assert_eq!(rows(&viewer, 2), all);
+    assert_eq!(rows(&viewer, 9)[2..], [""; 7]);
+    assert!(viewer.frame().contains(&format!("{ACTIVE} Hà Nội")));
+    press(&mut viewer, "one");
+    assert_eq!(rows(&viewer, 2), [" One  a.test/one", ""]);
+    press(&mut viewer, "\n");
+    assert_eq!(loading(&viewer), Some(("https://a.test/one", Target::New)));
+    assert!(matches!(viewer.mode, Mode::Normal));
+}
+
+#[test]
+fn bookmarks_can_be_removed_in_two_ways() {
+    let mut viewer = viewer();
+    press(&mut viewer, "mm");
+    assert!(viewer.message.as_ref().unwrap().contains("Removed"));
+    assert!(viewer.bookmarks.is_empty());
+    for name in ["x", "y", "z"] {
+        let html = format!("<title>Page {name}</title>");
+        show(&mut viewer, &format!("https://{name}.test/"), &html);
+        press(&mut viewer, "m");
+    }
+    press(&mut viewer, "Mpage nothing\n");
+    assert_eq!(rows(&viewer, 1), [""]);
+    delete(&mut viewer);
+    assert_eq!(viewer.bookmarks.search("").len(), 3);
+    press(&mut viewer, "\x1bM");
+    for _ in 0..5 {
+        viewer.event(Event::Key(KeyCode::Down.into()));
+    }
+    delete(&mut viewer);
+    assert_eq!(
+        rows(&viewer, 3),
+        [" Page z  z.test/", " Page y  y.test/", ""]
+    );
+    // The one before it is next.
+    assert!(viewer.frame().contains(&format!("{ACTIVE} Page y")));
+    delete(&mut viewer);
+    delete(&mut viewer);
+    assert!(viewer.bookmarks.is_empty() && matches!(viewer.mode, Mode::Normal));
+    assert_eq!(loading(&viewer), None);
+}
+
+#[test]
+fn long_lists_of_bookmarks_scroll() {
+    let mut viewer = viewer();
+    for number in 0..30 {
+        let url = Url::parse(&format!("https://a.test/{number}")).unwrap();
+        let title = "A long title ".repeat(number);
+        viewer.bookmarks.toggle(&url, &title).unwrap();
+    }
+    press(&mut viewer, "M");
+    let first = &rows(&viewer, 9)[0];
+    assert!(first.ends_with(" a.test/29"), "{first}");
+    for _ in 0..3 {
+        viewer.event(Event::Key(KeyCode::PageDown.into()));
+    }
+    // Twelve down, with nine on screen.
+    let rows = rows(&viewer, 9);
+    assert!(
+        rows[0].ends_with(" a.test/25") && rows[8].ends_with(" a.test/17"),
+        "{rows:#?}"
+    );
+    assert!(rows.iter().all(|row| width(row) <= 80));
+    // A page that arrives in the meantime does not get in the way.
+    show(&mut viewer, "https://b.test/", "New");
+    assert!(matches!(viewer.mode, Mode::Bookmarks { picked: 12, .. }));
+    press(&mut viewer, "\x1b");
+    assert_eq!(
+        viewer.page().unwrap().borrow().url.as_str(),
+        "https://b.test/"
+    );
+}

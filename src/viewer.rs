@@ -18,10 +18,13 @@ use tokio::time::{Instant, sleep, sleep_until};
 use url::{Position, Url};
 
 use crate::address;
+use crate::bookmarks::Bookmarks;
 use crate::external::{self, Exports};
+use crate::files;
 use crate::find::{self, Found};
 use crate::forms::{Choice, Control};
 use crate::grid::Spot;
+use crate::icons;
 use crate::live;
 use crate::net::lock;
 use crate::page::{Allow, Loader, Manner, Page};
@@ -69,6 +72,7 @@ pub struct Viewer {
     /// An image on its way to another program.
     export: Option<Work<()>>,
     exports: Rc<RefCell<Exports>>,
+    bookmarks: Bookmarks,
     message: Option<String>,
     /// What the page has asked since the user last did something else than answer.
     questions: usize,
@@ -108,6 +112,13 @@ enum Mode {
         prompt: Prompt,
     },
     Choose(Menu),
+    /// Looking at the bookmarks instead of the page.
+    Bookmarks {
+        /// Only bookmarks with these words are shown.
+        filter: Prompt,
+        /// Position among the ones that are shown.
+        picked: usize,
+    },
     /// Answering something that the page wants to know.
     Question {
         text: String,
@@ -186,6 +197,8 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     let screen = Screen::enter().map_err(explain)?;
     let mut events = read_events();
     let mut viewer = Viewer::new(cols, rows, loader);
+    let bookmarks = files::data_dir().ok().map(|dir| dir.join("bookmarks"));
+    viewer.bookmarks = Bookmarks::open(bookmarks);
     match url {
         Some(url) => viewer.load(Request::get(url), Target::New, Reuse::Allowed),
         None => viewer.mode = Mode::Address(Prompt::default()),
@@ -298,6 +311,7 @@ impl Viewer {
             loading: None,
             export: None,
             exports: Rc::default(),
+            bookmarks: Bookmarks::open(None),
             questions: 0,
             cols: 0,
             rows: 0,
@@ -318,6 +332,7 @@ impl Viewer {
                 let before = self.typed_text();
                 if let Mode::Address(prompt)
                 | Mode::Find { prompt, .. }
+                | Mode::Bookmarks { filter: prompt, .. }
                 | Mode::Edit { prompt, .. }
                 | Mode::Question {
                     reply: Some(prompt),
@@ -357,6 +372,7 @@ impl Viewer {
             Mode::Find { prompt, scroll } => self.find_key(key, prompt, scroll),
             Mode::Edit { field, prompt } => self.edit_key(key, field, prompt),
             Mode::Choose(menu) => self.menu_key(key, menu),
+            Mode::Bookmarks { filter, picked } => self.bookmark_key(key, filter, picked),
             Mode::Question { text, reply } => self.question_key(key, text, reply),
         }
         Flow::Continue
@@ -394,6 +410,8 @@ impl Viewer {
                     .map(|entry| entry.url.to_string());
                 self.mode = Mode::Address(Prompt::new(url.unwrap_or_default()));
             }
+            KeyCode::Char('m') if !control => self.toggle_bookmark(),
+            KeyCode::Char('M') => self.show_bookmarks(),
             KeyCode::Char('/') => {
                 if let Some(entry) = self.history.get(self.current) {
                     self.mode = Mode::Find {
@@ -576,16 +594,9 @@ impl Viewer {
     }
 
     fn menu_key(&mut self, key: KeyEvent, mut menu: Menu) {
-        let last = menu.shown().len().saturating_sub(1);
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let count = menu.shown().len();
         match key.code {
             KeyCode::Esc => return,
-            KeyCode::Up | KeyCode::BackTab => menu.picked = menu.picked.saturating_sub(1),
-            KeyCode::Char('p') if control => menu.picked = menu.picked.saturating_sub(1),
-            KeyCode::Down | KeyCode::Tab => menu.picked = (menu.picked + 1).min(last),
-            KeyCode::Char('n') if control => menu.picked = (menu.picked + 1).min(last),
-            KeyCode::PageUp => menu.picked = menu.picked.saturating_sub(self.rows / 2),
-            KeyCode::PageDown => menu.picked = (menu.picked + self.rows / 2).min(last),
             KeyCode::Enter => {
                 let option = menu.shown().get(menu.picked).map(|choice| choice.id);
                 if let (Some(option), Some(page)) = (option, self.page()) {
@@ -596,15 +607,79 @@ impl Viewer {
                     }
                 }
             }
-            _ => {
-                let before = menu.filter.text().to_owned();
-                menu.filter.key(key);
-                if menu.filter.text() != before {
-                    menu.picked = 0;
-                }
-            }
+            _ => self.list_key(key, &mut menu.filter, &mut menu.picked, count),
         }
         self.mode = Mode::Choose(menu);
+    }
+
+    /// Moves in a list, or changes what is typed to search it.
+    fn list_key(&self, key: KeyEvent, filter: &mut Prompt, picked: &mut usize, count: usize) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let step = self.rows as isize / 2;
+        let by = match key.code {
+            KeyCode::Up | KeyCode::BackTab => -1,
+            KeyCode::Char('p') if control => -1,
+            KeyCode::Down | KeyCode::Tab => 1,
+            KeyCode::Char('n') if control => 1,
+            KeyCode::PageUp => -step,
+            KeyCode::PageDown => step,
+            _ => {
+                let before = filter.text().to_owned();
+                filter.key(key);
+                if filter.text() != before {
+                    *picked = 0;
+                }
+                return;
+            }
+        };
+        *picked = picked
+            .saturating_add_signed(by)
+            .min(count.saturating_sub(1));
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let (Some(entry), Some(page)) = (self.history.get(self.current), self.page()) else {
+            return;
+        };
+        let result = self.bookmarks.toggle(&entry.url, &page.borrow().title);
+        self.message = Some(match result {
+            Ok(true) => "Saved as a bookmark. Press M to see all of them".into(),
+            Ok(false) => "Removed the bookmark. Press m to have it back".into(),
+            Err(message) => message,
+        });
+    }
+
+    fn show_bookmarks(&mut self) {
+        if let Err(message) = self.bookmarks.refresh() {
+            self.message = Some(message);
+        } else if self.bookmarks.is_empty() {
+            self.message = Some("No bookmarks yet. Press m to save the page you are on".into());
+        } else {
+            self.mode = Mode::Bookmarks {
+                filter: Prompt::default(),
+                picked: 0,
+            };
+        }
+    }
+
+    fn bookmark_key(&mut self, key: KeyEvent, mut filter: Prompt, mut picked: usize) {
+        let shown = self.bookmarks.search(filter.text());
+        let (count, url) = (shown.len(), shown.get(picked).map(|mark| mark.url.clone()));
+        match (key.code, url) {
+            (KeyCode::Esc, _) => return,
+            (KeyCode::Enter, Some(url)) => return self.open(url),
+            (KeyCode::Delete, Some(url)) => {
+                let result = self.bookmarks.remove(&url);
+                self.report(result);
+                picked = picked.min(count.saturating_sub(2));
+                if self.bookmarks.is_empty() {
+                    return;
+                }
+            }
+            (KeyCode::Enter | KeyCode::Delete, None) => {}
+            _ => self.list_key(key, &mut filter, &mut picked, count),
+        }
+        self.mode = Mode::Bookmarks { filter, picked };
     }
 
     fn report(&mut self, result: Result<(), String>) {
@@ -1145,7 +1220,7 @@ impl Viewer {
     fn leave_page(&mut self) {
         self.find = None;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
-            Mode::Address(prompt) => self.mode = Mode::Address(prompt),
+            mode @ (Mode::Address(_) | Mode::Bookmarks { .. }) => self.mode = mode,
             Mode::Edit { field, prompt } => self.keep_text(field, &prompt),
             Mode::Question { .. } => self.reply(None),
             _ => {}
@@ -1379,9 +1454,13 @@ impl Viewer {
         let mut out = String::from("\x1b[?25l\x1b[0m");
         let entry = self.history.get(self.current);
         let page = self.page();
+        let bookmarks = self.bookmark_rows();
         for row in 0..self.rows {
             let _ = write!(out, "\x1b[{};1H", row + 1);
             match (&page, entry) {
+                _ if let Some(rows) = &bookmarks => {
+                    out.push_str(rows.get(row).map_or("\x1b[0m\x1b[K", String::as_str));
+                }
                 (Some(page), Some(entry)) => {
                     let page = page.borrow();
                     page.painting.grid.write_row(&mut out, entry.scroll + row);
@@ -1413,11 +1492,43 @@ impl Viewer {
         out
     }
 
+    /// The part of the list of bookmarks that is on screen, if the user is looking at it.
+    fn bookmark_rows(&self) -> Option<Vec<String>> {
+        let Mode::Bookmarks { filter, picked } = &self.mode else {
+            return None;
+        };
+        let shown = self.bookmarks.search(filter.text());
+        let widest = shown.iter().map(|mark| width(&mark.title)).max();
+        // Leave room for addresses, which are the only thing that some pages have.
+        let space = self.cols.saturating_sub(2);
+        let titles = widest.unwrap_or(0).min(space * 3 / 5);
+        let first = (picked + 1).saturating_sub(self.rows);
+        let rows = shown.iter().enumerate().skip(first).take(self.rows);
+        let rows = rows.map(|(index, mark)| {
+            let (style, faint) = if index == *picked {
+                (ACTIVE, "")
+            } else {
+                ("\x1b[0m", "\x1b[2m")
+            };
+            let address = mark.url.as_str();
+            let address = address.strip_prefix("https://").unwrap_or(address);
+            let gap = if titles == 0 { 0 } else { 2 };
+            let title = fit(&icons::shorten(&mark.title, titles), titles) + &" ".repeat(gap);
+            let address = fit(address, space.saturating_sub(titles + gap));
+            let edge = fit("", (self.cols - space) / 2);
+            format!("{style}{edge}{title}{faint}{address}{edge}\x1b[0m")
+        });
+        Some(rows.collect())
+    }
+
     /// Marks what the user has searched for.
     fn write_found(&self, out: &mut String) {
         let (Some(find), Some(page)) = (&self.find, self.page()) else {
             return;
         };
+        if let Mode::Bookmarks { .. } = self.mode {
+            return;
+        }
         let page = page.borrow();
         let top = self.history[self.current].scroll;
         for (index, found) in find.found.iter().enumerate() {
@@ -1526,6 +1637,11 @@ impl Viewer {
                 };
                 Some((" Choose: ", &menu.filter, help))
             }
+            Mode::Bookmarks { filter, .. } => Some((
+                " Bookmarks: ",
+                filter,
+                "Type to search, Enter to open, Delete to remove, Esc: close ",
+            )),
             _ => None,
         };
         if let (Some((label, prompt, help)), None) = (prompt, &self.message) {

@@ -3,6 +3,8 @@
 //! This follows the order in which Blitz's own painter visits the page, so overlapping elements
 //! end up in the right order.
 
+use std::collections::{HashMap, HashSet};
+
 use blitz_dom::node::{ImageData, ListItemLayoutPosition, Marker, TextBrush};
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::{Point, Rect, Size, Vec2};
@@ -14,30 +16,41 @@ use style::values::computed::{Image, Overflow, TextDecorationLine, font::FontSty
 use style::values::specified::box_::DisplayOutside;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
-use crate::grid::{Grid, Rgb, Style, blend};
+use crate::grid::{Grid, Link, Rgb, Style, blend};
 
 const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
 /// Stops a broken layout from asking for an enormous grid.
 const MAX_ROWS: f64 = 50_000.0;
 
-pub fn paint(doc: &BaseDocument, cols: usize) -> Grid {
-    let Some(root) = doc.try_root_element() else {
-        return Grid::new(cols, 0, WHITE);
-    };
-    let height = root
-        .scrollable_overflow()
-        .y1
-        .max(f64::from(root.final_layout().size.height));
-    let rows = (height / CELL_H).ceil().clamp(0.0, MAX_ROWS) as usize;
-    let grid = Grid::new(cols, rows, canvas_color(doc, root));
+pub struct Painting {
+    pub grid: Grid,
+    pub links: Vec<String>,
+    pub anchors: HashMap<String, usize>,
+}
+
+pub fn paint(doc: &BaseDocument, cols: usize) -> Painting {
     let mut painter = Painter {
         doc,
-        grid,
+        grid: Grid::new(cols, 0, WHITE),
         markers: Vec::new(),
+        links: Vec::new(),
+        link_nodes: HashMap::new(),
+        anchors: HashMap::new(),
+        anchored: HashSet::new(),
     };
-    painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, f64::MAX));
-    painter.grid
+    if let Some(root) = doc.try_root_element() {
+        let height = f64::from(root.final_layout().size.height);
+        let height = root.scrollable_overflow().y1.max(height);
+        let rows = (height / CELL_H).ceil().clamp(0.0, MAX_ROWS) as usize;
+        painter.grid = Grid::new(cols, rows, canvas_color(doc, root));
+        painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, f64::MAX));
+    }
+    Painting {
+        grid: painter.grid,
+        links: painter.links,
+        anchors: painter.anchors,
+    }
 }
 
 /// The page background comes from the root element, or from the body if the root has none.
@@ -63,6 +76,12 @@ struct Painter<'a> {
     grid: Grid,
     /// List markers waiting for the first line of text in their item, which sets their row.
     markers: Vec<ListMarker>,
+    links: Vec<String>,
+    /// The number given to each link element.
+    link_nodes: HashMap<NodeId, Link>,
+    anchors: HashMap<String, usize>,
+    /// Elements whose `id` has been recorded, or that have none.
+    anchored: HashSet<NodeId>,
 }
 
 struct ListMarker {
@@ -97,6 +116,7 @@ impl Painter<'_> {
         let origin = origin + Vec2::new(layout.location.x.into(), layout.location.y.into()) + shift;
         let size = Size::new(layout.size.width.into(), layout.size.height.into());
         let border_box = Rect::from_origin_size(origin, size);
+        self.anchor(node, cell_row(origin.y));
         if is_clipped_away(&style, size) {
             return;
         }
@@ -296,6 +316,8 @@ impl Painter<'_> {
             self.fill(area.intersect(clip), background_color(&computed));
         }
 
+        self.anchor(node, row);
+        let link = self.link_of(node);
         let mut style = self.text_style(&computed);
         let decoration = self.decoration(node_id, inline_root);
         style.underline = decoration.contains(TextDecorationLine::UNDERLINE);
@@ -306,7 +328,7 @@ impl Painter<'_> {
             if contains(clip, x + advance / 2.0, top + CELL_H / 2.0) {
                 let mut col = cell_col(x);
                 for c in text.chars() {
-                    self.write(col, row, c, style);
+                    self.write(col, row, c, style, link);
                     col += char_width(c) as i64;
                 }
             }
@@ -319,7 +341,7 @@ impl Painter<'_> {
         for c in text.chars() {
             let (x, y) = ((col as f64 + 0.5) * CELL_W, (row as f64 + 0.5) * CELL_H);
             if contains(clip, x, y) {
-                self.write(col, row, c, style);
+                self.write(col, row, c, style, None);
             }
             col += char_width(c) as i64;
         }
@@ -339,12 +361,49 @@ impl Painter<'_> {
             area,
             self.text_style(computed),
         );
+        if let Some(link) = self.link_of(node) {
+            let cols = cell_col(area.x0)..cell_col(area.x1);
+            let rows = cell_row(area.y0)..cell_row(area.y1);
+            self.grid.set_link(cols, rows, link);
+        }
     }
 
-    fn write(&mut self, col: i64, row: i64, c: char, mut style: Style) {
+    /// Records where an element starts, so that `#fragment` links can scroll to it.
+    fn anchor(&mut self, node: &Node, row: i64) {
+        // Table rows and inline elements are not drawn on their own. They start where the first
+        // thing inside them does, so record them together with it.
+        let mut current = Some(node);
+        while let Some(node) = current.filter(|node| self.anchored.insert(node.id)) {
+            for name in [attr(node, "id"), attr(node, "name")].into_iter().flatten() {
+                let row = usize::try_from(row).unwrap_or(0);
+                self.anchors.entry(name.to_owned()).or_insert(row);
+            }
+            current = node.parent.and_then(|id| self.doc.get_node(id));
+        }
+    }
+
+    /// The link that an element is in, if any.
+    fn link_of(&mut self, node: &Node) -> Option<Link> {
+        let mut current = Some(node);
+        while let Some(node) = current {
+            let is_link = node
+                .element_data()
+                .is_some_and(|element| &*element.name.local == "a");
+            if let Some(href) = attr(node, "href").filter(|_| is_link) {
+                return Some(*self.link_nodes.entry(node.id).or_insert_with(|| {
+                    self.links.push(href.to_owned());
+                    self.links.len() - 1
+                }));
+            }
+            current = node.parent.and_then(|id| self.doc.get_node(id));
+        }
+        None
+    }
+
+    fn write(&mut self, col: i64, row: i64, c: char, mut style: Style, link: Option<Link>) {
         let under = self.grid.background(col, row);
         style.bg = under;
-        self.grid.put(col, row, c, style);
+        self.grid.put(col, row, c, style, link);
     }
 
     fn fill(&mut self, area: Rect, color: [f32; 4]) {

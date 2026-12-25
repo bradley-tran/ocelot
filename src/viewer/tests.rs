@@ -1,0 +1,245 @@
+use super::*;
+use crate::page;
+
+fn page(url: &str, html: &str, cols: usize) -> Page {
+    let mut doc = page::parse(html, cols, 9, None, None);
+    doc.resolve_at_time_origin();
+    Page::new(Url::parse(url).unwrap(), doc, cols).unwrap()
+}
+
+/// A browser of 80x10 cells that shows a 50-row page with two links.
+fn viewer() -> Viewer {
+    let mut viewer = Viewer::new(80, 10);
+    show(&mut viewer, "https://a.test/one", &long_page());
+    viewer
+}
+
+fn long_page() -> String {
+    let rows: String = (0..46).map(|row| format!("<br>row {row}")).collect();
+    format!(
+        "<style>*{{margin:0}}</style><title>One</title><a href=/two>two</a> <a href=#end>end</a>\
+         <a href=mailto:x>mail</a>{rows}<p id=end>end</p><p>1</p><p>2</p>"
+    )
+}
+
+fn show(viewer: &mut Viewer, url: &str, html: &str) {
+    viewer.load(Url::parse(url).unwrap(), Target::New);
+    viewer.loaded(Ok(page(url, html, viewer.cols)));
+}
+
+fn press(viewer: &mut Viewer, keys: &str) {
+    for c in keys.chars() {
+        let code = match c {
+            '\n' => KeyCode::Enter,
+            '\x1b' => KeyCode::Esc,
+            '\x08' => KeyCode::Backspace,
+            _ => KeyCode::Char(c),
+        };
+        assert_eq!(viewer.event(Event::Key(code.into())), Flow::Continue);
+    }
+}
+
+fn scroll(viewer: &Viewer) -> usize {
+    viewer.history[viewer.current].scroll
+}
+
+fn loading(viewer: &Viewer) -> Option<(&str, Target)> {
+    viewer
+        .loading
+        .as_ref()
+        .map(|loading| (loading.url.as_str(), loading.target))
+}
+
+#[test]
+fn scrolling_stops_at_both_ends() {
+    let mut viewer = viewer();
+    press(&mut viewer, "k");
+    assert_eq!(scroll(&viewer), 0);
+    press(&mut viewer, "jjd");
+    assert_eq!(scroll(&viewer), 6);
+    press(&mut viewer, "G");
+    assert_eq!(scroll(&viewer), 50 - 9);
+    press(&mut viewer, "j ");
+    assert_eq!(scroll(&viewer), 50 - 9);
+    press(&mut viewer, "g");
+    assert_eq!(scroll(&viewer), 0);
+}
+
+#[test]
+fn hints_follow_links() {
+    let mut viewer = viewer();
+    press(&mut viewer, "fs");
+    assert_eq!(loading(&viewer), Some(("https://a.test/two", Target::New)));
+}
+
+#[test]
+fn hints_ignore_letters_that_match_nothing() {
+    let mut viewer = viewer();
+    press(&mut viewer, "fz");
+    assert!(matches!(&viewer.mode, Mode::Hints { typed, .. } if typed.is_empty()));
+    press(&mut viewer, "\x1b");
+    assert!(matches!(viewer.mode, Mode::Normal));
+    assert_eq!(loading(&viewer), None);
+}
+
+#[test]
+fn hint_labels_are_unique_and_the_same_length() {
+    for count in [1, 14, 15, 196, 197, 500] {
+        let labels = hint_labels(count);
+        let unique: std::collections::HashSet<_> = labels.iter().collect();
+        assert_eq!((labels.len(), unique.len()), (count, count));
+        assert!(labels.iter().all(|label| label.len() == labels[0].len()));
+    }
+}
+
+#[test]
+fn links_within_the_page_scroll_and_can_be_undone() {
+    let mut viewer = viewer();
+    press(&mut viewer, "jf");
+    assert!(
+        viewer.message.is_some(),
+        "the links have scrolled out of view"
+    );
+    press(&mut viewer, "gfa");
+    assert_eq!(loading(&viewer), None);
+    // Row 47 has the target, but the page can only scroll to 41.
+    assert_eq!((scroll(&viewer), viewer.history.len()), (41, 2));
+    press(&mut viewer, "H");
+    assert_eq!(scroll(&viewer), 0);
+    press(&mut viewer, "L");
+    assert_eq!(scroll(&viewer), 41);
+}
+
+#[test]
+fn links_the_browser_cannot_open_say_so() {
+    let mut viewer = viewer();
+    press(&mut viewer, "fd");
+    assert_eq!(viewer.message.as_deref(), Some("Cannot open mailto: links"));
+    assert_eq!(loading(&viewer), None);
+}
+
+#[test]
+fn going_back_restores_the_page_and_place() {
+    let mut viewer = viewer();
+    press(&mut viewer, "jjj");
+    show(&mut viewer, "https://a.test/two", "short");
+    assert_eq!(scroll(&viewer), 0);
+    press(&mut viewer, "\x08");
+    assert_eq!((viewer.current, scroll(&viewer)), (0, 3));
+    press(&mut viewer, "H");
+    assert_eq!(viewer.message.as_deref(), Some("No page to go back to"));
+    // A new page replaces the ones ahead.
+    show(&mut viewer, "https://a.test/three", "short");
+    let urls: Vec<_> = viewer
+        .history
+        .iter()
+        .map(|entry| entry.url.path())
+        .collect();
+    assert_eq!(urls, ["/one", "/three"]);
+}
+
+#[test]
+fn distant_pages_are_loaded_again() {
+    let mut viewer = viewer();
+    press(&mut viewer, "jj");
+    for number in 0..=KEPT_PAGES {
+        show(&mut viewer, &format!("https://a.test/{number}"), "short");
+    }
+    for _ in 0..KEPT_PAGES {
+        press(&mut viewer, "H");
+        assert_eq!(loading(&viewer), None);
+    }
+    press(&mut viewer, "H");
+    assert_eq!(
+        loading(&viewer),
+        Some(("https://a.test/one", Target::Existing(0)))
+    );
+    viewer.loaded(Ok(page("https://a.test/one", &long_page(), 80)));
+    assert_eq!((viewer.current, scroll(&viewer)), (0, 2));
+}
+
+#[test]
+fn a_failed_load_keeps_the_current_page() {
+    let mut viewer = viewer();
+    press(&mut viewer, "jfs");
+    press(&mut viewer, "gfs");
+    viewer.loaded(Err("it broke".into()));
+    assert_eq!(
+        (viewer.history.len(), viewer.message.as_deref()),
+        (1, Some("it broke"))
+    );
+    assert!(viewer.frame().contains("it broke"));
+}
+
+#[test]
+fn escape_stops_loading() {
+    let mut viewer = viewer();
+    press(&mut viewer, "r");
+    assert_eq!(
+        loading(&viewer),
+        Some(("https://a.test/one", Target::Existing(0)))
+    );
+    press(&mut viewer, "\x1b");
+    assert_eq!(loading(&viewer), None);
+}
+
+#[test]
+fn addresses_can_be_typed_and_pasted() {
+    let mut viewer = viewer();
+    press(&mut viewer, "oexample.org/x");
+    viewer.event(Event::Paste("y\n".into()));
+    press(&mut viewer, "\x08z\n");
+    assert_eq!(
+        loading(&viewer),
+        Some(("https://example.org/xz", Target::New))
+    );
+    press(&mut viewer, "oftp://x\n");
+    assert!(viewer.message.is_some());
+    assert!(
+        matches!(viewer.mode, Mode::Address(_)),
+        "the text stays for correction"
+    );
+}
+
+#[test]
+fn resizing_lays_the_page_out_again() {
+    let mut viewer = viewer();
+    let text = "<title>Two</title>".to_string() + &"word ".repeat(400);
+    show(&mut viewer, "https://a.test/two", &text);
+    press(&mut viewer, "G");
+    viewer.event(Event::Resize(40, 10));
+    viewer.fit_page();
+    let page = viewer.page().unwrap();
+    assert_eq!(page.borrow().grid.cols, 40);
+    assert!(scroll(&viewer) > viewer.last_scroll() / 2);
+    // Another page in the history is only laid out again once it is visited.
+    press(&mut viewer, "H");
+    assert_eq!(viewer.page().unwrap().borrow().grid.cols, 40);
+}
+
+#[test]
+fn frames_fill_the_terminal_and_nothing_more() {
+    let mut viewer = viewer();
+    for keys in ["", "f", "\x1bo", "\x1bG"] {
+        press(&mut viewer, keys);
+        let frame = viewer.frame();
+        assert!(!frame.contains('\n'));
+        assert!(frame.contains("\x1b[10;1H") && !frame.contains("\x1b[11;"));
+    }
+    // It must not break on a terminal too small to be useful either.
+    viewer.event(Event::Resize(1, 1));
+    viewer.fit_page();
+    viewer.frame();
+}
+
+#[test]
+fn page_titles_cannot_send_terminal_commands() {
+    let mut viewer = viewer();
+    show(
+        &mut viewer,
+        "https://a.test/evil",
+        "<title>x\x1b]0;pwned\x07y\u{9b}2J</title>\x1b[31mhi",
+    );
+    let frame = viewer.frame();
+    assert!(!frame.contains("\x1b]") && !frame.contains('\u{9b}') && !frame.contains("\x1b[31m"));
+}

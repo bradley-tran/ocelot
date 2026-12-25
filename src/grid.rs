@@ -1,6 +1,8 @@
 //! A page drawn as terminal cells.
 
+use std::collections::HashSet;
 use std::fmt::Write;
+use std::ops::Range;
 
 use crate::cell_font::{char_width, is_private_use};
 
@@ -21,7 +23,11 @@ struct Cell {
     /// The character and any combining marks. Empty for the right half of a wide character.
     text: String,
     style: Style,
+    link: Option<Link>,
 }
+
+/// Identifies a link by its position in the page's list of links.
+pub type Link = usize;
 
 pub struct Grid {
     pub cols: usize,
@@ -44,6 +50,7 @@ impl Grid {
         let blank = Cell {
             text: " ".into(),
             style,
+            link: None,
         };
         Self {
             cols,
@@ -63,18 +70,14 @@ impl Grid {
     }
 
     /// Paints a background over an area, hiding whatever was drawn there.
-    pub fn fill(
-        &mut self,
-        cols: std::ops::Range<i64>,
-        rows: std::ops::Range<i64>,
-        color: [f32; 4],
-    ) {
+    pub fn fill(&mut self, cols: Range<i64>, rows: Range<i64>, color: [f32; 4]) {
         for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
             for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
                 let cell = &mut self.rows[row as usize][col as usize];
                 cell.style.bg = blend(color, cell.style.bg);
                 if color[3] > 0.5 {
                     cell.text = " ".into();
+                    cell.link = None;
                     cell.style.underline = false;
                     cell.style.strike = false;
                 }
@@ -82,8 +85,17 @@ impl Grid {
         }
     }
 
+    /// Makes an area part of a link.
+    pub fn set_link(&mut self, cols: Range<i64>, rows: Range<i64>, link: Link) {
+        for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
+            for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
+                self.rows[row as usize][col as usize].link = Some(link);
+            }
+        }
+    }
+
     /// Draws one character, keeping the background that is already there.
-    pub fn put(&mut self, col: i64, row: i64, c: char, mut style: Style) {
+    pub fn put(&mut self, col: i64, row: i64, c: char, mut style: Style, link: Option<Link>) {
         let width = char_width(c);
         if width == 0 {
             // A combining mark belongs to the character before it.
@@ -115,6 +127,7 @@ impl Grid {
             *cell = Cell {
                 text: String::new(),
                 style,
+                link,
             };
         }
         // Non-breaking spaces only matter to layout, and would be a nuisance in copied text.
@@ -138,19 +151,53 @@ impl Grid {
 
     pub fn to_ansi(&self) -> String {
         let mut out = String::new();
-        for row in &self.rows {
-            let mut current = None;
-            for cell in row {
-                if current != Some(cell.style) {
-                    write_style(&mut out, &cell.style);
-                    current = Some(cell.style);
-                }
-                out.push_str(&cell.text);
-            }
-            out.push_str("\x1b[0m\n");
+        for row in 0..self.height() {
+            self.write_row(&mut out, row);
+            out.push('\n');
         }
         out
     }
+
+    /// Writes one row with its colors. Rows below the end of the page are empty.
+    pub fn write_row(&self, out: &mut String, row: usize) {
+        let Some(cells) = self.rows.get(row) else {
+            write_style(out, &self.blank.style);
+            out.extend(std::iter::repeat_n(' ', self.cols));
+            out.push_str("\x1b[0m");
+            return;
+        };
+        let mut current = None;
+        for cell in cells {
+            if current != Some(cell.style) {
+                write_style(out, &cell.style);
+                current = Some(cell.style);
+            }
+            out.push_str(&cell.text);
+        }
+        out.push_str("\x1b[0m");
+    }
+
+    /// The first cell of each link in the given rows, in reading order.
+    pub fn links_in(&self, rows: Range<usize>) -> Vec<LinkSpot> {
+        let mut found: Vec<LinkSpot> = Vec::new();
+        let mut seen = HashSet::new();
+        let visible = self.rows.iter().enumerate().take(rows.end).skip(rows.start);
+        for (row, cells) in visible {
+            for (col, cell) in cells.iter().enumerate() {
+                if let Some(link) = cell.link.filter(|link| seen.insert(*link)) {
+                    found.push(LinkSpot { link, col, row });
+                }
+            }
+        }
+        found
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LinkSpot {
+    pub link: Link,
+    pub col: usize,
+    pub row: usize,
 }
 
 fn write_style(out: &mut String, style: &Style) {

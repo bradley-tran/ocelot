@@ -4,16 +4,33 @@ A terminal-based web browser with images, CSS and Javascript support.
 
 ## Status
 
-Early development. Ocelot can print a page as colored text, laid out with the page's own CSS:
+Early development. Pages are laid out with their own CSS and can be read and navigated. Images are
+shown as gray boxes for now, forms cannot be filled in, and JavaScript does not run.
+
+## Usage
 
 ```sh
-cargo run -- --dump news.ycombinator.com
-cargo run -- --dump --color --cols 100 page.html | less -R
+cargo run -- news.ycombinator.com
 ```
 
-Add `--color` to keep colors when piping, and `--stats` to see timings and layout problems.
+| Key | Action |
+|---|---|
+| `j` `k`, arrows | Scroll by a line |
+| `d` `u` | Scroll by half a screen |
+| `space` `b` | Scroll by a screen |
+| `g` `G` | Go to the top or bottom |
+| `f` | Label the links on screen, then type a label to follow it |
+| `H` `L` | Go back or forward |
+| `o` `O` | Open an address, or edit the current one |
+| `r` | Load the page again |
+| `Esc` | Stop loading |
+| `q` | Quit |
 
-Images are shown as gray boxes for now, and JavaScript does not run.
+To print a page as colored text instead:
+
+```sh
+cargo run -- --dump --color news.ycombinator.com | less -R
+```
 
 ## How it works
 

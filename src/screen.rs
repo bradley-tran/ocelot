@@ -1,0 +1,85 @@
+//! Takes over the terminal, and gives it back however the program ends.
+
+use std::io::{self, Write};
+use std::panic;
+use std::sync::Mutex;
+
+use crossterm::cursor::{Hide, Show};
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+
+use crate::cell_font::char_width;
+
+static LAST_PANIC: Mutex<String> = Mutex::new(String::new());
+
+pub struct Screen(());
+
+impl Screen {
+    pub fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let screen = Self(());
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            Hide
+        )?;
+        // A page that crashes the layout engine is reported in the status bar. The usual message
+        // would be printed over the page instead.
+        panic::set_hook(Box::new(|info| {
+            if let Ok(mut last) = LAST_PANIC.lock() {
+                *last = info.to_string();
+            }
+        }));
+        Ok(screen)
+    }
+
+    /// Shows a frame. The terminal waits for the whole frame, so scrolling does not flicker.
+    pub fn show(&self, frame: &str) -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        out.write_all(b"\x1b[?2026h")?;
+        out.write_all(frame.as_bytes())?;
+        out.write_all(b"\x1b[?2026l")?;
+        out.flush()
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = execute!(
+            io::stdout(),
+            Show,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
+        let _ = disable_raw_mode();
+        if !std::thread::panicking() {
+            let _ = panic::take_hook();
+        } else if let Ok(message) = LAST_PANIC.lock() {
+            eprintln!("{message}");
+        }
+    }
+}
+
+/// Cuts or pads text to an exact number of cells. Control characters are dropped, because titles
+/// and addresses come from web pages and could otherwise send commands to the terminal.
+pub fn fit(text: &str, cols: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars().filter(|c| char_width(*c) > 0) {
+        if used + char_width(c) > cols {
+            break;
+        }
+        used += char_width(c);
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n(' ', cols - used));
+    out
+}
+
+pub fn width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}

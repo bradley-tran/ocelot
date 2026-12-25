@@ -1,14 +1,24 @@
 //! Lays out small pages and checks the cells they produce.
 
-use crate::grid::Grid;
-use crate::{fixes, page, paint};
+use url::Url;
 
-fn render(html: &str, cols: usize) -> Grid {
+use crate::grid::Grid;
+use crate::page::{self, Page};
+
+fn open(html: &str, cols: usize) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
     let mut doc = page::parse(&html, cols, 40, None, None);
     doc.resolve_at_time_origin();
-    fixes::apply(&mut doc);
-    paint::paint(&doc, cols)
+    Page::new(
+        Url::parse("https://example.com/dir/page").unwrap(),
+        doc,
+        cols,
+    )
+    .unwrap()
+}
+
+fn render(html: &str, cols: usize) -> Grid {
+    open(html, cols).grid
 }
 
 /// The page's text without empty lines.
@@ -157,4 +167,70 @@ fn drawing_over_text_is_counted() {
     let overlap = "<p style='margin:0'>aaa</p><p style='margin:-16px 0 0'>bb</p>";
     assert_eq!(render(overlap, 9).collisions, 2);
     assert_eq!(render("<p>aaa</p><p>bb</p>", 9).collisions, 0);
+}
+
+/// The target of each link on a page, with the column and row of its first cell.
+fn link_spots(page: &Page) -> Vec<(&str, usize, usize)> {
+    let spots = page.grid.links_in(0..page.grid.height());
+    spots
+        .iter()
+        .map(|spot| (&*page.links[spot.link], spot.col, spot.row))
+        .collect()
+}
+
+#[test]
+fn links_are_found_where_they_are_drawn() {
+    let html = "<p style='margin:0'>go <a href=one>on <b>and</b> on</a> <a href=two>x</a></p>\
+        <a href=three><div>block</div></a><a>no target</a>";
+    let page = open(html, 20);
+    assert_eq!(
+        link_spots(&page),
+        [("one", 3, 0), ("two", 13, 0), ("three", 0, 1)]
+    );
+    assert_eq!(page.grid.links_in(1..9).len(), 1);
+}
+
+#[test]
+fn links_resolve_against_the_page() {
+    let page = open("", 20);
+    let resolve = |href| page.resolve(href).map(String::from);
+    assert_eq!(
+        resolve("next?a=b#c").unwrap(),
+        "https://example.com/dir/next?a=b#c"
+    );
+    assert_eq!(resolve("//other.org").unwrap(), "https://other.org/");
+    assert!(resolve("mailto:someone").is_err());
+    assert!(resolve("javascript:alert(1)").is_err());
+    assert!(resolve("file:///etc/passwd").is_err());
+}
+
+#[test]
+fn anchors_know_their_row() {
+    let html = "<p style='margin:0' id=top>a<br>b <span id=inline>c</span></p>\
+        <table cellspacing=0 cellpadding=0><tr><td>x<tr id=row><td>y</table>";
+    let page = open(html, 20);
+    let row = |id: &str| page.anchors.get(id).copied();
+    assert_eq!(
+        (row("top"), row("inline"), row("row")),
+        (Some(0), Some(1), Some(3))
+    );
+    assert_eq!(row("missing"), None);
+}
+
+#[test]
+fn pages_can_be_laid_out_again_for_another_width() {
+    let html = "<table cellspacing=0 cellpadding=0 style='float:right;width:16px'>\
+        <tr><td>abcdefgh</table><p style='margin:0'>one<b style='margin-left:8px'>two</b> three</p>";
+    let mut page = open(html, 40);
+    let wide = page.grid.to_text();
+    page.refit(16, 40).unwrap();
+    assert_eq!(page.grid.to_text(), "one two abcdefgh\nthree\n");
+    page.refit(40, 40).unwrap();
+    assert_eq!(page.grid.to_text(), wide);
+}
+
+#[test]
+fn a_crash_in_the_layout_engine_becomes_an_error() {
+    assert_eq!(page::guarded(|| 1), Ok(1));
+    assert!(page::guarded(|| -> i32 { panic!("expected by this test") }).is_err());
 }

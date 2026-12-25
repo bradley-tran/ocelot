@@ -11,6 +11,11 @@ use crate::cell_font::CELL_W;
 /// on its computed styles.
 pub fn apply(doc: &mut BaseDocument) {
     space_inline_elements(doc);
+    refit(doc);
+}
+
+/// Lays out a corrected page again after its viewport changed.
+pub fn refit(doc: &mut BaseDocument) {
     doc.resolve_at_time_origin();
     widen_tables(doc);
 }

@@ -1,29 +1,47 @@
+mod address;
 mod cell_font;
 mod fixes;
 mod grid;
 mod page;
 mod paint;
+mod prompt;
+mod screen;
 #[cfg(test)]
 mod tests;
+mod viewer;
 
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use tokio::runtime::Runtime;
 use url::Url;
 
 const USAGE: &str = "\
-Usage: ocelot --dump [OPTIONS] <URL or file>
+Usage: ocelot [URL or file]
+       ocelot --dump [OPTIONS] <URL or file>
 
-Prints a web page as colored text.
+Browses the web in the terminal. With --dump, prints one page as colored text instead.
 
-Options:
+Keys:
+  j k, arrows        Scroll by a line
+  d u, space b       Scroll by half a screen, or by a screen
+  g G                Go to the top or bottom
+  f                  Label the links on screen, then type a label to follow it
+  H L                Go back or forward
+  o O                Open an address, or edit the current one
+  r                  Load the page again
+  Esc                Stop loading
+  q                  Quit
+
+Options for --dump:
   --cols <N>   Page width in columns (default: the terminal's width, or 120)
   --color      Print colors even if the output is not a terminal
   --stats      Report timings and layout problems on stderr";
 
 struct Args {
-    url: Url,
+    url: Option<Url>,
+    dump: bool,
     cols: usize,
     color: bool,
     stats: bool,
@@ -31,13 +49,35 @@ struct Args {
 
 fn main() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
-        Ok(args) => args,
+        Ok(Some(args)) => args,
+        Ok(None) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
         Err(message) => {
             eprintln!("{message}");
             return ExitCode::from(2);
         }
     };
-    match dump(args) {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("ocelot: could not start: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = if args.dump {
+        dump(&runtime, args)
+    } else {
+        runtime.block_on(viewer::run(args.url))
+    };
+    // Requests that are still running should not hold up quitting.
+    runtime.shutdown_background();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("ocelot: {message}");
@@ -46,63 +86,50 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+/// Gives nothing if the user asked for help.
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, String> {
+    let is_terminal = std::io::stdout().is_terminal();
     let (terminal_cols, _) = crossterm::terminal::size().unwrap_or((120, 40));
-    let (mut dump, mut target) = (false, None);
-    let mut cols = usize::from(terminal_cols);
-    let mut color = std::io::stdout().is_terminal();
-    let mut stats = false;
+    let mut parsed = Args {
+        url: None,
+        dump: false,
+        cols: usize::from(terminal_cols).max(1),
+        color: is_terminal,
+        stats: false,
+    };
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--dump" => dump = true,
-            "--color" => color = true,
-            "--stats" => stats = true,
+            "-h" | "--help" => return Ok(None),
+            "--dump" => parsed.dump = true,
+            "--color" => parsed.color = true,
+            "--stats" => parsed.stats = true,
             "--cols" => {
-                cols = args
+                parsed.cols = args
                     .next()
                     .and_then(|value| value.parse().ok())
                     .filter(|cols| (1..=1000).contains(cols))
                     .ok_or("--cols needs a number from 1 to 1000")?;
             }
-            _ if arg.starts_with('-') || target.is_some() => return Err(USAGE.into()),
-            _ => target = Some(arg),
+            _ if arg.starts_with('-') || parsed.url.is_some() => return Err(USAGE.into()),
+            _ => parsed.url = Some(address::parse(&arg)?),
         }
     }
-    let target = target.filter(|_| dump).ok_or(USAGE)?;
-    Ok(Args {
-        url: parse_target(&target)?,
-        cols,
-        color,
-        stats,
-    })
-}
-
-/// Accepts a full URL, a local file, or an address without `https://`.
-fn parse_target(target: &str) -> Result<Url, String> {
-    if let Ok(path) = std::fs::canonicalize(target) {
-        return Url::from_file_path(path).map_err(|()| format!("not a usable path: {target}"));
+    if parsed.dump && parsed.url.is_none() {
+        return Err(USAGE.into());
     }
-    let full = if target.contains("://") {
-        target.into()
-    } else {
-        format!("https://{target}")
-    };
-    Url::parse(&full).map_err(|error| format!("{target} is not a valid address: {error}"))
+    if !parsed.dump && !(is_terminal && std::io::stdin().is_terminal()) {
+        return Err("Ocelot needs a terminal. Use --dump to print a page instead.".into());
+    }
+    Ok(Some(parsed))
 }
 
-fn dump(args: Args) -> Result<(), String> {
+fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
     const ROWS: usize = 40;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-
+    let url = args.url.ok_or(USAGE)?;
     let start = Instant::now();
-    let doc = runtime.block_on(page::load(args.url, args.cols, ROWS))?;
+    let page = runtime.block_on(page::Loader::new().load(url, args.cols, ROWS))?;
     let loaded = start.elapsed();
-    let grid = paint::paint(&doc, args.cols);
-    let painted = start.elapsed() - loaded;
+    let grid = &page.grid;
 
     let text = if args.color {
         grid.to_ansi()
@@ -113,7 +140,7 @@ fn dump(args: Args) -> Result<(), String> {
     let _ = std::io::stdout().write_all(text.as_bytes());
     if args.stats {
         eprintln!(
-            "loaded in {loaded:.1?}, painted in {painted:.1?}, {}x{} cells, {} collisions",
+            "loaded in {loaded:.1?}, {}x{} cells, {} collisions",
             grid.cols,
             grid.height(),
             grid.collisions

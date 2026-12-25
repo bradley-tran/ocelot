@@ -54,3 +54,8 @@ debug-assertions = false
 opt-level = 2
 debug = false
 debug-assertions = false
+
+# A copy of the part of Blitz that hands the lengths in styles to the layout. It rounds vertical
+# spacing to whole rows, see src/rows.rs in there.
+[patch.crates-io]
+stylo_taffy = { path = "vendor/stylo_taffy" }

@@ -138,6 +138,26 @@ fn tables_grow_to_fit_their_content() {
 }
 
 #[test]
+fn cells_grow_to_fit_their_text() {
+    let cell = "<th style='height:16px'>one<br>two<br>three<td>x";
+    let html = format!("<table><tr style='height:16px'>{cell}<tr>{cell}</table>after");
+    let grid = render(&html, 20);
+    assert_eq!(grid.collisions, 0);
+    let text = grid.to_text();
+    let words: Vec<_> = text
+        .split_whitespace()
+        .filter(|word| *word != "x")
+        .collect();
+    assert_eq!(
+        words,
+        ["one", "two", "three", "one", "two", "three", "after"]
+    );
+    // They are as high as the page wants if their text needs less.
+    let html = "<table cellspacing=0><tr><td style='height:48px;vertical-align:top'>one</table>two";
+    assert_eq!(render(html, 20).to_text(), "one\n\n\ntwo\n");
+}
+
+#[test]
 fn columns_are_laid_out_as_one() {
     let html = "<div style='float:right;width:40px;height:64px'>side</div>\
         <div style='column-width:80px'>one two three four five six</div>";
@@ -758,5 +778,135 @@ fn backgrounds_stay_behind_their_own_text() {
                 }
             }
         }
+    }
+}
+
+/// Checks that all items of a page are the same number of rows apart. Each design has this number,
+/// a style, and what comes before, for, and after the items.
+fn assert_even(designs: &[(usize, &str, &str, &str, &str)]) {
+    for (rows, style, before, item, after) in designs {
+        // What is above them may end anywhere within a row.
+        for above in [0.0, 5.3, 13.1] {
+            let html = format!(
+                "<style>{style}</style><div style='padding-top:calc({above}px + 0%)'></div>\
+                 {before}{}{after}",
+                item.repeat(30)
+            );
+            let found = crate::find::find(&render(&html, 60), "item");
+            let starts: Vec<_> = found.iter().map(|found| found.parts[0].0).collect();
+            let steps: Vec<_> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            assert_eq!(steps, [*rows; 29], "{above}px, {style} {item}");
+        }
+    }
+}
+
+#[test]
+fn lists_and_paragraphs_have_even_gaps() {
+    let list = |rows, style| (rows, style, "<ul>", "<li>item", "</ul>");
+    let text = |rows, style| (rows, style, "", "<p>item", "");
+    assert_even(&[
+        list(1, "li { margin-bottom: .1em }"),
+        list(1, "li { margin: 8px 0 }"),
+        list(2, "li { margin-bottom: 12px }"),
+        list(1, "li { border-bottom: 1px solid }"),
+        list(2, "li { padding: 10px }"),
+        list(1, "li { line-height: 1.7; padding: .3em }"),
+        text(2, "p { margin: 0 0 8px }"),
+        text(2, "p { margin: 0 0 24px }"),
+        text(2, "p { margin: 0 0 calc(1em - 1px) }"),
+        text(2, "p { margin: 0 0 20px } p + p { margin-top: -8px }"),
+        (1, "hr { margin: 6px }", "", "item<hr>", ""),
+    ]);
+}
+
+#[test]
+fn boxes_have_even_gaps() {
+    let link = |rows, style| (rows, style, "<div>", "<a>item</a>", "</div>");
+    assert_even(&[
+        link(2, "a { display: flex; height: 40px }"),
+        link(3, "a { display: flex; min-height: 44px }"),
+        link(
+            2,
+            "a { display: block; box-sizing: border-box; height: 36px; padding: 10px }",
+        ),
+        link(
+            2,
+            "a { display: block; box-sizing: border-box; max-height: 40px; padding: 12px }",
+        ),
+        link(1, "div { display: grid; gap: 6px }"),
+        link(
+            2,
+            "div { display: flex; flex-direction: column; gap: 12px }",
+        ),
+    ]);
+}
+
+#[test]
+fn tables_have_even_gaps() {
+    let row = "<tr><td>item<td>x";
+    assert_even(&[
+        (1, "", "<table>", row, "</table>"),
+        (1, "", "<table border=1>", row, "</table>"),
+        (
+            2,
+            "table { border-collapse: collapse } td { border: 1px solid; padding: 8px }",
+            "<table>",
+            row,
+            "</table>",
+        ),
+        (
+            1,
+            "",
+            "<table cellspacing=0 cellpadding=0>",
+            "<tr><td>item<tr style='height:5px'>",
+            "</table>",
+        ),
+    ]);
+}
+
+#[test]
+fn things_within_a_line_leave_even_gaps() {
+    let line = |rows, style, item| (rows, style, "", item, "");
+    assert_even(&[
+        line(1, "", "<div><svg width=20 height=20></svg> item</div>"),
+        line(2, "", "<div><svg width=24 height=24></svg> item</div>"),
+        line(
+            1,
+            "i { display: inline-block; height: 16px }",
+            "<div><i></i> item</div>",
+        ),
+        line(
+            1,
+            "b { display: inline-block; overflow: hidden; vertical-align: top }",
+            "<div><b>item</b> x</div>",
+        ),
+        line(
+            2,
+            "input { height: 34px; padding: 6px 12px }",
+            "<div>item <input></div>",
+        ),
+        line(
+            1,
+            "button { padding: 6px }",
+            "<div>item <button>x</button></div>",
+        ),
+    ]);
+}
+
+#[test]
+fn small_pictures_are_drawn_wherever_they_are() {
+    let picture = format!("<img src='{}'>", red_and_blue());
+    for (style, item) in [
+        ("img { display: block; width: 24px; height: 24px }", "{}"),
+        // Many pages put them into a box of the same size.
+        (
+            "div { width: 24px; height: 24px; overflow: hidden } img { width: 100%; height: 100% }",
+            "<div>{}</div>",
+        ),
+    ] {
+        let items = item.replace("{}", &picture).repeat(20);
+        let page = load(&format!("<style>{style}</style>{items}"), 20);
+        let colored = |row: &i64| backgrounds(&page.painting.grid, *row)[0] != [255; 3];
+        assert_eq!((0..40).filter(colored).count(), 40, "{style}");
     }
 }

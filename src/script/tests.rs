@@ -768,6 +768,30 @@ fn styles_and_places_can_be_read_and_changed() {
 }
 
 #[test]
+fn lists_made_by_scripts_have_even_gaps() {
+    let running = Running::start(
+        "<style>li { margin-bottom: 1.6px } .far { margin-bottom: 14px }</style>
+        <ul id=list></ul><script>
+        for (let i = 0; i < 30; i++) list.append(document.createElement('li'));
+        for (const item of list.children) item.textContent = 'item';
+        const [first, second, third] = list.children;
+        const top = item => item.getBoundingClientRect().top;
+        const margin = () => getComputedStyle(first).marginBottom;
+        console.log(margin(), top(second) - top(first));
+        second.className = 'far';
+        first.className = 'far';
+        console.log(margin(), top(second) - top(first), top(third) - top(second));
+        </script>",
+    );
+    // What scripts read fits to what they measure.
+    assert_eq!(running.log, ["log: 0px 16", "log: 16px 32 32"]);
+    let text = running.text();
+    let rows: Vec<_> = text.trim().lines().map(|line| !line.is_empty()).collect();
+    let expected = [&[true, false, true, false][..], &[true; 28]].concat();
+    assert_eq!(rows, expected, "{text}");
+}
+
+#[test]
 fn scripts_learn_what_is_on_screen() {
     let mut page = Running::start(
         "<p id=a>Top</p><div style='height: 3000px'></div><p id=b>Bottom</p>

@@ -70,9 +70,23 @@ h1, h2, h3, h4, h5, h6 {
 sub, sup, a, b, i, em, strong, small, span, code, label {
     vertical-align: baseline !important;
 }
-/* Puts the middle of a control level with the middle of the text beside it. */
-input, select, button {
+/* Keeps boxes that hide what does not fit level with the text beside them. */
+:root * {
+    baseline-source: last !important;
+}
+/* Puts the middle of these level with the middle of the text beside them. */
+input, select, button, textarea, progress, meter,
+img, svg, video, canvas, object, embed, iframe,
+i:empty, span:empty {
     vertical-align: middle !important;
+}
+/* Borders are not drawn, and space between rows has to be a whole row. */
+table {
+    border-spacing: 2px 0;
+}
+td, th {
+    border-top-width: 0 !important;
+    border-bottom-width: 0 !important;
 }
 input, select, textarea {
     color: black;

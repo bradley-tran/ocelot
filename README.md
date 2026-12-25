@@ -102,6 +102,11 @@ with the terminal's grid.
 
 Icons that a page draws with CSS are replaced by their name, where there is room for it, or by `◆`.
 
+Pages space things in pixels, which rarely add up to whole rows of a terminal. The leftovers would
+show as empty rows in the middle of a list, so vertical spacing is rounded to whole rows before the
+layout. This needs a changed copy of a small part of Blitz, which is in
+[vendor/stylo_taffy](vendor/stylo_taffy).
+
 Images are drawn with block characters, six blocks to a cell, so they work in terminals without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws
 those itself as Alacritty and Kitty do.

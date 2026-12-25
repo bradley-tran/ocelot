@@ -18,14 +18,14 @@ use crate::blocker::Blocker;
 use crate::cache::{Cache, Head, Slot};
 use crate::forms::referer;
 use crate::net::{
-    Client, MAX_BODY, MAX_REDIRECTS, add_part, cause, comes_from_near, lock, loses_body,
+    Client, MAX_BODY, MAX_REDIRECTS, add_part, cause, comes_from_near, essence, lock, loses_body,
     redirect_target, sending_time,
 };
-use crate::reach::is_local;
+use crate::reach::{OwnNetwork, is_local};
 use crate::sockets::Handshake;
 use crate::storage::site_name;
 use crate::uploads::Sent;
-use crate::wire::{Answer, Connect, Credentials, Fetch, Kind, Purpose, Reuse};
+use crate::wire::{Answer, Connect, Credentials, Fetch, Kind, Listen, Purpose, Reuse, SocketNews};
 
 /// How long a server may take to send the next part of an answer.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -145,6 +145,11 @@ struct Trip<'a> {
     is_same_site: bool,
     /// How it was answered, for people who write pages.
     how: &'static str,
+    /// The last message that the page has got from there, if it wants the ones after that. Scripts
+    /// have no say in this, so it does not need permission.
+    last_event: Option<HeaderValue>,
+    /// Whether the last server could not be reached.
+    is_lost: bool,
 }
 
 impl Gate {
@@ -272,31 +277,107 @@ impl Gate {
         Ok((connection, protocol))
     }
 
+    /// Asks for an answer that does not have to end, if the page may read it. Gives the address that
+    /// it came from in the end, or why there is nothing to listen to.
+    pub async fn listen(
+        &self,
+        asker: &Asker,
+        wish: &Listen,
+    ) -> Result<(Response, Url), SocketNews> {
+        let start = Instant::now();
+        let mut is_lost = false;
+        let result = self.tune_in(asker, wish, &mut is_lost).await;
+        if self.shows_log {
+            let time = start.elapsed().as_millis();
+            let how = result.as_ref().map_or_else(String::as_str, |_| "listening");
+            eprintln!("net: {time} ms, {how}, {:.150}", wish.url);
+        }
+        result.map_err(|error| {
+            if is_lost && error != OwnNetwork.to_string() {
+                SocketNews::Lost(error)
+            } else {
+                SocketNews::Refused(error)
+            }
+        })
+    }
+
+    async fn tune_in(
+        &self,
+        asker: &Asker,
+        wish: &Listen,
+        is_lost: &mut bool,
+    ) -> Result<(Response, Url), String> {
+        let fetch = Fetch {
+            id: wish.id,
+            is_watched: false,
+            method: "GET".into(),
+            url: wish.url.clone(),
+            headers: vec![("Accept".into(), "text/event-stream".into())],
+            body: Vec::new(),
+            purpose: Purpose::Data,
+            kind: Kind::Data,
+            credentials: wish.credentials,
+            reuse: Reuse::Never,
+        };
+        let mut trip = Trip::new(asker, fetch)?;
+        if !wish.last.is_empty() {
+            trip.last_event = HeaderValue::from_bytes(wish.last.as_bytes()).ok();
+        }
+        for _ in 0..MAX_REDIRECTS {
+            let step = self.step(&mut trip).await;
+            *is_lost = trip.is_lost;
+            let Some(reply) = step? else { continue };
+            if reply.status != StatusCode::OK {
+                return Err(format!("the server answered {}", reply.status));
+            }
+            let kind = reply.headers.get(header::CONTENT_TYPE);
+            let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
+            if essence(kind) != "text/event-stream" {
+                return Err(format!("the server has sent {kind:?} instead of messages"));
+            }
+            if let Content::Coming(response) = reply.content {
+                return Ok((response, trip.url));
+            }
+        }
+        Err("the server sends the request in circles".into())
+    }
+
+    /// Asks the current server, if the page may do that and read the answer. Gives nothing if the
+    /// server sends the request on.
+    async fn step(&self, trip: &mut Trip<'_>) -> Result<Option<Reply>, String> {
+        trip.check_address()?;
+        let page = &trip.asker.page;
+        if self.blocker.blocks(page, &trip.url, trip.kind).await {
+            return Err("blocked as an ad or tracker".into());
+        }
+        // How fast a request is sent would tell the page something about the other site.
+        if trip.needs_permission() && (!trip.is_simple() || trip.is_watched) {
+            self.ask_first(trip).await?;
+        }
+        let reply = self.ask(trip).await;
+        trip.is_lost = reply.is_err();
+        let reply = reply?;
+        if trip.needs_permission() {
+            trip.check_permission(&reply.headers)?;
+        }
+        if let Some(target) = redirect_target(reply.status, &reply.headers, &trip.url)? {
+            if let Some((slot, head)) = reply.place {
+                slot.save(Some(head), Vec::new());
+            }
+            trip.go_on(reply.status, target);
+            return Ok(None);
+        }
+        Ok(Some(reply))
+    }
+
     async fn follow(&self, trip: &mut Trip<'_>) -> Result<Answer, String> {
         for _ in 0..MAX_REDIRECTS {
             if trip.url.scheme() == "file" {
                 return trip.read_file();
             }
-            trip.check_address()?;
-            let page = &trip.asker.page;
-            if self.blocker.blocks(page, &trip.url, trip.kind).await {
-                return Err("blocked as an ad or tracker".into());
-            }
-            // How fast a request is sent would tell the page something about the other site.
-            if trip.needs_permission() && (!trip.is_simple() || trip.is_watched) {
-                self.ask_first(trip).await?;
-            }
-            let reply = self.ask(trip).await?;
-            if trip.needs_permission() {
-                trip.check_permission(&reply.headers)?;
-            }
-            if let Some(target) = redirect_target(reply.status, &reply.headers, &trip.url)? {
-                if let Some((slot, head)) = reply.place {
-                    slot.save(Some(head), Vec::new());
-                }
-                trip.go_on(reply.status, target);
+            let Some(reply) = self.step(trip).await? else {
                 continue;
-            }
+            };
             if trip.purpose == Purpose::Notice && trip.is_foreign {
                 return Ok(Answer {
                     status: 0,
@@ -552,6 +633,8 @@ impl<'a> Trip<'a> {
             is_foreign: false,
             is_same_site: true,
             how: "",
+            last_event: None,
+            is_lost: false,
         };
         if purpose == Purpose::Notice {
             // The other site is not asked whether it allows this, so it has to be harmless.
@@ -675,6 +758,9 @@ impl<'a> Trip<'a> {
             && let Ok(referer) = HeaderValue::from_str(&referer)
         {
             headers.insert(header::REFERER, referer);
+        }
+        if let Some(last) = &self.last_event {
+            headers.insert(HeaderName::from_static("last-event-id"), last.clone());
         }
         headers
     }

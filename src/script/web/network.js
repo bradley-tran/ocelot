@@ -608,8 +608,10 @@ expose({ XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload });
 
 // === Connections that stay open ===
 const SOCKET = Symbol("socket");
-/** The connections that can still have news, by their number. */
+/** What to do with the news of each connection, by its number. */
 const sockets = new Map();
+/** Called with what has happened to a connection. */
+const hear = (id, what, ...news) => sockets.get(id)?.(what, news);
 class WebSocket extends EventTarget {
   constructor(url, protocols = []) {
     super();
@@ -620,7 +622,7 @@ class WebSocket extends EventTarget {
     if (new Set(protocols).size < protocols.length || !protocols.every((protocol) => TOKEN.test(protocol))) throw new DOMException(`Invalid protocols for a WebSocket: ${protocols}`, "SyntaxError");
     const id = host.connect(full, protocols);
     hide(this, { [SOCKET]: { id, url: full, state: 0, unsent: 0, protocol: "", type: "blob" } });
-    sockets.set(id, this);
+    sockets.set(id, (what, news) => hearSocket(this, what, news));
   }
   get url() { return this[SOCKET].url; }
   get readyState() { return this[SOCKET].state; }
@@ -661,10 +663,7 @@ const giveUp = (it, problem) => {
   host.hang_up(it[SOCKET].id, false, null, "");
   later(() => hear(it[SOCKET].id, "lost", problem));
 };
-/** Called with what has happened to a connection. */
-const hear = (id, what, ...news) => {
-  const it = sockets.get(id);
-  if (!it) return;
+const hearSocket = (it, what, news) => {
   const socket = it[SOCKET];
   if (what === "sent") { socket.unsent -= news[0]; return; }
   if (what === "open") {
@@ -679,7 +678,7 @@ const hear = (id, what, ...news) => {
     dispatch(it, new MessageEvent("message", { data, origin: new URL(socket.url).origin }));
     return;
   }
-  sockets.delete(id);
+  sockets.delete(socket.id);
   socket.state = 3;
   if (what === "closed") {
     const [code, reason] = news;
@@ -692,21 +691,56 @@ const hear = (id, what, ...news) => {
 };
 expose({ WebSocket });
 
-/** The older kind, on which only servers can say something. These always fail for now. */
+/** Connections on which only the server can talk. */
+const SOURCE = Symbol("source");
 class EventSource extends EventTarget {
-  constructor(url) {
+  constructor(url, options) {
     super();
-    const full = host.parse_url(String(url), document.baseURI)?.[0];
-    if (!full) throw new DOMException(`Invalid URL: ${url}`, "SyntaxError");
-    Object.assign(this, { url: full, readyState: 0, withCredentials: false });
-    setTimer(() => {
-      if (this.readyState === 2) return;
-      this.readyState = 2;
-      dispatch(this, new Event("error"));
-    }, 50, false, []);
+    if (arguments.length === 0) throw new TypeError("An EventSource needs an address");
+    const full = host.parse_link(String(url), document.baseURI)?.[0];
+    if (!full) throw new DOMException(`Invalid URL for an EventSource: ${url}`, "SyntaxError");
+    hide(this, { [SOURCE]: { id: 0, url: full, origin: "", state: 0, withCredentials: !!options?.withCredentials, last: "", delay: 3000, failures: 0 } });
+    tuneIn(this);
   }
-  close() { this.readyState = 2; }
+  get url() { return this[SOURCE].url; }
+  get readyState() { return this[SOURCE].state; }
+  get withCredentials() { return this[SOURCE].withCredentials; }
+  close() {
+    const source = this[SOURCE];
+    source.state = 2;
+    if (sockets.delete(source.id)) host.hang_up(source.id, false, null, "");
+  }
 }
 handlers(EventSource.prototype, ["open", "message", "error"]);
 for (const target of [EventSource, EventSource.prototype]) hide(target, { CONNECTING: 0, OPEN: 1, CLOSED: 2 });
+const tuneIn = (it) => {
+  const source = it[SOURCE];
+  if (source.state === 2) return;
+  source.id = host.tune_in(source.url, source.withCredentials, source.last);
+  sockets.set(source.id, (what, news) => hearSource(it, what, news));
+};
+const hearSource = (it, what, news) => {
+  const source = it[SOURCE];
+  if (what === "retry") { source.delay = Math.max(news[0], 100); return; }
+  if (what === "id" || what === "event") {
+    const [last, type, data] = news;
+    source.last = last;
+    if (what === "event") dispatch(it, new MessageEvent(type || "message", { data, origin: source.origin, lastEventId: last }));
+    return;
+  }
+  if (what === "open") {
+    Object.assign(source, { state: 1, failures: 0, origin: new URL(news[0]).origin });
+    dispatch(it, new Event("open"));
+    return;
+  }
+  sockets.delete(source.id);
+  if (what !== "closed") host.report(`EventSource ${source.url.slice(0, 200)}: ${news[0]}`);
+  const isRefused = what === "refused", wasOpen = source.state === 1;
+  source.state = isRefused ? 2 : 0;
+  // Servers that are in trouble get more and more time to recover.
+  const delay = Math.min(source.delay * 2 ** source.failures, Math.max(source.delay, 30000));
+  if (!wasOpen) source.failures++;
+  if (!isRefused) setTimer(() => tuneIn(it), delay, false, []);
+  dispatch(it, new Event("error"));
+};
 expose({ EventSource });

@@ -501,7 +501,7 @@ pub fn for_layout(request: Request) -> Option<Fetch> {
 }
 
 /// A content type without its details, such as the character set.
-fn essence(content_type: &str) -> String {
+pub fn essence(content_type: &str) -> String {
     let essence = content_type.split(';').next().unwrap_or_default();
     essence.trim().to_ascii_lowercase()
 }

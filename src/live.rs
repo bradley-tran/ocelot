@@ -308,6 +308,11 @@ impl Office {
                     let asker = lock(&self.asker).clone();
                     self.sockets.connect(gate, asker, wish, &self.runtime);
                 }
+                FromPage::Listen(wish) => {
+                    let gate = self.scripts.gate.clone();
+                    let asker = lock(&self.asker).clone();
+                    self.sockets.listen(gate, asker, wish, &self.runtime);
+                }
                 FromPage::Transmit { id, message } => self.sockets.transmit(id, message),
                 FromPage::Heard { id, bytes } => self.sockets.heard(id, bytes),
                 FromPage::HangUp { id, goodbye } => self.sockets.hang_up(id, goodbye),

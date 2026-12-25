@@ -10,8 +10,8 @@ use blitz_dom::NodeId;
 use super::{STACK, run};
 use crate::paint::Action;
 use crate::wire::{
-    self, Answer, Connect, Fetch, FileWish, Focus, FromPage, Goodbye, MOST_UNHEARD, SocketMessage,
-    SocketNews, Start, ToPage, Typed, Upload, View,
+    self, Answer, Connect, Fetch, FileWish, Focus, FromPage, Goodbye, Listen, MOST_UNHEARD,
+    SocketMessage, SocketNews, Start, ToPage, Typed, Upload, View,
 };
 
 const URL: &str = "https://a.test/dir/page?q=1";
@@ -1400,6 +1400,12 @@ fn wanted(page: &mut Running) -> Vec<String> {
         FromPage::Connect(Connect { id, url, protocols }) => {
             format!("{id} connect {url} {}", protocols.join(","))
         }
+        FromPage::Listen(Listen {
+            id,
+            url,
+            credentials,
+            last,
+        }) => format!("{id} listen {url} {credentials:?} {last}"),
         FromPage::Transmit { id, message } => format!("{id} send {message:?}"),
         FromPage::HangUp { id, goodbye } => format!("{id} end {goodbye:?}"),
         FromPage::Heard { id, bytes } => format!("{id} heard {bytes}"),
@@ -1570,5 +1576,94 @@ fn wrong_connections_are_refused() {
             "InvalidAccessError InvalidAccessError InvalidAccessError InvalidAccessError SyntaxError 2 InvalidAccessError",
             "1 3 1 [object WebSocket] 0 true blob",
         ]
+    );
+}
+
+#[test]
+fn scripts_listen_to_servers() {
+    let mut page = Running::start(
+        "<script>const say = (...all) => console.log(...all);
+        const es = new EventSource('/live', { withCredentials: true });
+        es.onopen = () => say('open', es.readyState);
+        es.onmessage = (e) => say('message', e.data, e.lastEventId, e.origin, e instanceof MessageEvent);
+        es.addEventListener('add', (e) => { say('add', JSON.stringify(e.data)); if (e.data === 'end') { es.close(); say(es.readyState) } });
+        es.onerror = () => say('error', es.readyState);
+        const wrong = (...all) => { try { new EventSource(...all); return 'fine' } catch (e) { return e.name } };
+        say(es.url, es.withCredentials, wrong(), wrong('http://'), EventSource.CLOSED, es.OPEN, String(es), Object.keys(es).length)</script>",
+    );
+    let tell = |page: &mut Running, id, news| page.tell(ToPage::Socket { id, news });
+    let say = |page: &mut Running, id, text: &str| {
+        let bytes = SocketMessage::Bytes(text.into());
+        page.tell(ToPage::Socket {
+            id,
+            news: SocketNews::Message(bytes),
+        });
+    };
+    let url = "https://a.test/live";
+    assert_eq!(wanted(&mut page), [format!("1 listen {url} Always ")]);
+    // The address that it came from in the end is the one that counts.
+    tell(&mut page, 1, SocketNews::Open("https://b.test/x".into()));
+    say(
+        &mut page,
+        1,
+        "retry: 1\n\ndata: one\nid: 1\n\nevent: add\nda",
+    );
+    say(&mut page, 1, "ta: a\ndata: b\n\nid: 2\n\ndata: lost");
+    assert_eq!(wanted(&mut page), [""; 0]);
+    // It connects again after a while, and says where to go on.
+    tell(&mut page, 1, SocketNews::Closed(Goodbye::default()));
+    while page.said.is_empty() {
+        page.next();
+    }
+    assert_eq!(wanted(&mut page), [format!("2 listen {url} Always 2")]);
+    say(&mut page, 1, "data: too late\n\n");
+    tell(&mut page, 2, SocketNews::Open(url.into()));
+    say(
+        &mut page,
+        2,
+        "data: two\n\nevent: add\ndata: end\n\ndata: more\n\n",
+    );
+    assert_eq!(wanted(&mut page), ["2 end None"]);
+    assert_eq!(
+        page.log
+            .iter()
+            .map(|line| line.trim_start_matches("log: "))
+            .collect::<Vec<_>>(),
+        [
+            "https://a.test/live true TypeError SyntaxError 2 1 [object EventSource] 0",
+            "open 1",
+            "message one 1 https://b.test true",
+            r#"add "a\nb""#,
+            "error 0",
+            "open 1",
+            "message two 2 https://a.test true",
+            r#"add "end""#,
+            "2",
+        ]
+    );
+}
+
+#[test]
+fn scripts_give_up_on_servers_that_refuse() {
+    let mut page = Running::start(
+        "<script>const all = ['/a', '/b', '/c'].map((url) => {
+            const es = new EventSource(url); es.onerror = () => { console.log(url, es.readyState); if (url === '/c') es.close() }; return es });</script>",
+    );
+    assert_eq!(wanted(&mut page).len(), 3);
+    let tell = |page: &mut Running, id, news| page.tell(ToPage::Socket { id, news });
+    tell(&mut page, 1, SocketNews::Refused("no".into()));
+    tell(&mut page, 2, SocketNews::Open("https://a.test/b".into()));
+    let endless = vec![b'x'; crate::net::MAX_BODY + 1];
+    tell(
+        &mut page,
+        2,
+        SocketNews::Message(SocketMessage::Bytes(endless)),
+    );
+    tell(&mut page, 3, SocketNews::Lost("gone".into()));
+    assert_eq!(wanted(&mut page), ["2 end None"]);
+    let log = page.log.iter().filter(|line| line.starts_with("log: "));
+    assert_eq!(
+        log.collect::<Vec<_>>(),
+        ["log: /a 2", "log: /b 2", "log: /c 0"]
     );
 }

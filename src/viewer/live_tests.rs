@@ -811,3 +811,22 @@ fn servers_can_tell_pages_something() {
     page.borrow_mut().as_live().unwrap().crash();
     assert_eq!(asked(), "closed 1001");
 }
+
+#[test]
+fn pages_can_listen_to_servers() {
+    let (server, asked) = sockets::tests::serve(
+        "<p><a href=/other>Away</a><p id=p><script>
+        const es = new EventSource('/events'); let n = 0;
+        es.onmessage = (e) => { p.textContent = `${e.data} ${++n}` }</script>",
+    );
+    let mut session = Session::open(&server);
+    session.until_shown("hello 1");
+    let asked = || asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!asked().contains("last-event-id"));
+    session.pick("Away");
+    session.until_shown("another page");
+    assert_eq!(asked(), "gone");
+    session.press("H");
+    session.until_shown("hello 2");
+    assert!(asked().contains("last-event-id: 5"));
+}

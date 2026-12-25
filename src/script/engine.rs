@@ -22,12 +22,13 @@ use rquickjs::{
 use url::Url;
 
 use super::document::{Document, Id, Text, define};
+use super::stream::{Item, Stream};
 use crate::charset::{self, Charset};
 use crate::net::{decode_data, for_layout};
 use crate::page::guarded;
 use crate::wire::{
-    self, Answer, Connect, Credentials, Fetch, FromPage, Goodbye, Kind, MAX_SENT, MOST_UNSENT,
-    Purpose, Reuse, SocketMessage, SocketNews, Start, Store, ToPage,
+    self, Answer, Connect, Credentials, Fetch, FromPage, Goodbye, Kind, Listen, MAX_SENT,
+    MOST_UNSENT, Purpose, Reuse, SocketMessage, SocketNews, Start, Store, ToPage,
 };
 
 /// The web's interfaces, which are one program in several files.
@@ -206,9 +207,20 @@ pub struct Shared {
     /// Whether scripts want to do something before the page is drawn again.
     pub wants_frame: Cell<bool>,
     pub progress: Cell<Progress>,
+    /// The connections that stay open, by their number.
+    pub lines: RefCell<HashMap<u32, Line>>,
     /// Functions that the page's process calls, by name.
     web: RefCell<Option<Persistent<Object<'static>>>>,
     pub start: Instant,
+}
+
+/// The page's side of a connection that stays open.
+#[derive(Default)]
+pub struct Line {
+    /// How many bytes of messages have been handled since Ocelot was last told.
+    pub heard: usize,
+    /// The unfinished message, if only the server can talk.
+    pub stream: Option<Stream>,
 }
 
 /// How far the page has come with its scripts.
@@ -239,6 +251,7 @@ impl Shared {
             focus: Cell::new(None),
             wants_frame: Cell::new(false),
             progress: Cell::new(Progress::Starting),
+            lines: RefCell::default(),
             web: RefCell::new(None),
             start: Instant::now(),
         }
@@ -729,12 +742,28 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
         };
         connect = |it, url: Text, protocols: Vec<Text>| {
             let id = it.outbox.next_id();
+            it.lines.borrow_mut().insert(id, Line::default());
             let protocols = protocols.into_iter().map(|protocol| protocol.0).collect();
             it.outbox.send(&FromPage::Connect(Connect { id, url: url.0, protocols }));
             id
         };
+        tune_in = |it, url: Text, credentials: bool, last: Text| {
+            let id = it.outbox.next_id();
+            let stream = Some(Stream::after(last.0.clone()));
+            it.lines.borrow_mut().insert(id, Line { heard: 0, stream });
+            it.outbox.send(&FromPage::Listen(Listen {
+                id,
+                url: url.0,
+                credentials: if credentials { Credentials::Always } else { Credentials::SameOrigin },
+                last: last.0,
+            }));
+            id
+        };
         // Tells the server why, or ends the connection at once if there is nothing to tell.
         hang_up = |it, id: u32, goodbye: bool, code: Option<u16>, reason: Text| {
+            if !goodbye {
+                it.lines.borrow_mut().remove(&id);
+            }
             let goodbye = goodbye.then_some(Goodbye { code, reason: reason.0 });
             it.outbox.send(&FromPage::HangUp { id, goodbye });
         };
@@ -1099,6 +1128,21 @@ pub fn socket_values<'js>(ctx: &Ctx<'js>, id: u32, news: SocketNews) -> Result<V
             [text("closed")?, code.into_js(ctx)?, text(&reason)?].to_vec()
         }
         SocketNews::Lost(problem) => [text("lost")?, text(&problem)?].to_vec(),
+        SocketNews::Refused(problem) => [text("refused")?, text(&problem)?].to_vec(),
+    });
+    Ok(values)
+}
+
+/// The same for what a server says on a connection where only it can talk.
+pub fn item_values<'js>(ctx: &Ctx<'js>, id: u32, item: Item) -> Result<Vec<Value<'js>>> {
+    let text = |text: &str| text.into_js(ctx);
+    let mut values = vec![id.into_js(ctx)?];
+    values.extend(match item {
+        Item::Event { kind, data, id } => {
+            [text("event")?, text(&id)?, text(&kind)?, text(&data)?].to_vec()
+        }
+        Item::Id(id) => [text("id")?, text(&id)?].to_vec(),
+        Item::Retry(delay) => [text("retry")?, delay.into_js(ctx)?].to_vec(),
     });
     Ok(values)
 }

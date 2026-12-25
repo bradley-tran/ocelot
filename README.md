@@ -187,8 +187,8 @@ process of its own, which cannot open files, connect to servers or start program
 Ocelot, which follows the same rules between sites as other browsers do. A script is stopped after
 10 seconds without a break, and a page can use up to 1 GB of memory for its scripts.
 
-Pages can also have connections that stay open (WebSockets), which chats and live scores use to update
-themselves. Ocelot checks and blocks them like any other request, and closes them when you go to
+Pages can also have connections that stay open (WebSockets and EventSource), which chats and live
+scores use to update themselves. Ocelot checks and blocks them like any other request, and closes them when you go to
 another page. Most pages connect again when you come back.
 
 What scripts cannot use yet includes workers, canvas, video and WebAssembly. Databases

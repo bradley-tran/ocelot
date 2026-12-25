@@ -1,5 +1,6 @@
 //! Connections that stay open, so that a server can tell a page something at any time. Scripts know
-//! them as `WebSocket`. [`Gate::connect`] decides whether a page may have one.
+//! them as `WebSocket`, or as `EventSource` if only the server can talk. [`Gate::connect`] and
+//! [`Gate::listen`] decide whether a page may have one.
 
 use std::collections::HashMap;
 use std::future::pending;
@@ -22,9 +23,11 @@ use tokio_tungstenite::tungstenite::error::{Error, ProtocolError};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, Role, WebSocketConfig};
 
-use crate::net::{MAX_BODY, lock};
+use crate::net::{MAX_BODY, cause, lock};
 use crate::policy::{Asker, Gate, words};
-use crate::wire::{Connect, Goodbye, MOST_UNHEARD, MOST_UNSENT, SocketMessage, SocketNews, ToPage};
+use crate::wire::{
+    Connect, Goodbye, Listen, MOST_UNHEARD, MOST_UNSENT, SocketMessage, SocketNews, ToPage,
+};
 
 /// How many connections a page can have, which is about what other browsers allow.
 const MOST_LINES: usize = 200;
@@ -34,6 +37,8 @@ const CLOSING_PATIENCE: Duration = Duration::from_secs(10);
 const LEAVING_PATIENCE: Duration = Duration::from_secs(2);
 /// The page is told how much has been sent after about this many bytes.
 const PART: usize = 64 << 10;
+/// How much a page that only listens gets at once. This can be hundreds of messages.
+const HEARD_PART: usize = 16 << 10;
 
 /// The connections of one page.
 pub struct Sockets {
@@ -56,6 +61,14 @@ struct Line {
     orders: UnboundedSender<Order>,
     load: Arc<Load>,
     _stays: oneshot::Sender<()>,
+}
+
+/// The other end of a [`Line`].
+struct Duty {
+    orders: UnboundedReceiver<Order>,
+    load: Arc<Load>,
+    /// Gives an error when the page no longer needs the connection.
+    is_gone: oneshot::Receiver<()>,
 }
 
 enum Order {
@@ -119,18 +132,20 @@ impl Sockets {
         let _ = self.to.send(ToPage::Socket { id, news });
     }
 
-    pub fn connect(self: &Arc<Self>, gate: Arc<Gate>, asker: Asker, wish: Connect, on: &Handle) {
-        let id = wish.id;
+    /// Notes down a new connection, unless the page cannot have one now.
+    fn begin(&self, id: u32) -> Option<Duty> {
         let mut lines = lock(&self.lines);
         if lines.is_hidden {
-            return lines.lost.push(id);
+            lines.lost.push(id);
+            return None;
         }
         if lines.open.len() >= MOST_LINES {
             let problem = "the page has too many connections";
-            return self.tell(id, SocketNews::Lost(problem.into()));
+            self.tell(id, SocketNews::Lost(problem.into()));
+            return None;
         }
         let (sender, orders) = unbounded_channel();
-        let (stays, mut is_gone) = oneshot::channel();
+        let (stays, is_gone) = oneshot::channel();
         let load = Arc::<Load>::default();
         let line = Line {
             orders: sender,
@@ -138,6 +153,59 @@ impl Sockets {
             _stays: stays,
         };
         lines.open.insert(id, line);
+        Some(Duty {
+            orders,
+            load,
+            is_gone,
+        })
+    }
+
+    /// Opens a connection on which only the server can talk. It lasts until one side has enough, and
+    /// it is up to the page to ask for another one.
+    pub fn listen(self: &Arc<Self>, gate: Arc<Gate>, asker: Asker, wish: Listen, on: &Handle) {
+        let id = wish.id;
+        let Some(Duty { load, is_gone, .. }) = self.begin(id) else {
+            return;
+        };
+        let sockets = self.clone();
+        on.spawn(async move {
+            let listen = async {
+                let (mut answer, url) = match gate.listen(&asker, &wish).await {
+                    Ok(answer) => answer,
+                    Err(problem) => return problem,
+                };
+                sockets.tell(id, SocketNews::Open(url.into()));
+                loop {
+                    load.room().await;
+                    let bytes = match answer.chunk().await {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => return SocketNews::Closed(Goodbye::default()),
+                        Err(error) => return SocketNews::Lost(cause(&error)),
+                    };
+                    for part in bytes.chunks(HEARD_PART) {
+                        let part = SocketMessage::Bytes(part.to_vec());
+                        load.unheard.fetch_add(part.weight(), Ordering::AcqRel);
+                        sockets.tell(id, SocketNews::Message(part));
+                    }
+                }
+            };
+            tokio::select! {
+                news = listen => sockets.end(id, news),
+                _ = is_gone => {}
+            }
+        });
+    }
+
+    pub fn connect(self: &Arc<Self>, gate: Arc<Gate>, asker: Asker, wish: Connect, on: &Handle) {
+        let id = wish.id;
+        let Some(duty) = self.begin(id) else {
+            return;
+        };
+        let Duty {
+            orders,
+            load,
+            mut is_gone,
+        } = duty;
         let sockets = self.clone();
         on.spawn(async move {
             let opened = tokio::select! {

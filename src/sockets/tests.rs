@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::Instant;
@@ -14,8 +14,8 @@ use crate::cache::Cache;
 use crate::files::{self, Temp};
 use crate::net::{Client, Jar};
 use crate::storage::Sites;
-use crate::tests::read_request;
-use crate::wire::Reuse;
+use crate::tests::{read_request, serve_with};
+use crate::wire::{Credentials, Reuse};
 
 /// Serves a page, and connections that do what their address says. Tells what it is asked for, and
 /// how each connection ends.
@@ -43,6 +43,9 @@ fn answer(mut stream: TcpStream, page: &str, tell: &mpsc::Sender<String>) {
     let request = read_request(&mut stream);
     let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
     let Some(key) = header(&request, "sec-websocket-key") else {
+        if path.starts_with("/events") {
+            return talk_alone(stream, request, tell);
+        }
         let page = if path == "/" { page } else { "<p>another page" };
         let start = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n";
         let _ = stream.write_all(format!("{start}{page}").as_bytes());
@@ -102,6 +105,16 @@ fn answer(mut stream: TcpStream, page: &str, tell: &mpsc::Sender<String>) {
     while socket.read().is_ok() {}
 }
 
+/// Sends messages to who only wants to listen, until they go away.
+fn talk_alone(mut stream: TcpStream, request: String, tell: &mpsc::Sender<String>) {
+    let _ = tell.send(request);
+    let start = "HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream; charset=utf-8\r\n\r\n";
+    let _ = stream.write_all(format!("{start}id: 5\ndata: hello\n\n").as_bytes());
+    // Nothing else comes from there, so this waits for the end.
+    let _ = stream.read(&mut [0; 9]);
+    let _ = tell.send("gone".into());
+}
+
 const LOTS: usize = 400;
 const LOT: usize = 16 << 10;
 
@@ -151,6 +164,18 @@ impl Side {
         let (gate, asker) = (self.gate.clone(), self.asker.clone());
         self.sockets
             .connect(gate, asker, wish, self.runtime.handle());
+    }
+
+    fn listen(&self, id: u32, url: &str, last: &str) {
+        let wish = Listen {
+            id,
+            url: url.to_owned(),
+            credentials: Credentials::SameOrigin,
+            last: last.to_owned(),
+        };
+        let (gate, asker) = (self.gate.clone(), self.asker.clone());
+        self.sockets
+            .listen(gate, asker, wish, self.runtime.handle());
     }
 
     /// Opens a connection to the server that is there, and gives the protocol.
@@ -448,5 +473,103 @@ fn both_sides_have_to_mean_the_same() {
         (&protocols, 101, &[(protocol, "a, b")]),
     ] {
         assert!(check(protocols, status, change).is_err(), "{change:?}");
+    }
+}
+
+#[test]
+fn pages_can_just_listen() {
+    let mut side = Side::new();
+    let url = side.server.join("/events").unwrap();
+    // This page is from the same server, so there is nothing to ask for.
+    side.asker.page = side.server.clone();
+    let jar = side.gate.client.jar();
+    jar.set_for_script(&side.server, "login=me");
+    side.listen(1, url.as_str(), "4\u{e9}");
+    let message = SocketMessage::Bytes(b"id: 5\ndata: hello\n\n".to_vec());
+    assert_eq!(side.next(), (1, SocketNews::Open(url.to_string())));
+    assert_eq!(side.next(), (1, SocketNews::Message(message)));
+    let request = side.asked();
+    for (name, expected) in [
+        ("accept", Some("text/event-stream")),
+        ("cache-control", Some("no-cache")),
+        ("last-event-id", Some("4\u{e9}")),
+        ("cookie", Some("login=me")),
+        ("origin", None),
+    ] {
+        assert_eq!(header(&request, name), expected, "{name}");
+    }
+    side.sockets.hang_up(1, None);
+    assert_eq!(side.asked(), "gone");
+    side.listen(2, url.as_str(), "");
+    assert_eq!(header(&side.asked(), "last-event-id"), None);
+    side.sockets.set_shown(false);
+    assert_eq!(side.asked(), "gone");
+    side.sockets.set_shown(true);
+    let last = std::iter::from_fn(|| side.news_within(Duration::from_millis(200))).last();
+    assert!(matches!(last, Some((2, SocketNews::Lost(_)))));
+}
+
+#[test]
+fn listening_again_only_helps_if_the_server_was_lost() {
+    let (server, asked) = serve_with(|request| {
+        let kind = "Content-Type: text/event-stream";
+        let open = "Access-Control-Allow-Origin: *";
+        match request.split(' ').nth(1).unwrap_or_default() {
+            "/fine" => format!("200 OK\r\n{kind}\r\n{open}\r\n\r\ndata: x\n\n"),
+            "/moved" => format!("307 Go\r\nLocation: /fine\r\n{open}\r\n\r\n"),
+            "/cut" => format!("200 OK\r\n{kind}\r\n{open}\r\nContent-Length: 99\r\n\r\nid"),
+            "/secret" => format!("200 OK\r\n{kind}\r\n\r\ndata: x\n\n"),
+            "/page" => format!("200 OK\r\nContent-Type: text/html\r\n{open}\r\n\r\n<p>"),
+            "/over" => format!("204 No Content\r\n{kind}\r\n{open}\r\n\r\n"),
+            "/circle" => format!("302 Go\r\nLocation: /circle\r\n{open}\r\n\r\n"),
+            _ => format!("503 Busy\r\n{kind}\r\n{open}\r\n\r\n"),
+        }
+    });
+    let mut side = Side::new();
+    let news = |side: &Side, url: &str| {
+        side.listen(1, url, "3");
+        let mut all = Vec::new();
+        loop {
+            let news = side.next().1;
+            let is_last = !matches!(news, SocketNews::Open(_) | SocketNews::Message(_));
+            all.push(news);
+            if is_last {
+                return all;
+            }
+        }
+    };
+    let fine = server.join("/fine").unwrap().to_string();
+    let expected = [
+        SocketNews::Open(fine.clone()),
+        SocketNews::Message(SocketMessage::Bytes(b"data: x\n\n".to_vec())),
+        SocketNews::Closed(Goodbye::default()),
+    ];
+    assert_eq!(news(&side, &fine), expected);
+    // Going on from the last message is not something that needs permission, unlike other headers.
+    let request = asked.try_iter().collect::<Vec<_>>();
+    assert_eq!(request.len(), 1);
+    assert_eq!(header(&request[0], "last-event-id"), Some("3"));
+    assert_eq!(header(&request[0], "origin"), Some("http://127.0.0.1:1"));
+    let at = |path: &str| server.join(path).unwrap().to_string();
+    assert_eq!(news(&side, &at("/moved")), expected);
+    let cut = news(&side, &at("/cut"));
+    assert!(matches!(cut.last(), Some(SocketNews::Lost(_))), "{cut:?}");
+    let gone = news(&side, "http://127.0.0.1:1/");
+    assert!(matches!(gone[..], [SocketNews::Lost(_)]), "{gone:?}");
+    for path in ["/secret", "/page", "/over", "/busy", "/circle"] {
+        let refused = news(&side, &at(path));
+        assert!(
+            matches!(refused[..], [SocketNews::Refused(_)]),
+            "{path}: {refused:?}"
+        );
+    }
+    side.asker.is_local = false;
+    side.asker.page = Url::parse("http://a.test/").unwrap();
+    for url in [&fine, "http://ip6-localhost:1/", "file:///etc/passwd", "x"] {
+        let refused = news(&side, url);
+        assert!(
+            matches!(refused[..], [SocketNews::Refused(_)]),
+            "{url}: {refused:?}"
+        );
     }
 }

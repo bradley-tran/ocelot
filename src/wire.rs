@@ -34,7 +34,8 @@ pub enum ToPage {
         id: u32,
         result: Result<Answer, String>,
     },
-    /// What has happened to a connection that the page has asked for with [`FromPage::Connect`].
+    /// What has happened to a connection that the page has asked for with [`FromPage::Connect`]
+    /// or [`FromPage::Listen`].
     Socket {
         id: u32,
         news: SocketNews,
@@ -172,6 +173,8 @@ pub enum FromPage {
     Cancel(u32),
     /// Opens a connection to a server that stays open.
     Connect(Connect),
+    /// The same for one where only the server can talk.
+    Listen(Listen),
     /// Sends a message through such a connection.
     Transmit {
         id: u32,
@@ -266,6 +269,16 @@ pub struct Connect {
     pub protocols: Vec<String>,
 }
 
+/// A connection on which the page only wants to listen. Scripts know it as an `EventSource`.
+#[derive(Serialize, Deserialize)]
+pub struct Listen {
+    pub id: u32,
+    pub url: String,
+    pub credentials: Credentials,
+    /// The last message that the page has got from there before. Empty if it does not matter.
+    pub last: String,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum SocketMessage {
     Text(String),
@@ -295,8 +308,10 @@ pub struct Goodbye {
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum SocketNews {
-    /// The connection is there, and the server has chosen this protocol. Empty for none.
+    /// The connection is there. Gives the protocol that the server has chosen, or empty for none.
+    /// If the page only listens, this is the address that it has ended up at.
     Open(String),
+    /// If the page only listens, this can be any part of a message, or several.
     Message(SocketMessage),
     /// This many more bytes of the page's messages are on their way.
     Sent(usize),
@@ -304,6 +319,9 @@ pub enum SocketNews {
     Closed(Goodbye),
     /// The connection could not be opened or was lost. This is always the last news too.
     Lost(String),
+    /// The page may not listen to this, or there is nothing to listen to, so there is no use in
+    /// trying again. This is always the last news as well.
+    Refused(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]

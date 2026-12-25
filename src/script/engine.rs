@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use encoding_rs::{DecoderResult, Encoding, UTF_8};
 use rquickjs::context::EvalOptions;
-use rquickjs::function::Rest;
+use rquickjs::function::{Opt, Rest};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{
@@ -23,6 +23,7 @@ use url::Url;
 use super::crew::{Crew, Job, News, PAGE, Parcel, Status, Word, lock};
 use super::document::Text;
 use super::news::answer_values;
+use super::packing::Packing;
 use super::stream::Stream;
 use crate::charset::{self, Charset};
 use crate::net::{decode_data, for_layout};
@@ -1117,6 +1118,7 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
         )?,
     )?;
     set("decoder", Function::new(ctx.clone(), decoder)?)?;
+    set("packing", Function::new(ctx.clone(), packing)?)?;
     set(
         "random",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, count: usize| {
@@ -1209,6 +1211,37 @@ fn decoder<'js>(
     parts.set(0, charset.name().to_ascii_lowercase())?;
     parts.set(1, Function::new(ctx, read)?)?;
     Ok(Some(parts))
+}
+
+/// What packs or unpacks data in a format, if it is known. This is a function that takes the next bytes,
+/// and says how many of them it has used and what came out. Without bytes, it gives the rest and ends.
+fn packing<'js>(ctx: Ctx<'js>, format: Text, is_packing: bool) -> Result<Option<Function<'js>>> {
+    let Some(packing) = Packing::new(&format.0, is_packing) else {
+        return Ok(None);
+    };
+    // It takes up memory that the engine knows nothing about, so it goes as soon as it can.
+    let packing = RefCell::new(Some(packing));
+    let work = move |ctx: Ctx<'js>, bytes: Opt<TypedArray<'js, u8>>| {
+        let mut packing = packing.borrow_mut();
+        let result = match (bytes.0, packing.as_mut()) {
+            (_, None) => Ok((0, Vec::new())),
+            (Some(bytes), Some(packing)) => packing.step(&bytes_of(&bytes)),
+            (None, Some(_)) => packing
+                .take()
+                .map_or(Ok(Vec::new()), Packing::finish)
+                .map(|rest| (0, rest)),
+        };
+        let (done, piece) = result.map_err(|error| {
+            *packing = None;
+            throw(&ctx, &format!("The data cannot be read: {error}"))
+        })?;
+        let list = Array::new(ctx.clone())?;
+        list.set(0, done)?;
+        // A copy counts as memory of the script, so one that keeps too much gets an error.
+        list.set(1, TypedArray::<u8>::new_copy(ctx, piece)?)?;
+        Ok::<_, Error>(list)
+    };
+    Function::new(ctx, work).map(Some)
 }
 
 /// A copy of the bytes in an array.

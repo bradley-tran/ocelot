@@ -17,6 +17,7 @@ use crate::wire::{
     MOST_UNREAD, More, SocketMessage, SocketNews, Start, ToPage, Typed, Upload, View,
 };
 
+mod packing;
 mod workers;
 
 const URL: &str = "https://a.test/dir/page?q=1";

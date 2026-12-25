@@ -243,9 +243,19 @@ class WritableStreamDefaultWriter {
   abort(reason) { return finishWriting(this[STATE], "abort", reason); }
   releaseLock() { this[STATE][STATE].isLocked = false; }
 }
+/** Waits until readers have taken what a `TransformStream` made. */
+const WANTED = Symbol("wanted");
 class TransformStream {
   constructor(transformer = {}, _, strategy = {}) {
-    let controller, demand = Promise.withResolvers();
+    let controller, demand = Promise.withResolvers(), ending = null;
+    /** Calls the last function of the transformer. There is only one, however many sides want to end. */
+    const end = (name, value) => {
+      if (ending) return ending;
+      const over = Promise.withResolvers();
+      ending = over.promise;
+      over.resolve((async () => transformer[name]?.(value))());
+      return ending;
+    };
     /** Waits until someone has read what is there, so that writers are not faster than readers. */
     const wanted = async () => {
       for (;;) {
@@ -258,28 +268,69 @@ class TransformStream {
     this.readable = new ReadableStream({
       start(made) { controller = made; },
       pull() { demand.resolve(); },
-      cancel: (reason) => { failWriting(this.writable, reason); demand.resolve(); return transformer.cancel?.(reason); },
+      cancel: (reason) => { failWriting(this.writable, reason); demand.resolve(); return end("cancel", reason); },
     }, { highWaterMark: strategy?.highWaterMark ?? 0 });
     const fail = controller.error.bind(controller);
+    /** Lets readers know when something goes wrong, too. */
+    const attempt = async (work) => {
+      try {
+        await work();
+      } catch (error) {
+        controller.error(error);
+        throw error;
+      }
+    };
     hide(controller, {
+      [WANTED]: wanted,
       terminate: () => { controller.close(); failWriting(this.writable, new TypeError("The stream has ended")); demand.resolve(); },
       error: (error) => { fail(error); failWriting(this.writable, error); demand.resolve(); },
     });
     this.writable = new WritableStream({
-      start: () => transformer.start?.(controller),
+      start: () => attempt(() => transformer.start?.(controller)),
       async write(chunk) {
         await wanted();
-        if (transformer.transform) await transformer.transform(chunk, controller);
-        else controller.enqueue(chunk);
+        await attempt(() => (transformer.transform ? transformer.transform(chunk, controller) : controller.enqueue(chunk)));
       },
-      async close() { await transformer.flush?.(controller); if (!controller[STATE][STATE].isClosed) controller.close(); },
-      abort(reason) { fail(reason); },
+      async close() { await attempt(() => end("flush", controller)); if (!controller[STATE][STATE].isClosed) controller.close(); },
+      async abort(reason) { try { await end("cancel", reason); } finally { fail(reason); } },
     });
   }
 }
+/** How many bytes go into packing at once, and how many may wait for readers before it goes on. */
+const PACKING_STEP = 1 << 16, MOST_PACKED = 1 << 24;
+/** `CompressionStream` or `DecompressionStream`. */
+const packingClass = (name, isPacking) => ({ [name]: class {
+  #stream;
+  constructor(format) {
+    const work = host.packing(String(format), isPacking);
+    if (!work) throw new TypeError(`The format ${format} is not supported`);
+    this.#stream = new TransformStream({
+      async transform(chunk, controller) {
+        if (!(chunk instanceof ArrayBuffer) && !ArrayBuffer.isView(chunk)) throw new TypeError("This is not an array of bytes");
+        // Scripts can change the chunk in the meantime.
+        const bytes = bytesOf(chunk).slice();
+        let at = 0, done, piece, waiting = 0;
+        do {
+          [done, piece] = work(bytes.subarray(at, at + PACKING_STEP));
+          at += done;
+          if (piece.length) controller.enqueue(piece);
+          waiting += piece.length;
+          // Little data can become very much.
+          if (waiting > MOST_PACKED) { await controller[WANTED](); waiting = 0; }
+        } while (at < bytes.length || piece.length);
+      },
+      flush(controller) { const [, rest] = work(); if (rest.length) controller.enqueue(rest); },
+      // This gives back its memory.
+      cancel() { try { work(); } catch { /* Nobody wants the data any more. */ } },
+    });
+  }
+  get readable() { return this.#stream.readable; }
+  get writable() { return this.#stream.writable; }
+} })[name];
 const streamOf = (bytes) => new ReadableStream({ start(controller) { if (bytes.length) controller.enqueue(bytes.slice()); controller.close(); } });
 expose({
   Blob, File, FileReader, ReadableStream, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamDefaultReader, WritableStream, WritableStreamDefaultWriter, TransformStream,
+  CompressionStream: packingClass("CompressionStream", true), DecompressionStream: packingClass("DecompressionStream", false),
   TextDecoderStream: class TextDecoderStream extends TransformStream {
     constructor(label, options) {
       const decoder = new TextDecoder(label, options);

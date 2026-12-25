@@ -12,12 +12,15 @@ base64 = { version = "0.23", default-features = false, features = ["std"] }
 blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["complex-scripts", "floats", "svg"] }
 blitz-html = { version = "=0.3.0-beta.8", default-features = false }
 blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
+# Reading pages needs these two anyway, for packed answers and for PNG pictures.
+brotli = "8"
 chardetng = "1"
 cookie_store = "0.22"
 crc32fast = "1"
 crossterm = "0.29"
 data-url = "0.3"
 encoding_rs = { version = "0.8", features = ["serde"] }
+flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 getrandom = "0.4"
 http-body = "1"

@@ -189,7 +189,8 @@ Ocelot, which follows the same rules between sites as other browsers do. A scrip
 10 seconds without a break, and a page can use up to 1 GB of memory for its scripts.
 
 Scripts can read an answer while it is still arriving, which chats with an AI use to show text word by
-word. If they do not keep up, the server has to wait.
+word. If they do not keep up, the server has to wait. They can also pack and unpack data (gzip, deflate and
+Brotli), piece by piece, so that a small file that becomes a huge one does not fill the memory.
 
 Pages can also have connections that stay open (WebSockets and EventSource), which chats and live
 scores use to update themselves. Ocelot checks and blocks them like any other request, and closes them when you go to

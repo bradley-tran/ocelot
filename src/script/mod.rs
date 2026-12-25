@@ -5,6 +5,7 @@ mod crew;
 mod document;
 mod engine;
 mod news;
+mod packing;
 mod stage;
 mod stream;
 #[cfg(test)]

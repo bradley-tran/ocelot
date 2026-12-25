@@ -3,14 +3,16 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use blitz_traits::net::{Body, Bytes, Request};
+use blitz_traits::net::{Body as Content, Bytes, Request};
 use cookie_store::{Cookie, CookieDomain, CookieStore};
 use data_url::DataUrl;
+use encoding_rs::WINDOWS_1252;
 use reqwest::cookie::CookieStore as _;
 use reqwest::header::{
-    CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER, SET_COOKIE,
+    CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER,
+    SET_COOKIE,
 };
 use reqwest::{Method, StatusCode, Version, redirect};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -42,11 +44,17 @@ pub const MAX_REDIRECTS: usize = 20;
 /// Connections to servers, which pages and their parts share. Redirects and cookies are up to who
 /// uses them, because the rules differ.
 pub struct Client {
+    usual: Connections,
+    /// These leave compressed files as they are. They are rarely needed.
+    raw: OnceLock<Connections>,
+    jar: Jar,
+    hosts: Mutex<HashMap<String, Host>>,
+}
+
+struct Connections {
     /// Never leads to the user's own computer or network.
     internet: reqwest::Client,
     everywhere: reqwest::Client,
-    jar: Jar,
-    hosts: Mutex<HashMap<String, Host>>,
 }
 
 struct Host {
@@ -57,7 +65,7 @@ struct Host {
 pub struct Response {
     /// Where the answer came from, which can differ from the address that was asked for.
     pub url: Url,
-    pub body: Bytes,
+    pub body: Body,
     /// What the server says it is, such as `text/html`. Empty if it does not say.
     pub kind: String,
     /// How the server says that text is stored.
@@ -66,6 +74,76 @@ pub struct Response {
     pub problem: Option<StatusCode>,
     /// Whether it comes from the user's own computer or network.
     pub is_local: bool,
+    /// What the server says about saving it, such as `attachment; filename=a.pdf`.
+    pub disposition: String,
+}
+
+/// What a server sends, as far as it has arrived.
+#[derive(Default)]
+pub struct Body {
+    /// What has arrived but was not used yet.
+    start: Vec<u8>,
+    rest: Option<reqwest::Response>,
+    /// How many bytes it has, if the server says so.
+    pub size: Option<u64>,
+}
+
+impl From<Vec<u8>> for Body {
+    fn from(start: Vec<u8>) -> Self {
+        Self {
+            size: Some(start.len() as u64),
+            start,
+            rest: None,
+        }
+    }
+}
+
+impl From<reqwest::Response> for Body {
+    fn from(response: reqwest::Response) -> Self {
+        Self {
+            start: Vec::new(),
+            size: response.content_length(),
+            rest: Some(response),
+        }
+    }
+}
+
+impl Body {
+    /// Waits for the first few thousand bytes, which show what kind of file it is.
+    pub async fn start(&mut self) -> Result<&[u8], String> {
+        const LENGTH: usize = 4096;
+        while self.start.len() < LENGTH
+            && let Some(part) = self.arriving().await?
+        {
+            self.start.extend_from_slice(&part);
+        }
+        Ok(&self.start[..self.start.len().min(LENGTH)])
+    }
+
+    /// The bytes that come next. Gives nothing at the end.
+    pub async fn next(&mut self) -> Result<Option<Bytes>, String> {
+        if self.start.is_empty() {
+            self.arriving().await
+        } else {
+            Ok(Some(std::mem::take(&mut self.start).into()))
+        }
+    }
+
+    async fn arriving(&mut self) -> Result<Option<Bytes>, String> {
+        match &mut self.rest {
+            Some(rest) => rest.chunk().await.map_err(|error| cause(&error)),
+            None => Ok(None),
+        }
+    }
+
+    /// Everything at once.
+    pub async fn all(mut self) -> Result<Vec<u8>, String> {
+        let mut body = std::mem::take(&mut self.start);
+        while let Some(part) = self.arriving().await? {
+            add_part(&mut body, &part)?;
+        }
+        Ok(body)
+    }
 }
 
 /// What all connections have in common.
@@ -75,33 +153,31 @@ pub fn http() -> reqwest::ClientBuilder {
 
 impl Client {
     pub fn new(jar: Jar) -> Result<Self, String> {
-        let build = |builder: reqwest::ClientBuilder| {
-            let built = builder.redirect(redirect::Policy::none()).build();
-            built.map_err(|error| format!("could not set up the network: {}", cause(&error)))
-        };
         Ok(Self {
-            internet: build(http().dns_resolver(Arc::new(Internet)))?,
-            everywhere: build(http())?,
+            usual: Connections::new(http)?,
+            raw: OnceLock::new(),
             jar,
             hosts: Mutex::default(),
         })
     }
 
-    /// Fetches what the user wants to see, wherever it is.
-    pub async fn fetch(&self, request: Request) -> Result<Response, String> {
+    /// Asks for what the user wants to see, wherever it is. Servers can compress what they send to
+    /// save time, which only shows here if it is to stay `packed`.
+    pub async fn open(&self, request: Request, packed: bool) -> Result<Response, String> {
         let url = request.url.clone();
-        let found = |body, kind: &str| Response {
+        let found = |body: Vec<u8>, kind: &str| Response {
             url: url.clone(),
-            body,
+            body: body.into(),
             kind: essence(kind),
             charset: charset::of_type(kind),
             problem: None,
             is_local: true,
+            disposition: String::new(),
         };
         match url.scheme() {
             "data" => {
                 let (kind, body) = decode_data(&url)?;
-                Ok(found(body.into(), &kind))
+                Ok(found(body, &kind))
             }
             "file" => {
                 let path = url.to_file_path().map_err(|()| "it is not a local file")?;
@@ -112,13 +188,27 @@ impl Client {
                     Some("xhtml" | "xht") => "application/xhtml+xml",
                     _ => "",
                 };
-                Ok(found(body.into(), kind))
+                Ok(found(body, kind))
             }
-            _ => self.fetch_http(request).await,
+            _ if packed => {
+                let raw = match self.raw.get() {
+                    Some(raw) => raw,
+                    None => {
+                        let raw = Connections::new(|| http().no_gzip().no_brotli())?;
+                        self.raw.get_or_init(|| raw)
+                    }
+                };
+                self.open_http(raw, request).await
+            }
+            _ => self.open_http(&self.usual, request).await,
         }
     }
 
-    async fn fetch_http(&self, request: Request) -> Result<Response, String> {
+    async fn open_http(
+        &self,
+        connections: &Connections,
+        request: Request,
+    ) -> Result<Response, String> {
         let Request {
             mut method,
             mut url,
@@ -128,7 +218,7 @@ impl Client {
             ..
         } = request;
         let mut body = match body {
-            Body::Bytes(body) => Some(body),
+            Content::Bytes(body) => Some(body),
             _ => None,
         };
         if let Some(kind) = content_type.and_then(|kind| kind.parse().ok()) {
@@ -145,8 +235,8 @@ impl Client {
             *request.body_mut() = body.clone().map(reqwest::Body::from);
 
             let permit = self.permit(&url).await;
-            let response = self.send(request, true).await;
-            let mut response = response.map_err(|error| cause(&error))?;
+            let response = self.send_with(connections, request, true).await;
+            let response = response.map_err(|error| cause(&error))?;
             drop(permit);
             let mut cookies = response.headers().get_all(SET_COOKIE).iter();
             self.jar.set_cookies(&mut cookies, &url);
@@ -167,12 +257,14 @@ impl Client {
             }
             let kind = response.headers().get(CONTENT_TYPE);
             let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
+            let disposition = response.headers().get(CONTENT_DISPOSITION);
             return Ok(Response {
                 kind: essence(kind),
                 charset: charset::of_type(kind),
                 is_local: comes_from_near(&response),
                 problem: (!status.is_success()).then_some(status),
-                body: read_body(&mut response).await?.into(),
+                disposition: disposition.map(any_text).unwrap_or_default(),
+                body: response.into(),
                 url,
             });
         }
@@ -185,15 +277,28 @@ impl Client {
         request: reqwest::Request,
         may_be_local: bool,
     ) -> Result<reqwest::Response, reqwest::Error> {
+        self.send_with(&self.usual, request, may_be_local).await
+    }
+
+    async fn send_with(
+        &self,
+        connections: &Connections,
+        request: reqwest::Request,
+        may_be_local: bool,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let Connections {
+            internet,
+            everywhere,
+        } = connections;
         let url = request.url().clone();
         let response = if may_be_local && is_local(&url) {
-            self.everywhere.execute(request).await?
+            everywhere.execute(request).await?
         } else {
             let again = request.try_clone().filter(|_| may_be_local);
-            match (self.internet.execute(request).await, again) {
+            match (internet.execute(request).await, again) {
                 // It was not sent, because only now is it known where the name leads.
                 (Err(error), Some(again)) if OwnNetwork::is_reason_for(&error) => {
-                    self.everywhere.execute(again).await?
+                    everywhere.execute(again).await?
                 }
                 (result, _) => result?,
             }
@@ -237,6 +342,26 @@ impl Client {
     pub fn cookie_problem(&self) -> Option<String> {
         lock(&self.jar.problem).take()
     }
+}
+
+impl Connections {
+    fn new(http: impl Fn() -> reqwest::ClientBuilder) -> Result<Self, String> {
+        let build = |builder: reqwest::ClientBuilder| {
+            let built = builder.redirect(redirect::Policy::none()).build();
+            built.map_err(|error| format!("could not set up the network: {}", cause(&error)))
+        };
+        Ok(Self {
+            internet: build(http().dns_resolver(Arc::new(Internet)))?,
+            everywhere: build(http())?,
+        })
+    }
+}
+
+/// The text of a header with letters that do not belong there. Servers send them anyway.
+fn any_text(value: &HeaderValue) -> String {
+    let bytes = value.as_bytes();
+    let text = std::str::from_utf8(bytes).map(str::to_owned);
+    text.unwrap_or_else(|_| WINDOWS_1252.decode(bytes).0.into_owned())
 }
 
 /// A compressed answer can grow to a thousand times its size, so this stops when it is too much.
@@ -322,7 +447,7 @@ pub fn for_layout(request: Request) -> Option<Fetch> {
         url: request.url.into(),
         headers,
         body: match request.body {
-            Body::Bytes(body) => body.to_vec(),
+            Content::Bytes(body) => body.to_vec(),
             _ => Vec::new(),
         },
         purpose: Purpose::Part,

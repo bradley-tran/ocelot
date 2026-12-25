@@ -14,14 +14,51 @@ pub fn cache_dir() -> Result<PathBuf, String> {
     user_dir("XDG_CACHE_HOME", ".cache")
 }
 
-fn user_dir(variable: &str, usual: &str) -> Result<PathBuf, String> {
-    let dir = |name| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
+/// The folder where the user wants to have downloads. Its name depends on their language.
+pub fn downloads_dir() -> Result<PathBuf, String> {
+    let home = named_dir("HOME").ok_or("there is no home folder")?;
+    let config = named_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    let config = read(&config.join("user-dirs.dirs")).ok().flatten();
+    let config = String::from_utf8(config.unwrap_or_default()).unwrap_or_default();
+    Ok(downloads_in(&config, &home).unwrap_or_else(|| home.join("Downloads")))
+}
+
+/// What the desktop's list of folders says, which has lines like
+/// `XDG_DOWNLOAD_DIR="$HOME/Downloads"`.
+fn downloads_in(config: &str, home: &Path) -> Option<PathBuf> {
+    let mut lines = config.lines().rev();
+    let line = lines.find_map(|line| line.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?;
+    let quoted = line.strip_prefix('"')?.strip_suffix('"')?;
+    let (from, rest) = match quoted.strip_prefix("$HOME") {
+        Some(rest) => (home, rest.trim_start_matches('/')),
+        None => (Path::new(""), quoted),
     };
-    let dir = dir(variable).or_else(|| Some(dir("HOME")?.join(usual)));
+    let mut path = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        // Characters with a meaning in a shell have this before them.
+        path.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    Some(from.join(path)).filter(|dir| dir.is_absolute())
+}
+
+/// A path as people write it, with `~` for their home folder.
+pub fn readable(path: &Path) -> String {
+    let home = named_dir("HOME");
+    match home.and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        None => path.display().to_string(),
+    }
+}
+
+fn user_dir(variable: &str, usual: &str) -> Result<PathBuf, String> {
+    let dir = named_dir(variable).or_else(|| Some(named_dir("HOME")?.join(usual)));
     Ok(dir.ok_or("there is no home folder")?.join("ocelot"))
+}
+
+fn named_dir(variable: &str) -> Option<PathBuf> {
+    let dir = std::env::var_os(variable).map(PathBuf::from);
+    dir.filter(|path| path.is_absolute())
 }
 
 /// The content of a file, or nothing if there is no such file.
@@ -94,5 +131,37 @@ impl Temp {
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_desktop_says_where_downloads_go() {
+        let found = |config: &str| downloads_in(config, Path::new("/home/me"));
+        for (config, expected) in [
+            (
+                r#"XDG_DOWNLOAD_DIR="$HOME/Tải xuống""#,
+                "/home/me/Tải xuống",
+            ),
+            ("XDG_MUSIC_DIR=\"/a\"\n XDG_DOWNLOAD_DIR=\"/b/c\"\n", "/b/c"),
+            (
+                r#"XDG_DOWNLOAD_DIR="$HOME/a \$5 \"b\"""#,
+                "/home/me/a $5 \"b\"",
+            ),
+            (r#"XDG_DOWNLOAD_DIR="$HOME/""#, "/home/me"),
+        ] {
+            assert_eq!(found(config).unwrap(), Path::new(expected), "{config}");
+        }
+        for config in [
+            "",
+            "# XDG_DOWNLOAD_DIR=\"/a\"",
+            "XDG_DOWNLOAD_DIR=\"a\"",
+            "XDG_DOWNLOAD_DIR=/a",
+        ] {
+            assert_eq!(found(config), None, "{config}");
+        }
     }
 }

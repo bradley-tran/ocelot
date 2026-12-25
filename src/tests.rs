@@ -822,7 +822,7 @@ pub fn serve_with<A: Into<Vec<u8>>>(
     (Url::parse(&address).unwrap(), requests)
 }
 
-fn read_request(from: &mut impl std::io::Read) -> String {
+pub fn read_request(from: &mut impl std::io::Read) -> String {
     let mut request = Vec::new();
     loop {
         let mut part = [0; 4096];
@@ -1325,4 +1325,53 @@ fn small_pictures_are_drawn_wherever_they_are() {
         let colored = |row: &i64| backgrounds(&page.painting.grid, *row)[0] != [255; 3];
         assert_eq!((0..40).filter(colored).count(), 40, "{style}");
     }
+}
+
+#[test]
+fn files_are_told_apart_from_pages() {
+    const PACKED: &[u8] = b"\x1f\x8b\x08\0\0\0\0\0\x02\xff\x63\x60\x54\x48\xcc\x53\x48\x2c\x4a\xce\xc8\x2c\x4b\x05\0\xf6\x50\x2f\x09\x0d\0\0\0";
+    let (server, requests) = serve_with(|request| {
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        let (kind, body): (&str, &[u8]) = match path {
+            "/page" => ("text/html", b"<p>page"),
+            "/log" => ("application/octet-stream", b"plain \x1b[1mtext"),
+            "/feed" => ("application/rss+xml", b"<rss>"),
+            "/a.pdf" => ("text/html", b"%PDF-1.7 text"),
+            "/a.svg" => ("image/svg+xml", b"<svg>"),
+            "/a.zip" => ("application/octet-stream", b"PK\x03\x04"),
+            "/empty" => ("application/zip", b""),
+            "/sheet" => ("text/csv\r\nContent-Disposition: attachment", b"a,b"),
+            "/shown" => ("text/csv\r\nContent-Disposition: inline", b"a,b"),
+            "/broken" => return b"404 Not Found\r\nContent-Type: image/png\r\n\r\n\0".to_vec(),
+            _ => ("application/x-tar\r\nContent-Encoding: gzip", PACKED),
+        };
+        let head = format!("200 OK\r\nContent-Type: {kind}\r\n\r\n");
+        [head.as_bytes(), body].concat()
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let visit = |path: &str| {
+        let request = Request::get(server.join(path).unwrap());
+        runtime.block_on(page::Loader::forgetful().visit(request, manner(40)))
+    };
+    for path in ["/page", "/log", "/feed", "/shown"] {
+        assert!(matches!(visit(path), Ok(page::Visit::Page(_))), "{path}");
+    }
+    for path in ["/a.pdf", "/a.svg", "/a.zip", "/empty", "/sheet"] {
+        assert!(matches!(visit(path), Ok(page::Visit::File(_))), "{path}");
+    }
+    let error = visit("/broken").err().unwrap();
+    assert!(error.contains("404 Not Found"), "{error}");
+
+    // The file stays as it is, although the server says that it is only compressed on the way.
+    let _ = requests.try_iter().count();
+    let Ok(page::Visit::File(offer)) = visit("/a.tar.gz") else {
+        panic!("it is not a page")
+    };
+    assert_eq!((&*offer.name, requests.try_iter().count()), ("a.tar.gz", 2));
+    let folder = crate::files::Temp::new("packed");
+    let _guard = runtime.enter();
+    let mut all = vec![crate::downloads::Download::start(*offer, &folder.0).unwrap()];
+    let name = runtime.block_on(crate::downloads::finished(&mut all));
+    let saved = std::fs::read(folder.0.join(name.unwrap()));
+    assert_eq!(saved.unwrap(), PACKED);
 }

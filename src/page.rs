@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use blitz_dom::{BaseDocument, DocumentConfig, FontContext, NodeId, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
-use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
+use blitz_traits::net::{NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use encoding_rs::UTF_8;
 use parley::GenericFamily;
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
+use reqwest::Method;
 use reqwest::header::{ACCEPT, CACHE_CONTROL, HeaderValue};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep, timeout};
@@ -25,11 +26,12 @@ use crate::cache::Cache;
 use crate::cell_font::{self, CELL_H, CELL_W};
 use crate::charset::{self, Charset};
 use crate::dom::{attr, inside, plain_text, tag};
+use crate::downloads::{self, Offer, Origin};
 use crate::files;
 use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::live::{self, Live, Scripts};
-use crate::net::{Client, Jar, Response, decode_data, for_layout, lock};
+use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock};
 use crate::paint::{self, Area, Field, Painting, Start};
 use crate::policy::{Asker, Gate};
 use crate::storage::{Sites, Storage};
@@ -522,6 +524,26 @@ impl From<String> for Markup {
     }
 }
 
+/// What the user finds at an address.
+pub enum Visit {
+    Page(Box<Page>),
+    /// Something that is not shown.
+    File(Box<Offer>),
+}
+
+/// The same before a page is laid out.
+enum Loaded {
+    Html(Html),
+    File(Box<Offer>),
+}
+
+/// The same as the server has sent it.
+enum Sent {
+    /// What it is, and all of its bytes.
+    Text(Box<Response>, Vec<u8>),
+    File(Box<Offer>),
+}
+
 /// A page as the server has sent it.
 struct Html {
     markup: Markup,
@@ -567,24 +589,43 @@ impl Loader {
         Self::new(gate, Storage::default(), Sites::open(None))
     }
 
-    async fn fetch(&self, request: Request) -> Result<Response, String> {
-        let url = request.url.clone();
-        timeout(PAGE_TIMEOUT, self.gate.client.fetch(request))
-            .await
-            .unwrap_or_else(|_| Err("the server took too long".into()))
-            .map_err(|reason| format!("Could not load {}: {reason}", readable(&url)))
+    /// Fetches a file as it is.
+    pub async fn load_file(self, url: Url) -> Result<Vec<u8>, String> {
+        let request = Request::get(url.clone());
+        in_time(&url, async {
+            let response = self.gate.client.open(request, false).await?;
+            match response.problem {
+                Some(status) => Err(format!("the server answered {status}")),
+                None => response.body.all().await,
+            }
+        })
+        .await
     }
 
-    /// Fetches a file as it is.
-    pub async fn load_file(self, url: Url) -> Result<Bytes, String> {
-        let response = self.fetch(Request::get(url.clone())).await?;
-        match response.problem {
-            Some(status) => Err(format!(
-                "Could not load {}: the server answered {status}",
-                readable(&url)
-            )),
-            None => Ok(response.body),
+    /// Asks for something that the user wants to see. Only reads all of it if it can be shown.
+    async fn ask(&self, request: Request) -> Result<Sent, String> {
+        let mut response = self.gate.client.open(request.clone(), false).await?;
+        let start = response.body.start().await?.to_vec();
+        if response.problem.is_some() || is_readable(&response, &start) {
+            let bytes = std::mem::take(&mut response.body).all().await?;
+            return Ok(Sent::Text(Box::new(response), bytes));
         }
+        let can_ask_again = request.method == Method::GET;
+        let mut packed = false;
+        if can_ask_again && downloads::was_unpacked(&response, &start) {
+            let raw = self.gate.client.open(request.clone(), true).await;
+            if let Ok(raw) = raw
+                && raw.problem.is_none()
+            {
+                (response, packed) = (raw, true);
+            }
+        }
+        let origin = can_ask_again.then(|| Origin {
+            gate: self.gate.clone(),
+            request,
+            packed,
+        });
+        Ok(Sent::File(Box::new(Offer::new(response, origin))))
     }
 
     /// What has gone wrong since the last time this was called that the user should know.
@@ -598,10 +639,22 @@ impl Loader {
         &self.gate.blocker.allowed
     }
 
-    /// Loads a page.
-    pub async fn load(self, mut request: Request, manner: Manner) -> Result<Page, String> {
+    /// Loads a page. Anything else is an error.
+    pub async fn load(self, request: Request, manner: Manner) -> Result<Page, String> {
+        let url = request.url.clone();
+        match self.visit(request, manner).await? {
+            Visit::Page(page) => Ok(*page),
+            Visit::File(_) => Err(not_a_page(&url)),
+        }
+    }
+
+    /// Loads a page, or finds a file that the user can save.
+    pub async fn visit(self, mut request: Request, manner: Manner) -> Result<Visit, String> {
         for _ in 0..MAX_FORWARDS {
-            let html = self.load_html(request, manner.reuse).await?;
+            let html = match self.load_html(request, manner.reuse).await? {
+                Loaded::Html(html) => html,
+                Loaded::File(offer) => return Ok(Visit::File(offer)),
+            };
             if !html.asker.is_local {
                 self.gate.blocker.keep_up();
             }
@@ -611,42 +664,46 @@ impl Loader {
                 Allow::All => true,
             };
             if !is_on {
-                return self.show(html, manner).await;
+                return Ok(Visit::Page(Box::new(self.show(html, manner).await?)));
             }
             match self.run(html, manner).await? {
-                Started::Page(page) => return Ok(page),
+                Started::Page(page) => return Ok(Visit::Page(Box::new(page))),
                 Started::Forward(next) => request = next,
             }
         }
         Err("The pages keep sending each other on".into())
     }
 
-    async fn load_html(&self, mut request: Request, reuse: Reuse) -> Result<Html, String> {
+    async fn load_html(&self, mut request: Request, reuse: Reuse) -> Result<Loaded, String> {
         let url = request.url.clone();
         request.headers.insert(ACCEPT, ACCEPT_PAGE);
         if reuse != Reuse::Allowed {
             let value = HeaderValue::from_static("no-cache");
             request.headers.insert(CACHE_CONTROL, value);
         }
-        let response = self.fetch(request).await?;
+        let (response, bytes) = match in_time(&url, self.ask(request)).await? {
+            Sent::Text(response, bytes) => (response, bytes),
+            Sent::File(_) if url.scheme() == "file" => return Err(not_a_page(&url)),
+            Sent::File(offer) => return Ok(Loaded::File(offer)),
+        };
         // A server that reports a problem usually sends a page that explains it.
         let problem = response.problem;
         let problem = problem.map(|status| format!("The server answered {status}"));
-        let is_missing = problem.is_some() && is_blank(&response.body);
-        let markup = to_markup(&response).filter(|_| !is_missing);
+        let is_missing = problem.is_some() && is_blank(&bytes);
+        let markup = to_markup(&response, &bytes).filter(|_| !is_missing);
         let markup = markup.ok_or_else(|| match &problem {
             Some(problem) => format!("Could not load {}. {problem}", readable(&url)),
-            None => format!("{} is not a page of text", readable(&url)),
+            None => not_a_page(&url),
         })?;
         let Response {
             url: mut final_url,
             is_local,
             ..
-        } = response;
+        } = *response;
         if final_url.fragment().is_none() {
             final_url.set_fragment(url.fragment());
         }
-        Ok(Html {
+        Ok(Loaded::Html(Html {
             hiding: self.gate.blocker.hiding(&final_url).await,
             markup,
             problem,
@@ -655,7 +712,7 @@ impl Loader {
                 is_local,
                 reuse,
             },
-        })
+        }))
     }
 
     /// Starts a page with scripts, and waits until there is something to see.
@@ -851,12 +908,52 @@ pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
         .map_err(|_| "This page crashed the layout engine".to_string())
 }
 
+/// Waits for something from a server that the user wants to see.
+async fn in_time<T>(url: &Url, work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    let result = timeout(PAGE_TIMEOUT, work).await;
+    let result = result.unwrap_or_else(|_| Err("the server took too long".into()));
+    result.map_err(|reason| format!("Could not load {}: {reason}", readable(url)))
+}
+
+fn not_a_page(url: &Url) -> String {
+    format!("{} is not a page of text", readable(url))
+}
+
+/// Whether the user can read an answer here, going by what the server says and how it starts.
+fn is_readable(response: &Response, start: &[u8]) -> bool {
+    /// These can look like text.
+    const FILES: [&str; 3] = [
+        "application/pdf",
+        "application/postscript",
+        "application/x-bittorrent",
+    ];
+    let kind = response.kind.as_str();
+    let (family, _) = kind.split_once('/').unwrap_or_default();
+    let is_file = downloads::is_attachment(&response.disposition)
+        || matches!(family, "image" | "audio" | "video" | "font")
+        || FILES.contains(&kind)
+        || start.starts_with(b"%PDF-")
+        || response.body.size > Some(MAX_BODY as u64);
+    if is_file || !charset::is_text(start, response.charset) {
+        return false;
+    }
+    let is_known = ["json", "xml", "javascript"];
+    let is_known = is_known.iter().any(|ending| kind.ends_with(ending));
+    if family == "text" || is_known {
+        return true;
+    }
+    // Many servers do not know what they have, so the rest is text if it looks like it.
+    let is_binary = |byte: &u8| matches!(byte, 1..=8 | 11 | 14..=26 | 28..=31);
+    let is_empty_file = start.is_empty() && !kind.is_empty();
+    !is_empty_file && !start.iter().any(is_binary)
+}
+
 fn is_blank(bytes: &[u8]) -> bool {
     bytes.iter().all(u8::is_ascii_whitespace)
 }
 
 /// What a page is made from. Plain text is wrapped to keep its lines, and other files give nothing.
-fn to_markup(response: &Response) -> Option<Markup> {
+fn to_markup(response: &Response, bytes: &[u8]) -> Option<Markup> {
     /// How pages start when nobody says that they are one.
     const STARTS: [&str; 21] = [
         "<!doctype",
@@ -881,7 +978,7 @@ fn to_markup(response: &Response) -> Option<Markup> {
         "<a",
         "<b",
     ];
-    let (bytes, kind) = (&*response.body, response.kind.as_str());
+    let kind = response.kind.as_str();
     if !charset::is_text(bytes, response.charset) {
         return None;
     }

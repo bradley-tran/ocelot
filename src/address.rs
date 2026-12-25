@@ -82,6 +82,18 @@ pub fn editable(url: &Url) -> String {
     }
 }
 
+/// Text with the bytes that its codes stand for.
+pub fn percent_decode(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut rest = text.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let code = rest.get(..3).and_then(decode);
+        bytes.push(code.unwrap_or(*first));
+        rest = if code.is_some() { &rest[3..] } else { tail };
+    }
+    bytes
+}
+
 /// The byte that a code such as `%C3` stands for.
 fn decode(code: &[u8]) -> Option<u8> {
     let [b'%', digits @ ..] = code else {

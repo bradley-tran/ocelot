@@ -28,7 +28,13 @@ fn show(viewer: &mut Viewer, url: &str, html: &str) {
         Target::New,
         Reuse::Allowed,
     );
-    viewer.loaded(Ok(page(url, html, viewer.cols)));
+    let page = page(url, html, viewer.cols);
+    arrive(viewer, page);
+}
+
+/// What happens when a page has loaded.
+fn arrive(viewer: &mut Viewer, page: Page) {
+    viewer.loaded(Ok(Visit::Page(Box::new(page))));
 }
 
 fn press(viewer: &mut Viewer, keys: &str) {
@@ -158,7 +164,7 @@ fn distant_pages_are_loaded_again() {
         loading(&viewer),
         Some(("https://a.test/one", Target::Existing(0)))
     );
-    viewer.loaded(Ok(page("https://a.test/one", &long_page(), 80)));
+    arrive(&mut viewer, page("https://a.test/one", &long_page(), 80));
     assert_eq!((viewer.current, scroll(&viewer)), (0, 2));
 }
 
@@ -348,7 +354,7 @@ fn posted_forms_are_not_sent_again_unasked() {
     press_key(&mut viewer, KeyCode::Tab);
     press(&mut viewer, "\n");
     assert!(viewer.loading.as_ref().unwrap().is_post);
-    viewer.loaded(Ok(page("https://a.test/s", "<p id=x>done", 80)));
+    arrive(&mut viewer, page("https://a.test/s", "<p id=x>done", 80));
     press(&mut viewer, "r");
     assert_eq!(loading(&viewer), None);
     // The page also stays in memory, however far back it is, and so do links into it.
@@ -365,7 +371,7 @@ fn a_page_that_a_form_redirects_to_can_be_loaded_again() {
     let mut viewer = form("<form method=post action=/s><input name=q></form>");
     press_key(&mut viewer, KeyCode::Tab);
     press(&mut viewer, "\n");
-    viewer.loaded(Ok(page("https://a.test/done", "done", 80)));
+    arrive(&mut viewer, page("https://a.test/done", "done", 80));
     press(&mut viewer, "r");
     let target = Target::Existing(1);
     assert_eq!(loading(&viewer), Some(("https://a.test/done", target)));
@@ -377,7 +383,7 @@ fn problems_are_reported_beside_the_page() {
     let mut answer = page("https://a.test/gone", "Try the search instead", 80);
     answer.problem = Some("The server answered 404 Not Found".into());
     press(&mut viewer, "fs");
-    viewer.loaded(Ok(answer));
+    arrive(&mut viewer, answer);
     let frame = viewer.frame();
     assert!(frame.contains("404 Not Found") && frame.contains("Try the search instead"));
     press(&mut viewer, "j");
@@ -614,4 +620,64 @@ fn long_lists_of_bookmarks_scroll() {
         viewer.page().unwrap().borrow().url.as_str(),
         "https://b.test/"
     );
+}
+
+/// Lets the user come to a file.
+fn offer(viewer: &mut Viewer, name: &str) {
+    let url = Url::parse(&format!("https://a.test/{name}")).unwrap();
+    viewer.load(Request::get(url.clone()), Target::New, Reuse::Allowed);
+    let response = crate::net::Response {
+        url,
+        body: vec![1; 2_300_000].into(),
+        kind: "application/pdf".into(),
+        charset: None,
+        problem: None,
+        is_local: false,
+        disposition: String::new(),
+    };
+    viewer.loaded(Ok(Visit::File(Box::new(Offer::new(response, None)))));
+    viewer.offer_file();
+}
+
+#[test]
+fn files_wait_until_the_user_has_time_for_them() {
+    let mut viewer = viewer();
+    viewer.folder = Some("/home/me/Files".into());
+    press(&mut viewer, "o");
+    offer(&mut viewer, "a.pdf");
+    press(&mut viewer, "b.test");
+    assert!(rows(&viewer, 10).last().unwrap().contains("Go to: b.test"));
+    press(&mut viewer, "\x1b");
+    viewer.offer_file();
+    let question = " Save a.pdf (2.3 MB) in /home/me/Files?  (y: yes, n: no)";
+    assert!(rows(&viewer, 10).last().unwrap().starts_with(question));
+    // The end of a long name shows what it is.
+    press(&mut viewer, "n");
+    offer(&mut viewer, "a-report-about-very-many-things-and-more.pdf");
+    let question = rows(&viewer, 10).last().unwrap().clone();
+    assert!(question.starts_with(" Save a-report-"), "{question}");
+    let end = "more.pdf (2.3 MB) in /home/me/Files?  (y: yes, n: no)";
+    assert!(
+        question.contains('…') && question.contains(end),
+        "{question}"
+    );
+}
+
+#[test]
+fn pages_cannot_offer_files_forever() {
+    let mut viewer = viewer();
+    viewer.folder = Some("/home/me/Files".into());
+    for _ in 0..MAX_QUESTIONS {
+        offer(&mut viewer, "a.pdf");
+        assert!(matches!(viewer.mode, Mode::Confirm(Confirm::Save(_))));
+        press(&mut viewer, "n");
+    }
+    offer(&mut viewer, "a.pdf");
+    assert!(matches!(viewer.mode, Mode::Normal));
+    let message = viewer.message.as_deref().unwrap();
+    assert!(message.contains("keeps offering files"), "{message}");
+    // Whatever the user does next is up to them.
+    press(&mut viewer, "j");
+    offer(&mut viewer, "a.pdf");
+    assert!(matches!(viewer.mode, Mode::Confirm(_)));
 }

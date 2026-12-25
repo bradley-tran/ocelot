@@ -5,8 +5,8 @@ A terminal-based web browser with images, CSS and Javascript support.
 ## Status
 
 Early development. Pages are laid out with their own CSS and shown with their images. Links and forms
-work, including searches and logins. JavaScript runs on the sites where you turn it on, which so far
-only works on Linux. Files cannot be uploaded.
+work, including searches and logins, and files that are not pages can be saved. JavaScript runs on the
+sites where you turn it on, which so far only works on Linux. Files cannot be uploaded.
 
 ## Usage
 
@@ -33,7 +33,7 @@ cargo run -- news.ycombinator.com
 | `t` | Allow or block ads and trackers on this site, and load the page again |
 | `m` | Save the page as a bookmark, or remove its bookmark |
 | `M` | Show the bookmarks |
-| `Esc` | Stop loading, or end the search |
+| `Esc` | Stop loading, end the search, or stop saving files |
 | `q` | Quit |
 
 A search starts while you type. `Enter` keeps it, and `Esc` goes back to where you were. Capital letters
@@ -52,6 +52,17 @@ To print a page as colored text instead, with `--js` to run its scripts first:
 ```sh
 cargo run -- --dump --color news.ycombinator.com | less -R
 ```
+
+### Saving files
+
+When a link leads to something that Ocelot does not show, such as a PDF or an archive, it asks in the
+status bar whether to save it. `y` or `Enter` says yes, `n` or `Esc` says no. The page you are on stays,
+and you can go on reading while the status bar shows how much has arrived.
+
+Files go to your downloads folder, which is the one in `~/.config/user-dirs.dirs`, or `~/Downloads` if
+that names none. A file never replaces another one: the second `report.pdf` becomes `report (1).pdf`.
+Until a file is complete, `.part` is added to its name. If you stop or quit before that, or if the
+connection breaks, Ocelot deletes the incomplete file.
 
 ### Scripts
 

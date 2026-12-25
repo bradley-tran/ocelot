@@ -5,6 +5,7 @@ mod cache;
 mod cell_font;
 mod charset;
 mod dom;
+mod downloads;
 mod external;
 mod files;
 mod find;
@@ -69,7 +70,7 @@ Keys:
   t                  Allow or block ads and trackers on this site, and load the page again
   m                  Save the page as a bookmark, or remove its bookmark
   M                  Show the bookmarks: type to search, Enter to open, Delete to remove
-  Esc                Stop loading, or end the search
+  Esc                Stop loading, end the search, or stop saving files
   q                  Quit
 
 In a text field:

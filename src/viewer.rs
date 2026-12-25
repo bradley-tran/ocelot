@@ -5,6 +5,7 @@ use std::fmt::Write;
 use std::future::poll_fn;
 use std::io;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Poll;
@@ -19,6 +20,7 @@ use url::{Position, Url};
 
 use crate::address;
 use crate::bookmarks::Bookmarks;
+use crate::downloads::{self, Download, Offer, size_text};
 use crate::external::{self, Exports};
 use crate::files;
 use crate::find::{self, Found};
@@ -27,7 +29,7 @@ use crate::grid::Spot;
 use crate::icons;
 use crate::live;
 use crate::net::lock;
-use crate::page::{Allow, Loader, Manner, Page};
+use crate::page::{Allow, Loader, Manner, Page, Visit};
 use crate::paint::Action;
 use crate::prompt::Prompt;
 use crate::screen::{Screen, fit, width};
@@ -47,6 +49,8 @@ const FOUND_CURRENT: &str = "\x1b[0;38;2;0;0;0;48;2;255;150;40m";
 const IMAGE_PATIENCE: Duration = Duration::from_millis(500);
 /// How often a page is laid out again while images arrive.
 const REFRESH: Duration = Duration::from_millis(700);
+/// How often the status bar shows how far downloads are.
+const PROGRESS: Duration = Duration::from_millis(500);
 /// Letters for link labels, with the ones that are easiest to reach first.
 const HINT_LETTERS: &[u8] = b"sadfjklewcmpgh";
 /// Pages further than this from the current one in the history are loaded again when visited,
@@ -72,9 +76,14 @@ pub struct Viewer {
     /// An image on its way to another program.
     export: Option<Work<()>>,
     exports: Rc<RefCell<Exports>>,
+    /// Where files go that the user saves.
+    folder: Option<PathBuf>,
+    /// A file that the user has not been asked about yet.
+    offer: Option<Box<Offer>>,
+    downloads: Vec<Download>,
     bookmarks: Bookmarks,
     message: Option<String>,
-    /// What the page has asked since the user last did something else than answer.
+    /// What the user has been asked since they last did something else than answer.
     questions: usize,
     cols: usize,
     /// Rows for the page. The status bar takes one more.
@@ -125,6 +134,15 @@ enum Mode {
         /// Nothing if it can only be yes or no.
         reply: Option<Prompt>,
     },
+    /// Answering something that Ocelot wants to know.
+    Confirm(Confirm),
+}
+
+/// What happens if the user says yes.
+enum Confirm {
+    Save(Box<Offer>),
+    StopSaving,
+    Quit,
 }
 
 /// A search on the current page.
@@ -164,7 +182,7 @@ struct Loading {
     /// Whether this sends a form that may change something on the server.
     is_post: bool,
     target: Target,
-    page: Work<Page>,
+    page: Work<Visit>,
 }
 
 type Work<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
@@ -199,17 +217,21 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     let mut viewer = Viewer::new(cols, rows, loader);
     let bookmarks = files::data_dir().ok().map(|dir| dir.join("bookmarks"));
     viewer.bookmarks = Bookmarks::open(bookmarks);
+    viewer.folder = files::downloads_dir().ok();
     match url {
         Some(url) => viewer.load(Request::get(url), Target::New, Reuse::Allowed),
         None => viewer.mode = Mode::Address(Prompt::default()),
     }
     let mut refresh_at = Instant::now();
     loop {
+        viewer.offer_file();
         viewer.tell_scroll();
         viewer.update_find(0);
         screen.show(&viewer.frame()).map_err(explain)?;
         let page = viewer.changing_page();
         let live = page.clone().filter(|_| viewer.can_listen());
+        let can_notice = viewer.can_notice();
+        let is_saving = !viewer.downloads.is_empty();
         tokio::select! {
             event = events.recv() => {
                 // Handle everything that is waiting before drawing again, so that holding a key
@@ -231,6 +253,10 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
                 viewer.export = None;
                 viewer.message = result.err();
             }
+            result = downloads::finished(&mut viewer.downloads), if can_notice => {
+                viewer.saved(result);
+            }
+            () = sleep(PROGRESS), if is_saving => {}
             message = live_message(live) => viewer.message_from_page(message),
             () = late_images(page, refresh_at) => {
                 viewer.refresh();
@@ -311,6 +337,9 @@ impl Viewer {
             loading: None,
             export: None,
             exports: Rc::default(),
+            folder: None,
+            offer: None,
+            downloads: Vec::new(),
             bookmarks: Bookmarks::open(None),
             questions: 0,
             cols: 0,
@@ -362,7 +391,7 @@ impl Viewer {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Flow::Quit;
         }
-        if !matches!(self.mode, Mode::Question { .. }) {
+        if !matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_)) {
             self.questions = 0;
         }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
@@ -374,6 +403,7 @@ impl Viewer {
             Mode::Choose(menu) => self.menu_key(key, menu),
             Mode::Bookmarks { filter, picked } => self.bookmark_key(key, filter, picked),
             Mode::Question { text, reply } => self.question_key(key, text, reply),
+            Mode::Confirm(what) => return self.confirm_key(key, what),
         }
         Flow::Continue
     }
@@ -383,9 +413,15 @@ impl Viewer {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('q') => return Flow::Quit,
-            KeyCode::Esc if self.loading.is_none() && self.export.is_none() => self.find = None,
-            KeyCode::Esc => (self.loading, self.export) = (None, None),
+            KeyCode::Char('q') if self.downloads.is_empty() => return Flow::Quit,
+            KeyCode::Char('q') => self.mode = Mode::Confirm(Confirm::Quit),
+            KeyCode::Esc if self.loading.is_some() || self.export.is_some() => {
+                (self.loading, self.export) = (None, None);
+            }
+            KeyCode::Esc if self.find.is_none() && !self.downloads.is_empty() => {
+                self.mode = Mode::Confirm(Confirm::StopSaving);
+            }
+            KeyCode::Esc => self.find = None,
             KeyCode::Char('j') | KeyCode::Down => self.scroll_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.scroll_by(-1),
             KeyCode::Char('d') => self.scroll_by(self.rows as isize / 2),
@@ -999,7 +1035,7 @@ impl Viewer {
             },
             is_post,
             target,
-            page: Box::pin(self.loader.clone().load(request, manner)),
+            page: Box::pin(self.loader.clone().visit(request, manner)),
         });
     }
 
@@ -1183,19 +1219,126 @@ impl Viewer {
     }
 
     fn question_key(&mut self, key: KeyEvent, text: String, mut reply: Option<Prompt>) {
-        match (key.code, &mut reply) {
-            (KeyCode::Esc, _) | (KeyCode::Char('n' | 'N'), None) => return self.reply(None),
-            (KeyCode::Char('y' | 'Y') | KeyCode::Enter, None) => {
-                return self.reply(Some(String::new()));
+        match (&mut reply, key.code) {
+            (None, _) => {
+                if let Some(is_yes) = yes_or_no(key) {
+                    return self.reply(is_yes.then(String::new));
+                }
             }
-            (KeyCode::Enter, Some(prompt)) => {
+            (Some(_), KeyCode::Esc) => return self.reply(None),
+            (Some(prompt), KeyCode::Enter) => {
                 let text = prompt.text().to_owned();
                 return self.reply(Some(text));
             }
-            (_, Some(prompt)) => prompt.key(key),
-            _ => {}
+            (Some(prompt), _) => prompt.key(key),
         }
         self.mode = Mode::Question { text, reply };
+    }
+
+    /// Asks whether to save the file that the user has come to, once they have time for it.
+    fn offer_file(&mut self) {
+        if let Mode::Normal = self.mode
+            && let Some(offer) = self.offer.take()
+        {
+            self.mode = Mode::Confirm(Confirm::Save(offer));
+        }
+    }
+
+    fn confirm_key(&mut self, key: KeyEvent, what: Confirm) -> Flow {
+        match (what, yes_or_no(key)) {
+            (what, None) => self.mode = Mode::Confirm(what),
+            (_, Some(false)) => {}
+            (Confirm::Save(offer), _) => self.save(*offer),
+            (Confirm::StopSaving, _) => {
+                if !self.downloads.is_empty() {
+                    self.message = Some(format!("Stopped saving {}", self.unsaved()));
+                    self.downloads.clear();
+                }
+            }
+            (Confirm::Quit, _) => return Flow::Quit,
+        }
+        Flow::Continue
+    }
+
+    fn save(&mut self, offer: Offer) {
+        let Some(folder) = &self.folder else { return };
+        match Download::start(offer, folder) {
+            Ok(download) => {
+                self.message = Some(format!("Saving {} {}", download.name, self.in_folder()));
+                self.downloads.push(download);
+            }
+            Err(message) => self.message = Some(message),
+        }
+    }
+
+    /// Tells the user about the end of a download.
+    fn saved(&mut self, result: Result<String, String>) {
+        let message = result.map(|name| format!("Saved {name} {}", self.in_folder()));
+        self.message = Some(message.unwrap_or_else(|error| error));
+    }
+
+    /// Says where files go, such as `in ~/Downloads`.
+    fn in_folder(&self) -> String {
+        let folder = self.folder.as_deref().map(files::readable);
+        format!("in {}", shorten_middle(&folder.unwrap_or_default(), 24))
+    }
+
+    /// What is being saved.
+    fn unsaved(&self) -> String {
+        match &self.downloads[..] {
+            [download] => shorten_middle(&download.name, 30),
+            several => format!("{} files", several.len()),
+        }
+    }
+
+    /// How far the downloads are, such as `↓ 45%`.
+    fn progress(&self) -> String {
+        if self.downloads.is_empty() {
+            return String::new();
+        }
+        let saved: u64 = self.downloads.iter().map(Download::saved).sum();
+        let sizes = self.downloads.iter().map(|download| download.size);
+        let amount = match sizes.sum::<Option<u64>>() {
+            Some(size) if size > 0 => format!("{}%", (saved * 100 / size).min(100)),
+            _ => size_text(saved),
+        };
+        match self.downloads.len() {
+            1 => format!(" ↓ {amount}"),
+            count => format!(" ↓ {amount} of {count} files"),
+        }
+    }
+
+    /// What the user is asked in the status bar. Shortens the name of a file if there is too
+    /// little room.
+    fn confirm_text(&self, what: &Confirm, cols: usize) -> String {
+        /// Names stay recognizable with this many cells.
+        const SHORTEST: usize = 12;
+        const KEYS: &str = "  (y: yes, n: no)";
+        let offer = match what {
+            Confirm::Save(offer) => offer,
+            Confirm::StopSaving => return format!("Stop saving {}?{KEYS}", self.unsaved()),
+            Confirm::Quit => {
+                let verb = if self.downloads.len() == 1 {
+                    "is"
+                } else {
+                    "are"
+                };
+                let unsaved = self.unsaved();
+                return format!("{unsaved} {verb} not saved yet. Quit anyway?{KEYS}");
+            }
+        };
+        let size = offer.size().map(|size| format!(" ({})", size_text(size)));
+        let rest = format!("{} {}?{KEYS}", size.unwrap_or_default(), self.in_folder());
+        let space = cols.saturating_sub(width("Save ") + width(&rest));
+        format!(
+            "Save {}{rest}",
+            shorten_middle(&offer.name, space.max(SHORTEST))
+        )
+    }
+
+    /// Whether the user sees a message that has nothing to do with what they are doing.
+    fn can_notice(&self) -> bool {
+        matches!(self.mode, Mode::Normal | Mode::Edit { .. })
     }
 
     /// Whether the user can take notice of what a page with scripts does now.
@@ -1220,19 +1363,35 @@ impl Viewer {
     fn leave_page(&mut self) {
         self.find = None;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
-            mode @ (Mode::Address(_) | Mode::Bookmarks { .. }) => self.mode = mode,
+            mode @ (Mode::Address(_) | Mode::Bookmarks { .. } | Mode::Confirm(_)) => {
+                self.mode = mode;
+            }
             Mode::Edit { field, prompt } => self.keep_text(field, &prompt),
             Mode::Question { .. } => self.reply(None),
             _ => {}
         }
     }
 
-    fn loaded(&mut self, result: Result<Page, String>) {
+    fn loaded(&mut self, result: Result<Visit, String>) {
         let Some(loading) = self.loading.take() else {
             return;
         };
         let page = match result {
-            Ok(page) => page,
+            Ok(Visit::Page(page)) => *page,
+            Ok(Visit::File(_)) if self.folder.is_none() => {
+                self.message = Some("There is no folder to save this file in".into());
+                return;
+            }
+            Ok(Visit::File(offer)) => {
+                self.questions += 1;
+                if self.questions > MAX_QUESTIONS {
+                    let message = "This page keeps offering files, so the answer is no";
+                    self.message = Some(message.into());
+                } else {
+                    self.offer = Some(offer);
+                }
+                return;
+            }
             Err(message) => {
                 self.message = Some(message);
                 return;
@@ -1660,8 +1819,25 @@ impl Viewer {
             return Some((self.rows, col.min(self.cols - 1)));
         }
         let entry = self.history.get(self.current);
+        let position = match (entry, self.last_scroll()) {
+            (None, _) => String::new(),
+            (_, 0) => "All".into(),
+            (Some(entry), last) => format!("{}%", entry.scroll * 100 / last),
+        };
+        // The keys are only worth showing if they leave enough room for the title.
+        let is_live = self.page().is_some_and(|page| page.borrow().is_live());
+        let scripts = if is_live { " JS" } else { "" };
+        let progress = self.progress();
+        let mut right = format!(" {count}{progress}{scripts} {position:>4} ");
+        let is_asking = matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_));
+        if self.cols >= 110 && self.message.is_none() && !is_asking {
+            right.insert_str(0, &format!("  {KEYS} "));
+        }
+        let space = self.cols.saturating_sub(width(&right));
         let left = if let Mode::Question { text, .. } = &self.mode {
             format!("{text}  (y: yes, n: no)")
+        } else if let Mode::Confirm(what) = &self.mode {
+            self.confirm_text(what, space.saturating_sub(1))
         } else if let Some(message) = &self.message {
             message.clone()
         } else if let Some(loading) = &self.loading {
@@ -1698,24 +1874,35 @@ impl Viewer {
         } else {
             "Press o to open an address, or q to quit".into()
         };
-        let position = match (entry, self.last_scroll()) {
-            (None, _) => String::new(),
-            (_, 0) => "All".into(),
-            (Some(entry), last) => format!("{}%", entry.scroll * 100 / last),
-        };
-        // The keys are only worth showing if they leave enough room for the title.
-        let is_live = self.page().is_some_and(|page| page.borrow().is_live());
-        let scripts = if is_live { " JS" } else { "" };
-        let mut right = format!(" {count}{scripts} {position:>4} ");
-        if self.cols >= 110 && self.message.is_none() {
-            right.insert_str(0, &format!("  {KEYS} "));
-        }
-        let space = self.cols.saturating_sub(width(&right));
         out.push_str(&fit(&format!(" {left}"), space));
         out.push_str(&fit(&right, self.cols - space));
         out.push_str("\x1b[0m");
         None
     }
+}
+
+/// What the user answers, if the key is an answer.
+fn yes_or_no(key: KeyEvent) -> Option<bool> {
+    match key.code {
+        KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(true),
+        KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(false),
+        _ => None,
+    }
+}
+
+/// Shortens a name in the middle, because the end shows what kind of file it is.
+fn shorten_middle(name: &str, cols: usize) -> String {
+    if width(name) <= cols {
+        return name.to_owned();
+    }
+    let end = (cols - 1) / 2;
+    let mut tail = name;
+    while width(tail) > end {
+        let mut chars = tail.chars();
+        chars.next();
+        tail = chars.as_str();
+    }
+    format!("{}…{tail}", fit(name, cols - 1 - end).trim_end())
 }
 
 /// Text from a page for the status bar.
@@ -1750,26 +1937,12 @@ fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
     if fragment.is_empty() || fragment == "top" {
         return Some(0);
     }
-    let decoded = percent_decode(fragment);
+    let decoded = String::from_utf8_lossy(&address::percent_decode(fragment)).into_owned();
     let anchors = &page.painting.anchors;
     anchors
         .get(fragment)
         .or_else(|| anchors.get(&decoded))
         .copied()
-}
-
-fn percent_decode(text: &str) -> String {
-    let mut bytes = Vec::new();
-    let mut rest = text.as_bytes();
-    while let [first, tail @ ..] = rest {
-        let escaped = tail.get(..2).filter(|_| *first == b'%');
-        let value = escaped
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        bytes.push(value.unwrap_or(*first));
-        rest = if value.is_some() { &tail[2..] } else { tail };
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Labels of equal length, so that no label is the start of another.

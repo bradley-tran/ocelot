@@ -4,7 +4,7 @@ use tokio::runtime::Runtime;
 use tokio::time::timeout;
 
 use super::*;
-use crate::tests::{serve, serve_with, stored};
+use crate::tests::{read_request, serve, serve_with, stored};
 
 struct Session {
     runtime: Runtime,
@@ -27,12 +27,18 @@ impl Session {
     fn until(&mut self, what: &str, is_true: impl Fn(&Viewer) -> bool) {
         let viewer = &mut self.viewer;
         let run = async {
-            while !is_true(viewer) {
+            loop {
+                viewer.offer_file();
+                if is_true(viewer) {
+                    break;
+                }
                 viewer.tell_scroll();
                 let live = viewer.changing_page().filter(|_| viewer.can_listen());
                 let loading = viewer.loading.as_mut().map(|loading| &mut loading.page);
                 tokio::select! {
                     result = finished(loading) => viewer.loaded(result),
+                    result = downloads::finished(&mut viewer.downloads) => viewer.saved(result),
+                    () = sleep(PROGRESS) => {}
                     message = live_message(live) => viewer.message_from_page(message),
                 }
             }
@@ -51,6 +57,7 @@ impl Session {
     }
 
     fn press(&mut self, keys: &str) {
+        let _guard = self.runtime.enter();
         for c in keys.chars() {
             let code = match c {
                 '\n' => KeyCode::Enter,
@@ -488,4 +495,98 @@ fn scripts_have_the_letters_of_their_page() {
         sent.unwrap()
             .contains("name=\"q\"\r\n\r\n\u{fffd}\u{fffd}\r\n")
     );
+}
+
+#[test]
+fn files_can_be_saved() {
+    let server = serve(&[
+        (
+            "/",
+            "200 OK\r\nContent-Type: text/html\r\n\r\n<p><a href=/get>one</a><p><a href=/a.pdf>two</a>",
+        ),
+        (
+            "/get",
+            "200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\
+             Content-Disposition: attachment; filename=\"a note.txt\"\r\n\r\ntext",
+        ),
+        (
+            "/a.pdf",
+            "200 OK\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.7",
+        ),
+    ]);
+    let folder = files::Temp::new("saved");
+    let mut session = Session::open(&server);
+    session.viewer.folder = Some(folder.0.clone());
+    session.until_shown("one");
+    session.pick("one");
+    session.until_shown("Save a note.txt (4 bytes) in ");
+    // Only an answer ends the question.
+    session.press("jx");
+    session.press("n");
+    session.until("no", |viewer| matches!(viewer.mode, Mode::Normal));
+    assert!(!folder.0.exists());
+    session.pick("one");
+    session.until_shown("Save a note.txt");
+    session.press("y");
+    session.until_shown("Saved ");
+    let saved = std::fs::read_to_string(folder.0.join("a note.txt"));
+    assert_eq!(saved.unwrap(), "text");
+    session.pick("two");
+    session.until_shown("Save a.pdf in ");
+    session.press("\n");
+    session.until_shown("Saved ");
+    assert_eq!(std::fs::read(folder.0.join("a.pdf")).unwrap(), b"%PDF-1.7");
+    // The page has stayed.
+    assert_eq!((session.address(), session.viewer.history.len()), ("/", 1));
+}
+
+#[test]
+fn saving_can_be_stopped() {
+    // This server never sends the end of a file.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = Url::parse(&format!("http://{}/a.zip", listener.local_addr().unwrap()));
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            read_request(&mut stream);
+            let answer = [
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n"[..],
+                &[1; 5000],
+            ];
+            let _ = std::io::Write::write_all(&mut stream, &answer.concat());
+            open.push(stream);
+        }
+    });
+    let server = server.unwrap();
+    let folder = files::Temp::new("stopped");
+    let part = folder.0.join("a.zip.part");
+    let mut session = Session::open(&server);
+    session.viewer.folder = Some(folder.0.clone());
+    session.until_shown("Save a.zip (10 kB) in ");
+    session.press("y");
+    session.until_shown("↓ 50%");
+    assert!(part.exists());
+
+    session.press("q");
+    session.until_shown("a.zip is not saved yet. Quit anyway?");
+    session.press("n");
+    session.press("\x1b");
+    session.until_shown("Stop saving a.zip?");
+    session.press("n");
+    assert_eq!(session.viewer.downloads.len(), 1);
+    session.press("\x1b");
+    session.press("y");
+    session.until_shown("Stopped saving a.zip");
+    assert!(session.viewer.downloads.is_empty() && !part.exists());
+
+    // Quitting has the same effect.
+    session.viewer.open(server.clone());
+    session.until_shown("Save a.zip");
+    session.press("y");
+    session.until_shown("↓ 50%");
+    session.press("q");
+    let yes = Event::Key(KeyCode::Char('y').into());
+    assert_eq!(session.viewer.event(yes), Flow::Quit);
+    drop(session);
+    assert!(!part.exists());
 }

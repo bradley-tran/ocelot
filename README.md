@@ -113,6 +113,10 @@ layout. This needs a changed copy of a small part of Blitz, which is in
 The library that places the boxes of a page is also a changed copy, in [vendor/taffy](vendor/taffy). It
 has one correction, without which some boxes would cover the text above them.
 
+Blitz leaves out the captions of tables, and whatever is in a table but not in a cell. Many sites frame
+their pictures that way, so the part of Blitz that keeps the page is a changed copy as well, in
+[vendor/blitz-dom](vendor/blitz-dom).
+
 Images are drawn with block characters, six blocks to a cell, so they work in terminals without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws
 those itself as Alacritty and Kitty do.

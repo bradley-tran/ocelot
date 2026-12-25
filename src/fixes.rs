@@ -482,8 +482,9 @@ fn narrow_columns(doc: &BaseDocument) -> Vec<Narrow> {
             continue;
         }
         let cells = table.layout_children.borrow();
-        let cells: Vec<_> = cells.iter().flatten().collect();
-        let cells = || cells.iter().filter_map(|id| doc.get_node(**id));
+        let cells = cells.iter().flatten().filter_map(|id| doc.get_node(*id));
+        let cells: Vec<_> = cells.filter(|node| !is_caption(node)).collect();
+        let cells = || cells.iter().copied();
         let place = |cell: &Node| cell.unrounded_layout().location;
         let is_wide = |cell: &Node| attr(cell, "colspan").is_some_and(|span| span.trim() != "1");
         let top = cells().next().map(|cell| place(cell).y);
@@ -504,6 +505,11 @@ fn narrow_columns(doc: &BaseDocument) -> Vec<Narrow> {
         }
     }
     columns
+}
+
+fn is_caption(node: &Node) -> bool {
+    node.primary_styles()
+        .is_some_and(|style| style.clone_display().outside() == DisplayOutside::TableCaption)
 }
 
 /// How much wider a cell is than the length that the page set as its width, if it did.

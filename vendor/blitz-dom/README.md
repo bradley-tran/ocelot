@@ -1,0 +1,27 @@
+# blitz-dom, changed for Ocelot
+
+This is version 0.3.0-beta.8 of `blitz-dom`, the part of [Blitz](https://github.com/DioxusLabs/blitz)
+that keeps the elements of a page, their styles and their boxes. It can be used under the terms of
+[LICENSE-MIT](LICENSE-MIT) or [LICENSE-APACHE](LICENSE-APACHE), like the original. Two files in `assets`
+come from Firefox: `default.css`, which is under the Mozilla Public License 2.0, and the font for the
+markers of lists. They are unchanged.
+
+What is different from the original:
+
+- Tables have captions. The original left them out. `compute_table_layout` in `src/layout/table.rs`
+  puts them above or below the rows, and `compute_layout_damage` in `src/layout/damage.rs` notices when
+  they change sides.
+- Everything in a table is shown. The original left out what is not in a cell, such as the picture in a
+  `figure` with `display: table`. `collect_table_cells` in `src/layout/table.rs` now puts it into boxes
+  of its own, as CSS asks for. `create_anonymous_box` in `src/layout/construct.rs` makes them.
+- `resolve_layout_children` in `src/resolve.rs` makes boxes for the parts of a table that are not in a
+  table anymore, for example after a script gave the table `display: block`.
+- `node_to_paint_order` in `src/layout/paint_tree.rs` draws a box that floats and has a `position` in the
+  order of the page. The original drew it over what the page puts on top of it, such as the labels of a
+  map.
+
+Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a
+new copy with the same changes, unless it does this itself. These tests fail without them:
+`tables_have_captions`, `captions_leave_the_columns_of_a_table_alone`,
+`everything_in_a_table_is_shown`, `pictures_in_frames_are_shown`, `boxes_that_float_can_have_labels` and
+`scripts_can_change_tables`.

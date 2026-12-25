@@ -61,3 +61,6 @@ debug-assertions = false
 stylo_taffy = { path = "vendor/stylo_taffy" }
 # A copy of the layout library with one correction, see its README.md.
 taffy = { path = "vendor/taffy" }
+# A copy of the part of Blitz that keeps the page and its boxes, with captions and other missing parts
+# of tables, see its README.md.
+blitz-dom = { path = "vendor/blitz-dom" }

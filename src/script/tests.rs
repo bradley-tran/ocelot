@@ -821,6 +821,55 @@ fn text_makes_room_for_what_grows_beside_it() {
 }
 
 #[test]
+fn scripts_can_change_tables() {
+    let table = "<table id=table cellspacing=0><caption id=title>title</caption><tbody id=body>
+        <tr id=row><td>one<td>two</table>";
+    for (change, expected) in [
+        ("title.textContent = 'new'", ["new", "onetwo", ""]),
+        (
+            "title.style.captionSide = 'bottom'",
+            ["onetwo", "title", ""],
+        ),
+        ("title.remove()", ["onetwo", "", ""]),
+        ("table.prepend('loose')", ["title", "loose", "one  two"]),
+        (
+            "table.append(title.cloneNode(true))",
+            ["title", "title", "onetwo"],
+        ),
+        ("body.append(title)", ["title", "onetwo", ""]),
+        ("table.style.display = 'none'", ["", "", ""]),
+        // These are not a table, or not a part of one, anymore.
+        ("table.style.display = 'block'", ["title", "onetwo", ""]),
+        ("body.style.display = 'block'", ["title", "onetwo", ""]),
+        ("row.style.display = 'block'", ["title", "one", "two"]),
+    ] {
+        let mut page = Running::start(&format!(
+            "<style>td, caption {{ padding: 0; text-align: left }} button {{ display: block }}</style>
+            <button>Change</button> <button>Back</button><div id=box>{table}</div>
+            <script>
+            const [change, back] = document.querySelectorAll('button'), before = box.innerHTML;
+            change.onclick = () => {{ {change} }};
+            back.onclick = () => box.innerHTML = before;
+            </script>"
+        ));
+        let shown = |page: &Running| {
+            let text = page.text();
+            let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+            let lines = lines
+                .skip(2)
+                .map(String::from)
+                .chain(std::iter::repeat(String::new()));
+            lines.take(3).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&page), ["title", "onetwo", ""]);
+        page.click("Change");
+        assert_eq!(shown(&page), expected, "{change}");
+        page.click("Back");
+        assert_eq!(shown(&page), ["title", "onetwo", ""], "{change}");
+    }
+}
+
+#[test]
 fn tables_do_not_grow_with_every_drawing() {
     // What is in these is wider than its cell, however wide that is.
     for item in ["width: 110%", "position: relative; left: 20px"] {

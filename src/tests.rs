@@ -246,6 +246,121 @@ fn tables_ignore_what_is_placed_freely() {
 }
 
 #[test]
+fn tables_have_captions() {
+    let table = |style: &str, caption: &str| {
+        let html = format!(
+            "<style>td, caption {{ padding: 0; text-align: left; {style} }}</style>
+            <table cellspacing=0><caption>{caption}</caption>
+            <tr><td>one<td style='padding-left: 8px'>two three</table>end"
+        );
+        lines(&html, 40)
+    };
+    assert_eq!(table("", "Title"), ["Title", "one two three", "end"]);
+    // They are not a reason to make a table wider, except for a long word.
+    let long = "A title of many words";
+    assert_eq!(
+        table("caption-side: bottom", long),
+        ["one two three", "A title of", "many words", "end"]
+    );
+    let word = "Incomprehensibilities";
+    assert_eq!(table("", word), [word, "one     two three", "end"]);
+    assert_eq!(table("", ""), ["one two three", "end"]);
+}
+
+#[test]
+fn captions_leave_the_columns_of_a_table_alone() {
+    let html = "<style>td, caption { padding: 0; text-align: left }</style>
+        <table cellspacing=0><caption style='width: 400px'>Title</caption>
+        <tr><td style='width: 8px'>one<td>two<tr><td>three<td>four</table>";
+    assert_eq!(lines(html, 40), ["Title", "one  two", "threefour"]);
+}
+
+#[test]
+fn everything_in_a_table_is_shown() {
+    let cases: [(&str, &[&str]); 13] = [
+        ("<div class=t>text</div>", &["text"]),
+        ("<div class=t><b>some</b> text</div>", &["some text"]),
+        ("<div class=t><p>one</p><p>two</p></div>", &["one", "two"]),
+        // Cells next to each other are in the same row.
+        ("<div class=t><i>one</i><i>two</i></div>", &["onetwo"]),
+        (
+            "<div class=t><i>one</i>text<i>two</i></div>",
+            &["onetexttwo"],
+        ),
+        ("<div class=t><div class=r>text</div></div>", &["text"]),
+        (
+            "<div class=t>before<div class=r><i>one</i></div>after</div>",
+            &["before", "one", "after"],
+        ),
+        ("<div class=t><div class=t>inner</div></div>", &["inner"]),
+        (
+            "<div class=t><div style='display: flex'><b>a</b><b>b</b></div></div>",
+            &["ab"],
+        ),
+        // The same goes for what is in a group of rows.
+        (
+            "<div class=t><div class=g><p>one</p>two</div></div>",
+            &["one", "two"],
+        ),
+        (
+            "<div class=t><div class=g><i>one</i><b class=c>title</b></div></div>",
+            &["title", "one"],
+        ),
+        (
+            "<div class=t><div class=g><b class=t>inner</b></div></div>",
+            &["inner"],
+        ),
+        ("<div class='t q'>quote</div>", &["(quote)"]),
+    ];
+    for (html, expected) in cases {
+        let style = ".t { display: table } .r { display: table-row } i { display: table-cell }
+            .g { display: table-row-group } .c { display: table-caption } p { margin: 0 }
+            .q:before { content: '(' } .q:after { content: ')' }";
+        let html = format!("<style>{style}</style>{html}<div>end</div>");
+        let expected = [expected, &["end"]].concat();
+        assert_eq!(lines(&html, 40), expected, "{html}");
+    }
+}
+
+#[test]
+fn pictures_in_frames_are_shown() {
+    let html = format!(
+        "<style>figure {{ display: table; margin: 0; float: right }}
+        figcaption {{ display: table-caption; caption-side: bottom }}</style>
+        <figure><a><img src=\"{}\"></a><figcaption>A red and blue picture</figcaption></figure>
+        beside",
+        red_and_blue()
+    );
+    let page = load(&html, 20);
+    let grid = &page.painting.grid;
+    let (red, blue, white) = ([255, 0, 0], [0, 0, 255], [255; 3]);
+    assert_eq!(
+        backgrounds(grid, 0),
+        [&[white; 10][..], &[red; 5], &[blue; 5]].concat()
+    );
+    let text = grid.to_text();
+    let text: Vec<_> = text.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(
+        text,
+        [
+            "beside",
+            "          A red and",
+            "          blue",
+            "          picture"
+        ]
+    );
+}
+
+#[test]
+fn boxes_that_float_can_have_labels() {
+    let html = "<style>div { position: relative; height: 48px; width: 160px }
+        b { float: left; position: relative; width: 160px; height: 48px; background: red }
+        i { position: absolute; left: 16px; top: 16px }</style>
+        <div><b>map</b><i>label</i></div>";
+    assert_eq!(lines(html, 20), ["map", "  label"]);
+}
+
+#[test]
 fn boxes_made_for_a_word_do_not_break_it() {
     for tenths in 0..30 {
         let html = format!(

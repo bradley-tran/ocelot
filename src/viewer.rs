@@ -239,7 +239,8 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
         let page = viewer.changing_page();
         let live = page.clone().filter(|_| viewer.can_listen());
         let can_notice = viewer.can_notice();
-        let is_saving = !viewer.downloads.is_empty();
+        let uploads = viewer.loader.uploads();
+        let has_progress = !viewer.downloads.is_empty() || uploads.progress().is_some();
         tokio::select! {
             event = events.recv() => {
                 // Handle everything that is waiting before drawing again, so that holding a key
@@ -264,7 +265,8 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
             result = downloads::finished(&mut viewer.downloads), if can_notice => {
                 viewer.saved(result);
             }
-            () = sleep(PROGRESS), if is_saving => {}
+            () = sleep(PROGRESS), if has_progress => {}
+            () = uploads.started() => {}
             message = live_message(live) => viewer.message_from_page(message),
             () = late_images(page, refresh_at) => {
                 viewer.refresh();
@@ -1389,8 +1391,16 @@ impl Viewer {
         }
     }
 
+    /// How much of what pages send is on its way, such as `↑ 45%`.
+    fn sent(&self) -> String {
+        match self.loader.uploads().progress() {
+            Some((sent, size)) => format!(" ↑ {}%", sent * 100 / size),
+            None => String::new(),
+        }
+    }
+
     /// How far the downloads are, such as `↓ 45%`.
-    fn progress(&self) -> String {
+    fn saved_part(&self) -> String {
         if self.downloads.is_empty() {
             return String::new();
         }
@@ -1953,7 +1963,7 @@ impl Viewer {
         // The keys are only worth showing if they leave enough room for the title.
         let is_live = self.page().is_some_and(|page| page.borrow().is_live());
         let scripts = if is_live { " JS" } else { "" };
-        let progress = self.progress();
+        let progress = self.saved_part() + &self.sent();
         let mut right = format!(" {count}{progress}{scripts} {position:>4} ");
         let is_asking = matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_));
         let (keys, enough) = match self.picture(|_| ()) {

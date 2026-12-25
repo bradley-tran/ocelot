@@ -38,6 +38,7 @@ use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock,
 use crate::paint::{self, Area, Field, Painting, Start};
 use crate::policy::{Asker, Gate};
 use crate::storage::{Sites, Storage};
+use crate::uploads::Uploads;
 use crate::wire::{FileWish, FromPage, Kind, Reuse, ToPage, Upload, View};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -609,6 +610,11 @@ struct Html {
 }
 
 impl Loader {
+    /// The large requests that pages are sending.
+    pub fn uploads(&self) -> Arc<Uploads> {
+        self.gate.client.uploads.clone()
+    }
+
     /// Uses the user's own cookies and everything else that Ocelot remembers.
     pub fn open(shows_log: bool) -> Result<Self, String> {
         let (data, cached) = (files::data_dir().ok(), files::cache_dir().ok());

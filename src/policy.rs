@@ -282,10 +282,14 @@ impl Gate {
             let entry = request.headers_mut().entry(header::CACHE_CONTROL);
             entry.or_insert(HeaderValue::from_static(demand));
         }
+        let mut sending = None;
         if !trip.is_reading() {
-            *request.body_mut() = Some(trip.body.clone().into());
+            let (body, count) = self.client.uploads.body(trip.body.clone().into());
+            *request.body_mut() = Some(body);
+            sending = count;
         }
         let response = self.send(trip, request).await?;
+        drop(sending);
         let status = response.status();
         if with_cookies {
             let mut cookies = response.headers().get_all(header::SET_COOKIE).iter();

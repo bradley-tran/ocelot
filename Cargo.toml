@@ -17,6 +17,7 @@ crossterm = "0.29"
 data-url = "0.3"
 encoding_rs = { version = "0.8", features = ["serde"] }
 getrandom = "0.4"
+http-body = "1"
 httpdate = "1"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # Blitz decodes images with this crate too, but leaves every format turned off.

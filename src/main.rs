@@ -29,6 +29,7 @@ mod script;
 mod storage;
 #[cfg(test)]
 mod tests;
+mod uploads;
 mod viewer;
 mod wire;
 

@@ -1716,6 +1716,7 @@ dependencies = [
  "data-url",
  "encoding_rs",
  "getrandom 0.4.4",
+ "http-body",
  "httpdate",
  "icu_normalizer",
  "image",

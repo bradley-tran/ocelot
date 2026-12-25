@@ -24,6 +24,7 @@ use crate::files;
 use crate::forms::referer;
 use crate::reach::{Internet, OwnNetwork, is_local, is_local_ip};
 use crate::storage::site_name;
+use crate::uploads::Uploads;
 use crate::wire::{Credentials, Fetch, Kind, Purpose, Reuse};
 
 /// Some sites turn away browsers that they do not know, or that are too old.
@@ -56,6 +57,7 @@ pub struct Client {
     raw: OnceLock<Connections>,
     jar: Jar,
     hosts: Mutex<HashMap<String, Host>>,
+    pub uploads: Arc<Uploads>,
 }
 
 struct Connections {
@@ -165,6 +167,7 @@ impl Client {
             raw: OnceLock::new(),
             jar,
             hosts: Mutex::default(),
+            uploads: Arc::default(),
         })
     }
 
@@ -240,10 +243,13 @@ impl Client {
             if let Some(cookies) = self.jar.cookies(&url) {
                 request.headers_mut().insert(COOKIE, cookies);
             }
-            *request.body_mut() = body.clone().map(reqwest::Body::from);
+            let sending = body.clone().map(|body| self.uploads.body(body));
+            let (body_to_send, sending) = sending.unzip();
+            *request.body_mut() = body_to_send;
 
             let permit = self.permit(&url).await;
             let response = self.send_with(connections, request, true).await;
+            drop(sending);
             let response = response.map_err(|error| cause(&error))?;
             drop(permit);
             let mut cookies = response.headers().get_all(SET_COOKIE).iter();

@@ -673,3 +673,81 @@ fn files_can_be_given_to_scripts() {
     session.until_shown("later");
     assert!(matches!(session.viewer.mode, Mode::Normal));
 }
+
+/// Starts a server that shows a page, and that only takes the whole of what is sent to it when it
+/// is told to.
+fn serve_slowly(page: &'static str) -> (Url, std::sync::mpsc::Sender<()>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let (go_on, may_go_on) = std::sync::mpsc::channel();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(&stream);
+            let head = reader.by_ref().lines().map_while(Result::ok);
+            let head: Vec<_> = head.take_while(|line| !line.is_empty()).collect();
+            let length = head.iter().find_map(|line| {
+                let line = line.to_ascii_lowercase();
+                line.strip_prefix("content-length: ")?.parse::<u64>().ok()
+            });
+            let answer = match length {
+                None => page.to_owned(),
+                Some(length) => {
+                    may_go_on.recv().unwrap();
+                    let got = std::io::copy(&mut reader.take(length), &mut std::io::sink());
+                    format!("<p>got {} of {length}", got.unwrap() == length)
+                }
+            };
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n{answer}"
+            );
+            let _ = (&stream).write_all(answer.as_bytes());
+        }
+    });
+    (Url::parse(&address).unwrap(), go_on)
+}
+
+#[test]
+fn the_user_sees_how_much_was_sent() {
+    // Connections take some of it at once, so there has to be more.
+    let (server, go_on) = serve_slowly(
+        "<form id=f method=post enctype=multipart/form-data><input type=file name=a id=i></form>\
+         <button id=b>Fetch</button><button id=c>Form</button><p id=p>ready<script>\
+         const bytes = new Uint8Array(15e6);\
+         b.onclick = async () => { p.innerHTML = await (await fetch('/', { method: 'POST', body: bytes })).text(); };\
+         c.onclick = () => { const all = new DataTransfer(); all.items.add(new File([bytes], 'a')); i.files = all.files; f.submit(); };\
+         </script>",
+    );
+    let mut session = Session::open(&server);
+    session.until_shown("ready");
+    for (button, length) in [("Fetch", "15000000"), ("Form", "150002")] {
+        assert!(!screen(&session.viewer).contains('↑'));
+        session.pick(button);
+        session.until("sending", |viewer| {
+            let progress = viewer.loader.uploads().progress();
+            progress.is_some_and(|(sent, _)| sent > 0)
+        });
+        let screen = screen(&session.viewer);
+        let (_, percent) = screen.split_once(" ↑ ").unwrap();
+        let percent: u64 = percent.split_once('%').unwrap().0.parse().unwrap();
+        assert!(percent < 100, "{screen}");
+        assert_eq!(screen.contains("Sending the form to"), button == "Form");
+        go_on.send(()).unwrap();
+        session.until_shown(&format!("got true of {length}"));
+        assert_eq!(session.viewer.loader.uploads().progress(), None);
+    }
+}
+
+#[test]
+fn stopping_a_form_stops_its_progress() {
+    let (server, _go_on) = serve_slowly(
+        "<form method=post><textarea name=t id=t></textarea></form><button id=b>Fill</button><p id=p><script>\
+         b.onclick = () => { t.value = 'x'.repeat(1e7); document.forms[0].submit(); }; p.textContent = 'ready'</script>",
+    );
+    let mut session = Session::open(&server);
+    session.until_shown("ready");
+    session.pick("Fill");
+    session.until_shown(" ↑ ");
+    session.press("\x1b");
+    assert!(!screen(&session.viewer).contains('↑'));
+}

@@ -83,6 +83,9 @@ finishes. To empty a field, delete the whole path and press `Enter`.
 A page learns the name, type, date and content of the files that you choose, and never where they are.
 All files that you choose at once can have up to 50 MB.
 
+While something large is on its way to a server, the status bar shows how much has been sent, such as
+`↑ 45%`. It stays at `↑ 100%` until the server answers. `Esc` stops sending a form.
+
 ### Scripts
 
 Scripts are off until you press `s` on a site. Ocelot then remembers that for the whole site, such as

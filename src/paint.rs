@@ -10,13 +10,16 @@ use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::{Point, Rect, Size, Vec2};
 use parley::{GlyphRun, Layout, PositionedLayoutItem};
 use style::color::{AbsoluteColor, ColorSpace};
-use style::computed_values::{position::T as Position, visibility::T as Visibility};
+use style::computed_values::{
+    object_fit::T as ObjectFit, position::T as Position, visibility::T as Visibility,
+};
 use style::properties::ComputedValues;
 use style::values::computed::{Image, Overflow, TextDecorationLine, font::FontStyle};
 use style::values::specified::box_::DisplayOutside;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
-use crate::grid::{Grid, Link, Rgb, Style, blend};
+use crate::grid::{Grid, Id, Rgb, Style, blend};
+use crate::picture::{Picture, Placement};
 
 const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
@@ -26,7 +29,11 @@ const MAX_ROWS: f64 = 50_000.0;
 pub struct Painting {
     pub grid: Grid,
     pub links: Vec<String>,
+    /// The address of each image.
+    pub images: Vec<String>,
     pub anchors: HashMap<String, usize>,
+    /// The row where each element starts, in the order they were drawn.
+    pub rows: Vec<(NodeId, usize)>,
 }
 
 pub fn paint(doc: &BaseDocument, cols: usize) -> Painting {
@@ -35,9 +42,11 @@ pub fn paint(doc: &BaseDocument, cols: usize) -> Painting {
         grid: Grid::new(cols, 0, WHITE),
         markers: Vec::new(),
         links: Vec::new(),
+        images: Vec::new(),
         link_nodes: HashMap::new(),
         anchors: HashMap::new(),
         anchored: HashSet::new(),
+        rows: Vec::new(),
     };
     if let Some(root) = doc.try_root_element() {
         let height = f64::from(root.final_layout().size.height);
@@ -49,7 +58,9 @@ pub fn paint(doc: &BaseDocument, cols: usize) -> Painting {
     Painting {
         grid: painter.grid,
         links: painter.links,
+        images: painter.images,
         anchors: painter.anchors,
+        rows: painter.rows,
     }
 }
 
@@ -77,11 +88,13 @@ struct Painter<'a> {
     /// List markers waiting for the first line of text in their item, which sets their row.
     markers: Vec<ListMarker>,
     links: Vec<String>,
+    images: Vec<String>,
     /// The number given to each link element.
-    link_nodes: HashMap<NodeId, Link>,
+    link_nodes: HashMap<NodeId, Id>,
     anchors: HashMap<String, usize>,
-    /// Elements whose `id` has been recorded, or that have none.
+    /// Elements whose row has been recorded.
     anchored: HashSet<NodeId>,
+    rows: Vec<(NodeId, usize)>,
 }
 
 struct ListMarker {
@@ -147,12 +160,14 @@ impl Painter<'_> {
             );
 
         if visible {
-            if matches!(
-                element.image_data(),
-                Some(ImageData::Raster(_) | ImageData::Svg(_))
-            ) {
-                self.image(node, border_box.intersect(clip), &style);
-            }
+            let inset = layout.border + layout.padding;
+            let content_box = Rect::new(
+                border_box.x0 + f64::from(inset.left),
+                border_box.y0 + f64::from(inset.top),
+                border_box.x1 - f64::from(inset.right),
+                border_box.y1 - f64::from(inset.bottom),
+            );
+            self.image(node, content_box, clip, &style);
             if element.text_input_data().is_some() || &*element.name.local == "input" {
                 let label = attr(node, "value")
                     .or(attr(node, "placeholder"))
@@ -347,24 +362,83 @@ impl Painter<'_> {
         }
     }
 
-    fn image(&mut self, node: &Node, area: Rect, computed: &ComputedValues) {
-        // Tracking pixels and spacers are too small to show.
-        if area.width() < CELL_W || area.height() < CELL_H / 2.0 {
+    fn image(&mut self, node: &Node, content: Rect, clip: Rect, computed: &ComputedValues) {
+        let Some(element) = node.element_data() else {
+            return;
+        };
+        let data = element.image_data();
+        let natural = match data {
+            Some(ImageData::Raster(image)) => Size::new(image.width.into(), image.height.into()),
+            Some(ImageData::Svg(svg)) => Size::new(
+                svg.tree.size().width().into(),
+                svg.tree.size().height().into(),
+            ),
+            // An image that is missing still shows where it belongs.
+            _ if &*element.name.local == "img" => content.size(),
+            _ => return,
+        };
+        if content.is_zero_area() || natural.is_zero_area() {
             return;
         }
-        self.fill(area, IMAGE_COLOR);
+        let whole = fit_object(computed.clone_object_fit(), content, natural);
+        let shown = whole.intersect(content);
+        let cells = |area: Rect| {
+            (
+                cell_col(area.x0)..cell_col(area.x1),
+                cell_row(area.y0)..cell_row(area.y1),
+            )
+        };
+        let (cols, rows) = cells(shown);
+        let (visible_cols, visible_rows) = cells(shown.intersect(clip));
+        if visible_cols.is_empty() || visible_rows.is_empty() {
+            return;
+        }
+
         let alt = attr(node, "alt").unwrap_or_default();
-        self.label(
-            alt,
-            cell_col(area.x0),
-            cell_row(area.y0),
-            area,
-            self.text_style(computed),
-        );
+        let alt_style = self.text_style(computed);
+        // Icons this small would only be a smudge. Their description may say it better.
+        if cols.end - cols.start < 3 || rows.end - rows.start < 2 {
+            if alt.chars().map(char_width).sum::<usize>() as i64 <= cols.end - cols.start {
+                self.label(alt, cols.start, rows.start, clip, alt_style);
+            }
+        } else {
+            let picture = match data {
+                Some(ImageData::Raster(image)) => Some(Picture::from_raster(image)),
+                Some(ImageData::Svg(svg)) => Picture::from_svg(svg, whole.width(), whole.height()),
+                _ => None,
+            };
+            if let Some(picture) = picture {
+                let scale_x = picture.width as f64 / whole.width();
+                let scale_y = picture.height as f64 / whole.height();
+                let source = Rect::new(
+                    (shown.x0 - whole.x0) * scale_x,
+                    (shown.y0 - whole.y0) * scale_y,
+                    (shown.x1 - whole.x0) * scale_x,
+                    (shown.y1 - whole.y0) * scale_y,
+                );
+                let place = Placement { cols, rows, source };
+                picture.draw(&mut self.grid, &place, |col, row| {
+                    visible_cols.contains(&col) && visible_rows.contains(&row)
+                });
+            } else {
+                self.fill(shown.intersect(clip), IMAGE_COLOR);
+                self.label(
+                    alt,
+                    cols.start,
+                    rows.start,
+                    shown.intersect(clip),
+                    alt_style,
+                );
+            }
+            if let Some(source) = largest_source(node) {
+                let id = self.images.len() as Id;
+                self.images.push(source);
+                self.grid
+                    .set_image(visible_cols.clone(), visible_rows.clone(), id);
+            }
+        }
         if let Some(link) = self.link_of(node) {
-            let cols = cell_col(area.x0)..cell_col(area.x1);
-            let rows = cell_row(area.y0)..cell_row(area.y1);
-            self.grid.set_link(cols, rows, link);
+            self.grid.set_link(visible_cols, visible_rows, link);
         }
     }
 
@@ -373,9 +447,10 @@ impl Painter<'_> {
         // Table rows and inline elements are not drawn on their own. They start where the first
         // thing inside them does, so record them together with it.
         let mut current = Some(node);
+        let row = usize::try_from(row).unwrap_or(0);
         while let Some(node) = current.filter(|node| self.anchored.insert(node.id)) {
+            self.rows.push((node.id, row));
             for name in [attr(node, "id"), attr(node, "name")].into_iter().flatten() {
-                let row = usize::try_from(row).unwrap_or(0);
                 self.anchors.entry(name.to_owned()).or_insert(row);
             }
             current = node.parent.and_then(|id| self.doc.get_node(id));
@@ -383,7 +458,7 @@ impl Painter<'_> {
     }
 
     /// The link that an element is in, if any.
-    fn link_of(&mut self, node: &Node) -> Option<Link> {
+    fn link_of(&mut self, node: &Node) -> Option<Id> {
         let mut current = Some(node);
         while let Some(node) = current {
             let is_link = node
@@ -392,7 +467,7 @@ impl Painter<'_> {
             if let Some(href) = attr(node, "href").filter(|_| is_link) {
                 return Some(*self.link_nodes.entry(node.id).or_insert_with(|| {
                     self.links.push(href.to_owned());
-                    self.links.len() - 1
+                    self.links.len() as Id - 1
                 }));
             }
             current = node.parent.and_then(|id| self.doc.get_node(id));
@@ -400,7 +475,7 @@ impl Painter<'_> {
         None
     }
 
-    fn write(&mut self, col: i64, row: i64, c: char, mut style: Style, link: Option<Link>) {
+    fn write(&mut self, col: i64, row: i64, c: char, mut style: Style, link: Option<Id>) {
         let under = self.grid.background(col, row);
         style.bg = under;
         self.grid.put(col, row, c, style, link);
@@ -449,6 +524,38 @@ fn attr<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
         .iter()
         .find(|attr| &*attr.name.local == name)
         .map(|attr| &*attr.value)
+}
+
+/// Where a whole image goes, given the box it should fit. Parts outside the box are cut off.
+fn fit_object(fit: ObjectFit, content: Rect, natural: Size) -> Rect {
+    let across = content.width() / natural.width;
+    let down = content.height() / natural.height;
+    let scale = match fit {
+        ObjectFit::Fill => return content,
+        ObjectFit::Contain => across.min(down),
+        ObjectFit::Cover => across.max(down),
+        ObjectFit::None => 1.0,
+        ObjectFit::ScaleDown => across.min(down).min(1.0),
+    };
+    Rect::from_center_size(content.center(), natural * scale)
+}
+
+/// The address of the largest version of an image that the page offers.
+fn largest_source(node: &Node) -> Option<String> {
+    let mut best = (1.0, attr(node, "src").map(str::to_owned));
+    // Each version is an address and then a width such as `500w` or a density such as `2x`.
+    let mut words = attr(node, "srcset").unwrap_or_default().split_whitespace();
+    while let Some(source) = words.next() {
+        if source.ends_with(',') {
+            continue; // No size means the normal one.
+        }
+        let size = words.next().unwrap_or_default().trim_end_matches(',');
+        let size = size.trim_end_matches(['w', 'x']).parse().unwrap_or(1.0);
+        if size > best.0 || best.1.is_none() {
+            best = (size, Some(source.to_owned()));
+        }
+    }
+    best.1
 }
 
 fn cell_col(x: f64) -> i64 {

@@ -5,18 +5,25 @@ use std::fmt::Write;
 use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::time::{Instant, sleep, sleep_until};
 use url::{Position, Url};
 
 use crate::address;
-use crate::grid::LinkSpot;
+use crate::external::{self, Exports};
+use crate::grid::Spot;
 use crate::page::{Loader, Page};
 use crate::prompt::Prompt;
 use crate::screen::{Screen, fit, width};
 
-const KEYS: &str = "f:link  o:open  H:back  q:quit";
+const KEYS: &str = "f:link  i:image  o:open  H:back  q:quit";
+/// How long a page waits for images before it is shown without them.
+const IMAGE_PATIENCE: Duration = Duration::from_millis(500);
+/// How often a page is laid out again while images arrive.
+const REFRESH: Duration = Duration::from_millis(700);
 /// Letters for link labels, with the ones that are easiest to reach first.
 const HINT_LETTERS: &[u8] = b"sadfjklewcmpgh";
 /// Pages further than this from the current one in the history are loaded again when visited,
@@ -30,6 +37,9 @@ pub struct Viewer {
     current: usize,
     mode: Mode,
     loading: Option<Loading>,
+    /// An image on its way to another program.
+    export: Option<Work<()>>,
+    exports: Rc<RefCell<Exports>>,
     message: Option<String>,
     cols: usize,
     /// Rows for the page. The status bar takes one more.
@@ -46,7 +56,8 @@ struct Entry {
 enum Mode {
     Normal,
     Hints {
-        hints: Vec<(String, LinkSpot)>,
+        kind: Hint,
+        hints: Vec<(String, Spot)>,
         typed: String,
     },
     Address(Prompt),
@@ -55,7 +66,16 @@ enum Mode {
 struct Loading {
     url: Url,
     target: Target,
-    page: Pin<Box<dyn Future<Output = Result<Page, String>>>>,
+    page: Work<Page>,
+}
+
+type Work<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
+
+/// What the letters on screen point to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hint {
+    Link,
+    Image,
 }
 
 /// Where a page goes in the history once it has loaded.
@@ -82,8 +102,10 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
         Some(url) => viewer.load(url, Target::New),
         None => viewer.mode = Mode::Address(Prompt::default()),
     }
+    let mut refresh_at = Instant::now();
     loop {
         screen.show(&viewer.frame()).map_err(explain)?;
+        let page = viewer.changing_page();
         tokio::select! {
             event = events.recv() => {
                 // Handle everything that is waiting before drawing again, so that holding a key
@@ -97,16 +119,46 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
                 }
                 viewer.fit_page();
             }
-            result = finished(&mut viewer.loading) => viewer.loaded(result),
+            result = finished(viewer.loading.as_mut().map(|loading| &mut loading.page)) => {
+                viewer.loaded(result);
+                refresh_at = Instant::now() + REFRESH;
+            }
+            result = finished(viewer.export.as_mut()) => {
+                viewer.export = None;
+                viewer.message = result.err();
+            }
+            () = late_images(page, refresh_at) => {
+                viewer.refresh();
+                refresh_at = Instant::now() + REFRESH;
+            }
         }
     }
 }
 
-/// Waits for the page that is loading, or forever if there is none.
-async fn finished(loading: &mut Option<Loading>) -> Result<Page, String> {
-    match loading {
-        Some(loading) => loading.page.as_mut().await,
+/// Waits for something to finish, or forever if there is nothing.
+async fn finished<T>(work: Option<&mut Work<T>>) -> Result<T, String> {
+    match work {
+        Some(work) => work.as_mut().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Waits until a page has images to add, but not before the given time.
+async fn late_images(page: Option<Rc<RefCell<Page>>>, not_before: Instant) {
+    let Some(page) = page else {
+        return std::future::pending().await;
+    };
+    sleep_until(not_before).await;
+    loop {
+        // Look at this first, because the last image can arrive in between.
+        let is_waiting = page.borrow().is_waiting();
+        if page.borrow().is_stale() {
+            return;
+        }
+        if !is_waiting {
+            return std::future::pending().await;
+        }
+        sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -130,6 +182,8 @@ impl Viewer {
             current: 0,
             mode: Mode::Normal,
             loading: None,
+            export: None,
+            exports: Rc::default(),
             message: None,
             cols: 0,
             rows: 0,
@@ -170,7 +224,7 @@ impl Viewer {
         }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => return self.normal_key(key),
-            Mode::Hints { hints, typed } => self.hint_key(key, hints, typed),
+            Mode::Hints { kind, hints, typed } => self.hint_key(key, kind, hints, typed),
             Mode::Address(prompt) => self.address_key(key, prompt),
         }
         Flow::Continue
@@ -182,7 +236,7 @@ impl Viewer {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('q') => return Flow::Quit,
-            KeyCode::Esc => self.loading = None,
+            KeyCode::Esc => (self.loading, self.export) = (None, None),
             KeyCode::Char('j') | KeyCode::Down => self.scroll_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.scroll_by(-1),
             KeyCode::Char('d') => self.scroll_by(self.rows as isize / 2),
@@ -208,7 +262,8 @@ impl Viewer {
                     .map(|entry| entry.url.to_string());
                 self.mode = Mode::Address(Prompt::new(url.unwrap_or_default()));
             }
-            KeyCode::Char('f') => self.show_hints(),
+            KeyCode::Char('f') => self.show_hints(Hint::Link),
+            KeyCode::Char('i') => self.show_hints(Hint::Image),
             _ => {}
         }
         Flow::Continue
@@ -226,27 +281,38 @@ impl Viewer {
         self.mode = Mode::Address(prompt);
     }
 
-    fn show_hints(&mut self) {
+    fn show_hints(&mut self, kind: Hint) {
         let Some(entry) = self.history.get(self.current) else {
             return;
         };
         let Some(page) = &entry.page else { return };
-        let spots = page
-            .borrow()
-            .grid
-            .links_in(entry.scroll..entry.scroll + self.rows);
+        let rows = entry.scroll..entry.scroll + self.rows;
+        let (spots, nothing) = match kind {
+            Hint::Link => (page.borrow().grid.links_in(rows), "No links on this screen"),
+            Hint::Image => (
+                page.borrow().grid.images_in(rows),
+                "No images on this screen",
+            ),
+        };
         if spots.is_empty() {
-            self.message = Some("No links on this screen".into());
+            self.message = Some(nothing.into());
             return;
         }
         let hints = hint_labels(spots.len()).into_iter().zip(spots).collect();
         self.mode = Mode::Hints {
+            kind,
             hints,
             typed: String::new(),
         };
     }
 
-    fn hint_key(&mut self, key: KeyEvent, hints: Vec<(String, LinkSpot)>, mut typed: String) {
+    fn hint_key(
+        &mut self,
+        key: KeyEvent,
+        kind: Hint,
+        hints: Vec<(String, Spot)>,
+        mut typed: String,
+    ) {
         match key.code {
             KeyCode::Esc => return,
             KeyCode::Backspace => {
@@ -255,7 +321,10 @@ impl Viewer {
             KeyCode::Char(c) => {
                 typed.push(c.to_ascii_lowercase());
                 if let Some((_, spot)) = hints.iter().find(|(label, _)| *label == typed) {
-                    return self.follow(*spot);
+                    return match kind {
+                        Hint::Link => self.follow(*spot),
+                        Hint::Image => self.show_image(*spot),
+                    };
                 }
                 if !hints.iter().any(|(label, _)| label.starts_with(&typed)) {
                     typed.pop();
@@ -263,20 +332,44 @@ impl Viewer {
             }
             _ => {}
         }
-        self.mode = Mode::Hints { hints, typed };
+        self.mode = Mode::Hints { kind, hints, typed };
     }
 
-    fn follow(&mut self, spot: LinkSpot) {
+    fn follow(&mut self, spot: Spot) {
         let Some(page) = self.page() else { return };
         let target = {
             let page = page.borrow();
-            page.links.get(spot.link).map(|href| page.resolve(href))
+            page.links
+                .get(spot.id as usize)
+                .map(|href| page.resolve(href))
         };
         match target {
             Some(Ok(url)) => self.open(url),
             Some(Err(message)) => self.message = Some(message),
             None => {}
         }
+    }
+
+    /// Fetches an image and opens it in another program.
+    fn show_image(&mut self, spot: Spot) {
+        let Some(page) = self.page() else { return };
+        let source = {
+            let page = page.borrow();
+            page.images
+                .get(spot.id as usize)
+                .map(|source| page.resolve_image(source))
+        };
+        let url = match source {
+            Some(Ok(url)) => url,
+            Some(Err(message)) => return self.message = Some(message),
+            None => return,
+        };
+        let (loader, exports) = (self.loader.clone(), self.exports.clone());
+        self.export = Some(Box::pin(async move {
+            let bytes = loader.load_file(url).await?;
+            let path = exports.borrow_mut().save(&bytes)?;
+            external::open(path).await
+        }));
     }
 
     /// Goes to an address, without loading anything if it is a part of the current page.
@@ -309,7 +402,8 @@ impl Viewer {
     }
 
     fn load(&mut self, url: Url, target: Target) {
-        let page = Box::pin(self.loader.clone().load(url.clone(), self.cols, self.rows));
+        let loader = self.loader.clone();
+        let page = Box::pin(loader.load(url.clone(), self.cols, self.rows, IMAGE_PATIENCE));
         self.loading = Some(Loading { url, target, page });
     }
 
@@ -390,21 +484,30 @@ impl Viewer {
 
     /// Lays the current page out again if the terminal's width has changed.
     fn fit_page(&mut self) {
-        let Some(page) = self.page() else { return };
-        let (old_cols, old_height) = {
-            let page = page.borrow();
-            (page.grid.cols, page.grid.height())
-        };
-        if old_cols != self.cols {
-            if let Err(message) = page.borrow_mut().refit(self.cols, self.rows) {
-                self.message = Some(message);
-            }
-            // Stay at about the same place in the text.
-            let height = page.borrow().grid.height();
-            let entry = &mut self.history[self.current];
-            entry.scroll = entry.scroll * height / old_height.max(1);
+        if self
+            .page()
+            .is_some_and(|page| page.borrow().grid.cols != self.cols)
+        {
+            self.refresh();
         }
         self.scroll_by(0);
+    }
+
+    /// Lays the current page out again, keeping the same content at the top of the screen.
+    fn refresh(&mut self) {
+        let Some(page) = self.page() else { return };
+        let entry = &mut self.history[self.current];
+        match page.borrow_mut().refit(self.cols, self.rows, entry.scroll) {
+            Ok(row) => entry.scroll = row,
+            Err(message) => self.message = Some(message),
+        }
+        self.scroll_by(0);
+    }
+
+    /// The current page, unless it must stay as it is because its links are labelled.
+    fn changing_page(&self) -> Option<Rc<RefCell<Page>>> {
+        self.page()
+            .filter(|_| !matches!(self.mode, Mode::Hints { .. }))
     }
 
     fn page(&self) -> Option<Rc<RefCell<Page>>> {
@@ -444,7 +547,7 @@ impl Viewer {
                 _ => out.push_str("\x1b[K"),
             }
         }
-        if let (Mode::Hints { hints, typed }, Some(entry)) = (&self.mode, entry) {
+        if let (Mode::Hints { hints, typed, .. }, Some(entry)) = (&self.mode, entry) {
             for (label, spot) in hints.iter().filter(|(label, _)| label.starts_with(typed)) {
                 // Keep labels at the right edge from wrapping onto the next row.
                 let col = spot.col.min(self.cols.saturating_sub(label.len()));
@@ -478,8 +581,14 @@ impl Viewer {
             message.clone()
         } else if let Some(loading) = &self.loading {
             format!("Loading {}  (Esc to stop)", loading.url)
-        } else if let Mode::Hints { .. } = self.mode {
-            "Type a label to follow its link  (Esc to cancel)".into()
+        } else if self.export.is_some() {
+            "Opening the image in another program".into()
+        } else if let Mode::Hints { kind, .. } = self.mode {
+            match kind {
+                Hint::Link => "Type a label to follow its link  (Esc to cancel)",
+                Hint::Image => "Type a label to open its image  (Esc to cancel)",
+            }
+            .into()
         } else if let Some(entry) = entry {
             let title = self
                 .page()

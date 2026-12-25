@@ -1,9 +1,11 @@
 mod address;
 mod cell_font;
+mod external;
 mod fixes;
 mod grid;
 mod page;
 mod paint;
+mod picture;
 mod prompt;
 mod screen;
 #[cfg(test)]
@@ -28,6 +30,7 @@ Keys:
   d u, space b       Scroll by half a screen, or by a screen
   g G                Go to the top or bottom
   f                  Label the links on screen, then type a label to follow it
+  i                  Label the images on screen, then type a label to open one in another program
   H L                Go back or forward
   o O                Open an address, or edit the current one
   r                  Load the page again
@@ -127,7 +130,8 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
     const ROWS: usize = 40;
     let url = args.url.ok_or(USAGE)?;
     let start = Instant::now();
-    let page = runtime.block_on(page::Loader::new().load(url, args.cols, ROWS))?;
+    let page =
+        runtime.block_on(page::Loader::new().load(url, args.cols, ROWS, page::RESOURCE_TIMEOUT))?;
     let loaded = start.elapsed();
     let grid = &page.grid;
 

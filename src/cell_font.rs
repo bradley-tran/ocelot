@@ -13,6 +13,21 @@ pub const BASELINE: f64 = 12.0;
 
 pub const FAMILY: &str = "Ocelot Cell";
 
+/// Whether a character only controls layout. Terminals have no use for these, some show them wrong,
+/// and the ones for text direction could make an address look like another.
+pub fn is_layout_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
 const UNITS_PER_EM: u16 = 1024;
 const NARROW: u16 = UNITS_PER_EM / 2;
 const ASCENT: i16 = 768;

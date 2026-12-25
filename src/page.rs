@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use blitz_dom::{BaseDocument, DocumentConfig, FontContext, UserAgentStylesheet};
+use blitz_dom::{BaseDocument, DocumentConfig, FontContext, NodeId, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
 use blitz_net::{Provider, ProviderError};
-use blitz_traits::net::{NetHandler, NetProvider, Request};
+use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use parley::GenericFamily;
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
@@ -24,9 +24,7 @@ use crate::paint::{self, Painting};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Stylesheets and images that take longer than this are left out.
-const RESOURCE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long images may hold up a page whose stylesheets have arrived.
-const IMAGE_PATIENCE: Duration = Duration::from_secs(2);
+pub const RESOURCE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Gives all text the size of a terminal cell. `!important` in a browser stylesheet beats anything
 /// the page says. The root element keeps its own font size, because pages use it to scale `rem`.
@@ -61,9 +59,16 @@ pub struct Page {
     pub grid: Grid,
     /// Link targets as the page wrote them. Cells in the grid refer to them by position.
     pub links: Vec<String>,
+    /// Image addresses as the page wrote them, which cells refer to in the same way.
+    pub images: Vec<String>,
     /// The row where each element with an `id` starts.
     pub anchors: HashMap<String, usize>,
+    /// The row where every element starts.
+    rows: Vec<(NodeId, usize)>,
     doc: BaseDocument,
+    counts: Arc<Counts>,
+    /// How many resources had arrived when the page was last laid out.
+    used: usize,
 }
 
 impl Page {
@@ -72,39 +77,99 @@ impl Page {
             .find_title_node()
             .map(|node| node.text_content())
             .unwrap_or_default();
-        let Painting {
-            grid,
-            links,
-            anchors,
-        } = guarded(|| {
+        let painting = guarded(|| {
             fixes::apply(&mut doc);
             paint::paint(&doc, cols)
         })?;
         let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Painting {
+            grid,
+            links,
+            images,
+            anchors,
+            rows,
+        } = painting;
+        let counts = Arc::default();
         Ok(Self {
             url,
             title,
             grid,
             links,
+            images,
             anchors,
+            rows,
             doc,
+            counts,
+            used: 0,
         })
     }
 
-    /// Lays the page out again for another terminal size.
-    pub fn refit(&mut self, cols: usize, rows: usize) -> Result<(), String> {
+    /// Lays the page out again, for another terminal size or with resources that have arrived.
+    /// Takes the row at the top of the screen, and gives the row where the same content is now.
+    pub fn refit(&mut self, cols: usize, rows: usize, top: usize) -> Result<usize, String> {
+        let used = self.counts.finished();
         let doc = &mut self.doc;
-        let Painting {
-            grid,
-            links,
-            anchors,
-        } = guarded(|| {
+        let painting = guarded(|| {
             doc.set_viewport(viewport(cols, rows));
             fixes::refit(doc);
             paint::paint(doc, cols)
         })?;
-        (self.grid, self.links, self.anchors) = (grid, links, anchors);
-        Ok(())
+        let new_top = self.follow_row(top, &painting);
+        let Painting {
+            grid,
+            links,
+            images,
+            anchors,
+            rows,
+        } = painting;
+        (self.grid, self.links, self.images) = (grid, links, images);
+        (self.anchors, self.rows, self.used) = (anchors, rows, used);
+        Ok(new_top)
+    }
+
+    /// Finds the row in a new painting that shows what is in the given row now.
+    fn follow_row(&self, row: usize, new: &Painting) -> usize {
+        let new_rows: HashMap<NodeId, usize> = new.rows.iter().copied().collect();
+        let moved = self
+            .rows
+            .iter()
+            .filter_map(|(node, old)| Some((*old, *new_rows.get(node)?)));
+        // The last element that starts at this row or above it.
+        let (old, new_row) = moved
+            .clone()
+            .filter(|(old, _)| *old <= row)
+            .max_by_key(|(old, _)| *old)
+            .unwrap_or((0, 0));
+        let inside = row - old;
+        if new.grid.cols == self.grid.cols {
+            return new_row + inside;
+        }
+        // Text has wrapped differently, so go equally far towards the next element.
+        let end = (self.grid.height(), new.grid.height());
+        let next = moved
+            .filter(|(old, _)| *old > row)
+            .min_by_key(|(old, _)| *old)
+            .unwrap_or(end);
+        let old_length = next.0.saturating_sub(old).max(1);
+        new_row + inside * next.1.saturating_sub(new_row) / old_length
+    }
+
+    /// Whether resources are still on their way.
+    pub fn is_waiting(&self) -> bool {
+        self.counts.pending() > 0
+    }
+
+    /// Whether resources have arrived that the page does not show yet.
+    pub fn is_stale(&self) -> bool {
+        self.counts.finished() > self.used
+    }
+
+    /// The full address of an image on this page.
+    pub fn resolve_image(&self, source: &str) -> Result<Url, String> {
+        match self.url.join(source.trim()) {
+            Ok(url) if url.scheme() == "data" => Ok(url),
+            _ => self.resolve(source),
+        }
     }
 
     /// The full address of a link on this page, if it is one the browser can open.
@@ -135,12 +200,31 @@ impl Loader {
         }
     }
 
-    pub async fn load(self, url: Url, cols: usize, rows: usize) -> Result<Page, String> {
-        let request = self.provider.fetch_async(Request::get(url.clone()));
-        let (final_url, bytes) = timeout(PAGE_TIMEOUT, request)
-            .await
-            .map_err(|_| format!("Could not load {url}: the server took too long"))?
-            .map_err(|error| format!("Could not load {url}: {}", describe(&error)))?;
+    async fn fetch(&self, url: &Url) -> Result<(String, Bytes), String> {
+        timeout(
+            PAGE_TIMEOUT,
+            self.provider.fetch_async(Request::get(url.clone())),
+        )
+        .await
+        .map_err(|_| format!("Could not load {url}: the server took too long"))?
+        .map_err(|error| format!("Could not load {url}: {}", describe(&error)))
+    }
+
+    /// Fetches a file as it is.
+    pub async fn load_file(self, url: Url) -> Result<Bytes, String> {
+        Ok(self.fetch(&url).await?.1)
+    }
+
+    /// Loads a page. Images may hold it up for `patience`, and only show after a
+    /// [`Page::refit`] if they take longer.
+    pub async fn load(
+        self,
+        url: Url,
+        cols: usize,
+        rows: usize,
+        patience: Duration,
+    ) -> Result<Page, String> {
+        let (final_url, bytes) = self.fetch(&url).await?;
         let html = to_html(&bytes).ok_or_else(|| format!("{url} is not a page of text"))?;
 
         let mut final_url = Url::parse(&final_url).unwrap_or_else(|_| url.clone());
@@ -172,17 +256,19 @@ impl Loader {
             while counts.pending() > 0 && !out_of_time {
                 sleep(Duration::from_millis(5)).await;
                 guarded(|| doc.handle_messages())?;
-                let patience = if doc.has_pending_critical_resources() {
+                let limit = if doc.has_pending_critical_resources() {
                     RESOURCE_TIMEOUT
                 } else {
-                    IMAGE_PATIENCE
+                    patience
                 };
-                out_of_time = start.elapsed() >= patience;
+                out_of_time = start.elapsed() >= limit;
             }
-            let started = counts.started();
+            let (started, used) = (counts.started(), counts.finished());
             guarded(|| doc.resolve_at_time_origin())?;
             if counts.started() == started || out_of_time {
-                return Page::new(final_url, doc, cols);
+                let mut page = Page::new(final_url, doc, cols)?;
+                (page.counts, page.used) = (counts, used);
+                return Ok(page);
             }
         }
     }
@@ -205,8 +291,13 @@ impl Counts {
     fn started(&self) -> usize {
         self.started.load(Ordering::SeqCst)
     }
+    fn finished(&self) -> usize {
+        self.finished.load(Ordering::SeqCst)
+    }
     fn pending(&self) -> usize {
-        self.started() - self.finished.load(Ordering::SeqCst)
+        // Read in this order, so that a request that ends in between cannot make this negative.
+        let finished = self.finished();
+        self.started() - finished
     }
 }
 

@@ -53,6 +53,12 @@ fn combining_marks_take_no_cells() {
 }
 
 #[test]
+fn invisible_layout_characters_are_not_written() {
+    let html = "<p>a\u{2060}b\u{200b}c\u{200e}d\u{feff} e\u{301}</p>";
+    assert_eq!(lines(html, 20), ["abcd e\u{301}"]);
+}
+
+#[test]
 fn page_fonts_and_sizes_do_not_change_the_cell_size() {
     let html = "<p style='font: 40px/3 serif !important; letter-spacing: 9px'>aaaa bbbb</p>";
     assert_eq!(lines(html, 9), ["aaaa bbbb"]);
@@ -174,7 +180,7 @@ fn link_spots(page: &Page) -> Vec<(&str, usize, usize)> {
     let spots = page.grid.links_in(0..page.grid.height());
     spots
         .iter()
-        .map(|spot| (&*page.links[spot.link], spot.col, spot.row))
+        .map(|spot| (&*page.links[spot.id as usize], spot.col, spot.row))
         .collect()
 }
 
@@ -223,9 +229,9 @@ fn pages_can_be_laid_out_again_for_another_width() {
         <tr><td>abcdefgh</table><p style='margin:0'>one<b style='margin-left:8px'>two</b> three</p>";
     let mut page = open(html, 40);
     let wide = page.grid.to_text();
-    page.refit(16, 40).unwrap();
+    page.refit(16, 40, 0).unwrap();
     assert_eq!(page.grid.to_text(), "one two abcdefgh\nthree\n");
-    page.refit(40, 40).unwrap();
+    page.refit(40, 40, 0).unwrap();
     assert_eq!(page.grid.to_text(), wide);
 }
 
@@ -233,4 +239,126 @@ fn pages_can_be_laid_out_again_for_another_width() {
 fn a_crash_in_the_layout_engine_becomes_an_error() {
     assert_eq!(page::guarded(|| 1), Ok(1));
     assert!(page::guarded(|| -> i32 { panic!("expected by this test") }).is_err());
+}
+
+/// A picture that is red on the left and blue on the right, as a `data:` address.
+fn red_and_blue() -> String {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='64'>\
+        <rect width='40' height='64' fill='red'/>\
+        <rect x='40' width='40' height='64' fill='blue'/></svg>";
+    format!(
+        "data:image/svg+xml,{}",
+        svg.replace('<', "%3C")
+            .replace('>', "%3E")
+            .replace(' ', "%20")
+    )
+}
+
+fn load(html: &str, cols: usize) -> Page {
+    let name = format!(
+        "ocelot-test-{}-{:?}.html",
+        std::process::id(),
+        std::thread::current().id()
+    );
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(
+        &path,
+        format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}"),
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let url = Url::from_file_path(&path).unwrap();
+    let page = runtime.block_on(page::Loader::new().load(url, cols, 40, page::RESOURCE_TIMEOUT));
+    std::fs::remove_file(path).unwrap();
+    page.unwrap()
+}
+
+/// The background color of each cell in a row.
+fn backgrounds(grid: &Grid, row: i64) -> Vec<[u8; 3]> {
+    (0..grid.cols as i64)
+        .map(|col| grid.background(col, row))
+        .collect()
+}
+
+#[test]
+fn images_are_drawn_in_place() {
+    let page = load(
+        &format!(
+            "<img src=\"{}\" style='display:block;margin-left:8px'>",
+            red_and_blue()
+        ),
+        12,
+    );
+    let (red, blue, white) = ([255, 0, 0], [0, 0, 255], [255; 3]);
+    let expected = [&[white][..], &[red; 5], &[blue; 5], &[white]].concat();
+    assert_eq!(backgrounds(&page.grid, 0), expected);
+    assert_eq!(backgrounds(&page.grid, 3), expected);
+    assert_eq!(page.grid.height(), 4);
+    assert_eq!(page.grid.images_in(0..4).len(), 1);
+}
+
+#[test]
+fn images_keep_their_shape_or_fill_their_box() {
+    let image = |fit| {
+        format!(
+            "<img src=\"{}\" style='display:block;width:160px;height:64px;object-fit:{fit}'>",
+            red_and_blue()
+        )
+    };
+    let row = |fit| backgrounds(&load(&image(fit), 20).grid, 1);
+    let (red, blue, white) = ([255, 0, 0], [0, 0, 255], [255; 3]);
+    assert_eq!(row("fill"), [[red; 10], [blue; 10]].concat());
+    assert_eq!(row("cover"), [[red; 10], [blue; 10]].concat());
+    assert_eq!(
+        row("contain"),
+        [&[white; 5][..], &[red; 5], &[blue; 5], &[white; 5]].concat()
+    );
+}
+
+#[test]
+fn missing_images_keep_their_space_and_show_their_description() {
+    let html = "<style>img { display: block; height: auto }</style>\
+        <img src=missing.png width=80 height=64 alt=cat><p style='margin:0'>after</p>";
+    let page = open(html, 20);
+    assert_eq!(page.grid.to_text(), "cat\n\n\n\nafter\n");
+}
+
+#[test]
+fn links_around_images_can_be_followed() {
+    let page = open("<a href=x><img src=missing.png width=80 height=64></a>", 20);
+    assert_eq!(link_spots(&page), [("x", 0, 0)]);
+}
+
+#[test]
+fn the_largest_version_of_an_image_is_opened() {
+    let largest = |attrs: &str| {
+        let page = open(&format!("<img {attrs} width=80 height=64>"), 20);
+        page.images.first().cloned()
+    };
+    assert_eq!(largest("src=a.png").as_deref(), Some("a.png"));
+    assert_eq!(
+        largest("src=a.png srcset='b.png 1.5x, c.png 2x'").as_deref(),
+        Some("c.png")
+    );
+    assert_eq!(
+        largest("src=a.png srcset='b.png 900w, c.png 300w'").as_deref(),
+        Some("b.png")
+    );
+    assert_eq!(largest("srcset='b.png'").as_deref(), Some("b.png"));
+    assert_eq!(largest(""), None);
+}
+
+#[test]
+fn the_same_text_stays_on_top_when_the_page_changes() {
+    let text: String = (0..30)
+        .map(|n| format!("<p id=p{n}>{}</p>", "word ".repeat(40)))
+        .collect();
+    let mut page = open(&text, 80);
+    let top = page.anchors["p20"];
+    let new_top = page.refit(40, 40, top).unwrap();
+    assert_eq!(new_top, page.anchors["p20"]);
+    assert!(new_top > top);
+    // The end of a paragraph is still its end.
+    let end = page.refit(80, 40, new_top + 4).unwrap();
+    assert_eq!(end, top + 2);
 }

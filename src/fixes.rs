@@ -3,6 +3,7 @@
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeData, NodeId};
 use style::properties::ComputedValues;
 use style::values::computed::{LengthPercentage, Margin};
+use style::values::generics::position::PreferredRatio;
 use style::values::specified::box_::DisplayOutside;
 
 use crate::cell_font::CELL_W;
@@ -11,6 +12,7 @@ use crate::cell_font::CELL_W;
 /// on its computed styles.
 pub fn apply(doc: &mut BaseDocument) {
     space_inline_elements(doc);
+    reserve_image_space(doc);
     refit(doc);
 }
 
@@ -148,6 +150,41 @@ fn inline_edges(style: &ComputedValues) -> (f64, f64) {
         (margin(&margins.margin_left) + length(&padding.padding_left.0)).max(0.0),
         (margin(&margins.margin_right) + length(&padding.padding_right.0)).max(0.0),
     )
+}
+
+/// Gives images the shape that their `width` and `height` attributes promise. Blitz only learns it
+/// from the image itself, so the page would jump when an image arrives late.
+fn reserve_image_space(doc: &mut BaseDocument) {
+    let mut shapes = Vec::new();
+    let mut pending: Vec<NodeId> = doc
+        .try_root_element()
+        .map(|root| root.id)
+        .into_iter()
+        .collect();
+    while let Some(node) = pending.pop().and_then(|id| doc.get_node(id)) {
+        pending.extend(&node.children);
+        let Some(element) = node.element_data().filter(|e| &*e.name.local == "img") else {
+            continue;
+        };
+        let size = |name: &str| {
+            let attrs = element.attrs().iter();
+            let value = attrs
+                .filter(|attr| &*attr.name.local == name)
+                .map(|attr| &*attr.value);
+            value
+                .filter_map(|value| value.trim().parse::<f64>().ok())
+                .find(|size| *size > 0.0)
+        };
+        let has_ratio = node
+            .primary_styles()
+            .is_none_or(|style| style.get_position().aspect_ratio.ratio != PreferredRatio::None);
+        if let (Some(width), Some(height), false) = (size("width"), size("height"), has_ratio) {
+            shapes.push((node.id, format!("auto {width} / {height}")));
+        }
+    }
+    for (image, ratio) in shapes {
+        doc.set_style_property(image, "aspect-ratio", &ratio);
+    }
 }
 
 /// Makes every table at least as wide as its content. Blitz keeps the width the page asked for, so

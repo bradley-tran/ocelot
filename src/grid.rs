@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::ops::Range;
 
-use crate::cell_font::{char_width, is_private_use};
+use crate::cell_font::{char_width, is_layout_control, is_private_use};
 
 pub type Rgb = [u8; 3];
 
@@ -23,11 +23,20 @@ struct Cell {
     /// The character and any combining marks. Empty for the right half of a wide character.
     text: String,
     style: Style,
-    link: Option<Link>,
+    link: Option<Id>,
+    image: Option<Id>,
 }
 
-/// Identifies a link by its position in the page's list of links.
-pub type Link = usize;
+impl Cell {
+    fn is_text(&self) -> bool {
+        // The blocks that pictures are made of are not text.
+        let is_blank = |c| matches!(c, ' ' | '▌' | '\u{1FB00}'..='\u{1FB3B}');
+        !self.text.chars().all(is_blank)
+    }
+}
+
+/// Identifies a link or image by its position in the page's list of them.
+pub type Id = u32;
 
 pub struct Grid {
     pub cols: usize,
@@ -51,6 +60,7 @@ impl Grid {
             text: " ".into(),
             style,
             link: None,
+            image: None,
         };
         Self {
             cols,
@@ -78,6 +88,7 @@ impl Grid {
                 if color[3] > 0.5 {
                     cell.text = " ".into();
                     cell.link = None;
+                    cell.image = None;
                     cell.style.underline = false;
                     cell.style.strike = false;
                 }
@@ -86,7 +97,7 @@ impl Grid {
     }
 
     /// Makes an area part of a link.
-    pub fn set_link(&mut self, cols: Range<i64>, rows: Range<i64>, link: Link) {
+    pub fn set_link(&mut self, cols: Range<i64>, rows: Range<i64>, link: Id) {
         for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
             for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
                 self.rows[row as usize][col as usize].link = Some(link);
@@ -94,13 +105,36 @@ impl Grid {
         }
     }
 
+    /// Marks an area as showing an image.
+    pub fn set_image(&mut self, cols: Range<i64>, rows: Range<i64>, image: Id) {
+        for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
+            for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
+                self.rows[row as usize][col as usize].image = Some(image);
+            }
+        }
+    }
+
+    /// Draws one cell of a picture.
+    pub fn put_picture(&mut self, col: i64, row: i64, c: char, fg: Rgb, bg: Rgb) {
+        if let Some((col, row)) = self.index(col, row) {
+            let cell = &mut self.rows[row][col];
+            cell.text = c.into();
+            cell.style = Style {
+                fg,
+                bg,
+                ..self.blank.style
+            };
+        }
+    }
+
     /// Draws one character, keeping the background that is already there.
-    pub fn put(&mut self, col: i64, row: i64, c: char, mut style: Style, link: Option<Link>) {
+    pub fn put(&mut self, col: i64, row: i64, c: char, mut style: Style, link: Option<Id>) {
         let width = char_width(c);
         if width == 0 {
             // A combining mark belongs to the character before it.
             if !c.is_control()
                 && !is_private_use(c)
+                && !is_layout_control(c)
                 && let Some((col, row)) = self.index(col - 1, row)
             {
                 let start = if self.rows[row][col].text.is_empty() {
@@ -119,7 +153,7 @@ impl Grid {
             return;
         }
         let cells = &mut self.rows[row][col..col + width];
-        if !c.is_whitespace() && cells.iter().any(|cell| cell.text != " ") {
+        if !c.is_whitespace() && cells.iter().any(Cell::is_text) {
             self.collisions += 1;
         }
         style.bg = cells[0].style.bg;
@@ -128,6 +162,7 @@ impl Grid {
                 text: String::new(),
                 style,
                 link,
+                image: None,
             };
         }
         // Non-breaking spaces only matter to layout, and would be a nuisance in copied text.
@@ -178,14 +213,23 @@ impl Grid {
     }
 
     /// The first cell of each link in the given rows, in reading order.
-    pub fn links_in(&self, rows: Range<usize>) -> Vec<LinkSpot> {
-        let mut found: Vec<LinkSpot> = Vec::new();
+    pub fn links_in(&self, rows: Range<usize>) -> Vec<Spot> {
+        self.spots(rows, |cell| cell.link)
+    }
+
+    /// The first cell of each image in the given rows, in reading order.
+    pub fn images_in(&self, rows: Range<usize>) -> Vec<Spot> {
+        self.spots(rows, |cell| cell.image)
+    }
+
+    fn spots(&self, rows: Range<usize>, id: impl Fn(&Cell) -> Option<Id>) -> Vec<Spot> {
+        let mut found = Vec::new();
         let mut seen = HashSet::new();
         let visible = self.rows.iter().enumerate().take(rows.end).skip(rows.start);
         for (row, cells) in visible {
             for (col, cell) in cells.iter().enumerate() {
-                if let Some(link) = cell.link.filter(|link| seen.insert(*link)) {
-                    found.push(LinkSpot { link, col, row });
+                if let Some(id) = id(cell).filter(|id| seen.insert(*id)) {
+                    found.push(Spot { id, col, row });
                 }
             }
         }
@@ -193,9 +237,10 @@ impl Grid {
     }
 }
 
+/// Where a link or image starts.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct LinkSpot {
-    pub link: Link,
+pub struct Spot {
+    pub id: Id,
     pub col: usize,
     pub row: usize,
 }

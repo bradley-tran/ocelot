@@ -383,6 +383,8 @@ pub enum SpecialElementData {
     Canvas(CanvasData),
     /// Pre-computed table layout data
     TableRoot(Arc<TableContext>),
+    /// The table cell that is shown again in this box, which has the same size
+    CopyOf(NodeId),
     /// Parley text editor (text inputs)
     TextInput(TextInputData),
     /// Checkbox checked state
@@ -405,6 +407,7 @@ impl Clone for SpecialElementData {
             Self::Image(data) => Self::Image(data.clone()),
             Self::Canvas(data) => Self::Canvas(data.clone()),
             Self::TableRoot(data) => Self::TableRoot(data.clone()),
+            Self::CopyOf(cell) => Self::CopyOf(*cell),
             Self::TextInput(data) => Self::TextInput(data.clone()),
             Self::CheckboxInput(data) => Self::CheckboxInput(*data),
             #[cfg(feature = "file-input")]
@@ -1001,6 +1004,7 @@ impl std::fmt::Debug for SpecialElementData {
             },
             SpecialElementData::Canvas(_) => f.write_str("NodeSpecificData::Canvas"),
             SpecialElementData::TableRoot(_) => f.write_str("NodeSpecificData::TableRoot"),
+            SpecialElementData::CopyOf(_) => f.write_str("NodeSpecificData::CopyOf"),
             SpecialElementData::TextInput(_) => f.write_str("NodeSpecificData::TextInput"),
             SpecialElementData::CheckboxInput(_) => f.write_str("NodeSpecificData::CheckboxInput"),
             #[cfg(feature = "file-input")]

@@ -474,7 +474,12 @@ fn narrow(node: &Node, width: f32, missing: f32) -> Option<Narrow> {
 /// next column.
 fn narrow_columns(doc: &BaseDocument) -> Vec<Narrow> {
     let mut columns = Vec::new();
-    for table in inside(doc, doc.root_node().id).filter(|node| node.flags.is_table_root()) {
+    // Rows without a table have one that is not an element of the page.
+    let tables = inside(doc, doc.root_node().id).flat_map(|node| {
+        let added = node.anonymous_blocks.iter();
+        std::iter::once(node).chain(added.filter_map(|id| doc.get_node(*id)))
+    });
+    for table in tables.filter(|node| node.flags.is_table_root()) {
         let keeps_widths = table.primary_styles().is_none_or(|style| {
             style.clone_table_layout() == TableLayout::Fixed
                 && !style.get_position().width.is_auto()

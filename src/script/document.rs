@@ -225,10 +225,11 @@ impl Document {
         !self.doc.has_pending_critical_resources()
     }
 
-    /// Whether drawing the page now would close the areas that are open. Nothing can be laid out
+    /// Whether drawing the page now would change open areas and the like back. Nothing can be laid out
     /// while a stylesheet is on its way.
     pub fn needs_styles(&self) -> bool {
-        !self.areas.list.is_empty() && !self.has_styles()
+        let is_open = !self.areas.list.is_empty() || !self.areas.moved.is_empty();
+        is_open && !self.has_styles()
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -334,6 +335,7 @@ impl Document {
         let height = (unfolded.height / CELL_H).ceil() * CELL_H;
         let areas = Areas {
             list: unfolded.areas,
+            moved: unfolded.moved,
             grown: (rows as f64 * CELL_H - height).max(0.0),
             last: unfolded.height - window,
         };

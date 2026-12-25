@@ -6,7 +6,7 @@ use style::values::computed::table::CaptionSide;
 use stylo_taffy::CopyStyleGetters;
 
 use atomic_refcell::AtomicRefCell;
-use markup5ever::local_name;
+use markup5ever::{LocalName, local_name};
 use style::properties::style_structs::Border;
 use style::servo_arc::Arc as ServoArc;
 use style::typed_om::NumericBaseType;
@@ -30,6 +30,7 @@ use taffy::{
 
 use crate::{BaseDocument, taffy_node_id};
 use crate::layout::LayoutPassState;
+use crate::node::SpecialElementData;
 
 use super::construct::LayoutChildren;
 use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
@@ -75,7 +76,30 @@ pub struct TableCell {
     pub row: u16,
     /// Index of the column the cell originates in
     pub column: u16,
+    /// The cell that is shown here again, in a table that is split into parts
+    pub copy_of: Option<NodeId>,
+    /// Whether it is a title for columns in more than one part of a table that is split
+    runs_on: bool,
     style: taffy::Style<Atom>,
+}
+
+impl TableCell {
+    /// The columns that the cell takes up.
+    pub fn columns(&self) -> std::ops::Range<u16> {
+        self.column..self.column + span_of(&self.style.grid_column)
+    }
+
+    /// The rows that the cell takes up.
+    pub fn rows(&self) -> std::ops::Range<u16> {
+        self.row..self.row.saturating_add(span_of(&self.style.grid_row))
+    }
+}
+
+fn span_of(placement: &taffy::Line<taffy::GridPlacement<Atom>>) -> u16 {
+    match placement.end {
+        taffy::GridPlacement::Span(span) => span.max(1),
+        _ => 1,
+    }
 }
 
 /// Tracks the current column position while walking the table's cells, so that
@@ -87,7 +111,7 @@ struct ColumnCursor {
     col: u16,
     /// The total number of columns seen so far
     num_columns: u16,
-    /// For each column, the number of further rows it is occupied by a rowspan cell
+    /// For each column, the number of rows it is occupied by a rowspan cell, with the current one
     rowspans: Vec<u16>,
 }
 
@@ -113,7 +137,7 @@ impl ColumnCursor {
             self.rowspans.resize(end as usize, 0);
         }
         for remaining in &mut self.rowspans[self.col as usize..end as usize] {
-            *remaining = rowspan - 1;
+            *remaining = rowspan;
         }
         self.col = end;
         self.num_columns = self.num_columns.max(end);
@@ -336,7 +360,22 @@ pub(crate) fn build_table_context(
         column_sizes.pop();
         columns.pop();
     }
-    let num_columns = cursor.num_columns.max(column_sizes.len() as u16);
+    let mut num_columns = cursor.num_columns.max(column_sizes.len() as u16);
+    if let Some(parts) = Parts::of(doc, table_root_node_id)
+        && parts.split(
+            doc,
+            table_root_node_id,
+            num_columns,
+            &mut cells,
+            &mut rows,
+            out,
+        )
+    {
+        num_columns = parts.lead + parts.columns;
+        columns.clear();
+        column_sizes = parts.column_sizes();
+        percent_columns.clear();
+    }
     column_sizes.resize(num_columns as usize, remaining_column);
     if is_fixed {
         // In the fixed table layout algorithm, percentage column widths resolve against
@@ -470,6 +509,171 @@ pub(crate) fn build_table_context(
     )
 }
 
+/// How a table that is too wide is split into parts below each other, like on paper. These numbers
+/// come from the attribute [`Parts::ATTRIBUTE`].
+pub(crate) struct Parts {
+    /// How many columns at the start of the table all of its parts have, for the names of the rows.
+    lead: u16,
+    /// How many other columns each part has.
+    columns: u16,
+    /// The space between the parts, in pixels.
+    gap: f32,
+    /// How wide the columns of the table want to be in relation to each other. Without these, each
+    /// one follows from what is in it.
+    widths: Vec<f32>,
+}
+
+impl Parts {
+    pub(crate) const ATTRIBUTE: &str = "ocelot-parts";
+
+    fn of(doc: &BaseDocument, table_root_node_id: NodeId) -> Option<Self> {
+        let mut node = &doc.nodes[table_root_node_id];
+        while node.is_anonymous() {
+            node = &doc.nodes[node.parent?];
+        }
+        let value = node.attr(LocalName::from(Self::ATTRIBUTE))?;
+        let mut numbers = value.split(' ');
+        let (lead, columns) = (numbers.next()?, numbers.next()?);
+        // Pages can have this attribute too, with anything in it.
+        let is_size = |size: &f32| (0.0..=f32::from(u16::MAX)).contains(size);
+        let mut sizes = numbers.map_while(|size| size.parse().ok().filter(is_size));
+        let parts = Self {
+            lead: lead.parse().ok()?,
+            columns: columns.parse().ok()?,
+            gap: sizes.next()?,
+            widths: sizes.collect(),
+        };
+        (parts.columns > 0).then_some(parts)
+    }
+
+    /// How wide the columns of the parts are, if the table wants that.
+    fn column_sizes(&self) -> Vec<TrackSizingFunction> {
+        let (lead, columns) = (usize::from(self.lead), usize::from(self.columns));
+        let (names, others) = self.widths.split_at(lead.min(self.widths.len()));
+        let widest = |column: usize| {
+            let widths = others.iter().skip(column).step_by(columns).copied();
+            widths.fold(0.0, f32::max)
+        };
+        let others = (0..columns.min(others.len())).map(widest);
+        let widths = names.iter().copied().chain(others);
+        let size = |width| style_helpers::minmax(style_helpers::auto(), style_helpers::fr(width));
+        widths.map(size).collect()
+    }
+
+    /// Moves the cells to where they are in the parts. Cells that are in more than one part are
+    /// there only once. The others get a box as large as the cell, with [`TableCell::copy_of`].
+    fn split(
+        &self,
+        doc: &mut BaseDocument,
+        table_root_node_id: NodeId,
+        num_columns: u16,
+        cells: &mut Vec<TableCell>,
+        rows: &mut Vec<TableRow>,
+        out: &mut LayoutChildren,
+    ) -> bool {
+        let lead = self.lead;
+        if num_columns <= lead.saturating_add(self.columns) || num_columns > i16::MAX as u16 {
+            return false;
+        }
+        let count = usize::from((num_columns - lead).div_ceil(self.columns));
+        if (rows.len() + 1) * count > i16::MAX as usize {
+            return false;
+        }
+        let all_cells = std::mem::take(cells);
+        let all_rows = std::mem::take(rows);
+        for first in (lead..num_columns).step_by(self.columns.into()) {
+            let is_first = first == lead;
+            let own = first..(first + self.columns).min(num_columns);
+            let rows_of = |cell: &TableCell| {
+                let rows = cell.rows();
+                usize::from(rows.start)..usize::from(rows.end).min(all_rows.len())
+            };
+            // Titles and notes for the whole table are only in the first part.
+            let is_for_all =
+                |cell: &TableCell| cell.column <= lead && cell.columns().end >= num_columns;
+            let is_in_part = |cell: &&TableCell| {
+                let columns = cell.columns();
+                columns.start < own.end && columns.end > own.start && !is_for_all(cell)
+            };
+            let mut is_kept = vec![is_first; all_rows.len()];
+            for cell in all_cells.iter().filter(is_in_part) {
+                is_kept[rows_of(cell)].fill(true);
+            }
+            if !is_kept.contains(&true) {
+                continue;
+            }
+            if !is_first {
+                rows.push(TableRow {
+                    node_id: all_rows[0].node_id,
+                    group: None,
+                    height: Some(self.gap),
+                    is_constrained: true,
+                });
+            }
+            let mut lines = Vec::with_capacity(all_rows.len() + 1);
+            for (row, is_kept) in all_rows.iter().zip(is_kept) {
+                lines.push(rows.len());
+                if is_kept {
+                    rows.push(row.clone());
+                }
+            }
+            lines.push(rows.len());
+
+            for cell in &all_cells {
+                let columns = cell.columns();
+                let in_lead = columns.start.min(lead)..columns.end.min(lead);
+                let in_own =
+                    columns.start.clamp(own.start, own.end)..columns.end.clamp(own.start, own.end);
+                let from = rows_of(cell);
+                let (row, end) = (lines[from.start], lines[from.end]);
+                let width = in_lead.len() + in_own.len();
+                if width == 0 || row == end {
+                    continue;
+                }
+                let is_original = if cell.column < lead {
+                    is_first
+                } else {
+                    own.contains(&cell.column)
+                };
+                let column = if in_lead.is_empty() {
+                    lead + in_own.start - own.start
+                } else {
+                    in_lead.start
+                };
+                let part_of = |column: u16| (column.max(lead) - lead) / self.columns;
+                let runs_on = columns.end > lead
+                    && (columns.start < lead || part_of(columns.start) != part_of(columns.end - 1))
+                    && !is_for_all(cell);
+                let mut cell = cell.clone();
+                cell.runs_on = runs_on;
+                if !is_original {
+                    let copy = out.create_anonymous_box(table_root_node_id, doc);
+                    if let Some(element) = doc.nodes[copy].element_data_mut() {
+                        element.special_data = SpecialElementData::CopyOf(cell.node_id);
+                    }
+                    cell.copy_of = Some(cell.node_id);
+                    cell.node_id = copy;
+                }
+                cell.row = row as u16;
+                cell.column = column;
+                cell.style.grid_row = taffy::Line {
+                    start: style_helpers::line(row as i16 + 1),
+                    end: style_helpers::span((end - row) as u16),
+                };
+                cell.style.grid_column = taffy::Line {
+                    start: style_helpers::line(column as i16 + 1),
+                    end: style_helpers::span(width as u16),
+                };
+                cells.push(cell);
+            }
+        }
+        true
+    }
+}
+
+/// Titles for columns in more than one part of a table are repeated if they are not wider than this.
+const SHORT_TITLE: f32 = 160.0;
+
 /// Collect `<col>` elements (and `display: table-column` elements) along with their
 /// widths, which take precedence over cell widths in the fixed table layout algorithm.
 /// Columns without a specified width are recorded as `auto`.
@@ -588,6 +792,8 @@ fn collect_table_cells(
                     node_id: cell,
                     row: row.saturating_sub(1),
                     column: col,
+                    copy_of: None,
+                    runs_on: false,
                     style,
                 });
                 cursor.place(1, 1);
@@ -840,6 +1046,8 @@ fn collect_table_cells(
                 node_id,
                 row: row.saturating_sub(1),
                 column: col,
+                copy_of: None,
+                runs_on: false,
                 style,
             });
 
@@ -1129,8 +1337,35 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
         inputs: taffy::tree::LayoutInput,
     ) -> taffy::LayoutOutput {
         let cell = &self.ctx.cells[usize::from(node_id)];
-        let node_id = crate::taffy_node_id(cell.node_id);
-        self.doc.compute_child_layout(node_id, inputs)
+        let (is_copy, runs_on) = (cell.copy_of.is_some(), cell.runs_on);
+        let node_id = crate::taffy_node_id(cell.copy_of.unwrap_or(cell.node_id));
+        let known = inputs.known_dimensions;
+        if runs_on && inputs.run_mode == RunMode::ComputeSize {
+            // A short title has room for all of it in each part, and a long one is only in the first.
+            let mut inputs = inputs;
+            inputs.known_dimensions = taffy::Size::NONE;
+            inputs.available_space.width = AvailableSpace::MaxContent;
+            let title = self.doc.compute_child_layout(node_id, inputs);
+            let is_short = title.size.width <= SHORT_TITLE;
+            if is_short && known.width.is_none() {
+                return title;
+            } else if !is_short && is_copy {
+                return LayoutOutput::from_outer_size(known.unwrap_or(taffy::Size::ZERO));
+            }
+        }
+        if !is_copy {
+            return self.doc.compute_child_layout(node_id, inputs);
+        }
+        // A copy only takes up space, and must not change the layout of the original.
+        let size = match (inputs.run_mode, known.width, known.height) {
+            (RunMode::PerformLayout, Some(width), Some(height)) => taffy::Size { width, height },
+            _ => {
+                let mut inputs = inputs;
+                inputs.run_mode = RunMode::ComputeSize;
+                self.doc.compute_child_layout(node_id, inputs).size
+            }
+        };
+        LayoutOutput::from_outer_size(size)
     }
 }
 

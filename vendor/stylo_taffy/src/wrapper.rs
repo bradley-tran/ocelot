@@ -189,6 +189,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
             && convert::is_block(self.effective_display())
     }
 
+    /// Flexible boxes and grids are as wide as the window too, unlike tables.
+    #[inline]
+    fn stretches_as_root(&self) -> bool {
+        self.is_block() || !convert::is_table(self.effective_display())
+    }
+
     #[inline]
     fn is_compressible_replaced(&self) -> bool {
         self.flags.contains(StyleFlags::IS_REPLACED)

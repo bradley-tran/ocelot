@@ -23,11 +23,22 @@ What is different from the original:
   showed many photos from phones sideways.
 - `overflow_to_pass_on` in `src/resolve.rs` leaves out what a box cuts off when it works out how large the
   boxes around it are. In the original, pages with a code editor were hundreds of thousands of rows long.
+- Rows that are not in a table get one around them. In the original, the cells of a table with
+  `display: block` did not line up. `wrap_rows_in_tables` in `src/layout/construct.rs` makes the tables,
+  and `default_sheet` in `src/stylo/user_agent.rs` has their style.
+- `ColumnCursor` in `src/layout/table.rs` counts the rows of a cell with `rowspan` right. In the original,
+  the rows after the first one could be in the wrong columns.
+- `Parts` in `src/layout/table.rs` puts a table that is too wide into parts below each other, like on
+  paper. The attribute `ocelot-parts` says how, and `src/mutator.rs` notices when it changes. Cells that
+  are in more than one part have `SpecialElementData::CopyOf` in `src/node/element.rs`, and Ocelot draws
+  them again there.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a
 new copy with the same changes, unless it does this itself. These tests fail without them:
 `tables_have_captions`, `captions_leave_the_columns_of_a_table_alone`,
 `everything_in_a_table_is_shown`, `pictures_in_frames_are_shown`, `boxes_that_float_can_have_labels`,
 `scripts_can_change_tables`, `photos_are_shown_upright`,
-`what_boxes_cut_off_does_not_make_pages_longer` and
-`the_height_of_a_page_follows_what_boxes_cut_off`.
+`what_boxes_cut_off_does_not_make_pages_longer`,
+`the_height_of_a_page_follows_what_boxes_cut_off`, `rows_do_not_need_a_table`,
+`scripts_can_change_rows_without_a_table`, `wide_tables_are_split_like_on_paper`,
+`split_tables_keep_cells_that_span_others` and `scripts_can_change_tables_that_are_too_wide`.

@@ -1105,6 +1105,71 @@ fn scripts_can_change_tables() {
 }
 
 #[test]
+fn scripts_can_change_rows_without_a_table() {
+    let mut page = Running::start(
+        "<style>table { display: block } td { padding: 0 8px 0 0 }</style>
+        <button>Add</button> <button>Color</button> <button>Write</button> <button>Remove</button>
+        <table id=table cellspacing=0><tbody id=body><tr><td>one<td>two<tr><td>three<td>four</table>
+        <script>
+        const [add, color, write, remove] = document.querySelectorAll('button');
+        add.onclick = () => body.insertRow().innerHTML = '<td>5<td>6';
+        write.onclick = () => body.rows[0].cells[0].textContent = 'longer';
+        color.onclick = () => table.style.color = 'red';
+        remove.onclick = () => body.rows[0].remove();
+        </script>",
+    );
+    let shown = |page: &Running| {
+        let text = page.text();
+        let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        lines.skip(1).map(String::from).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&page), ["one   two", "three four"]);
+    page.click("Add");
+    assert_eq!(shown(&page), ["one   two", "three four", "5     6"]);
+    page.click("Color");
+    assert_eq!(shown(&page), ["one   two", "three four", "5     6"]);
+    page.click("Write");
+    assert_eq!(shown(&page), ["longer two", "three  four", "5      6"]);
+    page.click("Remove");
+    assert_eq!(shown(&page), ["three four", "5     6"]);
+}
+
+#[test]
+fn scripts_can_change_tables_that_are_too_wide() {
+    let mut page = Running::start(
+        "<style>td { padding: 0 }</style><button>Write</button>
+        <table id=table cellspacing=0><tr><td>a<td>x</table>
+        <script>
+        const word = (letter) => letter.repeat(15);
+        for (const letter of 'bcdefg') table.rows[0].insertCell().textContent = word(letter);
+        document.querySelector('button').onclick = () => {
+            console.log(table.rows[0].cells.length, table.offsetHeight, table.getAttributeNames().join());
+            table.rows[0].cells[2].textContent = word('h');
+        };
+        </script>",
+    );
+    let shown = |page: &Running| {
+        let text = page.text();
+        let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        lines.skip(1).map(String::from).collect::<Vec<_>>()
+    };
+    let parts = |third: &str| {
+        let line = |letters: [&str; 3]| letters.map(|letter| letter.repeat(15)).join(" ");
+        let first = format!("a               x               {}", third.repeat(15));
+        [
+            first,
+            line(["c", "d", "e"]),
+            format!("{} {}", "f".repeat(15), "g".repeat(15)),
+        ]
+    };
+    assert_eq!(shown(&page), parts("b"));
+    page.click("Write");
+    // For scripts, there is only one row.
+    assert_eq!(page.log, ["log: 8 16 id,cellspacing"]);
+    assert_eq!(shown(&page), parts("h"));
+}
+
+#[test]
 fn tables_do_not_grow_with_every_drawing() {
     // What is in these is wider than its cell, however wide that is.
     for item in ["width: 110%", "position: relative; left: 20px"] {

@@ -10,6 +10,7 @@ mod downloads;
 mod external;
 mod files;
 mod find;
+mod fit;
 mod fixes;
 mod forms;
 mod grid;

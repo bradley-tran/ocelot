@@ -289,3 +289,108 @@ fn chats_start_at_their_end() {
     assert_eq!(scroll_to(&mut page, 0), ["-704"]);
     assert_eq!(scroll_to(&mut page, last), ["0"]);
 }
+
+/// Runs a page with long lines in areas that scroll sideways, between other lines.
+fn code(more: &str) -> Running {
+    Running::start(&format!(
+        "<style>
+            body {{ margin: 0 }} p, pre {{ margin: 0; height: 16px }}
+            pre {{ height: auto; overflow-x: auto }}
+        </style>
+        <pre id=first></pre><div id=middle></div><pre id=second></pre><div id=rest></div>
+        <script>
+            const words = 'word '.repeat(60);
+            first.textContent = second.textContent = words;
+            const fill = (el, name, count) => {{ for (let i = 1; i <= count; i++) {{ const p = document.createElement('p'); p.id = name + i; p.textContent = name + ' ' + i; el.append(p); }} }};
+            fill(middle, 'row', 30); fill(rest, 'last', 30);
+            const top_of = (el) => el.getBoundingClientRect().top;
+            const say = () => console.log(scrollY, top_of(row1), top_of(last1));
+        </script>{more}"
+    ))
+}
+
+#[test]
+fn scripts_do_not_see_that_long_lines_wrap() {
+    let mut page = code(
+        "<script>
+            say(); console.log(first.clientHeight, document.documentElement.scrollHeight);
+            addEventListener('scroll', say);
+        </script>",
+    );
+    assert_eq!(page.log, ["log: 0 16 512", "log: 16 992"]);
+    let find = |page: &Running, text: &str| {
+        let text_of_page = page.text();
+        text_of_page.lines().position(|line| line == text).unwrap()
+    };
+    // The lines need several rows, for which the page seems to wait.
+    let (row, last) = (find(&page, "row 1"), find(&page, "last 1"));
+    assert_eq!(last - row - 30, row);
+    assert!(row > 4);
+    assert!(scroll_to(&mut page, row - 1).is_empty());
+    assert_eq!(scroll_to(&mut page, row), ["16 0 496"]);
+    assert_eq!(scroll_to(&mut page, row + 10), ["176 -160 336"]);
+    assert_eq!(scroll_to(&mut page, last + 5), ["592 -576 -80"]);
+    assert_eq!(scroll_to(&mut page, 0), ["0 16 512"]);
+}
+
+#[test]
+fn scripts_do_not_see_that_boxes_get_narrower() {
+    let mut page = Running::start(
+        "<style>body { margin: 0 } #a, #b { margin-left: 80px; width: 800px }</style>
+        <button>look</button>
+        <div id=a style='color: red'>the first word in a box with a margin that is far too wide for this</div>
+        <div id=b>another one that is far too wide for this window as well</div>
+        <script>
+            const look = (el) => [el.getAttribute('style'), el.getAttributeNames().join(), el.offsetWidth].join(' ');
+            document.querySelector('button').onclick = () => { console.log(look(a)); console.log(look(b)); };
+        </script>",
+    );
+    let is_whole = |page: &Running| {
+        let text = page.text().split_whitespace().collect::<Vec<_>>().join(" ");
+        text.contains("too wide for this another") && text.contains("window as well")
+    };
+    assert!(is_whole(&page), "{}", page.text());
+    let seen = ["color: red id,style 800", " id 800"];
+    for _ in 0..2 {
+        assert_eq!(click(&mut page, "look").1, seen);
+        assert!(is_whole(&page), "{}", page.text());
+    }
+}
+
+#[test]
+fn scripts_find_things_below_long_lines() {
+    let mut page = code(
+        "<button id=a>show</button> <a href='#last5'>jump</a>
+        <script>
+            first.before(a, document.querySelector('a'));
+            a.onclick = () => { row10.scrollIntoView(); say(); };
+        </script>",
+    );
+    let find = |page: &Running, text: &str| {
+        let text_of_page = page.text();
+        text_of_page.lines().position(|line| line == text)
+    };
+    let (row, last) = (find(&page, "row 10"), find(&page, "last 5"));
+    assert_eq!(click(&mut page, "show").0, row);
+    scroll_to(&mut page, 0);
+    assert_eq!(click(&mut page, "jump").0, last);
+}
+
+#[test]
+fn areas_stay_scrolled_to_the_side() {
+    let mut page = code(
+        "<button>draw</button>
+        <script>
+            first.scrollLeft = 160;
+            const left = () => console.log(first.scrollLeft, first.getAttributeNames().join());
+            document.querySelector('button').onclick = () => { row1.append('!'); left(); };
+            addEventListener('scroll', left);
+        </script>",
+    );
+    // The start can be seen too.
+    let words = |page: &Running| page.text().matches("word").count();
+    assert_eq!(words(&page), 120);
+    assert_eq!(click(&mut page, "draw").1, ["160 id"]);
+    assert_eq!(words(&page), 120);
+    assert_eq!(scroll_to(&mut page, 20), ["160 id"]);
+}

@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use blitz_dom::node::{ImageData, ListItemLayoutPosition, Marker, TextBrush};
+use blitz_dom::node::{ImageData, ListItemLayoutPosition, Marker, SpecialElementData, TextBrush};
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::{Point, Rect, Size, Vec2};
 use parley::{GlyphRun, Layout, PositionedLayoutItem};
@@ -17,7 +17,8 @@ use style::computed_values::{
 };
 use style::properties::ComputedValues;
 use style::values::computed::{Image, Overflow, TextDecorationLine, font::FontStyle};
-use style::values::specified::box_::DisplayOutside;
+use style::values::specified::box_::{AlignmentBaseline, DisplayOutside};
+use style::values::specified::text::TextAlignKeyword;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
 use crate::dom::{attr, tag};
@@ -271,7 +272,8 @@ pub fn text_place(node: &Node) -> Option<Rect> {
             Rect::new(
                 metrics.offset.into(),
                 metrics.block_min_coord.into(),
-                (metrics.offset + metrics.advance).into(),
+                // Spaces at the end of a line can stick out.
+                (metrics.offset + metrics.advance - metrics.hanging_advance).into(),
                 metrics.block_max_coord.into(),
             )
         })
@@ -415,6 +417,12 @@ impl<'a> Painter<'a> {
         let Some(style) = node.primary_styles() else {
             return;
         };
+        if let SpecialElementData::CopyOf(cell) = element.special_data {
+            if let Some(cell) = self.doc.get_node(cell) {
+                self.copy(cell, border_box(node, origin), origin, clip);
+            }
+            return;
+        }
         let hidden_input = tag(node) == "input" && attr(node, "type") == Some("hidden");
         let is_box = matches!(Control::of(node), Some(Control::Check | Control::Radio));
         let is_transparent = style.get_effects().opacity == 0.0;
@@ -524,6 +532,37 @@ impl<'a> Painter<'a> {
         self.children(node, scrolled, clip);
         // An item without text still shows its marker.
         self.draw_markers(waiting, cell_row(content.y));
+    }
+
+    /// Draws a cell again. A table in parts has the names of its rows in each of them.
+    fn copy(&mut self, cell: &Node, copy: Rect, origin: Point, clip: Rect) {
+        let Some(style) = cell.primary_styles() else {
+            return;
+        };
+        let text = text_place(cell).map(|text| text.size() - copy.size());
+        if text.is_some_and(|more| more.width > 0.5 || more.height > 0.5) {
+            return;
+        }
+        // The space around what is in the cell can be another one here.
+        let place = border_box(cell, origin);
+        let more = copy.size() - place.size();
+        let across = match style.clone_text_align() {
+            TextAlignKeyword::Center | TextAlignKeyword::MozCenter => 0.5,
+            TextAlignKeyword::Right | TextAlignKeyword::End | TextAlignKeyword::MozRight => 1.0,
+            _ => 0.0,
+        };
+        let along = match style.get_box().slow_clone_alignment_baseline() {
+            AlignmentBaseline::Middle => 0.5,
+            _ => 0.0,
+        };
+        let shift = Vec2::new(more.width * across, more.height * along);
+        let clip = clip.intersect(copy);
+        self.fill(clip, background_color(&style));
+        self.element(
+            cell,
+            origin + (copy.origin() - place.origin()) + shift,
+            clip,
+        );
     }
 
     fn draw_markers(&mut self, from: usize, row: i64) {

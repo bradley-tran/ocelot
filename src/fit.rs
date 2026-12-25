@@ -1,0 +1,482 @@
+//! Makes room for what is too wide: lines of code, tables, and rows of things that go on to the right.
+//!
+//! Other browsers let the user scroll such things sideways. In a terminal it is easier to read on
+//! below, so lines wrap, tables get narrower and rows continue in the next line.
+
+mod grids;
+mod tables;
+
+use std::collections::{HashMap, HashSet};
+
+use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId, QualName, ScrollBehavior, ns};
+use kurbo::{Point, Rect};
+use style::computed_values::flex_direction::T as FlexDirection;
+use style::properties::ComputedValues;
+use style::values::specified::FlexWrap;
+use style::values::specified::box_::{DisplayInside, Overflow};
+
+use crate::cell_font::{CELL_H, CELL_W};
+use crate::dom::{attr, tag};
+use crate::page::lay_out;
+use crate::paint::{Sight, border_box, height, look, text_place};
+
+/// Says what has changed about an element, in one word for each of [`WORDS`]. The styles in `page.rs`
+/// use it.
+const FIT: &str = "ocelot-fit";
+const WORDS: [(u16, &str); 11] = [
+    (TEXT, "text"),
+    (NARROW, "narrow"),
+    (ROW, "row"),
+    (GRID, "grid"),
+    (TABLE, "table"),
+    (TIGHT, "tight"),
+    (BREAK, "break"),
+    (PICTURE, "picture"),
+    (ITEM, "item"),
+    (START, "start"),
+    (ROOM, "room"),
+];
+/// Its lines wrap.
+const TEXT: u16 = 1;
+/// It is not wider than what it is in.
+const NARROW: u16 = 1 << 1;
+/// A row of boxes that goes on in the next line.
+const ROW: u16 = 1 << 2;
+/// A grid with everything below each other.
+const GRID: u16 = 1 << 3;
+/// A table with little space between its columns.
+const TABLE: u16 = 1 << 4;
+/// Also, its cells wrap even if the page does not want that.
+const TIGHT: u16 = 1 << 5;
+/// A cell with words that are so long that they have to be broken. Its table has this mark too.
+const BREAK: u16 = 1 << 6;
+/// A picture that is not wider than what it is in, and keeps its shape.
+const PICTURE: u16 = 1 << 7;
+/// Something in a [`ROW`] or [`GRID`].
+const ITEM: u16 = 1 << 8;
+/// Something that began outside of the window, so that a part of it could never be seen.
+const START: u16 = 1 << 9;
+/// Something that is as wide as its own style says now, because of the space beside it.
+const ROOM: u16 = 1 << 10;
+
+/// Tells the table layout to put a table into parts below each other, like on paper. Its numbers are
+/// how many columns at the start all of the parts have, how many others there are in each part, the
+/// space between the parts in pixels, and maybe how wide the columns are in relation to each other.
+const PARTS: &str = "ocelot-parts";
+
+/// Making something fit can show what is too wide in there.
+const MAX_ROUNDS: usize = 6;
+
+/// Without this much room, nothing can be done.
+const LEAST_CELLS: f64 = 5.0;
+
+/// Something that is too wide.
+struct Wide {
+    /// What scrolls sideways in other browsers, or nothing if that is the whole page.
+    area: Option<NodeId>,
+    /// The text or picture that sticks out of the area, with its place in there.
+    thing: Rect,
+    /// The element that it belongs to and everything around it up to the area, with their places too.
+    chain: Vec<(NodeId, Rect)>,
+    /// Where the room ends.
+    end: f64,
+    /// The boxes around it that the page has placed freely.
+    placed: Vec<NodeId>,
+}
+
+/// What has changed about an element.
+#[derive(Clone, Default, PartialEq)]
+struct Marks {
+    words: u16,
+    parts: Option<Parts>,
+    /// What is added to its own styles.
+    style: String,
+    /// How wide it can be, in pixels, if [`ROOM`] is among the words.
+    room: u32,
+}
+
+/// How the columns of a table are shared out among its parts.
+#[derive(Clone, PartialEq)]
+struct Parts {
+    /// How many columns at the start all of the parts have.
+    lead: usize,
+    /// How many others there are in each part.
+    columns: usize,
+    /// How wide the page wants all of the columns, if that matters.
+    widths: Vec<f64>,
+}
+
+/// What has changed about the elements of a page.
+#[derive(Default)]
+pub struct Fitted {
+    marks: HashMap<NodeId, Marks>,
+    /// The own styles of elements before something was added to them.
+    styles: HashMap<NodeId, Option<String>>,
+    /// Where everything was on the page before. It is empty if nothing has changed.
+    places: HashMap<NodeId, Rect>,
+    /// How long the page was before.
+    height: f64,
+    /// How far scripts have scrolled areas to the side in which everything can be seen now.
+    scrolled: HashMap<NodeId, f64>,
+    /// Boxes that the page has placed freely, with something in them that has changed.
+    placed: HashSet<NodeId>,
+}
+
+impl Fitted {
+    /// Makes everything fit that can, but nothing in the boxes that are refused. The page has to be
+    /// laid out before, and is laid out afterwards.
+    pub fn new(doc: &mut BaseDocument, refused: &HashSet<NodeId>) -> Self {
+        let mut this = Self::default();
+        for _ in 0..MAX_ROUNDS {
+            let mut wide = find(doc);
+            wide.retain(|wide| wide.placed.iter().all(|id| !refused.contains(id)));
+            if wide.is_empty() {
+                break;
+            }
+            if this.places.is_empty() {
+                this.height = height(doc);
+                look(doc, &mut |node, sight| {
+                    if let Sight::Box { place, .. } = sight {
+                        this.places.insert(node.id, place);
+                    }
+                });
+            }
+            for wide in &wide {
+                this.placed.extend(&wide.placed);
+                if let Some(id) = wide.area
+                    && let Some(node) = doc.get_node_mut(id)
+                    && let left = std::mem::take(&mut node.scroll_offset_mut().x)
+                    && left != 0.0
+                {
+                    this.scrolled.insert(id, left);
+                }
+            }
+            if !this.mark(doc, &wide) {
+                break;
+            }
+            lay_out(doc);
+        }
+        this
+    }
+
+    /// Where an element was on the page before anything has changed, if anything has.
+    pub fn place_before(&self, id: NodeId) -> Option<Rect> {
+        self.places.get(&id).copied()
+    }
+
+    /// How long the page was before anything has changed, if anything has.
+    pub fn height_before(&self) -> Option<f64> {
+        (!self.is_empty()).then_some(self.height)
+    }
+
+    /// The elements that have changed.
+    pub fn changed(&self) -> impl Iterator<Item = NodeId> {
+        self.marks.keys().copied()
+    }
+
+    /// Boxes that the page has placed freely, with something in them that has changed.
+    pub fn placed(&self) -> impl Iterator<Item = NodeId> {
+        self.placed.iter().copied()
+    }
+
+    /// Scrolls areas to the side again. The page has to be laid out as it was before.
+    pub fn restore(&mut self, doc: &mut BaseDocument) {
+        for (id, left) in self.scrolled.drain() {
+            if let Some(node) = doc.get_node(id) {
+                let top = node.scroll_offset().y;
+                doc.scroll_to(id, left, top, ScrollBehavior::Instant);
+            }
+        }
+    }
+
+    /// Marks what has to change next so that these things fit. Tells whether there was anything.
+    fn mark(&mut self, doc: &mut BaseDocument, all: &[Wide]) -> bool {
+        let mut round = Round {
+            doc,
+            before: &self.marks,
+            next: HashMap::new(),
+            layouts: HashMap::new(),
+        };
+        for wide in all {
+            round.mark(wide);
+        }
+        let mut next = round.next;
+        next.retain(|id, marks| self.marks.get(id) != Some(marks) && *marks != Marks::default());
+        for (id, marks) in &next {
+            let words = WORDS.iter().filter(|(mark, _)| marks.words & mark != 0);
+            let words: Vec<_> = words.map(|(_, word)| *word).collect();
+            doc.mutate().set_attribute(*id, name(FIT), &words.join(" "));
+            if let Some(parts) = &marks.parts {
+                let mut numbers = format!("{} {} {CELL_H}", parts.lead, parts.columns);
+                for width in &parts.widths {
+                    numbers.push_str(&format!(" {width:.1}"));
+                }
+                doc.mutate().set_attribute(*id, name(PARTS), &numbers);
+            }
+            let mut style = marks.style.clone();
+            if marks.words & ROOM != 0 {
+                style.push_str(&format!("; max-width: {}px !important", marks.room));
+            }
+            if !style.is_empty() {
+                let own = doc.get_node(*id).and_then(|node| attr(node, "style"));
+                let own = self
+                    .styles
+                    .entry(*id)
+                    .or_insert_with(|| own.map(String::from));
+                let style = format!("{}; {style}", own.as_deref().unwrap_or_default());
+                doc.mutate().set_attribute(*id, name("style"), &style);
+            }
+        }
+        let has_changed = !next.is_empty();
+        self.marks.extend(next);
+        has_changed
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.marks.is_empty()
+    }
+
+    /// Changes everything back. The page has to be laid out again afterwards.
+    pub fn undo(&mut self, doc: &mut BaseDocument) {
+        for (id, marks) in self.marks.drain() {
+            if doc.get_node(id).is_some() {
+                doc.mutate().clear_attribute(id, name(FIT));
+                if marks.parts.is_some() {
+                    doc.mutate().clear_attribute(id, name(PARTS));
+                }
+            }
+        }
+        for (id, style) in self.styles.drain() {
+            match style {
+                _ if doc.get_node(id).is_none() => {}
+                Some(style) => doc.mutate().set_attribute(id, name("style"), &style),
+                None => doc.mutate().clear_attribute(id, name("style")),
+            }
+        }
+    }
+}
+
+fn name(attribute: &str) -> QualName {
+    QualName::new(None, ns!(), attribute.into())
+}
+
+/// Finds text and pictures that cannot be seen because they are too far to the right.
+fn find(doc: &BaseDocument) -> Vec<Wide> {
+    let mut all = Vec::new();
+    look(doc, &mut |node, sight| {
+        let Sight::Box { place, clip } = sight else {
+            return;
+        };
+        let picture = is_picture(node).then(|| Rect::from_origin_size(Point::ZERO, place.size()));
+        let Some(text) = picture.or_else(|| text_place(node)) else {
+            return;
+        };
+        let end = if clips(node) {
+            clip.x1.min(place.x1)
+        } else {
+            clip.x1
+        };
+        let is_out = place.x0 + text.x1 > end + CELL_W / 2.0;
+        if is_out && clip.height() > 0.0 && clip.width() >= 2.0 * CELL_W {
+            all.extend(Wide::new(doc, node, text));
+        }
+    });
+    all
+}
+
+impl Wide {
+    fn new(doc: &BaseDocument, node: &Node, mut thing: Rect) -> Option<Self> {
+        let root = doc.try_root_element()?.id;
+        let window = f64::from(doc.viewport().window_size.0);
+        let mut chain: Vec<(NodeId, Rect)> = Vec::new();
+        let (mut node, mut part) = (node, thing);
+        let (area, end) = loop {
+            let layout = node.unrounded_layout();
+            let width = f64::from(layout.size.width);
+            let is_page = node.id == root || (tag(node) == "body" && node.parent == Some(root));
+            let style = node.primary_styles()?;
+            let own = Rect::new(0.0, 0.0, width, layout.size.height.into());
+            chain.push((node.id, own));
+            if !is_page && clips(node) && part.x1 > width + CELL_W / 2.0 {
+                // Pages use the other kinds for what they do not want to show.
+                let overflow = style.get_box().overflow_x;
+                let end = width - f64::from(layout.border.right + layout.padding.right);
+                let is_area = matches!(overflow, Overflow::Auto | Overflow::Scroll);
+                break is_area.then_some((Some(node.id), end))?;
+            }
+            if node.id == root {
+                // What is all outside is a menu that comes in from there.
+                let mut tables = chain.iter().filter_map(|(id, _)| doc.get_node(*id));
+                let starts_inside = tables.any(|node| node.flags.is_table_root())
+                    || chain.iter().all(|(_, place)| place.x0 < window - CELL_W);
+                let is_out = part.x1 > window + CELL_W / 2.0 && starts_inside;
+                break is_out.then_some((None, window))?;
+            }
+            let is_loose = node.is_out_of_flow() || !style.get_box().transform.0.is_empty();
+            if style.get_effects().opacity == 0.0 || (is_loose && width < window * 0.9) {
+                return None;
+            }
+            let origin = border_box(node, Point::ZERO).origin().to_vec2();
+            part = part + origin;
+            thing = thing + origin;
+            for (_, place) in &mut chain {
+                *place = *place + origin;
+            }
+            node = doc.get_node(node.containing_block()?)?;
+        };
+        let mut placed = Vec::new();
+        for (id, _) in &chain {
+            placed.extend(doc.get_node(*id).filter(|node| node.is_out_of_flow()));
+        }
+        while let Some(around) = node.containing_block().and_then(|id| doc.get_node(id)) {
+            node = around;
+            placed.extend(Some(node).filter(|node| node.is_out_of_flow()));
+        }
+        let placed = placed.into_iter().map(|node| node.id).collect();
+        Some(Self {
+            area,
+            thing,
+            chain,
+            end,
+            placed,
+        })
+    }
+
+    /// Whether something ends where it cannot be seen anymore.
+    fn is_out(&self, place: &Rect) -> bool {
+        place.x1 > self.end + CELL_W / 2.0
+    }
+}
+
+/// Works out what has to change next.
+struct Round<'a> {
+    doc: &'a BaseDocument,
+    /// What has changed already.
+    before: &'a HashMap<NodeId, Marks>,
+    /// How everything that has to change is marked then.
+    next: HashMap<NodeId, Marks>,
+    /// Whether tables only put the parts of the page next to each other.
+    layouts: HashMap<NodeId, bool>,
+}
+
+impl<'a> Round<'a> {
+    fn marks(&self, id: NodeId) -> Marks {
+        self.before.get(&id).cloned().unwrap_or_default()
+    }
+
+    fn add(&mut self, id: NodeId, words: u16) {
+        let marks = self.marks(id);
+        self.next.entry(id).or_insert(marks).words |= words;
+    }
+
+    /// Splits a grid into parts below each other if it is a table. Tells whether it is one.
+    fn split_grid(&mut self, grid: &Node, room: f64) -> bool {
+        let is_split = |marks: Option<&Marks>| marks.is_some_and(|it| !it.style.is_empty());
+        if is_split(self.before.get(&grid.id)) || is_split(self.next.get(&grid.id)) {
+            return true;
+        }
+        let styles = grids::split(self.doc, grid, room).unwrap_or_default();
+        let is_table = !styles.is_empty();
+        for (id, style) in styles {
+            self.add(id, 0);
+            self.next.entry(id).or_default().style = style;
+        }
+        is_table
+    }
+
+    /// How a box gets narrower that sticks out by itself. First it can be as wide as what it is in,
+    /// and then it only gets the room that is left beside other things. Things in tables have to wait
+    /// for that until the tables `are_done`.
+    fn narrow(&mut self, wide: &Wide, index: usize, are_done: bool) -> u16 {
+        let (id, place) = wide.chain[index];
+        let mut words = NARROW;
+        if place.x0 < -CELL_W / 2.0 {
+            words |= START;
+        }
+        let has_room = wide.chain.get(index + 1).is_some_and(|(around, place)| {
+            let around = self.doc.get_node(*around);
+            !wide.is_out(place) || (are_done && around.is_some_and(tables::is_part))
+        });
+        let room = wide.end - place.x0;
+        let marks = self.marks(id);
+        if marks.words & NARROW != 0 && has_room && room >= LEAST_CELLS * CELL_W {
+            words |= ROOM;
+            self.next.entry(id).or_insert(marks).room = room as u32;
+        }
+        words
+    }
+
+    /// Adds what has to change for something that is too wide.
+    fn mark(&mut self, wide: &Wide) {
+        let tables = tables::around(self.doc, wide);
+        let range = self.fit_tables(&tables);
+        let is_in_cell = tables.iter().any(|table| !self.is_layout(table));
+        let are_done = tables.iter().all(|table| self.is_done(table));
+        let last = wide.chain.len() - 1;
+        for (index, (id, place)) in wide.chain.iter().enumerate() {
+            let node = self.doc.get_node(*id).filter(|node| node.is_element());
+            let Some(node) = node.filter(|node| range.contains(&index) && !node.is_anonymous())
+            else {
+                continue;
+            };
+            let Some(style) = node.primary_styles() else {
+                continue;
+            };
+            if tables::is_part(node) {
+                continue;
+            }
+            let is_end = Some(*id) == wide.area || (wide.area.is_none() && index == last);
+            let mut words = 0;
+            if index == 0 {
+                words |= match is_picture(node) {
+                    true => PICTURE,
+                    // Here, [`TIGHT`] makes lines wrap.
+                    false if is_in_cell => 0,
+                    false => TEXT,
+                };
+            } else if wide.is_out(match index {
+                1 => &wide.thing,
+                _ => &wide.chain[index - 1].1,
+            }) {
+                words |= match direction_change(&style) {
+                    GRID if self.split_grid(node, wide.end - place.x0) => 0,
+                    change => change,
+                };
+                if words != 0 {
+                    for item in node.layout_children.borrow().iter().flatten() {
+                        self.add(*item, ITEM);
+                    }
+                }
+            }
+            if wide.is_out(place) && !is_end && words != PICTURE {
+                words |= self.narrow(wide, index, are_done);
+            }
+            self.add(*id, words);
+        }
+    }
+}
+
+/// How a box with things beside each other can have some of them below the others.
+fn direction_change(style: &ComputedValues) -> u16 {
+    let position = style.get_position();
+    let is_row = matches!(
+        position.flex_direction,
+        FlexDirection::Row | FlexDirection::RowReverse
+    );
+    let wrap = FlexWrap::WRAP | FlexWrap::WRAP_REVERSE;
+    match style.clone_display().inside() {
+        DisplayInside::Flex if is_row && !position.flex_wrap.intersects(wrap) => ROW,
+        DisplayInside::Grid => GRID,
+        _ => 0,
+    }
+}
+
+fn is_picture(node: &Node) -> bool {
+    let element = node.element_data();
+    element.is_some_and(|element| element.image_data().is_some())
+}
+
+fn clips(node: &Node) -> bool {
+    let style = node.primary_styles();
+    style.is_some_and(|style| !matches!(style.get_box().overflow_x, Overflow::Visible))
+}

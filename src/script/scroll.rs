@@ -8,12 +8,14 @@
 //! screen. Then the area scrolls to its end, and then the page goes on.
 
 use crate::cell_font::CELL_H;
-use crate::unfold::Area;
+use crate::unfold::{Area, Moved};
 
 /// The open areas of the last drawing. All positions are in pixels.
 #[derive(Default)]
 pub struct Areas {
     pub list: Vec<Area>,
+    /// What else has made the drawing longer than the page.
+    pub moved: Vec<Moved>,
     /// How much longer the drawing is than the page.
     pub grown: f64,
     /// How far the page can scroll.
@@ -34,12 +36,12 @@ impl Areas {
     /// Where the page and the areas are when the drawing is at `top`.
     fn at(&self, top: f64) -> (f64, Vec<f64>) {
         let mut scrolls = Vec::new();
-        if self.list.is_empty() {
+        if self.list.is_empty() && self.moved.is_empty() {
             return (top, scrolls);
         }
-        let reached = self.flow().filter(|area| area.now <= top);
-        let start = reached.map(|area| area.before).reduce(f64::max);
-        let grown = self.grown_before(|area| area.now > top);
+        let reached = self.flow().filter(|(_, now)| *now <= top);
+        let start = reached.map(|(before, _)| before).reduce(f64::max);
+        let grown = self.grown_before(|_, now| now > top);
         let page = start.map_or(top, |start| start.max(top - grown));
         let page = page.min(self.last).max(0.0);
         for (index, area) in self.list.iter().enumerate() {
@@ -53,8 +55,8 @@ impl Areas {
 
     /// Which part of the drawing scripts want on screen that have moved the page to `page`.
     pub fn find(&self, page: f64) -> f64 {
-        if self.flow().any(|area| area.before < page) {
-            page + self.grown_before(|area| area.before >= page)
+        if self.flow().any(|(before, _)| before < page) {
+            page + self.grown_before(|before, _| before >= page)
         } else {
             page
         }
@@ -80,16 +82,21 @@ impl Areas {
         Some((area.now + area.scroll - self.on_screen(index, page, &scrolls)).max(0.0))
     }
 
-    /// The areas that make the page longer, because they are not in others or fixed to the window.
-    fn flow(&self) -> impl Iterator<Item = &Area> {
+    /// Where things start that make the page longer, before and now. Areas in others or fixed to the
+    /// window do not.
+    fn flow(&self) -> impl Iterator<Item = (f64, f64)> {
         let areas = self.list.iter();
-        areas.filter(|area| area.outer.is_none() && !area.is_stuck)
+        let areas = areas.filter(|area| area.outer.is_none() && !area.is_stuck);
+        let moved = self.moved.iter().map(|moved| (moved.before, moved.now));
+        areas.map(|area| (area.before, area.now)).chain(moved)
     }
 
-    /// How much the drawing has grown up to the first of the areas that are still to come.
-    fn grown_before(&self, is_to_come: impl Fn(&Area) -> bool) -> f64 {
-        let to_come = self.flow().filter(|area| is_to_come(area));
-        to_come.fold(self.grown, |grown, area| grown.min(area.now - area.before))
+    /// How much the drawing has grown up to the first of these that is still to come.
+    fn grown_before(&self, is_to_come: impl Fn(f64, f64) -> bool) -> f64 {
+        let to_come = self
+            .flow()
+            .filter(|(before, now)| is_to_come(*before, *now));
+        to_come.fold(self.grown, |grown, (before, now)| grown.min(now - before))
     }
 
     /// Where the window has an area, with the page at `page` and the areas before it at `scrolls`.

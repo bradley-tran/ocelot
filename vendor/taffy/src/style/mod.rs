@@ -94,6 +94,11 @@ pub trait CoreStyle {
     fn is_block(&self) -> bool {
         false
     }
+    /// Whether a root node with an `auto` width is as wide as the space that it has
+    #[inline(always)]
+    fn stretches_as_root(&self) -> bool {
+        self.is_block()
+    }
     /// Is it a compressible replaced element: a replaced element (image, video, canvas, ...) or a
     /// form control with an intrinsic size (`input`, `select`, `textarea`, `meter`, ...)?
     /// Such boxes resolve an `auto` width to their intrinsic size rather than being stretched by

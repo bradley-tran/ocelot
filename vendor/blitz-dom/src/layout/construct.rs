@@ -8,6 +8,7 @@ use parley::StyleProperty;
 use style::{
     computed_values::position::T as PositionProperty,
     data::ElementData as StyloElementData,
+    selector_parser::PseudoElement,
     shared_lock::StylesheetGuards,
     values::{
         computed::{Content, ContentItem, Display, Float},
@@ -139,8 +140,15 @@ impl LayoutChildren {
         container_node_id: NodeId,
         doc: &mut BaseDocument,
     ) -> NodeId {
-        use style::selector_parser::PseudoElement;
+        self.create_anonymous(container_node_id, &PseudoElement::ServoAnonymousBox, doc)
+    }
 
+    fn create_anonymous(
+        &mut self,
+        container_node_id: NodeId,
+        pseudo: &PseudoElement,
+        doc: &mut BaseDocument,
+    ) -> NodeId {
         const NAME: QualName = QualName {
             prefix: None,
             ns: ns!(html),
@@ -155,11 +163,9 @@ impl LayoutChildren {
         let parent_style = doc.nodes[container_node_id].primary_styles().unwrap();
         let read_guard = doc.guard.read();
         let guards = StylesheetGuards::same(&read_guard);
-        let style = doc.stylist.style_for_anonymous::<BlitzNode>(
-            &guards,
-            &PseudoElement::ServoAnonymousBox,
-            &parent_style,
-        );
+        let style = doc
+            .stylist
+            .style_for_anonymous::<BlitzNode>(&guards, pseudo, &parent_style);
         let mut stylo_element_data = StyloElementData {
             damage: ALL_DAMAGE,
             ..Default::default()
@@ -606,74 +612,156 @@ fn collect_layout_children_with_wrap(
         // layout children (text nodes carry no style and cannot be laid out
         // as block/flex/grid items).
         _ => {
-            let mut classification = FlowClassification::default();
-            classify_flow_children(doc, container_node_id, &mut classification);
-
-            // Inline box whose in-flow content is block-level only: it is laid out as block
-            // boxes, so paint must not draw its own box over them.
-            if doc.nodes[container_node_id]
-                .display_style()
-                .is_some_and(|display| display.is_inline_flow())
-                && !classification.all_inline
-                && !classification.has_inline_level
-            {
-                doc.nodes[container_node_id]
-                    .flags
-                    .insert(NodeFlags::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN);
+            if let Some(with_tables) = wrap_rows_in_tables(doc, container_node_id, out) {
+                let children =
+                    std::mem::replace(&mut doc.nodes[container_node_id].children, with_tables);
+                collect_flow_children(doc, container_node_id, out);
+                doc.nodes[container_node_id].children = children;
+            } else {
+                collect_flow_children(doc, container_node_id, out);
             }
-
-            if classification.all_out_of_flow {
-                // Contents-transparent: a display:contents child may be
-                // holding the out-of-flow elements (otherwise the contents
-                // node itself would be pushed as a layout box).
-                let wrap = Some(WrapContext {
-                    container_node_id,
-                    needs_wrap: text_item_needs_wrap,
-                });
-                return push_hoisted_children_and_pseudos(doc, container_node_id, out, wrap);
-            }
-
-            // TODO: fix display:contents
-            if classification.all_inline {
-                let existing_layout = doc.nodes[container_node_id]
-                    .element_data_mut()
-                    .and_then(|el| el.inline_layout_data.take());
-                let layout = existing_layout.unwrap_or_else(|| Box::new(TextLayout::new()));
-
-                // Queue node for inline layout construction. Deferring construction of inline layouts to a
-                // dedicated phase allows us to multithread the expensive text shaping step.
-                doc.deferred_construction_nodes.push(ConstructionTask {
-                    node_id: container_node_id,
-                    data: ConstructionTaskData::InlineLayout(layout),
-                });
-                doc.nodes[container_node_id]
-                    .flags
-                    .insert(NodeFlags::IS_INLINE_ROOT);
-
-                find_inline_layout_embedded_boxes(doc, container_node_id, &mut out.children);
-                return;
-            }
-
-            // If the children are either all inline or all block then simply return the regular children
-            // as the layout children
-            if classification.all_block & !classification.has_contents {
-                return push_non_whitespace_children_and_pseudos(
-                    &mut out.children,
-                    &doc.nodes[container_node_id],
-                );
-            } else if classification.all_inline & !classification.has_contents {
-                return push_children_and_pseudos(&mut out.children, &doc.nodes[container_node_id]);
-            }
-
-            collect_complex_layout_children(
-                doc,
-                container_node_id,
-                out,
-                ChildFlow::Block,
-                block_item_needs_wrap,
-            );
         }
     }
+}
+
+/// Puts rows that are not in a table into anonymous tables, together with the captions, columns and
+/// other rows beside them (<https://www.w3.org/TR/CSS22/tables.html#anonymous-boxes>). Returns the
+/// children of the container with these tables in the place of what is in them, or `None` if there
+/// are no such rows.
+fn wrap_rows_in_tables(
+    doc: &mut BaseDocument,
+    container_node_id: NodeId,
+    out: &mut LayoutChildren,
+) -> Option<ThinVec<NodeId>> {
+    let inside = |doc: &BaseDocument, id: NodeId| {
+        let style = doc.nodes[id].primary_styles()?;
+        let is_in_flow = !style.clone_position().is_absolutely_positioned()
+            && style.clone_float() == Float::None;
+        is_in_flow.then(|| style.clone_display().inside())
+    };
+    let is_row = |doc: &BaseDocument, id: NodeId| {
+        matches!(
+            inside(doc, id),
+            Some(
+                DisplayInside::TableRow
+                    | DisplayInside::TableRowGroup
+                    | DisplayInside::TableHeaderGroup
+                    | DisplayInside::TableFooterGroup
+            )
+        )
+    };
+    let children = doc.nodes[container_node_id].children.clone();
+    if !children.iter().any(|id| is_row(doc, *id)) {
+        return None;
+    }
+
+    let is_part = |doc: &BaseDocument, id: NodeId| {
+        let node = &doc.nodes[id];
+        let is_caption = |display: Display| display.outside() == DisplayOutside::TableCaption;
+        is_row(doc, id)
+            || node.is_whitespace_node()
+            || node.data.kind() == NodeKind::Comment
+            || node.display_style().is_some_and(is_caption)
+            || matches!(
+                inside(doc, id),
+                Some(
+                    DisplayInside::TableColumn
+                        | DisplayInside::TableColumnGroup
+                        | DisplayInside::TableCell
+                )
+            )
+    };
+    let mut with_tables = ThinVec::new();
+    let mut rest = &children[..];
+    while !rest.is_empty() {
+        let count = rest.iter().take_while(|id| is_part(doc, **id)).count();
+        let (parts, others) = rest.split_at(count);
+        if parts.iter().any(|id| is_row(doc, *id)) {
+            let pseudo = PseudoElement::ServoAnonymousTable;
+            let table = out.create_anonymous(container_node_id, &pseudo, doc);
+            doc.nodes[table].children.extend(parts.iter().copied());
+            with_tables.push(table);
+        } else {
+            with_tables.extend(parts.iter().copied());
+        }
+        with_tables.extend(others.first().copied());
+        rest = others.get(1..).unwrap_or_default();
+    }
+    Some(with_tables)
+}
+
+/// Collects the layout children of a flow container.
+fn collect_flow_children(
+    doc: &mut BaseDocument,
+    container_node_id: NodeId,
+    out: &mut LayoutChildren,
+) {
+    let mut classification = FlowClassification::default();
+    classify_flow_children(doc, container_node_id, &mut classification);
+
+    // Inline box whose in-flow content is block-level only: it is laid out as block
+    // boxes, so paint must not draw its own box over them.
+    if doc.nodes[container_node_id]
+        .display_style()
+        .is_some_and(|display| display.is_inline_flow())
+        && !classification.all_inline
+        && !classification.has_inline_level
+    {
+        doc.nodes[container_node_id]
+            .flags
+            .insert(NodeFlags::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN);
+    }
+
+    if classification.all_out_of_flow {
+        // Contents-transparent: a display:contents child may be
+        // holding the out-of-flow elements (otherwise the contents
+        // node itself would be pushed as a layout box).
+        let wrap = Some(WrapContext {
+            container_node_id,
+            needs_wrap: text_item_needs_wrap,
+        });
+        return push_hoisted_children_and_pseudos(doc, container_node_id, out, wrap);
+    }
+
+    // TODO: fix display:contents
+    if classification.all_inline {
+        let existing_layout = doc.nodes[container_node_id]
+            .element_data_mut()
+            .and_then(|el| el.inline_layout_data.take());
+        let layout = existing_layout.unwrap_or_else(|| Box::new(TextLayout::new()));
+
+        // Queue node for inline layout construction. Deferring construction of inline layouts to a
+        // dedicated phase allows us to multithread the expensive text shaping step.
+        doc.deferred_construction_nodes.push(ConstructionTask {
+            node_id: container_node_id,
+            data: ConstructionTaskData::InlineLayout(layout),
+        });
+        doc.nodes[container_node_id]
+            .flags
+            .insert(NodeFlags::IS_INLINE_ROOT);
+
+        find_inline_layout_embedded_boxes(doc, container_node_id, &mut out.children);
+        return;
+    }
+
+    // If the children are either all inline or all block then simply return the regular children
+    // as the layout children
+    if classification.all_block & !classification.has_contents {
+        return push_non_whitespace_children_and_pseudos(
+            &mut out.children,
+            &doc.nodes[container_node_id],
+        );
+    } else if classification.all_inline & !classification.has_contents {
+        return push_children_and_pseudos(&mut out.children, &doc.nodes[container_node_id]);
+    }
+
+    collect_complex_layout_children(
+        doc,
+        container_node_id,
+        out,
+        ChildFlow::Block,
+        block_item_needs_wrap,
+    );
 }
 
 /// Extract the text generated by a pseudo-element's `content` property

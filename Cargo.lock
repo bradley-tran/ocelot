@@ -1755,6 +1755,7 @@ dependencies = [
  "stylo",
  "stylo_dom",
  "stylo_static_prefs",
+ "taffy",
  "tokio",
  "tokio-tungstenite",
  "unicode-width",

@@ -14,6 +14,8 @@ use crate::paint::Action;
 use crate::storage::Sites;
 use crate::unfold::Unfolded;
 
+mod wide;
+
 fn open(html: &str, cols: usize) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
     let mut doc = page::parse(&html.into(), cols, 40, None, None, "");
@@ -115,6 +117,27 @@ fn boxes_below_floats_do_not_cover_text() {
     let first = "one              old\ntwo\nthree";
     assert_eq!(page(16), format!("{first}\nnew below\nlast"));
     assert_eq!(page(80), format!("{first}\n\n\nnew below\nlast"));
+}
+
+#[test]
+fn pages_are_as_wide_as_the_window() {
+    let line = "a line that is longer than the window";
+    for display in ["block", "flex", "grid", "inline-flex"] {
+        for style in ["", "body { width: 100% }", "html { max-width: 100vw }"] {
+            let html = format!(
+                "<style>html {{ display: {display}; flex-direction: column }}
+                body {{ min-width: 0 }} {style}</style>
+                <div style='white-space: nowrap; overflow: hidden'>{line}</div><p>{line}"
+            );
+            let expected = [
+                "a line that is l",
+                "a line that is",
+                "longer than the",
+                "window",
+            ];
+            assert_eq!(lines(&html, 16), expected, "{display} {style}");
+        }
+    }
 }
 
 #[test]
@@ -427,7 +450,9 @@ fn table_columns_fit_their_words() {
     };
     let fitting = "Day     People\n31/12/2015 7.558.956";
     for cell in ["", "width: 3em", "width: 3em; box-sizing: border-box"] {
-        assert_eq!(table("text-align: center", cell), (fitting.into(), 0));
+        for css in ["text-align: center", "display: block; text-align: center"] {
+            assert_eq!(table(css, cell), (fitting.into(), 0), "{css}, {cell}");
+        }
     }
     // A column that is wide enough keeps its width.
     let (text, _) = table("", "width: 160px; text-align: left");
@@ -498,6 +523,39 @@ fn captions_leave_the_columns_of_a_table_alone() {
         <table cellspacing=0><caption style='width: 400px'>Title</caption>
         <tr><td style='width: 8px'>one<td>two<tr><td>three<td>four</table>";
     assert_eq!(lines(html, 40), ["Title", "one  two", "threefour"]);
+}
+
+#[test]
+fn rows_do_not_need_a_table() {
+    let rows = "<tr><td>one<td>two<tr><td>three<td>four";
+    let cases: [(&str, &[&str]); 4] = [
+        // Many pages do this so that wide tables scroll.
+        ("<table>", &["one   two", "three four"]),
+        (
+            "<table><caption>title</caption><tbody>",
+            &["title", "one   two", "three four"],
+        ),
+        (
+            "<table><thead><tr><td>1<td>2</thead><tbody>",
+            &["1     2", "one   two", "three four"],
+        ),
+        (
+            "<table><tbody style='display: block'>",
+            &["one   two", "three four"],
+        ),
+    ];
+    for (start, expected) in cases {
+        let style = "table { display: block; border-spacing: 0 } td { padding: 0 8px 0 0 }
+            caption { text-align: left }";
+        let html = format!("<style>{style}</style>{start}{rows}</table>end");
+        assert_eq!(lines(&html, 40), [expected, &["end"]].concat(), "{start}");
+    }
+    let html =
+        "<style>.r { display: table-row } i { display: table-cell; padding-right: 8px }</style>
+        before <div class=r><i>one</i><i>two</i></div> <div class=r><i>three</i><i>four</i></div>
+        after";
+    let expected = ["before", "one   two", "three four", "after"];
+    assert_eq!(lines(html, 40), expected);
 }
 
 #[test]

@@ -38,10 +38,13 @@ impl UserAgentStylesheet {
         Self(DocumentStyleSheet(ServoArc::new(data)))
     }
 
-    /// The default user-agent stylesheet ([`DEFAULT_CSS`]), parsed once.
+    /// The default user-agent stylesheet ([`DEFAULT_CSS`] and the style of anonymous tables),
+    /// parsed once.
     pub fn default_sheet() -> Self {
-        static SHEET: LazyLock<UserAgentStylesheet> =
-            LazyLock::new(|| UserAgentStylesheet::parse(DEFAULT_CSS));
+        static SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
+            const ANONYMOUS_TABLE: &str = "*|*::-servo-anonymous-table { display: table }";
+            UserAgentStylesheet::parse(&format!("{DEFAULT_CSS}\n{ANONYMOUS_TABLE}"))
+        });
         SHEET.clone()
     }
 

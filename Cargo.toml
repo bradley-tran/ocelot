@@ -39,6 +39,7 @@ serde = { version = "1", features = ["derive"] }
 stylo = "0.26"
 stylo_dom = "0.26"
 stylo_static_prefs = "0.26"
+taffy = { version = "0.17", default-features = false }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false }
 unicode-width = "0.2"

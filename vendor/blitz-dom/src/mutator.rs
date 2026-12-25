@@ -769,7 +769,8 @@ impl DocumentMutator<'_> {
                     | local_name!("src")
                     | local_name!("srcdoc")
                     | local_name!("span")
-            );
+            )
+            || &**attr == crate::layout::table::Parts::ATTRIBUTE;
         // A table's `cellpadding` is a presentational hint on its cells, not on the table.
         let restyles_cells = *attr == local_name!("cellpadding")
             && node.data.is_element_with_tag_name(&local_name!("table"));
@@ -1355,6 +1356,7 @@ impl<'doc> DocumentMutator<'doc> {
                     self.recompute_is_animating = true;
                 }
                 SpecialElementData::TableRoot(_) => {}
+                SpecialElementData::CopyOf(_) => {}
                 SpecialElementData::TextInput(_) => {}
                 SpecialElementData::CheckboxInput(_) => {}
                 #[cfg(feature = "file-input")]

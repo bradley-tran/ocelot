@@ -168,6 +168,78 @@ input[type="checkbox"], input[type="radio"] {
     grid-template-rows: none !important;
     grid-auto-rows: auto !important;
 }
+/* What is too wide for its area or for the page wraps or gets narrower. See `fit.rs`. */
+[ocelot-fit~="text"], [ocelot-fit~="text"] * {
+    text-wrap-mode: wrap !important;
+    overflow-wrap: break-word !important;
+}
+pre[ocelot-fit~="text"], pre [ocelot-fit~="text"] {
+    text-indent: 16px hanging each-line !important;
+}
+[ocelot-fit~="picture"] {
+    box-sizing: border-box !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    height: auto !important;
+}
+[ocelot-fit~="narrow"] {
+    box-sizing: border-box !important;
+    min-width: 0 !important;
+}
+[ocelot-fit~="narrow"]:not([ocelot-fit~="room"]) {
+    max-width: 100% !important;
+}
+[ocelot-fit~="start"] {
+    left: 0 !important;
+    right: auto !important;
+    margin-left: 0 !important;
+}
+[ocelot-fit~="row"] {
+    flex-wrap: wrap !important;
+}
+[ocelot-fit~="grid"] {
+    grid-template-columns: 100% !important;
+    grid-template-areas: none !important;
+    grid-auto-flow: row !important;
+}
+[ocelot-fit~="item"] {
+    grid-area: auto !important;
+    min-width: 0 !important;
+}
+[ocelot-fit~="item"]:not([ocelot-fit~="room"]) {
+    max-width: 100% !important;
+}
+[ocelot-fit~="table"] {
+    width: auto !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    border-spacing: 0 !important;
+}
+[ocelot-parts] {
+    table-layout: auto !important;
+}
+[ocelot-parts][ocelot-fit~="narrow"] {
+    width: 100% !important;
+}
+[ocelot-fit~="table"] :is(td, th) {
+    padding-left: 0 !important;
+    padding-right: 8px !important;
+    border-left-width: 0 !important;
+    border-right-width: 0 !important;
+}
+:root [ocelot-fit~="table"] [ocelot-upright] {
+    margin: 0 !important;
+}
+[ocelot-fit~="tight"] :is(td, th) {
+    width: auto !important;
+    min-width: auto !important;
+}
+[ocelot-fit~="tight"] :is(td, th), [ocelot-fit~="tight"] :is(td, th) * {
+    text-wrap-mode: wrap !important;
+}
+:is(td, th)[ocelot-fit~="break"], :is(td, th)[ocelot-fit~="break"] * {
+    overflow-wrap: anywhere !important;
+}
 "#;
 
 /// A loaded page, laid out and drawn for one terminal width.

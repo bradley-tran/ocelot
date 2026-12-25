@@ -214,7 +214,7 @@ fn compute_in_flow_root_layout(
         let parent_size = available_space.into_options();
         let style = tree.get_core_container_style(root);
 
-        if style.is_block() {
+        if style.stretches_as_root() {
             // Pull these out earlier to avoid borrowing issues
             let aspect_ratio = style.aspect_ratio();
             let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));

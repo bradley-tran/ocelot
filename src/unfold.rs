@@ -21,6 +21,7 @@ use style::values::specified::box_::{DisplayInside, Overflow};
 
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::dom::{around, inside, tag};
+use crate::fit::Fitted;
 use crate::forms::Control;
 use crate::page::lay_out;
 use crate::paint::{self, Sight, border_box, look, text_place};
@@ -40,12 +41,24 @@ pub struct Unfolded {
     opened: HashMap<NodeId, Opened>,
     /// The areas that are open now. Those that are in others come after them.
     pub areas: Vec<Area>,
+    /// What else has made the page longer.
+    pub moved: Vec<Moved>,
     /// How long the page was before, in pixels.
     pub height: f64,
+    /// What wraps or got narrower.
+    fitted: Fitted,
     /// Boxes that the page has placed freely, with an area that is in them.
     placed: Vec<(NodeId, NodeId)>,
     /// Boxes that do not grow by themselves with one that is placed freely in them, which comes first.
     around: Vec<(NodeId, NodeId)>,
+}
+
+/// Where something starts that got longer because it is narrower now.
+pub struct Moved {
+    /// Where it was on the page.
+    pub before: f64,
+    /// Where it is now.
+    pub now: f64,
 }
 
 /// An area that is open. All of its numbers are pixels.
@@ -89,8 +102,12 @@ impl Unfolded {
     pub fn new(doc: &mut BaseDocument) -> Self {
         let mut refused = HashSet::new();
         loop {
-            let mut this = Self::default();
+            let mut this = Self {
+                fitted: Fitted::new(doc, &refused),
+                ..Self::default()
+            };
             this.open_all(doc, &refused);
+            this.add_moved(doc);
             let covering = this.covering(doc);
             if covering.is_empty() {
                 return this;
@@ -102,7 +119,7 @@ impl Unfolded {
 
     /// Changes everything back, lays the page out again and scrolls its areas to where they were.
     pub fn undo(&mut self, doc: &mut BaseDocument) {
-        if self.opened.is_empty() {
+        if self.opened.is_empty() && self.fitted.is_empty() {
             return;
         }
         self.fold(doc);
@@ -110,10 +127,12 @@ impl Unfolded {
         for area in &self.areas {
             area.restore(doc);
         }
+        self.fitted.restore(doc);
     }
 
     /// Changes everything back. The page has to be laid out again afterwards.
     pub fn fold(&mut self, doc: &mut BaseDocument) {
+        self.fitted.undo(doc);
         for (id, opened) in std::mem::take(&mut self.opened) {
             if doc.get_node(id).is_none() {
                 continue;
@@ -158,6 +177,38 @@ impl Unfolded {
         }
     }
 
+    /// Notes where things are that got longer without scrolling, so that what comes after them can be
+    /// found.
+    fn add_moved(&mut self, doc: &mut BaseDocument) {
+        if let Some(height) = self.fitted.height_before() {
+            self.height = height;
+        }
+        for id in self.fitted.changed() {
+            let Some((node, before)) = doc.get_node(id).zip(self.fitted.place_before(id)) else {
+                continue;
+            };
+            let is_in_flow = |node: &Node| {
+                let style = node.primary_styles();
+                style.is_some_and(|style| {
+                    matches!(
+                        style.clone_position(),
+                        Position::Static | Position::Relative
+                    )
+                })
+            };
+            let is_open = |node: &Node| self.areas.iter().any(|area| area.id == node.id);
+            let mut boxes = std::iter::successors(Some(node), |node| {
+                node.containing_block().and_then(|id| doc.get_node(id))
+            });
+            if boxes.all(|node| is_in_flow(node) && !is_open(node)) {
+                self.moved.push(Moved {
+                    before: before.y0,
+                    now: place(doc, node).y0,
+                });
+            }
+        }
+    }
+
     fn describe(&self, doc: &mut BaseDocument, id: NodeId) -> Option<Area> {
         let node = doc.get_node(id)?;
         let place = place(doc, node);
@@ -170,9 +221,18 @@ impl Unfolded {
             next = node.containing_block().and_then(|id| doc.get_node(id));
             outer = next.and_then(|node| self.areas.iter().position(|area| area.id == node.id));
         }
-        let start = outer
+        let mut before = place;
+        let mut start = outer
             .and_then(|outer| doc.get_node(self.areas[outer].id))
             .map_or(0.0, |outer| self::place(doc, outer).y0);
+        if let Some(place) = self.fitted.place_before(id) {
+            let outer = outer.map(|outer| &self.areas[outer]);
+            before = place;
+            start = outer.map_or(0.0, |outer| {
+                let place = self.fitted.place_before(outer.id);
+                place.map_or(outer.before, |place| place.y0) - outer.scroll
+            });
+        }
         let window = doc.viewport().window_size;
         let hidden = f64::from(node.final_layout().scroll_height());
         let is_reversed = is_reversed(node);
@@ -183,7 +243,7 @@ impl Unfolded {
         Some(Area {
             id,
             outer,
-            before: place.y0 - start,
+            before: before.y0 - start,
             now: place.y0,
             hidden,
             scroll,
@@ -302,14 +362,21 @@ impl Unfolded {
     fn covering(&self, doc: &BaseDocument) -> HashSet<NodeId> {
         let window = doc.viewport().window_size;
         let window = (f64::from(window.0), f64::from(window.1));
-        let grown = self.placed.iter().filter_map(|(id, area)| {
+        let opened = self.placed.iter().filter_map(|(id, area)| {
             let before = self.opened.get(id)?.place;
+            Some((*id, *area, before))
+        });
+        let fitted = self.fitted.placed().filter_map(|id| {
+            let before = self.fitted.place_before(id)?;
+            Some((id, id, before))
+        });
+        let grown = opened.chain(fitted).filter_map(|(id, area, before)| {
             // This is all that there is to see at first, whatever is behind it.
             let is_everything =
                 before.width() >= window.0 * 0.9 && before.height() >= window.1 * 0.9;
-            let mut place = place(doc, doc.get_node(*id)?);
+            let mut place = place(doc, doc.get_node(id)?);
             place.y0 += before.height();
-            (!is_everything && place.height() > CELL_H / 2.0).then_some((*id, *area, place))
+            (!is_everything && place.height() > CELL_H / 2.0).then_some((id, area, place))
         });
         let grown: Vec<_> = grown.collect();
         let mut covering = HashSet::new();

@@ -18,17 +18,18 @@ const execute = (el, code, name) => {
   }
   host.run_jobs();
 };
-const load = (url) =>
+const charsetOf = (script) => host.attr(script[ID], "charset") ?? "";
+const load = (url, charset) =>
   new Promise((resolve, reject) => {
     if (/^(blob|data):/.test(url)) {
       const file = localFile(url);
-      if (file) resolve(decodeText(file[BYTES]));
+      if (file) resolve(host.read_text(file[BYTES], file.type, charset));
       else reject(new Error("there is no such file"));
       return;
     }
     startRequest("GET", url, [], null, "script", "include", "default", (error, answer) => {
       if (error || answer.status >= 400) reject(new Error(error ?? `the server answered ${answer.status}`));
-      else resolve(decodeText(answer.bytes));
+      else resolve(host.read_text(answer.bytes, headersOf(answer.headers).get("content-type") ?? "", charset));
     });
   });
 
@@ -88,7 +89,7 @@ const runScript = (el) => {
     return;
   }
   if (src === null) { execute(el, host.text(el[ID]), "inline script"); return; }
-  const url = address(src), code = load(url);
+  const url = address(src), code = load(url, charsetOf(el));
   code.catch(() => {});
   const run = async () => {
     try {
@@ -118,7 +119,7 @@ const start = async () => {
     const type = typeOf(el), src = host.attr(el[ID], "src") ?? null;
     if (!type || (type === "classic" && el.hasAttribute("nomodule"))) continue;
     el[HAS_RUN] = true;
-    const job = { el, type, src, code: type === "classic" && src !== null ? load(address(src)) : null, module: type === "module" ? startModule(el) : null };
+    const job = { el, type, src, code: type === "classic" && src !== null ? load(address(src), charsetOf(el)) : null, module: type === "module" ? startModule(el) : null };
     job.code?.catch(() => {});
     if (el.hasAttribute("async") && (src !== null || type === "module")) whenever.push(job);
     else if (type === "module" || (src !== null && el.hasAttribute("defer"))) last.push(job);

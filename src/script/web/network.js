@@ -30,7 +30,7 @@ class File extends Blob {
 class FileReader extends EventTarget {
   constructor() { super(); Object.assign(this, { result: null, error: null, readyState: 0 }); }
   abort() { this.readyState = 2; }
-  readAsText(blob) { finishReading(this, () => decodeText(blob[BYTES])); }
+  readAsText(blob, label) { finishReading(this, () => host.read_text(blob[BYTES], label === undefined ? blob.type : `;charset=${label}`, "utf-8")); }
   readAsArrayBuffer(blob) { finishReading(this, () => blob[BYTES].slice().buffer); }
   readAsBinaryString(blob) { finishReading(this, () => host.decode(blob[BYTES], "latin1")); }
   readAsDataURL(blob) { finishReading(this, () => `data:${blob.type || "application/octet-stream"};base64,${g.btoa(host.decode(blob[BYTES], "latin1"))}`); }
@@ -481,6 +481,7 @@ class XMLHttpRequestEventTarget extends EventTarget {}
 handlers(XMLHttpRequestEventTarget.prototype, ["loadstart", "progress", "abort", "error", "load", "timeout", "loadend"]);
 class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
 const REQUEST = Symbol("request");
+const textOf = ({ bytes, mime, got }) => host.read_text(bytes, mime ?? got.get("content-type") ?? "", "utf-8");
 class XMLHttpRequest extends XMLHttpRequestEventTarget {
   constructor() {
     super();
@@ -498,9 +499,9 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   get responseText() {
     const { type, bytes } = this[REQUEST];
     if (type !== "" && type !== "text") throw new DOMException("The answer is not text", "InvalidStateError");
-    return bytes ? (this[REQUEST].text ??= decodeText(bytes)) : "";
+    return bytes ? (this[REQUEST].text ??= textOf(this[REQUEST])) : "";
   }
-  get responseXML() { const { bytes, got, type } = this[REQUEST]; return bytes && (type === "document" || /xml/.test(got.get("content-type") ?? "")) ? new DOMParser().parseFromString(decodeText(bytes), "text/xml") : null; }
+  get responseXML() { const { bytes, got, type } = this[REQUEST]; return bytes && (type === "document" || /xml/.test(got.get("content-type") ?? "")) ? new DOMParser().parseFromString(textOf(this[REQUEST]), "text/xml") : null; }
   get response() {
     const request = this[REQUEST], { type, bytes } = request;
     if (type === "" || type === "text") return this.responseText;
@@ -509,13 +510,13 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       if (type === "json") { try { request.response = JSON.parse(decodeText(bytes)); } catch { request.response = null; } }
       else if (type === "arraybuffer") request.response = bytes.slice().buffer;
       else if (type === "blob") request.response = new Blob([bytes], { type: request.mime ?? request.got.get("content-type") ?? "" });
-      else if (type === "document") request.response = new DOMParser().parseFromString(decodeText(bytes), "text/html");
+      else if (type === "document") request.response = new DOMParser().parseFromString(textOf(request), "text/html");
       else request.response = null;
     }
     return request.response;
   }
   open(method, url, isAsync = true) {
-    const full = host.parse_url(String(url), document.baseURI)?.[0];
+    const full = host.parse_link(String(url), document.baseURI)?.[0];
     if (!full) throw new DOMException(`Invalid URL: ${url}`, "SyntaxError");
     forgetRequest(this[REQUEST].id);
     Object.assign(this[REQUEST], { method: String(method).toUpperCase(), full, isAsync, headers: new Headers(), got: new Headers(), bytes: null, text: undefined, response: undefined, status: 0, isSent: false });

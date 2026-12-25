@@ -15,6 +15,7 @@ use blitz_dom::{
     parse_media_query,
 };
 use blitz_html::{HtmlDocument, HtmlProvider};
+use blitz_traits::net::Request;
 use kurbo::{Point, Vec2};
 use rquickjs::{Array, Ctx, FromJs, Function, IntoJs, Object, Result, Value};
 use style::computed_values::visibility::T as Visibility;
@@ -23,6 +24,7 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside, Float, Overf
 use style::values::specified::ui::CursorKind;
 use url::Url;
 
+use crate::charset::Charset;
 use crate::dom::{around, attr, inside, tag};
 use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
@@ -138,6 +140,7 @@ impl HtmlParserProvider for Reader {
 
 pub struct Document {
     pub doc: BaseDocument,
+    pub charset: Charset,
     pub entered: Entered,
     fixes: Fixes,
     /// Nodes that scripts must not come across. See [`SHADOW`].
@@ -163,13 +166,14 @@ pub struct Document {
 }
 
 impl Document {
-    pub fn new(mut doc: BaseDocument) -> Self {
+    pub fn new(mut doc: BaseDocument, charset: Charset) -> Self {
         // Scripts often measure something after each change, which is only bearable if that does
         // not lay out the whole page again.
         doc.set_incremental_layout(true);
         doc.set_html_parser_provider(Arc::new(Reader));
         Self {
             doc,
+            charset,
             entered: Entered::default(),
             fixes: Fixes::default(),
             hidden: HashSet::new(),
@@ -183,6 +187,14 @@ impl Document {
             scroll: 0.0,
             has_scrolled: false,
         }
+    }
+
+    /// What to ask the server for to send a form with the given button, or without one.
+    pub fn submission(&self, page: &str, form: Id, button: Id) -> Option<Request> {
+        let page = Url::parse(page).ok()?;
+        let button = Some(button.0).filter(|id| self.doc.get_node(*id).is_some());
+        let page = (&page, self.charset);
+        self.entered.request(&self.doc, page, form.0, button).ok()
     }
 
     pub fn touch(&mut self) {
@@ -918,7 +930,7 @@ fn find_attr<'a>(node: &'a Node, name: &str) -> Option<&'a Attribute> {
 
 /// The number of a node, or 0 for none.
 #[derive(Clone, Copy)]
-struct Id(NodeId);
+pub struct Id(NodeId);
 
 impl<'js> FromJs<'js> for Id {
     fn from_js(_: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
@@ -1274,21 +1286,6 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Shared>) -> Res
         reset = |it, form: Id| {
             it.entered.reset(&mut it.doc, form.0);
             it.touch();
-        };
-        // The address that sends a form, and the content type and body if it is posted.
-        submission = |it, page: Text, form: Id, button: Id| {
-            let page = Url::parse(&page.0).ok()?;
-            let button = Some(button.0).filter(|id| it.doc.get_node(*id).is_some());
-            let request = it.entered.request(&it.doc, &page, form.0, button).ok()?;
-            let body = match request.body {
-                blitz_traits::net::Body::Bytes(body) => String::from_utf8_lossy(&body).into_owned(),
-                _ => String::new(),
-            };
-            Some(vec![
-                request.url.to_string(),
-                request.content_type.unwrap_or_default(),
-                body,
-            ])
         };
         listen = |it, id: Id| {
             it.listening.insert(id.0);

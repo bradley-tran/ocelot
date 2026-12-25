@@ -16,6 +16,7 @@ use reqwest::{Method, StatusCode, Version, redirect};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
+use crate::charset::{self, Charset};
 use crate::files;
 use crate::forms::referer;
 use crate::reach::{Internet, OwnNetwork, is_local, is_local_ip};
@@ -59,6 +60,8 @@ pub struct Response {
     pub body: Bytes,
     /// What the server says it is, such as `text/html`. Empty if it does not say.
     pub kind: String,
+    /// How the server says that text is stored.
+    pub charset: Option<Charset>,
     /// The status if the server reported a problem. The body then explains it.
     pub problem: Option<StatusCode>,
     /// Whether it comes from the user's own computer or network.
@@ -91,6 +94,7 @@ impl Client {
             url: url.clone(),
             body,
             kind: essence(kind),
+            charset: charset::of_type(kind),
             problem: None,
             is_local: true,
         };
@@ -165,6 +169,7 @@ impl Client {
             let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
             return Ok(Response {
                 kind: essence(kind),
+                charset: charset::of_type(kind),
                 is_local: comes_from_near(&response),
                 problem: (!status.is_success()).then_some(status),
                 body: read_body(&mut response).await?.into(),

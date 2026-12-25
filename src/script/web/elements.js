@@ -23,7 +23,7 @@ const reflect = (made, kind, names, fallback) => {
   }
 };
 /** The full address for what an attribute says. */
-const address = (value) => host.parse_url(String(value), document.baseURI)?.[0] ?? String(value);
+const address = (value) => host.parse_link(String(value), document.baseURI)?.[0] ?? String(value);
 
 /** Lets scripts use the `id` of an element as if it was a variable. */
 const nameGlobally = (id) => {
@@ -311,7 +311,7 @@ const linkParts = (made) => {
     if (part === "href") return;
     Object.defineProperty(made.prototype, part, {
       configurable: true, enumerable: true,
-      get() { const value = host.attr(this[ID], "href") ?? null; return (value === null ? null : host.parse_url(value, document.baseURI)?.[index]) ?? (part === "protocol" ? ":" : ""); },
+      get() { const value = host.attr(this[ID], "href") ?? null; return (value === null ? null : host.parse_link(value, document.baseURI)?.[index]) ?? (part === "protocol" ? ":" : ""); },
       set(value) { const url = part === "origin" ? null : host.change_url(this.href, part, String(value)); if (url) this.href = url[0]; },
     });
   });
@@ -564,8 +564,7 @@ const sendForm = (form, submitter) => {
     form.closest("dialog")?.close(submitter?.value);
     return;
   }
-  const request = host.submission(document.URL, form[ID], submitter ? submitter[ID] : 0);
-  if (request) host.open(request[0], request[1], request[2], false);
+  host.send_form(document.URL, form[ID], submitter ? submitter[ID] : 0);
 };
 
 /** What is wrong with a control, as names of the fields of a `ValidityState`. */

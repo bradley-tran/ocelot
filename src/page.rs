@@ -11,6 +11,7 @@ use blitz_dom::{BaseDocument, DocumentConfig, FontContext, NodeId, UserAgentStyl
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
+use encoding_rs::UTF_8;
 use parley::GenericFamily;
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use reqwest::header::{ACCEPT, CACHE_CONTROL, HeaderValue};
@@ -22,6 +23,7 @@ use crate::address::readable;
 use crate::blocker::Blocker;
 use crate::cache::Cache;
 use crate::cell_font::{self, CELL_H, CELL_W};
+use crate::charset::{self, Charset};
 use crate::dom::{attr, inside, plain_text, tag};
 use crate::files;
 use crate::fixes::{self, Fixes};
@@ -31,7 +33,7 @@ use crate::net::{Client, Jar, Response, decode_data, for_layout, lock};
 use crate::paint::{self, Area, Field, Painting, Start};
 use crate::policy::{Asker, Gate};
 use crate::storage::{Sites, Storage};
-use crate::wire::{FromPage, Reuse, ToPage, View};
+use crate::wire::{FromPage, Kind, Reuse, ToPage, View};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Asks for a page to read. Some servers answer "not found" to anything that does not say this,
@@ -141,6 +143,7 @@ input[type="checkbox"], input[type="radio"] {
 /// A loaded page, laid out and drawn for one terminal width.
 pub struct Page {
     pub url: Url,
+    pub charset: Charset,
     pub title: String,
     /// What the server said if this page explains why it could not do what was asked.
     pub problem: Option<String>,
@@ -175,6 +178,7 @@ impl Page {
         })?;
         Ok(Self {
             url,
+            charset: UTF_8,
             title,
             problem: None,
             painting,
@@ -192,6 +196,7 @@ impl Page {
     pub fn live(url: Url, live: Live, cols: usize) -> Self {
         Self {
             url,
+            charset: UTF_8,
             title: String::new(),
             problem: None,
             painting: Painting::empty(cols),
@@ -390,7 +395,10 @@ impl Page {
     /// The request that sends the form a control belongs to.
     pub fn submit(&self, control: NodeId) -> Result<Request, String> {
         match &self.source {
-            Source::Still(still) => still.entered.send(&still.doc, &self.url, control),
+            Source::Still(still) => {
+                let page = (&self.url, self.charset);
+                still.entered.send(&still.doc, page, control)
+            }
             Source::Live(_) => Err("This page sends its forms itself".into()),
         }
     }
@@ -445,14 +453,16 @@ impl Page {
 
     /// The full address of a link on this page, if it is one the browser can open.
     pub fn resolve(&self, href: &str) -> Result<Url, String> {
-        resolve(&self.url, href)
+        resolve((&self.url, self.charset), href)
     }
 }
 
-/// The full address of a link or form on the given page.
-pub fn resolve(page: &Url, href: &str) -> Result<Url, String> {
-    let url = page
-        .join(href.trim())
+/// The full address of a link or form on the page with the given address and character set.
+pub fn resolve((page, charset): (&Url, Charset), href: &str) -> Result<Url, String> {
+    let url = Url::options()
+        .base_url(Some(page))
+        .encoding_override(Some(&|query| charset::encode_query(query, charset)))
+        .parse(href.trim())
         .map_err(|_| format!("Not a valid link: {href}"))?;
     match url.scheme() {
         "http" | "https" => Ok(url),
@@ -495,6 +505,8 @@ pub struct Manner {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Markup {
     pub text: String,
+    /// How the server has stored the text. What the page sends has to be the same.
+    pub charset: Charset,
     /// Whether it follows the rules of XML. Only what the server says matters, because many pages
     /// claim to be XHTML without following its rules.
     pub is_xml: bool,
@@ -504,6 +516,7 @@ impl From<String> for Markup {
     fn from(text: String) -> Self {
         Self {
             text,
+            charset: UTF_8,
             is_xml: false,
         }
     }
@@ -615,20 +628,21 @@ impl Loader {
             let value = HeaderValue::from_static("no-cache");
             request.headers.insert(CACHE_CONTROL, value);
         }
-        let Response {
-            url: mut final_url,
-            body,
-            kind,
-            problem,
-            is_local,
-        } = self.fetch(request).await?;
+        let response = self.fetch(request).await?;
         // A server that reports a problem usually sends a page that explains it.
+        let problem = response.problem;
         let problem = problem.map(|status| format!("The server answered {status}"));
-        let markup = to_markup(&body, &kind).filter(|_| !(problem.is_some() && is_blank(&body)));
+        let is_missing = problem.is_some() && is_blank(&response.body);
+        let markup = to_markup(&response).filter(|_| !is_missing);
         let markup = markup.ok_or_else(|| match &problem {
             Some(problem) => format!("Could not load {}. {problem}", readable(&url)),
             None => format!("{} is not a page of text", readable(&url)),
         })?;
+        let Response {
+            url: mut final_url,
+            is_local,
+            ..
+        } = response;
         if final_url.fragment().is_none() {
             final_url.set_fragment(url.fragment());
         }
@@ -654,7 +668,7 @@ impl Loader {
             rows: manner.rows,
         };
         let mut live = Live::start(self.scripts.clone(), source)?;
-        let url = html.asker.page.clone();
+        let (url, charset) = (html.asker.page.clone(), html.markup.charset);
         let mut early = Vec::new();
         loop {
             match poll_fn(|cx| live.poll_message(cx)).await {
@@ -680,6 +694,7 @@ impl Loader {
         // The page's address can have changed already, so everything has to be done in order.
         live.keep(early);
         let mut page = Page::live(url, live, manner.cols);
+        page.charset = charset;
         page.problem = html.problem;
         Ok(Started::Page(page))
     }
@@ -703,6 +718,7 @@ impl Loader {
         let resources = Resources {
             gate: self.gate.clone(),
             asker: Arc::new(asker),
+            charset: markup.charset,
             counts: counts.clone(),
         };
         let mut doc = guarded(|| {
@@ -735,7 +751,7 @@ impl Loader {
             guarded(|| doc.resolve_at_time_origin())?;
             if counts.started() == started || out_of_time {
                 let mut page = Page::new(url, doc, cols)?;
-                page.problem = problem;
+                (page.problem, page.charset) = (problem, markup.charset);
                 if let Source::Still(still) = &mut page.source {
                     (still.counts, still.used) = (counts, used);
                 }
@@ -755,6 +771,7 @@ enum Started {
 struct Resources {
     gate: Arc<Gate>,
     asker: Arc<Asker>,
+    charset: Charset,
     counts: Arc<Counts>,
 }
 
@@ -795,22 +812,30 @@ impl NetProvider for Resources {
         };
         self.counts.started.fetch_add(1, Ordering::SeqCst);
         let in_flight = InFlight(self.counts.clone());
-        let (gate, asker) = (self.gate.clone(), self.asker.clone());
+        let (gate, asker, charset) = (self.gate.clone(), self.asker.clone(), self.charset);
+        let is_style = fetch.kind == Kind::Style;
         tokio::spawn(async move {
             let get = async {
                 if url.scheme() == "data" {
-                    let (_, body) = decode_data(&url)?;
-                    return Ok((url.to_string(), body));
+                    let (kind, body) = decode_data(&url)?;
+                    return Ok((url.to_string(), kind, body));
                 }
                 let answer = gate.fetch(&asker, fetch).await?;
                 match answer.status {
-                    200..300 => Ok((answer.url, answer.body)),
+                    200..300 => {
+                        let kind = answer.content_type().to_owned();
+                        Ok((answer.url, kind, answer.body))
+                    }
                     // The explanation is a page, not the image or stylesheet that was asked for.
                     status => Err(format!("the server answered {status}")),
                 }
             };
             match timeout(RESOURCE_TIMEOUT, get).await {
-                Ok(Ok((url, body))) => handler.bytes(url, body.into()),
+                Ok(Ok((url, kind, body))) if is_style => {
+                    let style = charset::convert_style(&body, &kind, charset);
+                    handler.bytes(url, style.into_owned().into());
+                }
+                Ok(Ok((url, _, body))) => handler.bytes(url, body.into()),
                 Ok(Err(error)) => handler.error(url.into(), error),
                 Err(_) => handler.error(url.into(), "timed out".into()),
             }
@@ -831,7 +856,7 @@ fn is_blank(bytes: &[u8]) -> bool {
 }
 
 /// What a page is made from. Plain text is wrapped to keep its lines, and other files give nothing.
-fn to_markup(bytes: &[u8], kind: &str) -> Option<Markup> {
+fn to_markup(response: &Response) -> Option<Markup> {
     /// How pages start when nobody says that they are one.
     const STARTS: [&str; 21] = [
         "<!doctype",
@@ -856,13 +881,14 @@ fn to_markup(bytes: &[u8], kind: &str) -> Option<Markup> {
         "<a",
         "<b",
     ];
-    let start = &bytes[..bytes.len().min(4096)];
-    if start.contains(&0) {
+    let (bytes, kind) = (&*response.body, response.kind.as_str());
+    if !charset::is_text(bytes, response.charset) {
         return None;
     }
-    let text = String::from_utf8_lossy(bytes);
-    let start = String::from_utf8_lossy(start).to_ascii_lowercase();
-    let start = start.trim_start_matches('\u{feff}').trim_start();
+    let charset = charset::of_page(bytes, response.charset, kind, &response.url);
+    let (text, charset, _) = charset.decode(bytes);
+    let start: String = text.trim_start().chars().take(4096).collect();
+    let start = start.to_ascii_lowercase();
     // The server has to be believed when it says that this is only text. Someone else may have
     // written it, and the scripts of a page can do whatever the user can do on its site.
     let is_page = match kind {
@@ -878,12 +904,16 @@ fn to_markup(bytes: &[u8], kind: &str) -> Option<Markup> {
     if is_page {
         return Some(Markup {
             text: text.into_owned(),
+            charset,
             is_xml: kind.ends_with("xml") || (kind.is_empty() && start.starts_with("<?xml")),
         });
     }
     let escaped = text.replace('&', "&amp;").replace('<', "&lt;");
-    let html = format!("<!doctype html><pre style='white-space:pre-wrap'>\n{escaped}</pre>");
-    Some(html.into())
+    Some(Markup {
+        text: format!("<!doctype html><pre style='white-space:pre-wrap'>\n{escaped}</pre>"),
+        charset,
+        is_xml: false,
+    })
 }
 
 pub fn viewport(cols: usize, rows: usize) -> Viewport {

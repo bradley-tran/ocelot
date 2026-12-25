@@ -9,7 +9,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
+use blitz_traits::net::{Body, Bytes, NetHandler, NetProvider, Request};
+use encoding_rs::{DecoderResult, Encoding, UTF_8};
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Rest;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -20,7 +21,8 @@ use rquickjs::{
 };
 use url::Url;
 
-use super::document::{Document, Text, define};
+use super::document::{Document, Id, Text, define};
+use crate::charset::{self, Charset};
 use crate::net::{decode_data, for_layout};
 use crate::page::guarded;
 use crate::wire::{
@@ -266,7 +268,10 @@ impl Shared {
                 let is_good = result.is_ok();
                 lock(&self.outbox.parts).insert(url.clone(), Some(is_good));
                 match result {
-                    Ok(answer) => handler.bytes(answer.url.clone(), usable_part(answer)),
+                    Ok(answer) => {
+                        let charset = self.page.borrow().charset;
+                        handler.bytes(answer.url.clone(), usable_part(answer, charset));
+                    }
                     Err(error) => handler.error(url.clone(), error),
                 }
                 Delivered::Part(url, is_good)
@@ -393,13 +398,15 @@ impl Shared {
 
 /// The content of a stylesheet or image. Blitz takes all of a page's own elements for undefined,
 /// and many pages hide them until they are defined.
-fn usable_part(answer: Answer) -> Bytes {
-    let is_css = answer.headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("content-type") && value.starts_with("text/css")
-    });
-    match std::str::from_utf8(&answer.body) {
-        Ok(css) if is_css && css.contains(":defined") => css.replace(":defined", ":is(*)").into(),
-        _ => answer.body.into(),
+fn usable_part(answer: Answer, page: Charset) -> Bytes {
+    let kind = answer.content_type();
+    if !kind.starts_with("text/css") {
+        return answer.body.into();
+    }
+    let css = charset::convert_style(&answer.body, kind, page);
+    match std::str::from_utf8(&css) {
+        Ok(css) if css.contains(":defined") => css.replace(":defined", ":is(*)").into(),
+        _ => css.into_owned().into(),
     }
 }
 
@@ -599,6 +606,7 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
         pairs.cloned().collect::<Vec<_>>()
     };
     host.set("url", &page.url)?;
+    host.set("charset", page.markup.charset.name())?;
     host.set("referrer", &page.referrer)?;
     host.set("user_agent", &page.user_agent)?;
     host.set("time_zone", &page.time_zone)?;
@@ -649,11 +657,26 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
             })
             .flatten()
         };
-        open = |it, url: Text, kind: Text, body: Text, is_replacement: bool| {
+        open = |it, url: Text, is_replacement: bool| {
             it.outbox.send(&FromPage::Open(wire::Open {
                 url: url.0,
-                form: (!kind.0.is_empty()).then_some((kind.0, body.0)),
+                form: None,
                 is_replacement,
+            }));
+        };
+        send_form = |it, address: Text, form: Id, button: Id| {
+            let request = it.page.borrow().submission(&address.0, form, button);
+            let Some(request) = request else {
+                return;
+            };
+            let body = match request.body {
+                Body::Bytes(body) => body.into(),
+                _ => Vec::new(),
+            };
+            it.outbox.send(&FromPage::Open(wire::Open {
+                url: request.url.into(),
+                form: request.content_type.map(|kind| (kind, body)),
+                is_replacement: false,
             }));
         };
         add_entry = |it, entry: u32, url: Text, is_replacement: bool| {
@@ -704,11 +727,10 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
             urls
         };
 
-        parse_url = |_it, url: Text, base: Text| {
-            let base = (!base.0.is_empty()).then(|| Url::parse(&base.0));
-            let base = base.transpose().ok()?;
-            let url = Url::options().base_url(base.as_ref()).parse(&url.0).ok()?;
-            Some(url_parts(&url))
+        parse_url = |_it, url: Text, base: Text| parse_url(&url.0, &base.0, UTF_8);
+        // The same for an address in the page itself.
+        parse_link = |it, url: Text, base: Text| {
+            parse_url(&url.0, &base.0, it.page.borrow().charset)
         };
         change_url = |_it, url: Text, part: Text, value: Text| {
             let mut url = Url::parse(&url.0).ok()?;
@@ -826,16 +848,30 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
         "decode",
         Function::new(
             ctx.clone(),
-            move |bytes: TypedArray<'js, u8>, kind: Text| -> Option<String> {
+            move |bytes: TypedArray<'js, u8>, kind: Text| -> String {
                 let bytes = bytes_of(&bytes);
-                Some(match kind.0.as_str() {
-                    "strict" => String::from_utf8(bytes).ok()?,
+                match kind.0.as_str() {
                     "latin1" => bytes.into_iter().map(char::from).collect(),
                     _ => String::from_utf8_lossy(&bytes).into_owned(),
-                })
+                }
             },
         )?,
     )?;
+    let it = shared.clone();
+    // Reads a file as its content type says. If that says nothing, the given character set counts,
+    // and then the one of the page.
+    set(
+        "read_text",
+        Function::new(
+            ctx.clone(),
+            move |bytes: TypedArray<'js, u8>, kind: Text, charset: Text| {
+                let charset = Encoding::for_label(charset.0.as_bytes());
+                let charset = charset.unwrap_or(it.page.borrow().charset);
+                charset::read(&bytes_of(&bytes), &kind.0, charset).into_owned()
+            },
+        )?,
+    )?;
+    set("decoder", Function::new(ctx.clone(), decoder)?)?;
     set(
         "random",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, count: usize| {
@@ -845,6 +881,61 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
         })?,
     )?;
     Ok(host)
+}
+
+/// Reads an address, which can be relative to another one. Its query is stored like the page.
+fn parse_url(url: &str, base: &str, page: Charset) -> Option<Vec<String>> {
+    let base = (!base.is_empty()).then(|| Url::parse(base));
+    let base = base.transpose().ok()?;
+    let url = Url::options()
+        .base_url(base.as_ref())
+        .encoding_override(Some(&|query| charset::encode_query(query, page)))
+        .parse(url);
+    Some(url_parts(&url.ok()?))
+}
+
+/// What a `TextDecoder` is made of: the name of the character set, and a function that takes the
+/// next bytes and whether they are the last. It gives nothing for wrong bytes if it is strict.
+fn decoder<'js>(
+    ctx: Ctx<'js>,
+    label: Text,
+    is_strict: bool,
+    keeps_mark: bool,
+) -> Result<Option<Array<'js>>> {
+    let Some(charset) = Encoding::for_label_no_replacement(label.0.as_bytes()) else {
+        return Ok(None);
+    };
+    let fresh = move || {
+        if keeps_mark {
+            charset.new_decoder_without_bom_handling()
+        } else {
+            charset.new_decoder_with_bom_removal()
+        }
+    };
+    let decoder = RefCell::new(fresh());
+    let read = move |bytes: TypedArray<'js, u8>, is_last: bool| -> Option<String> {
+        let bytes = bytes_of(&bytes);
+        let mut decoder = decoder.borrow_mut();
+        let mut text = String::new();
+        let is_good = if is_strict {
+            text.reserve(decoder.max_utf8_buffer_length_without_replacement(bytes.len())?);
+            let (result, _) =
+                decoder.decode_to_string_without_replacement(&bytes, &mut text, is_last);
+            result == DecoderResult::InputEmpty
+        } else {
+            text.reserve(decoder.max_utf8_buffer_length(bytes.len())?);
+            let _ = decoder.decode_to_string(&bytes, &mut text, is_last);
+            true
+        };
+        if is_last || !is_good {
+            *decoder = fresh();
+        }
+        is_good.then_some(text)
+    };
+    let parts = Array::new(ctx.clone())?;
+    parts.set(0, charset.name().to_ascii_lowercase())?;
+    parts.set(1, Function::new(ctx, read)?)?;
+    Ok(Some(parts))
 }
 
 /// A copy of the bytes in an array.

@@ -12,6 +12,7 @@ use std::task::{Context, Poll};
 use std::thread;
 
 use blitz_traits::net::Request;
+use encoding_rs::UTF_8;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::AbortHandle;
@@ -332,7 +333,8 @@ fn own_address(page: &Url, url: &str) -> Option<Url> {
 
 /// The request for a page that another page wants to go to.
 pub fn request(page: &Url, open: Open) -> Result<Request, String> {
-    let url = resolve(page, &open.url)?;
+    // Pages only send whole addresses, so their character set makes no difference.
+    let url = resolve((page, UTF_8), &open.url)?;
     Ok(match open.form {
         Some((content_type, body)) if url.scheme() != "file" => {
             forms::post(page, url, content_type, body)

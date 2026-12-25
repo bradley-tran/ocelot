@@ -3,6 +3,7 @@ mod blocker;
 mod bookmarks;
 mod cache;
 mod cell_font;
+mod charset;
 mod dom;
 mod external;
 mod files;

@@ -4,10 +4,12 @@ use std::collections::HashMap;
 
 use blitz_dom::{BaseDocument, Node, NodeId};
 use blitz_traits::net::{Body, Method, Request};
+use encoding_rs::Encoding;
 use serde::{Deserialize, Serialize};
 use stylo_dom::ElementState;
 use url::{Url, form_urlencoded};
 
+use crate::charset::Charset;
 use crate::dom::{around, attr, inside, plain_text, tag};
 use crate::page::resolve;
 
@@ -317,7 +319,12 @@ impl Entered {
 
     /// What to ask the server for when the user sends a form, either with one of its buttons or by
     /// pressing Enter in one of its fields.
-    pub fn send(&self, doc: &BaseDocument, page: &Url, control: NodeId) -> Result<Request, String> {
+    pub fn send(
+        &self,
+        doc: &BaseDocument,
+        page: (&Url, Charset),
+        control: NodeId,
+    ) -> Result<Request, String> {
         let form = doc
             .get_node(control)
             .and_then(|control| owner(doc, control))
@@ -334,11 +341,12 @@ impl Entered {
         )
     }
 
-    /// What to ask the server for to send a form with the given button, or without one.
+    /// What to ask the server for to send a form with the given button, or without one. Takes the
+    /// address and character set of the page.
     pub fn request(
         &self,
         doc: &BaseDocument,
-        page: &Url,
+        page: (&Url, Charset),
         form: NodeId,
         button: Option<NodeId>,
     ) -> Result<Request, String> {
@@ -353,31 +361,43 @@ impl Entered {
                 .trim()
         };
 
-        let pairs = self.pairs(doc, form.id, button.map(|button| button.id));
+        // Servers expect the letters in the same form as they are on the page, or as it asks for.
+        let wanted = attr(form, "accept-charset").unwrap_or_default();
+        let mut wanted = wanted.split([' ', '\t', '\n', '\r', ',']);
+        let charset = wanted.find_map(|name| Encoding::for_label(name.as_bytes()));
+        let charset = charset.unwrap_or(page.1).output_encoding();
+        let pairs = self.pairs(doc, form.id, button.map(|button| button.id), charset);
         let mut url = resolve(page, setting("formaction", "action"))?;
         let method = setting("formmethod", "method").to_ascii_lowercase();
         if method == "dialog" {
             return Err("This button only works with JavaScript".into());
         }
         if method != "post" || url.scheme() == "file" {
-            url.set_query(Some(&url_encoded(&pairs)));
+            url.set_query(Some(&url_encoded(&pairs, charset)));
             return Ok(Request::get(url));
         }
 
         let is_multipart =
             setting("formenctype", "enctype").eq_ignore_ascii_case("multipart/form-data");
         let (content_type, body) = if is_multipart {
-            multipart(&pairs)
+            let (content_type, body) = multipart(&pairs);
+            (content_type, charset.encode(&body).0.into_owned())
         } else {
             (
                 "application/x-www-form-urlencoded".into(),
-                url_encoded(&pairs),
+                url_encoded(&pairs, charset).into_bytes(),
             )
         };
-        Ok(post(page, url, content_type, body))
+        Ok(post(page.0, url, content_type, body))
     }
 
-    fn pairs(&self, doc: &BaseDocument, form: NodeId, button: Option<NodeId>) -> Vec<Pair> {
+    fn pairs(
+        &self,
+        doc: &BaseDocument,
+        form: NodeId,
+        button: Option<NodeId>,
+        charset: Charset,
+    ) -> Vec<Pair> {
         let mut pairs = Vec::new();
         for node in inside(doc, doc.root_node().id) {
             let is_control = matches!(tag(node), "input" | "button" | "select" | "textarea");
@@ -434,7 +454,7 @@ impl Entered {
                 }
                 Some(Control::File) => add(name, ""),
                 None if is_kind("hidden") && name.eq_ignore_ascii_case("_charset_") => {
-                    add(name, "UTF-8");
+                    add(name, charset.name());
                 }
                 None if is_kind("hidden") => add(name, value.unwrap_or_default()),
                 _ => {}
@@ -462,8 +482,10 @@ fn with_crlf(text: &str) -> String {
     text.replace('\n', "\r\n")
 }
 
-fn url_encoded(pairs: &[Pair]) -> String {
+fn url_encoded(pairs: &[Pair], charset: Charset) -> String {
+    // Letters that the character set lacks become their number, as in HTML.
     form_urlencoded::Serializer::new(String::new())
+        .encoding_override(Some(&|text| charset.encode(text).0))
         .extend_pairs(pairs.iter().map(|pair| (&pair.name, &pair.value)))
         .finish()
 }
@@ -499,7 +521,7 @@ fn multipart(pairs: &[Pair]) -> (String, String) {
 }
 
 /// A request that sends a form.
-pub fn post(page: &Url, url: Url, content_type: String, body: String) -> Request {
+pub fn post(page: &Url, url: Url, content_type: String, body: Vec<u8>) -> Request {
     let mut request = Request::get(url);
     request.method = Method::POST;
     request.content_type = Some(content_type);

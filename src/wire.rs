@@ -104,6 +104,14 @@ pub struct Answer {
     pub body: Vec<u8>,
 }
 
+impl Answer {
+    pub fn content_type(&self) -> &str {
+        let mut headers = self.headers.iter();
+        let found = headers.find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+        found.map_or("", |(_, value)| value)
+    }
+}
+
 /// What a page tells.
 #[derive(Serialize, Deserialize)]
 pub enum FromPage {
@@ -233,7 +241,7 @@ pub struct Store {
 pub struct Open {
     pub url: String,
     /// The content type and body of a form that is sent with POST.
-    pub form: Option<(String, String)>,
+    pub form: Option<(String, Vec<u8>)>,
     /// Whether the new page takes the place of this one in the history.
     pub is_replacement: bool,
 }

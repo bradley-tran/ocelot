@@ -11,9 +11,11 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"]
 blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["complex-scripts", "floats", "svg"] }
 blitz-html = { version = "=0.3.0-beta.8", default-features = false }
 blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
+chardetng = "1"
 cookie_store = "0.22"
 crossterm = "0.29"
 data-url = "0.3"
+encoding_rs = { version = "0.8", features = ["serde"] }
 getrandom = "0.4"
 httpdate = "1"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }

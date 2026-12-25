@@ -125,51 +125,20 @@ class TextEncoder {
 }
 
 class TextDecoder {
-  #kind;
-  #rest = new Uint8Array(0);
+  #name;
+  #read;
   constructor(label = "utf-8", options = {}) {
-    const name = String(label).trim().toLowerCase();
-    this.#kind = /^utf-?8$|^unicode-1-1-utf-8$/.test(name) ? "utf-8"
-      : /^utf-?16(le)?$/.test(name) ? "utf-16le"
-      : /^(iso-?8859-1|latin-?1|ascii|us-ascii|windows-1252|cp1252|l1)$/.test(name) ? "windows-1252" : null;
-    if (!this.#kind) throw new RangeError(`The encoding ${label} is not supported`);
-    this.fatal = !!options.fatal;
-    this.ignoreBOM = !!options.ignoreBOM;
+    const fatal = !!options?.fatal, ignoreBOM = !!options?.ignoreBOM;
+    const parts = host.decoder(String(label), fatal, ignoreBOM);
+    if (!parts) throw new RangeError(`The encoding ${label} is not supported`);
+    [this.#name, this.#read] = parts;
+    Object.assign(this, { fatal, ignoreBOM });
   }
-  get encoding() { return this.#kind; }
+  get encoding() { return this.#name; }
   decode(data, options) {
-    let bytes = data === undefined ? new Uint8Array(0) : bytesOf(data);
-    if (this.#rest.length) {
-      const all = new Uint8Array(this.#rest.length + bytes.length);
-      all.set(this.#rest);
-      all.set(bytes, this.#rest.length);
-      bytes = all;
-    }
-    let end = bytes.length;
-    if (options?.stream) {
-      if (this.#kind === "utf-16le") end -= end % 2;
-      // A letter can be cut in half where one part of the data ends.
-      else if (this.#kind === "utf-8") {
-        for (let back = 1; back <= Math.min(3, bytes.length); back++) {
-          const byte = bytes[bytes.length - back];
-          if (byte < 0x80) break;
-          if (byte >= 0xc0) {
-            if (back < (byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : 2)) end -= back;
-            break;
-          }
-        }
-      }
-    }
-    this.#rest = bytes.slice(end);
-    bytes = bytes.subarray(0, end);
-    if (this.#kind === "utf-16le") {
-      let text = "";
-      for (let i = 0; i + 1 < bytes.length; i += 2) text += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
-      return text;
-    }
-    const text = host.decode(bytes, this.#kind === "utf-8" ? (this.fatal ? "strict" : "") : "latin1");
-    if (text === undefined || text === null) throw new TypeError("The data is not valid UTF-8");
-    return !this.ignoreBOM && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+    const text = this.#read(data === undefined ? new Uint8Array(0) : bytesOf(data), !options?.stream);
+    if (typeof text !== "string") throw new TypeError(`The data is not valid ${this.#name}`);
+    return text;
   }
 }
 expose({ TextEncoder, TextDecoder });

@@ -313,3 +313,33 @@ fn web_pages_cannot_send_forms_to_local_files() {
         assert!(page.submit(controls(&page)[0]).is_err());
     }
 }
+
+#[test]
+fn forms_use_the_letters_of_the_page() {
+    let mut page = open(
+        "<form action=/s><input name=ä value='öя'><input type=hidden name=_charset_><button>Go",
+    );
+    let sent = |page: &Page| submit(page).0.split_once("/s?").unwrap().1.to_owned();
+    assert_eq!(sent(&page), "%C3%A4=%C3%B6%D1%8F&_charset_=UTF-8");
+    page.charset = encoding_rs::WINDOWS_1252;
+    // Letters that it does not have become numbers.
+    let expected = "%E4=%F6%26%231103%3B&_charset_=windows-1252";
+    assert_eq!(sent(&page), expected);
+    let link = |href: &str| page.resolve(href).unwrap().path().to_owned();
+    assert_eq!(link("/ö"), "/%C3%B6");
+    assert_eq!(page.resolve("?ö#ö").unwrap().query(), Some("%F6"));
+
+    let html = "<form action=/s accept-charset='x koi8-r'><input name=q value=я><button>Go";
+    assert_eq!(sent(&open(html)), "q=%D1");
+    let mut page = open("<form method=post><input name=q value=ö><button>Go");
+    page.charset = encoding_rs::WINDOWS_1252;
+    assert_eq!(submit(&page).1, "q=%F6");
+    let mut page =
+        open("<form method=post enctype=multipart/form-data><input name=q value=ö><button>Go");
+    page.charset = encoding_rs::WINDOWS_1252;
+    let request = page.submit(controls(&page)[0]).unwrap();
+    let Body::Bytes(body) = request.body else {
+        panic!("nothing is sent")
+    };
+    assert!(body.windows(5).any(|part| part == b"\n\xf6\r\n-"));
+}

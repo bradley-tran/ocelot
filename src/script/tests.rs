@@ -1005,6 +1005,33 @@ fn common_tools_are_there() {
 }
 
 #[test]
+fn scripts_can_read_every_character_set() {
+    let out = js(r#"
+        const read = (label, bytes, options) => new TextDecoder(label, options).decode(new Uint8Array(bytes));
+        console.log(read('Shift_JIS', [0x93, 0xfa, 0x96, 0x7b]), read(' koi8-r ', [0xc4, 0xc1]), read('latin1', [0xe9, 0x80]), read('utf-16be', [0x65, 0xe5]));
+        const parts = new TextDecoder('euc-jp'); let text = '';
+        for (const byte of [0xc6, 0xfc, 0xcb, 0xdc]) text += parts.decode(new Uint8Array([byte]), { stream: true }) + '.';
+        console.log(text + parts.decode(), parts.encoding);
+        const cut = new TextDecoder(); console.log(cut.decode(new Uint8Array([0xe2, 0x82]), { stream: true }) + cut.decode(), cut.decode(new Uint8Array([97])));
+        const strict = new TextDecoder('utf-8', { fatal: true });
+        try { strict.decode(new Uint8Array([0xff])) } catch (e) { console.log(e.name, strict.decode(new Uint8Array([98]))) }
+        const marked = [0xef, 0xbb, 0xbf, 97]; console.log(read('utf-8', marked).length, read('utf-8', marked, { ignoreBOM: true }).length);
+        try { new TextDecoder('nonsense') } catch (e) { console.log(e.name) }
+        const reader = new FileReader(); reader.onload = () => console.log(reader.result); reader.readAsText(new Blob([new Uint8Array([0xc4, 0xc1])]), 'koi8-r');
+    "#);
+    let expected = [
+        "日本 да é€ 日",
+        ".日..本. euc-jp",
+        "\u{fffd} a",
+        "TypeError b",
+        "1 2",
+        "RangeError",
+        "да",
+    ];
+    assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn a_click_does_what_the_script_says() {
     let mut page = Running::start(
         "<div id=d style='cursor: pointer'><span>Card</span></div><button id=b>Count 0</button>

@@ -51,9 +51,9 @@ class Document extends Node {
   get lastModified() { return new Date().toISOString().replace("T", " ").slice(0, 19); }
   get cookie() { return this === document ? host.cookies() : ""; }
   set cookie(value) { if (this === document) host.set_cookie(String(value)); }
-  get characterSet() { return "UTF-8"; }
-  get charset() { return "UTF-8"; }
-  get inputEncoding() { return "UTF-8"; }
+  get characterSet() { return this === document ? host.charset : "UTF-8"; }
+  get charset() { return this.characterSet; }
+  get inputEncoding() { return this.characterSet; }
   get contentType() { return "text/html"; }
   get compatMode() { return "CSS1Compat"; }
   get designMode() { return "off"; }
@@ -243,7 +243,7 @@ const go = (url, isReplacement = false) => {
     return;
   }
   const isInside = next.href.includes("#") && next.href.split("#")[0] === here.href.split("#")[0];
-  if (!isInside) return host.open(next.href, "", "", isReplacement);
+  if (!isInside) return host.open(next.href, isReplacement);
   const old = here;
   if (next.href !== here.href) {
     enter(next, null, isReplacement);
@@ -259,7 +259,7 @@ class Location {
   get ancestorOrigins() { return { length: 0, item: () => null, contains: () => false }; }
   assign(url) { go(url); }
   replace(url) { go(url, true); }
-  reload() { host.open(here.href, "", "", true); }
+  reload() { host.open(here.href, true); }
   toString() { return here.href; }
 }
 for (const part of ["protocol", "host", "hostname", "port", "pathname", "search", "hash"]) {

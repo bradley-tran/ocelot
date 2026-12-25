@@ -4,7 +4,7 @@ use tokio::runtime::Runtime;
 use tokio::time::timeout;
 
 use super::*;
-use crate::tests::{serve, serve_with};
+use crate::tests::{serve, serve_with, stored};
 
 struct Session {
     runtime: Runtime,
@@ -443,4 +443,49 @@ fn a_search_follows_what_scripts_change() {
     // It is still at the same place, which is further down now.
     assert!(screen(&session.viewer).contains("Second word"));
     assert_eq!(find(&session.viewer), (32, Some(31)));
+}
+
+#[test]
+fn scripts_have_the_letters_of_their_page() {
+    let (server, requests) = serve_with(|request| {
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        let (kind, charset, content) = match path {
+            "/" => (
+                "text/html",
+                "koi8-r",
+                "<meta charset=koi8-r><link rel=stylesheet href=a.css><p id=p>мир \
+                 <script src=page.js></script><script src=own.js charset=windows-1251></script>\
+                 <script src=server.js charset=koi8-r></script>\
+                 <form action=/sent method=post enctype=multipart/form-data><input name=q value=да></form>\
+                 <script>p.append(document.characterSet); const link = document.createElement('a');\
+                 link.href = '/д?д'; p.append(' ' + link.search + ' ' + new URL(link.href + 'д').search);\
+                 const ask = new XMLHttpRequest(); ask.open('GET', '/data?д');\
+                 ask.onload = () => { p.append(' ' + ask.responseText); document.forms[0].submit(); };\
+                 setTimeout(() => ask.send(), 300);</script>",
+            ),
+            "/page.js" => ("text/javascript", "koi8-r", "p.append('страница ')"),
+            "/own.js" => ("text/javascript", "windows-1251", "p.append('свой ')"),
+            "/server.js" => (
+                "text/javascript; charset=utf-8",
+                "utf-8",
+                "p.append('сервер ')",
+            ),
+            "/a.css" => ("text/css", "koi8-r", "p::before{content:'стиль '}"),
+            "/data?%C4" => ("text/plain; charset=windows-1251", "windows-1251", "данные"),
+            _ => ("text/html; charset=big5", "big5", "<p>寄出"),
+        };
+        let head = format!("200 OK\r\nContent-Type: {kind}\r\n\r\n");
+        [head.into_bytes(), stored(content, charset)].concat()
+    });
+    let mut session = Session::open(&server);
+    session.until_shown("стиль мир страница свой сервер KOI8-R ?%C4 ?%C4%D0%B4");
+    session.until_shown("寄出");
+    let sent = requests
+        .try_iter()
+        .find(|request| request.starts_with("POST"));
+    // The letters are not UTF-8, so the test server cannot read them.
+    assert!(
+        sent.unwrap()
+            .contains("name=\"q\"\r\n\r\n\u{fffd}\u{fffd}\r\n")
+    );
 }

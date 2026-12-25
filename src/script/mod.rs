@@ -74,7 +74,12 @@ pub fn run(
             &start.hiding,
         )
     })?;
-    let shared = Shared::new(Document::new(doc), base, outbox, Inbox::new(messages));
+    let shared = Shared::new(
+        Document::new(doc, start.markup.charset),
+        base,
+        outbox,
+        Inbox::new(messages),
+    );
     let shared = Rc::new(shared);
     Running {
         engine: Engine::new(shared.clone(), &start)?,

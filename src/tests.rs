@@ -799,7 +799,9 @@ fn serve_and_tell(answers: &'static [(&str, &str)]) -> (Url, Receiver<String>) {
 
 /// Starts a server that turns requests into answers. Gives its address, and tells what was asked
 /// for.
-pub fn serve_with(answer: impl Fn(&str) -> String + Send + 'static) -> (Url, Receiver<String>) {
+pub fn serve_with<A: Into<Vec<u8>>>(
+    answer: impl Fn(&str) -> A + Send + 'static,
+) -> (Url, Receiver<String>) {
     use std::io::Write;
     let (sender, requests) = std::sync::mpsc::channel();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -807,12 +809,14 @@ pub fn serve_with(answer: impl Fn(&str) -> String + Send + 'static) -> (Url, Rec
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let request = read_request(&mut stream);
-            let answer = answer(&request);
+            let answer: Vec<u8> = answer(&request).into();
             // Whoever gets the answer can rely on the request being known by then.
             let _ = sender.send(request);
             // Without a word about it, the browser could send its next request to a closed connection.
-            let answer = answer.replacen("\r\n", "\r\nConnection: close\r\n", 1);
-            let _ = write!(stream, "HTTP/1.1 {answer}");
+            let start = answer.iter().position(|byte| *byte == b'\r').unwrap();
+            let (status, rest) = answer.split_at(start);
+            let parts = [b"HTTP/1.1 ", status, b"\r\nConnection: close", rest];
+            let _ = stream.write_all(&parts.concat());
         }
     });
     (Url::parse(&address).unwrap(), requests)
@@ -928,6 +932,69 @@ fn only_pages_are_shown_as_pages() {
             .unwrap_err()
             .ends_with("/image is not a page of text")
     );
+}
+
+/// Text as a server with old pages stores it.
+pub fn stored(text: &str, charset: &str) -> Vec<u8> {
+    let charset = encoding_rs::Encoding::for_label(charset.as_bytes()).unwrap();
+    let (bytes, _, lacks_letters) = charset.encode(text);
+    assert!(!lacks_letters);
+    bytes.into_owned()
+}
+
+#[test]
+fn pages_are_shown_with_the_right_letters() {
+    const TEXT: &str = "Добрый день, мир";
+    let html = format!("<link rel=stylesheet href=/a.css><p>{TEXT}");
+    let wide = |text: &str| {
+        let wide = "\u{feff}".encode_utf16().chain(text.encode_utf16());
+        wide.flat_map(u16::to_le_bytes).collect::<Vec<u8>>()
+    };
+    let pages = [
+        (
+            "/server",
+            "text/html; charset=windows-1251",
+            stored(&html, "windows-1251"),
+        ),
+        (
+            "/page",
+            "text/html",
+            stored(&format!("<meta charset=koi8-r>{html}"), "koi8-r"),
+        ),
+        ("/nobody", "text/html", stored(&html, "koi8-r")),
+        ("/marked", "text/html", wide(&html)),
+        ("/new", "text/html", html.clone().into()),
+        ("/text", "text/plain", stored(TEXT, "windows-1251")),
+        ("/wide", "text/plain", wide(TEXT)),
+    ];
+    let names = pages.each_ref().map(|(name, _, _)| *name);
+    let (server, _requests) = serve_with(move |request| {
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        // The stylesheet is like the page that uses it.
+        let user = request
+            .lines()
+            .find_map(|line| line.strip_prefix("referer: "));
+        let (kind, content) = if path == "/a.css" {
+            let is_koi8 = user.is_some_and(|page| !page.ends_with("server"));
+            let charset = if is_koi8 { "koi8-r" } else { "windows-1251" };
+            ("text/css", stored("p::after{content:' Ж'}", charset))
+        } else {
+            let page = pages.iter().find(|(name, _, _)| *name == path).unwrap();
+            (page.1, page.2.clone())
+        };
+        let head = format!("200 OK\r\nContent-Type: {kind}\r\n\r\n");
+        [head.into_bytes(), content].concat()
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for name in names {
+        let request = Request::get(server.join(name).unwrap());
+        let page = runtime.block_on(page::Loader::forgetful().load(request, manner(40)));
+        let text = page.unwrap().painting.grid.to_text();
+        assert!(text.contains(TEXT), "{name}: {text}");
+        if ["/server", "/page", "/nobody"].contains(&name) {
+            assert!(text.contains(&format!("{TEXT} Ж")), "{name}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -1047,7 +1114,7 @@ fn servers_can_send_a_form_on() {
     let page = server.join("/form").unwrap();
     let send = |path: &str| {
         let url = server.join(path).unwrap();
-        let request = crate::forms::post(&page, url, "text/plain".into(), "name=bob".into());
+        let request = crate::forms::post(&page, url, "text/plain".into(), b"name=bob".into());
         let result = runtime.block_on(loader.clone().load(request, manner(40)));
         let asked: Vec<_> = requests.try_iter().map(|r| r.to_lowercase()).collect();
         (result.map(|page| page.url), asked)

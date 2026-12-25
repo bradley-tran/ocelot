@@ -308,7 +308,9 @@ impl Running {
                 });
             }
             // These only answer questions, which have waited for them.
-            ToPage::Start(_) | ToPage::Cookies(_) | ToPage::Reply(_) => return,
+            ToPage::Start(_) | ToPage::Database(_) | ToPage::Cookies(_) | ToPage::Reply(_) => {
+                return;
+            }
         }
         self.is_urgent = true;
         self.was_settled = false;

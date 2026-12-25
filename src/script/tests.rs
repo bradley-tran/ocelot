@@ -6,8 +6,11 @@ use std::thread;
 use std::time::Duration;
 
 use blitz_dom::NodeId;
+use url::Url;
 
 use super::{STACK, run};
+use crate::databases::{Databases, Reader};
+use crate::files::Temp;
 use crate::paint::Action;
 use crate::wire::{
     self, Answer, Connect, Fetch, FileWish, Focus, FromPage, Goodbye, Listen, MOST_UNHEARD,
@@ -29,6 +32,8 @@ struct Running {
     /// All other messages.
     said: Vec<FromPage>,
     cookies: String,
+    databases: Databases,
+    reader: Reader,
 }
 
 impl Running {
@@ -38,6 +43,25 @@ impl Running {
 
     /// The files are given by their addresses, with their type and content.
     fn with_files(html: &str, files: &[(&str, &str, &str)]) -> Self {
+        Self::with(html, files, Databases::default())
+    }
+
+    /// Runs only a script, and keeps its databases in a folder.
+    fn with_databases(script: &str, dir: &Temp) -> Self {
+        let databases = Databases::open(dir.0.clone());
+        let html = format!(
+            "<script>
+                const wait = (request) => new Promise((resolve, reject) => {{ request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); }});
+                const over = (tx) => new Promise((resolve) => {{ tx.oncomplete = () => resolve('complete'); tx.onabort = () => resolve(`abort ${{tx.error?.name}}`); }});
+                const start = (work) => work().catch((e) => console.log('failed', e.name, e.message, e.stack));
+                const open = (version, change, name = 'd') => {{ const opening = indexedDB.open(name, version); opening.onupgradeneeded = (e) => change(opening.result, opening.transaction, e.oldVersion); return wait(opening); }};
+                {script}
+            </script>"
+        );
+        Self::with(&html, &[], databases)
+    }
+
+    fn with(html: &str, files: &[(&str, &str, &str)], databases: Databases) -> Self {
         let (page, there) = UnixStream::pair().unwrap();
         page.set_read_timeout(Some(Duration::from_secs(12)))
             .unwrap();
@@ -59,6 +83,8 @@ impl Running {
             log: Vec::new(),
             said: Vec::new(),
             cookies: String::new(),
+            databases,
+            reader: Reader::default(),
         };
         running.tell(ToPage::Start(Box::new(Start {
             url: URL.into(),
@@ -144,6 +170,11 @@ impl Running {
                 self.tell(ToPage::Cookies(cookies));
             }
             FromPage::SetCookie(cookie) => self.cookies = cookie,
+            FromPage::Database(wish) => {
+                let page = Url::parse(URL).unwrap();
+                let reply = self.databases.answer(&page, &mut self.reader, wish);
+                self.tell(ToPage::Database(reply));
+            }
             FromPage::Ask {
                 question,
                 suggestion,
@@ -602,7 +633,9 @@ fn scripts_get_the_files_that_people_choose() {
     });
     page.settle();
     assert!(page.text().contains("a.png "), "{}", page.text());
-    let sent = page.log.pop().unwrap();
+    // The reader can be done before or after the server.
+    let sent = page.log.iter().position(|line| line.contains("filename="));
+    let sent = page.log.remove(sent.unwrap());
     assert!(sent.contains("name=\"up\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n\u{fffd}\u{fffd}\0\r\n"), "{sent}");
     page.log.sort();
     assert_eq!(
@@ -1335,6 +1368,205 @@ fn databases_work_until_the_page_is_closed() {
             "0",
         ]
     );
+}
+
+#[test]
+fn databases_outlast_the_page() {
+    let temp = Temp::new("js-db");
+    // All kinds of values and keys, each with a name that says what it should be.
+    let values = r#"
+        const loop = { name: 'loop', list: [1, , 3] }; loop.self = loop; loop.list.push(loop.list); loop.list.extra = 'more';
+        const buffer = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer;
+        const values = {
+            text: 'ä "\ud83d\ude00" \ud800 </p>', numbers: [0, -0, 1.5, -1e300, NaN, -Infinity], simple: [true, false, null, undefined, 12345678901234567890n],
+            tagged: ['a', ['u'], ['n', 'NaN'], []], object: { __proto__x: 1, '': { a: { b: [] } }, 5: 'five', undefined }, loop,
+            date: [new Date(1e12), new Date(NaN)], pattern: /a"\/b/gi, map: new Map([[{ a: 1 }, new Set([1, 'b'])], ['k', new Map()]]),
+            views: [buffer, new Uint16Array(buffer, 2, 2), new DataView(buffer, 1, 3), new Float64Array([0.5])], boxed: [Object('s'), Object(1), Object(false)],
+            error: new RangeError('far', { cause: new Date(3) }), files: [new Blob(['one'], { type: 'text/x' }), new File(['two', new Uint8Array([0, 255])], 'n.txt', { type: 'a/b', lastModified: 7 })],
+        };
+        const keys = [-Infinity, -5, 0, 1.5, 12, new Date(-1), new Date(20), '', 'a', 'a b', 'b"', '\ud800', new Uint8Array([]).buffer, new Uint8Array([1, 2]).buffer, [], ['a', [1, new Date(5)]], ['b']];
+        const shown = (v, seen = []) => {
+            if (typeof v === 'string') return JSON.stringify(v);
+            if (typeof v === 'bigint') return `${v}n`; if (Object.is(v, -0)) return '-0'; if (typeof v !== 'object' || v === null) return String(v);
+            if (seen.includes(v)) return `^${seen.indexOf(v)}`; seen.push(v);
+            const kind = v.constructor.name, inner = (all) => `${kind}(${all.map((x) => shown(x, seen)).join()})`;
+            if (v instanceof Date || v instanceof RegExp || Object(v.valueOf()) !== v.valueOf()) return `${kind}:${v}`;
+            if (v instanceof ArrayBuffer) return `${kind}:${new Uint8Array(v)}`; if (ArrayBuffer.isView(v)) return `${kind}:${v.byteOffset},${v.byteLength},${new Uint8Array(v.buffer)}`;
+            if (v instanceof Map) return inner([...v].flat()); if (v instanceof Set) return inner([...v]); if (v instanceof Error) return `${kind}:${v.message},${shown(v.cause, seen)}`;
+            if (v instanceof Blob) return `${kind}:${v.size},${v.type},${v.name},${v.lastModified}`;
+            return `${kind}{${v.length},${Object.keys(v).map((k) => `${k}:${shown(v[k], seen)}`)}}`;
+        };
+    "#;
+    let first = Running::with_databases(
+        &format!(
+            "{values}start(async () => {{
+                Array.prototype.toJSON = () => 'never do this';
+                const db = await open(3, (db) => {{ db.createObjectStore('values').createIndex('name', 'name'); db.createObjectStore('keys'); db.createObjectStore('counted', {{ keyPath: 'a.id', autoIncrement: true }}); }});
+                const tx = db.transaction(['values', 'keys', 'counted'], 'readwrite');
+                for (const name in values) tx.objectStore('values').put(values[name], name);
+                for (const key of [...keys].reverse()) tx.objectStore('keys').put(shown(key), key);
+                for (let i = 0; i < 12; i++) tx.objectStore('counted').put({{ n: i }});
+                console.log(await over(tx));
+            }});"
+        ),
+        &temp,
+    );
+    assert_eq!(first.log, ["log: complete"]);
+    let second = Running::with_databases(
+        &format!(
+            "{values}start(async () => {{
+                console.log(JSON.stringify(await indexedDB.databases()));
+                const db = await wait(indexedDB.open('d')), tx = db.transaction([...db.objectStoreNames], 'readwrite');
+                const store = tx.objectStore('values');
+                for (const name in values) {{ const got = shown(await wait(store.get(name))), wanted = shown(values[name]); if (got !== wanted) console.log(name, got, wanted); }}
+                const all = await wait(tx.objectStore('keys').getAllKeys()), names = await wait(tx.objectStore('keys').getAll());
+                console.log(await wait(store.count()), all.map((k) => shown(k)).join() === names.join(), all.length, names.indexOf('Date:' + new Date(20)), names.at(-1));
+                const loop = await wait(store.index('name').get('loop')); console.log(loop.self === loop, loop.list[3] === loop.list, 1 in loop.list, await (await wait(store.get('files')))[1].text());
+                const counted = tx.objectStore('counted');
+                console.log(await wait(counted.put({{}})), (await wait(counted.getAllKeys())).join(), counted.keyPath, counted.autoIncrement, [...store.indexNames].join());
+                counted.delete(IDBKeyRange.bound(2, 12)); tx.objectStore('keys').clear(); console.log(await over(tx));
+            }});"
+        ),
+        &temp,
+    );
+    assert_eq!(
+        second.log,
+        [
+            r#"log: [{"name":"d","version":3}]"#,
+            r#"log: 13 true 17 6 Array{1,0:"b"}"#,
+            "log: true true false two\0\u{fffd}",
+            "log: 13 1,2,3,4,5,6,7,8,9,10,11,12,13 a.id true name",
+            "log: complete",
+        ]
+    );
+    let third = Running::with_databases(
+        "start(async () => {
+            const db = await wait(indexedDB.open('d')), tx = db.transaction([...db.objectStoreNames]);
+            console.log((await wait(tx.objectStore('counted').getAllKeys())).join(), await wait(tx.objectStore('keys').count()), await wait(tx.objectStore('values').count()));
+            db.close(); await wait(indexedDB.deleteDatabase('d')); console.log((await indexedDB.databases()).length, await navigator.storage.persisted(), (await navigator.storage.estimate()).usage);
+        });",
+        &temp,
+    );
+    assert_eq!(third.log, ["log: 1,13 0 13", "log: 0 true 0"]);
+}
+
+#[test]
+fn databases_only_keep_what_was_completed() {
+    let temp = Temp::new("js-db-abort");
+    let page = Running::with_databases(
+        "start(async () => {
+            const db = await open(1, (db) => db.createObjectStore('s', { autoIncrement: true }));
+            const put = (value, key) => { const tx = db.transaction('s', 'readwrite'); tx.objectStore('s').put(value, key); return tx; };
+            console.log(await over(put('good', 'a')));
+            const stopped = put('bad', 'a'), end = over(stopped); stopped.objectStore('s').add('bad').onsuccess = () => stopped.abort(); console.log(await end);
+            const large = new Uint8Array(400_000), one = over(put(large, 'l1')), two = over(put(large, 'l2')), three = over(put(large, 'l3'));
+            console.log(await one, '|', await two, '|', await three, '|', await over(put(new Uint8Array(2_000_000), 'l4')));
+            console.log((await wait(db.transaction('s').objectStore('s').getAllKeys())).join());
+            db.close(); const failed = open(2, (db, tx) => { db.deleteObjectStore('s'); db.createObjectStore('new'); tx.abort(); }); console.log(await failed.catch((e) => e.name));
+            const next = await open(3, (db, tx, old) => { console.log(old, [...db.objectStoreNames].join()); db.createObjectStore('t').put(1, 1); db.deleteObjectStore('t'); db.createObjectStore('t').put(2, 2); tx.objectStore('s').delete('l1'); });
+            console.log(await over(next.transaction('s', 'readwrite')));
+            const later = next.transaction('t', 'readwrite'); later.objectStore('t').put('not yet', 3);
+            await new Promise(() => {});
+        });",
+        &temp,
+    );
+    assert_eq!(
+        page.log,
+        [
+            "log: complete",
+            "log: abort undefined",
+            "log: complete | complete | abort QuotaExceededError | abort QuotaExceededError",
+            "log: a,l1,l2",
+            "log: AbortError",
+            "log: 1 s",
+            "log: complete",
+        ]
+    );
+    let page = Running::with_databases(
+        "start(async () => {
+            const db = await wait(indexedDB.open('d')), tx = db.transaction(['s', 't'], 'readwrite');
+            console.log(db.version, await wait(tx.objectStore('s').get('a')), (await wait(tx.objectStore('s').getAllKeys())).join(), (await wait(tx.objectStore('t').getAllKeys())).join(), await wait(tx.objectStore('s').add('b')));
+        });",
+        &temp,
+    );
+    assert_eq!(page.log, ["log: 3 good a,l2 2,3 1"]);
+}
+
+#[test]
+fn pages_share_their_databases() {
+    let temp = Temp::new("js-db-share");
+    let mut one = Running::with_databases(
+        "let db; const show = async () => { try { const tx = db.transaction('s'); console.log((await wait(tx.objectStore('s').getAll())).join()); } catch (e) { console.log(e.name); } };
+        const add = async () => { try { const tx = db.transaction('s', 'readwrite'); tx.objectStore('s').add('one'); console.log(await over(tx)); } catch (e) { console.log(e.name); } };
+        document.write('<button onclick=show()>Show</button><button onclick=add()>Add</button>');
+        start(async () => { db = await open(1, (db) => db.createObjectStore('s', { autoIncrement: true }).add('first')); db.onclose = () => console.log('closed'); show(); });",
+        &temp,
+    );
+    let other = |script: &str| {
+        let script = format!("start(async () => {{ {script}; console.log('done'); }});");
+        assert_eq!(
+            Running::with_databases(&script, &temp).log,
+            ["log: done"],
+            "{script}"
+        );
+    };
+    other(
+        "const db = await wait(indexedDB.open('d')), tx = db.transaction('s', 'readwrite'); tx.objectStore('s').add('two'); tx.objectStore('s').delete(1); await over(tx)",
+    );
+    one.click("Add");
+    one.click("Show");
+    // A new version does not wait for pages that are not on screen.
+    other("(await open(2, (db, tx) => tx.objectStore('s').createIndex('i', 'i'))).close()");
+    one.click("Show");
+    one.click("Add");
+    assert_eq!(
+        one.log,
+        [
+            "log: first",
+            "log: complete",
+            "log: two,one",
+            "log: closed",
+            "log: AbortError",
+            "log: InvalidStateError",
+        ]
+    );
+}
+
+#[test]
+fn hidden_pages_do_not_hold_up_others() {
+    let temp = Temp::new("js-db-hidden");
+    let mut one = Running::with_databases(
+        "let db, isBack = false;
+        document.onvisibilitychange = () => { console.log(document.visibilityState); isBack = !document.hidden; };
+        const hold = () => {
+            const tx = db.transaction('s', 'readwrite'), s = tx.objectStore('s'), again = () => { if (!isBack) s.count().onsuccess = again; };
+            s.put('one', 1).onsuccess = () => { console.log('holding'); again(); };
+            over(tx).then(async (end) => console.log(end, await wait(db.transaction('s').objectStore('s').get(1))));
+        };
+        document.write('<button onclick=hold()>Hold</button>');
+        start(async () => { db = await open(1, (db) => db.createObjectStore('s')); });",
+        &temp,
+    );
+    let until = |page: &mut Running, line: &str| {
+        while page.log.last().is_none_or(|last| last != line) {
+            page.next();
+        }
+    };
+    let button = one.find("Hold");
+    one.tell(ToPage::Click(button));
+    until(&mut one, "log: holding");
+    one.tell(ToPage::Shown(false));
+    until(&mut one, "log: hidden");
+    let two = Running::with_databases(
+        "start(async () => {
+            const db = await wait(indexedDB.open('d')), begin = performance.now(), tx = db.transaction('s', 'readwrite');
+            tx.objectStore('s').put('two', 1); console.log(await over(tx), performance.now() - begin < 1500);
+        });",
+        &temp,
+    );
+    assert_eq!(two.log, ["log: complete true"]);
+    one.tell(ToPage::Shown(true));
+    until(&mut one, "log: abort AbortError two");
 }
 
 #[test]

@@ -318,6 +318,8 @@ const attach = (id, files) => trusted(() => {
   dispatch(el, new Event("change", { bubbles: true }));
 });
 const showPage = (isShown) => {
+  // It cannot go on with its changes for now.
+  if (!isShown && writing.size) host.leave_databases();
   if (isShown === isVisible) return;
   isVisible = isShown;
   dispatch(document, new Event("visibilitychange", { bubbles: true }));

@@ -22,6 +22,7 @@ use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use url::{Origin, Url};
 
+use crate::databases::{Databases, Reader};
 use crate::forms;
 use crate::net::{USER_AGENT, lock};
 use crate::page::{Markup, resolve};
@@ -46,15 +47,17 @@ const MAX_REQUESTS: usize = 1000;
 pub struct Scripts {
     gate: Arc<Gate>,
     storage: Storage,
+    databases: Databases,
     /// Where the user has turned scripts on.
     pub sites: Mutex<Sites>,
 }
 
 impl Scripts {
-    pub fn new(gate: Arc<Gate>, storage: Storage, sites: Sites) -> Self {
+    pub fn new(gate: Arc<Gate>, storage: Storage, databases: Databases, sites: Sites) -> Self {
         Self {
             gate,
             storage,
+            databases,
             sites: Mutex::new(sites),
         }
     }
@@ -301,6 +304,7 @@ impl Office {
 
     /// Handles what the page says until it ends.
     fn listen(self: &Arc<Self>, mut from: UnixStream, viewer: &Sender<FromPage>) {
+        let mut reader = Reader::default();
         while let Ok(message) = wire::read(&mut from) {
             let page = lock(&self.asker).page.clone();
             let jar = self.scripts.gate.client.jar();
@@ -332,6 +336,10 @@ impl Office {
                 FromPage::Cookies => self.tell(ToPage::Cookies(jar.for_scripts(&page))),
                 FromPage::SetCookie(cookie) => jar.set_for_script(&page, &cookie),
                 FromPage::Store(store) => self.scripts.storage.change(&page, store),
+                FromPage::Database(wish) => {
+                    let reply = self.scripts.databases.answer(&page, &mut reader, wish);
+                    self.tell(ToPage::Database(reply));
+                }
                 message => {
                     if let FromPage::Entry { url, .. } = &message {
                         match own_address(&page, url) {

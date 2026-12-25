@@ -27,6 +27,7 @@ use crate::blocker::Blocker;
 use crate::cache::Cache;
 use crate::cell_font::{self, CELL_H, CELL_W};
 use crate::charset::{self, Charset};
+use crate::databases::Databases;
 use crate::dom::{attr, inside, plain_text, tag};
 use crate::downloads::{self, Offer, Origin};
 use crate::external;
@@ -626,13 +627,15 @@ impl Loader {
         let mut gate = Gate::new(Client::new(Jar::open_default())?, cache, blocker);
         gate.shows_log = shows_log;
         let storage = file("storage").map_or_else(Storage::default, Storage::open);
-        Ok(Self::new(gate, storage, Sites::open(file("script-sites"))))
+        let databases = file("databases").map_or_else(Databases::default, Databases::open);
+        let sites = Sites::open(file("script-sites"));
+        Ok(Self::new(gate, storage, databases, sites))
     }
 
-    fn new(gate: Gate, storage: Storage, sites: Sites) -> Self {
+    fn new(gate: Gate, storage: Storage, databases: Databases, sites: Sites) -> Self {
         let gate = Arc::new(gate);
         Self {
-            scripts: Arc::new(Scripts::new(gate.clone(), storage, sites)),
+            scripts: Arc::new(Scripts::new(gate.clone(), storage, databases, sites)),
             gate,
         }
     }
@@ -645,9 +648,14 @@ impl Loader {
 
     #[cfg(test)]
     pub fn with(blocker: Arc<Blocker>) -> Self {
+        Self::with_databases(blocker, Databases::default())
+    }
+
+    #[cfg(test)]
+    pub fn with_databases(blocker: Arc<Blocker>, databases: Databases) -> Self {
         let client = Client::new(Jar::default()).unwrap();
         let gate = Gate::new(client, Cache::default(), blocker);
-        Self::new(gate, Storage::default(), Sites::open(None))
+        Self::new(gate, Storage::default(), databases, Sites::open(None))
     }
 
     /// Fetches a file as it is.

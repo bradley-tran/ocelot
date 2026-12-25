@@ -4,6 +4,7 @@ mod bookmarks;
 mod cache;
 mod cell_font;
 mod charset;
+mod databases;
 mod dom;
 mod downloads;
 mod external;

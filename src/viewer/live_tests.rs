@@ -4,7 +4,10 @@ use tokio::runtime::Runtime;
 use tokio::time::timeout;
 
 use super::*;
+use crate::blocker::Blocker;
+use crate::databases::Databases;
 use crate::sockets;
+use crate::storage::Sites;
 use crate::tests::{Dripping, read_request, serve, serve_with, stored};
 
 struct Session {
@@ -15,7 +18,11 @@ struct Session {
 impl Session {
     /// Opens a page of a server where scripts are on.
     fn open(url: &Url) -> Self {
-        let viewer = Viewer::new(80, 12, Loader::forgetful());
+        Self::with(Loader::forgetful(), url)
+    }
+
+    fn with(loader: Loader, url: &Url) -> Self {
+        let viewer = Viewer::new(80, 12, loader);
         let runtime = Runtime::new().unwrap();
         let mut session = Self { runtime, viewer };
         let sites = &session.viewer.loader.scripts.sites;
@@ -829,6 +836,38 @@ fn pages_can_listen_to_servers() {
     session.press("H");
     session.until_shown("hello 2");
     assert!(asked().contains("last-event-id: 5"));
+}
+
+#[test]
+fn databases_are_there_the_next_time() {
+    const PAGE: &str = "200 OK\r\nContent-Type: text/html\r\n\r\n<button id=b>Count</button><a href=/next>Next</a><p id=p><script>\
+         let db; const opening = indexedDB.open('counts', 1);\
+         opening.onupgradeneeded = () => opening.result.createObjectStore('s');\
+         opening.onsuccess = () => { db = opening.result; count(); };\
+         const count = () => { const tx = db.transaction('s', 'readwrite'), s = tx.objectStore('s'); let n;\
+             s.get('n').onsuccess = (e) => { n = (e.target.result ?? 0) + 1; s.put(n, 'n'); };\
+             tx.oncomplete = () => { p.textContent = `counted to ${n}`; }; };\
+         b.onclick = count;</script>";
+    let server = serve(&[("/", PAGE), ("/next", PAGE)]);
+    let temp = files::Temp::new("lasting");
+    let loader = || {
+        let databases = Databases::open(temp.0.clone());
+        Loader::with_databases(Blocker::open(None, Sites::open(None)), databases)
+    };
+    let mut session = Session::with(loader(), &server);
+    session.until_shown("counted to 1");
+    session.press("r");
+    session.until_shown("counted to 2");
+    session.pick("Next");
+    session.until_shown("counted to 3");
+    // This page was still open and has not seen what the other one did.
+    session.press("H");
+    session.until_shown("counted to 2");
+    session.pick("Count");
+    session.until_shown("counted to 4");
+    drop(session);
+    let mut session = Session::with(loader(), &server);
+    session.until_shown("counted to 5");
 }
 
 #[test]

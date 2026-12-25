@@ -21,6 +21,8 @@ pub const MOST_UNHEARD: usize = 512 << 10;
 /// The same for each [`Answer`] that it gets in parts. Most answers are smaller, so that nobody has
 /// to wait if the page does not care for the rest.
 pub const MOST_UNREAD: usize = 4 << 20;
+/// How much a site can keep in all its databases together. One of them has to fit in a message.
+pub const DATABASE_LIMIT: usize = if cfg!(test) { 1 << 20 } else { 100 << 20 };
 
 /// What a page is told.
 #[derive(Serialize, Deserialize)]
@@ -48,6 +50,8 @@ pub enum ToPage {
         id: u32,
         news: SocketNews,
     },
+    /// The answer to a [`FromPage::Database`].
+    Database(DatabaseReply),
     /// The cookies that the page asked for with [`FromPage::Cookies`].
     Cookies(String),
     /// The answer to a [`FromPage::Ask`]. Nothing if the user said no.
@@ -214,6 +218,8 @@ pub enum FromPage {
     Cookies,
     SetCookie(String),
     Store(Store),
+    /// Wants something with the databases of the page's site, and waits for the answer.
+    Database(DatabaseWish),
     /// Goes to another page.
     Open(Open),
     /// Changes the address of the page without loading anything.
@@ -398,6 +404,63 @@ pub struct Store {
     /// Nothing removes it.
     pub value: Option<String>,
 }
+
+/// What a page can do with a database, which is given by its name.
+#[derive(Serialize, Deserialize)]
+pub enum DatabaseWish {
+    /// Asks what is new since the last time. Pages that are open at the same time can change the
+    /// same database.
+    Read {
+        name: String,
+        /// Whether changes will follow. Then other pages should wait until this one is done.
+        to_change: bool,
+    },
+    /// Tells other pages that they do not have to wait any longer.
+    Leave,
+    /// Either all of these changes are kept or none.
+    Write {
+        name: String,
+        changes: Vec<Change>,
+    },
+    Delete(String),
+    /// Asks for the names of all databases.
+    Names,
+    /// Asks how many bytes they take up.
+    Size,
+}
+
+#[derive(PartialEq, Debug, Serialize, Deserialize)]
+pub enum DatabaseReply {
+    News {
+        /// Whether the page has to forget what it knows, because this is everything.
+        is_all: bool,
+        changes: Vec<Change>,
+    },
+    Done(Result<(), Refusal>),
+    Names(Vec<String>),
+    Size(u64),
+}
+
+/// Why changes could not be kept.
+#[derive(PartialEq, Debug, Serialize, Deserialize)]
+pub enum Refusal {
+    /// The site has too much already.
+    Full,
+    /// Someone else has changed the database, and the page does not know that yet.
+    Outdated,
+    Broken(String),
+}
+
+/// A part of a database. Only the page's process knows what it means.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Change {
+    pub name: String,
+    /// Nothing removes it.
+    pub content: Option<Content>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Content(#[serde(with = "bytes")] pub Vec<u8>);
 
 #[derive(Serialize, Deserialize)]
 pub struct Open {

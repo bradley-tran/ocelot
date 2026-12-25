@@ -120,13 +120,18 @@ fn owner(page: &Url) -> String {
 impl Lasting {
     /// Where to keep things for a page, if they should be kept at all.
     fn file(&self, page: &Url) -> Option<PathBuf> {
-        let Origin::Tuple(scheme, host, port) = page.origin() else {
-            return None;
-        };
-        // Addresses like `[::1]` have characters that not all systems allow in names.
-        let host = host.to_string().replace(['[', ']', ':'], "_");
-        Some(self.dir.join(format!("{scheme}_{host}_{port}.data")))
+        Some(self.dir.join(format!("{}.data", origin_name(page)?)))
     }
+}
+
+/// A name for the files of a page's site. Local pages have none, because nothing of theirs is kept.
+pub fn origin_name(page: &Url) -> Option<String> {
+    let Origin::Tuple(scheme, host, port) = page.origin() else {
+        return None;
+    };
+    // Addresses like `[::1]` have characters that not all systems allow in names.
+    let host = host.to_string().replace(['[', ']', ':'], "_");
+    Some(format!("{scheme}_{host}_{port}"))
 }
 
 impl Drop for Lasting {

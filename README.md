@@ -136,6 +136,7 @@ you can read them, and you can delete them at any time while Ocelot is not runni
 |---|---|
 | `bookmarks` | Your bookmarks, one per line: the address, a space and the title |
 | `cookies.json` | Logins and other cookies |
+| `databases/` | The databases of each site (IndexedDB), up to 100 MB per site |
 | `script-sites` | The sites where scripts are on, one per line |
 | `tracker-sites` | The sites where ads and trackers are allowed, one per line |
 | `storage/` | What the scripts of each site have stored |
@@ -194,5 +195,8 @@ Pages can also have connections that stay open (WebSockets and EventSource), whi
 scores use to update themselves. Ocelot checks and blocks them like any other request, and closes them when you go to
 another page. Most pages connect again when you come back.
 
-What scripts cannot use yet includes workers, canvas, video and WebAssembly. Databases
-(IndexedDB) only last as long as the page is open.
+Databases (IndexedDB) stay when you close a page, so sites can keep a login or a draft there. If you
+have the same site open in several windows, they take turns when they change something. Pages that you
+open from your own disk only have their databases until they are closed.
+
+What scripts cannot use yet includes workers, canvas, video and WebAssembly.

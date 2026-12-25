@@ -1,5 +1,5 @@
 // === Databases ===
-// They last as long as the page, like in the private windows of other browsers.
+// Ocelot keeps them. The page works with a copy, and tells Ocelot what a transaction has changed.
 const databases = new Map();
 const kindOfKey = (key) =>
   typeof key === "number" && !Number.isNaN(key) ? 1
@@ -8,6 +8,12 @@ const kindOfKey = (key) =>
   : key instanceof ArrayBuffer || ArrayBuffer.isView(key) ? 4
   : Array.isArray(key) && key.every(kindOfKey) ? 5 : 0;
 const compareKeys = (a, b) => {
+  // Almost all keys are like this.
+  if (typeof a === typeof b && (typeof a === "string" || typeof a === "number")) {
+    if (a < b) return -1;
+    if (a > b) return 1;
+    if (a === b) return 0;
+  }
   const kind = kindOfKey(a), other = kindOfKey(b);
   if (!kind || !other) throw new DOMException("This cannot be a key", "DataError");
   if (kind !== other) return kind < other ? -1 : 1;
@@ -23,9 +29,115 @@ const compareKeys = (a, b) => {
   return a < b ? -1 : a > b ? 1 : 0;
 };
 const checkKey = (key) => {
-  if (!kindOfKey(key)) throw new DOMException("This cannot be a key", "DataError");
-  return copyValue(key);
+  const kind = kindOfKey(key);
+  if (!kind) throw new DOMException("This cannot be a key", "DataError");
+  return kind === 2 ? new Date(key.getTime()) : kind === 4 ? bytesOf(key).slice().buffer : kind === 5 ? key.map(checkKey) : key;
 };
+
+// Scripts can replace these.
+const { stringify, parse } = JSON;
+const VIEWS = new Map([DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array, Float32Array, Float64Array, g.Float16Array].filter(Boolean).map((kind) => [kind.name, kind]));
+/**
+ * Writes a value that `copyValue` has made as JSON. Everything that JSON does not have is a list that
+ * starts with a letter. That goes for lists as well. The bytes of buffers go into another list.
+ */
+const jsonOf = (value, buffers = []) => {
+  const known = new Map();
+  let size = 0;
+  const addBytes = (bytes) => { buffers.push(bytes); size += bytes.length; return `${size - bytes.length},${bytes.length}`; };
+  const list = (kind, items) => { let text = `["${kind}"`; for (const item of items) text += `,${write(item)}`; return `${text}]`; };
+  const write = (value) => {
+    if (typeof value === "string") return stringify(value);
+    if (typeof value === "number") return Object.is(value, -0) ? '["n","-0"]' : Number.isFinite(value) ? `${value}` : `["n","${value}"]`;
+    if (value === undefined) return '["u"]';
+    if (typeof value === "bigint") return `["i","${value}"]`;
+    if (typeof value !== "object" || value === null) return `${value}`;
+    if (known.has(value)) return `["=",${known.get(value)}]`;
+    known.set(value, known.size);
+    if (Array.isArray(value)) {
+      const names = Object.keys(value), { length } = value;
+      if (names.length === length && (!length || names[length - 1] === `${length - 1}`)) return list("a", value);
+      return list("A", [length, ...names.flatMap((name) => [name, value[name]])]);
+    }
+    if (value instanceof Date) return list("d", [value.getTime()]);
+    if (value instanceof RegExp) return list("r", [value.source, value.flags]);
+    if (value instanceof ArrayBuffer) return `["b",${addBytes(new Uint8Array(value))}]`;
+    if (ArrayBuffer.isView(value)) return list("v", [value instanceof DataView ? "DataView" : value[Symbol.toStringTag], value.buffer, value.byteOffset, value.length ?? value.byteLength]);
+    if (value instanceof Map) return list("m", [...value].flat());
+    if (value instanceof Set) return list("s", value);
+    if (value instanceof Error) return list("e", [value.name, value.message, ..."cause" in value ? [value.cause] : []]);
+    if (value instanceof File) return `["F",${addBytes(value[BYTES])},${stringify(value.type)},${stringify(value.name)},${value.lastModified}]`;
+    if (value instanceof Blob) return `["B",${addBytes(value[BYTES])},${stringify(value.type)}]`;
+    if (value instanceof Boolean || value instanceof Number || value instanceof String) return list("o", [value.valueOf()]);
+    let text = "";
+    for (const name of Object.keys(value)) text += `${text ? "," : ""}${stringify(name)}:${write(value[name])}`;
+    return `{${text}}`;
+  };
+  return write(value);
+};
+const valueOfJson = (text, bytes) => {
+  const known = [];
+  // Whatever others can refer to has to be known before its content.
+  const keep = (value, fill) => { known.push(value); fill?.(value); return value; };
+  const read = (part) => {
+    if (typeof part !== "object" || part === null) return part;
+    if (!Array.isArray(part)) return keep(part, () => { for (const name of Object.keys(part)) part[name] = read(part[name]); });
+    const [kind, one, two, three, four, five] = part;
+    switch (kind) {
+      case "a": return keep(new Array(part.length - 1), (all) => { for (let i = 1; i < part.length; i++) all[i - 1] = read(part[i]); });
+      case "A": return keep(new Array(one), (all) => { for (let i = 2; i < part.length; i += 2) all[part[i]] = read(part[i + 1]); });
+      case "n": return Number(one);
+      case "u": return undefined;
+      case "i": return BigInt(one);
+      case "=": return known[one];
+      case "d": return keep(new Date(read(one)));
+      case "r": return keep(new RegExp(one, two));
+      case "b": return keep(bytes.slice(one, one + two).buffer);
+      case "v": {
+        const place = known.push(null) - 1;
+        return known[place] = new (VIEWS.get(one))(read(two), three, four);
+      }
+      case "m": return keep(new Map(), (map) => { for (let i = 1; i < part.length; i += 2) map.set(read(part[i]), read(part[i + 1])); });
+      case "s": return keep(new Set(), (set) => { for (let i = 1; i < part.length; i++) set.add(read(part[i])); });
+      case "e": return keep(copyValue(Object.assign(new Error(two), { name: one })), (error) => { if (part.length > 3) hide(error, { cause: read(three) }); });
+      case "F": return keep(new File([bytes.subarray(one, one + two)], four, { type: three, lastModified: five }));
+      case "B": return keep(new Blob([bytes.subarray(one, one + two)], { type: three }));
+      case "o": return keep(Object(read(one)));
+    }
+    throw new DOMException("This value cannot be read", "DataError");
+  };
+  return read(parse(text));
+};
+/** A value as Ocelot keeps it: the length of the text, the text, and the bytes of all buffers. */
+const pack = (value) => {
+  const buffers = [], text = host.encode(jsonOf(value, buffers));
+  return joinBytes([new Uint8Array(new Uint32Array([text.length]).buffer), text, ...buffers]);
+};
+const unpack = (bytes) => {
+  const end = 4 + new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true);
+  return valueOfJson(decodeText(bytes.subarray(4, end)), bytes.subarray(end));
+};
+/** Keys are part of a name, so the same key always has to have the same text. */
+const textOfKey = (key) => {
+  if (typeof key === "string") return stringify(key);
+  if (typeof key === "number") return Number.isFinite(key) ? `${key}` : `{"n":"${key}"}`;
+  if (key instanceof Date) return `{"d":${key.getTime()}}`;
+  if (Array.isArray(key)) return `[${key.map(textOfKey)}]`;
+  return `{"b":"${Array.from(bytesOf(key), (byte) => byte.toString(16).padStart(2, "0")).join("")}"}`;
+};
+const keyOf = (part) => {
+  if (Array.isArray(part)) return part.map(keyOf);
+  if (typeof part !== "object") return part;
+  return "n" in part ? Number(part.n) : "d" in part ? new Date(part.d) : Uint8Array.from(part.b.match(/../g) ?? [], (byte) => parseInt(byte, 16)).buffer;
+};
+/** Something in a store that is only read when it is needed. */
+class Kept {
+  constructor(key, bytes) { this.key = key; this.bytes = bytes; }
+  get value() {
+    if (this.bytes) { this.known = unpack(this.bytes); this.bytes = null; }
+    return this.known;
+  }
+}
 
 const RANGE = Symbol("range");
 class IDBKeyRange {
@@ -99,6 +211,91 @@ const beforeChange = (transaction, store) => {
   // Others may still go through the old list.
   if (state.undo.get(store).entries === store.entries) store.entries = store.entries.slice();
 };
+/** The names of what Ocelot keeps: "" is the shape of the database, and the others belong to stores. */
+const nameOfNext = (store) => `n${store.id}`;
+const nameOfEntry = (store, key) => `e${store.id}:${textOfKey(key)}`;
+const shapeOf = ({ version, last, stores }) => jsonOf({
+  version,
+  last,
+  stores: [...stores.values()].map(({ id, name, keyPath, autoIncrement, indexes }) => ({
+    id, name, keyPath, autoIncrement, indexes: [...indexes.values()].map(({ name, keyPath, unique, multiEntry }) => ({ name, keyPath, unique, multiEntry })),
+  })),
+});
+const setShape = (data, shape) => {
+  const known = new Map([...data.stores.values()].map((store) => [store.id, store]));
+  const { version, last, stores } = shape ? valueOfJson(shape) : { version: 0, last: 0, stores: [] };
+  Object.assign(data, { shape, version, last, stores: new Map() });
+  for (const { indexes, ...store } of stores) {
+    const all = new Map(indexes.map((index) => [index.name, { ...index, entries: null }]));
+    data.stores.set(store.name, Object.assign(known.get(store.id) ?? { next: 1, entries: [] }, store, { indexes: all }));
+  }
+};
+/** The transactions that change something. Other pages wait until they are over. */
+const writing = new Set();
+const letOthersWrite = () => { if (!writing.size) host.leave_databases(); };
+/** Reads what other pages have changed, unless a transaction has made changes to what is here. */
+const refresh = (data, toChange) => {
+  if ([...writing].some((transaction) => data.transactions.has(transaction))) return;
+  const news = host.read_database(data.name, toChange), isAll = news[0], before = data.shape;
+  if (!isAll && news.length === 1) return;
+  const shape = isAll ? (news[1] === "" ? decodeText(news[2]) : "") : before;
+  if (shape !== before) setShape(data, shape);
+  if (isAll) for (const store of data.stores.values()) Object.assign(store, { next: 1, entries: [] });
+  let stores = new Map([...data.stores.values()].map((store) => [store.id, store]));
+  for (let i = 1; i < news.length; i += 2) {
+    const name = news[i], bytes = news[i + 1];
+    if (name === "") {
+      if (isAll) continue;
+      setShape(data, decodeText(bytes));
+      stores = new Map([...data.stores.values()].map((store) => [store.id, store]));
+      continue;
+    }
+    const end = name.indexOf(":"), store = stores.get(Number(name.slice(1, end < 0 ? undefined : end)));
+    if (!store) continue;
+    if (end < 0) { store.next = bytes ? unpack(bytes) : 1; continue; }
+    const key = keyOf(parse(name.slice(end + 1)));
+    if (isAll) { store.entries.push(new Kept(key, bytes)); continue; }
+    const place = placeOf(store.entries, key), isThere = place < store.entries.length && compareKeys(store.entries[place].key, key) === 0;
+    store.entries.splice(place, isThere ? 1 : 0, ...bytes ? [new Kept(key, bytes)] : []);
+  }
+  for (const store of data.stores.values()) {
+    if (isAll) store.entries.sort((a, b) => compareKeys(a.key, b.key));
+    changed(store);
+  }
+  // Another page has changed the version or deleted the database, so these cannot go on.
+  if (data.shape !== before) for (const db of [...data.open]) {
+    for (const transaction of [...data.transactions]) if (transaction.db === db) endTransaction(transaction, new DOMException("Another page has changed the database", "AbortError"));
+    db.close();
+    dispatch(db, new Event("close"));
+  }
+};
+/** Lets Ocelot keep what a transaction has changed, and gives the problem if there is one. */
+const save = (transaction) => {
+  const { db, changes, undo } = transaction[STATE], { data } = db[STATE], list = [];
+  const shape = transaction.mode === "versionchange" ? shapeOf(data) : data.shape;
+  try {
+    if (shape !== data.shape) list.push("", host.encode(shape));
+    for (const [store, before] of undo) if (store.next !== before.next && data.stores.get(store.name) === store) list.push(nameOfNext(store), pack(store.next));
+    for (const [name, entry] of changes) list.push(name, entry && pack(entry.value));
+    const problem = list.length ? host.write_database(data.name, list) : null;
+    if (!problem) { data.shape = shape; return null; }
+    if (problem === "full") return new DOMException("There is no more room", "QuotaExceededError");
+    if (problem === "outdated") return new DOMException("Another page has changed the database", "AbortError");
+    return new DOMException(problem, "UnknownError");
+  } catch (error) {
+    return new DOMException(`This cannot be kept: ${error.message}`, "UnknownError");
+  }
+};
+/** Starts a transaction with what is there now. */
+const begin = (transaction) => {
+  const state = transaction[STATE], { data } = state.db[STATE], isWriting = transaction.mode !== "readonly";
+  // Nothing should change while someone only reads. But those who write have to know everything.
+  if (isWriting || ![...data.transactions].some((other) => other[STATE].hasStarted)) refresh(data, isWriting);
+  state.hasStarted = true;
+  if (!isWriting) return;
+  if (state.isOver) letOthersWrite();
+  else writing.add(transaction);
+};
 const putEntry = (transaction, store, key, value, isNew) => {
   const place = placeOf(store.entries, key), isThere = place < store.entries.length && compareKeys(store.entries[place].key, key) === 0;
   if (isThere && isNew) throw new DOMException("There is something with this key already", "ConstraintError");
@@ -109,7 +306,9 @@ const putEntry = (transaction, store, key, value, isNew) => {
     if (found.some((entry) => compareKeys(entry.primary, key) !== 0)) throw new DOMException(`There is something else with this ${index.name}`, "ConstraintError");
   }
   beforeChange(transaction, store);
-  store.entries.splice(place, isThere ? 1 : 0, { key, value });
+  const entry = { key, value };
+  store.entries.splice(place, isThere ? 1 : 0, entry);
+  transaction[STATE].changes.set(nameOfEntry(store, key), entry);
   changed(store);
   return key;
 };
@@ -165,10 +364,12 @@ const startTransactions = (db) => {
     data.isWorking = false;
     const busy = new Set(), read = new Set();
     for (const transaction of [...data.transactions]) {
-      const { stores, queue } = transaction[STATE], isWriting = transaction.mode !== "readonly";
+      const { stores, queue, isOver } = transaction[STATE], isWriting = transaction.mode !== "readonly";
+      if (isOver) continue;
       const mayRun = ![...stores].some((name) => busy.has(name) || (isWriting && read.has(name)));
       for (const name of stores) (isWriting ? busy : read).add(name);
       if (!mayRun) continue;
+      if (!transaction[STATE].hasStarted) begin(transaction);
       const start = host.now();
       while (queue.length && host.now() - start < DATABASE_TURN) {
         answer(transaction, queue.shift());
@@ -185,6 +386,11 @@ const endTransaction = (transaction, error, isAborted = !!error) => {
   if (state.isOver) return;
   state.isOver = true;
   data.transactions.delete(transaction);
+  if (!isAborted) {
+    error = save(transaction);
+    isAborted = !!error;
+  }
+  if (writing.delete(transaction)) letOthersWrite();
   if (isAborted) {
     transaction.error = error;
     for (const [store, before] of state.undo) { Object.assign(store, before); changed(store); }
@@ -203,7 +409,7 @@ class IDBTransaction extends EventTarget {
     if (token !== RANGE) illegal();
     super();
     Object.assign(this, { db, mode, error: null, durability: options?.durability ?? "default" });
-    hide(this, { [STATE]: { db, stores: new Set(stores), queue: [], undo: new Map(), isOver: false, isActive: true, made: new Map() } });
+    hide(this, { [STATE]: { db, stores: new Set(stores), queue: [], undo: new Map(), changes: new Map(), hasStarted: false, isOver: false, isActive: true, made: new Map() } });
     db[STATE].data.transactions.add(this);
     startTransactions(db);
   }
@@ -267,6 +473,7 @@ class IDBObjectStore {
       if (!gone.size) return;
       beforeChange(this.transaction, store);
       store.entries = store.entries.filter((entry) => !gone.has(entry));
+      for (const { key } of gone) this.transaction[STATE].changes.set(nameOfEntry(store, key), null);
       changed(store);
     });
   }
@@ -387,13 +594,18 @@ class IDBDatabase extends EventTarget {
     name = String(name);
     if (data.stores.has(name)) throw new DOMException(`There is a store "${name}" already`, "ConstraintError");
     if (keyPath !== null) keyPath = Array.isArray(keyPath) ? keyPath.map(String) : String(keyPath);
-    data.stores.set(name, { name, keyPath, autoIncrement: !!autoIncrement, next: 1, entries: [], indexes: new Map() });
+    // Numbers are never used again, so that nothing can end up in the wrong store.
+    data.stores.set(name, { id: ++data.last, name, keyPath, autoIncrement: !!autoIncrement, next: 1, entries: [], indexes: new Map() });
     return upgrade.objectStore(name);
   }
   deleteObjectStore(name) {
     const { data, upgrade } = this[STATE];
     if (!upgrade) throw new DOMException("Only a new version can change this", "InvalidStateError");
-    if (!data.stores.delete(String(name))) throw new DOMException(`There is no store "${name}"`, "NotFoundError");
+    const store = data.stores.get(String(name)), { changes } = upgrade[STATE];
+    if (!store) throw new DOMException(`There is no store "${name}"`, "NotFoundError");
+    data.stores.delete(store.name);
+    changes.set(nameOfNext(store), null);
+    for (const { key } of store.entries) changes.set(nameOfEntry(store, key), null);
   }
   close() { const { data } = this[STATE]; this[STATE].isClosed = true; data.open.delete(this); checkWaiting(data); }
 }
@@ -407,7 +619,9 @@ const checkWaiting = (data) => {
     data.isChecking = false;
     const job = data.waiting[0];
     if (!job || data.isChanging) return;
+    refresh(data, true);
     if (job.needsAlone() && data.open.size) {
+      letOthersWrite();
       if (job.hasAsked) return;
       job.hasAsked = true;
       const versions = { oldVersion: data.version, newVersion: job.version ?? null };
@@ -418,13 +632,16 @@ const checkWaiting = (data) => {
     }
     data.waiting.shift();
     job.run();
+    letOthersWrite();
     checkWaiting(data);
   });
 };
+const databaseCalled = (name) => {
+  if (!databases.has(name)) databases.set(name, { name, version: 0, last: 0, stores: new Map(), shape: "", open: new Set(), waiting: [], transactions: new Set(), isWorking: false, isChecking: false, isChanging: false });
+  return databases.get(name);
+};
 const waitFor = (name, job) => {
-  name = String(name);
-  if (!databases.has(name)) databases.set(name, { name, version: 0, stores: new Map(), open: new Set(), waiting: [], transactions: new Set(), isWorking: false, isChecking: false, isChanging: false });
-  const data = databases.get(name), request = new IDBOpenDBRequest(RANGE);
+  const data = databaseCalled(String(name)), request = new IDBOpenDBRequest(RANGE);
   data.waiting.push({ request, ...job(data, request) });
   checkWaiting(data);
   return request;
@@ -449,6 +666,8 @@ const openDatabase = (name, version) => {
       data.isChanging = true;
       data.version = wanted;
       const upgrade = new IDBTransaction(RANGE, db, [], "versionchange");
+      upgrade[STATE].hasStarted = true;
+      writing.add(upgrade);
       db[STATE].upgrade = upgrade;
       Object.assign(upgrade[STATE], {
         revert() {
@@ -473,8 +692,9 @@ const openDatabase = (name, version) => {
 const deleteDatabase = (name) => waitFor(name, (data, request) => ({
   needsAlone: () => true,
   run() {
-    const { version } = data;
-    Object.assign(data, { version: 0, stores: new Map() });
+    const { version } = data, problem = host.delete_database(data.name);
+    if (problem) return finishOpening(request, undefined, new DOMException(problem, "UnknownError"));
+    setShape(data, "");
     finishOpening(request, undefined, null, new IDBVersionChangeEvent("success", { oldVersion: version, newVersion: null }));
   },
 }));
@@ -482,7 +702,11 @@ class IDBFactory {
   constructor() { illegal(); }
   open(name, version) { return openDatabase(name, version); }
   deleteDatabase(name) { return deleteDatabase(name); }
-  async databases() { return [...databases.values()].filter((data) => data.version).map(({ name, version }) => ({ name, version })); }
+  async databases() {
+    for (const name of host.database_names()) databaseCalled(name);
+    for (const data of databases.values()) refresh(data, false);
+    return [...databases.values()].filter((data) => data.version).map(({ name, version }) => ({ name, version }));
+  }
   cmp(a, b) { return compareKeys(a, b); }
 }
 expose({ IDBFactory, IDBRequest, IDBOpenDBRequest, IDBVersionChangeEvent, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBDatabase, IDBKeyRange, DOMStringList, indexedDB: Object.create(IDBFactory.prototype) });

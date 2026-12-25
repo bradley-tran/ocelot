@@ -27,9 +27,9 @@ use crate::charset::{self, Charset};
 use crate::net::{decode_data, for_layout};
 use crate::page::guarded;
 use crate::wire::{
-    self, Answer, Connect, Credentials, Fetch, FromPage, Goodbye, Kind, Listen, MAX_SENT,
-    MOST_UNREAD, MOST_UNSENT, More, Purpose, Reuse, SocketMessage, SocketNews, Start, Store,
-    ToPage,
+    self, Answer, Change, Connect, Content, Credentials, DATABASE_LIMIT, DatabaseReply,
+    DatabaseWish, Fetch, FromPage, Goodbye, Kind, Listen, MAX_SENT, MOST_UNREAD, MOST_UNSENT, More,
+    Purpose, Refusal, Reuse, SocketMessage, SocketNews, Start, Store, ToPage,
 };
 
 /// The web's interfaces, which are one program in several files.
@@ -478,6 +478,28 @@ impl Shared {
         found
     }
 
+    /// Gives nothing if the page is about to be closed.
+    fn database(&self, wish: DatabaseWish) -> Option<DatabaseReply> {
+        self.outbox.send(&FromPage::Database(wish));
+        self.wait(|message| match message {
+            ToPage::Database(reply) => Ok(reply),
+            other => Err(other),
+        })
+    }
+
+    /// Why a database could not be changed, for `web/database.js`.
+    fn change_database(&self, wish: DatabaseWish) -> Option<String> {
+        match self.database(wish) {
+            Some(DatabaseReply::Done(Ok(()))) => None,
+            Some(DatabaseReply::Done(Err(refusal))) => Some(match refusal {
+                Refusal::Full => "full".into(),
+                Refusal::Outdated => "outdated".into(),
+                Refusal::Broken(problem) => problem,
+            }),
+            _ => Some("the page was closed".into()),
+        }
+    }
+
     /// The address of a module that is imported by the script at the given address.
     fn resolve(&self, base: &str, name: &str) -> Option<String> {
         let url = if name.starts_with("./") || name.starts_with("../") || name.starts_with('/') {
@@ -716,6 +738,7 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
     host.set("local", flat(&page.local))?;
     host.set("session", flat(&page.session))?;
     host.set("shows_log", page.shows_log)?;
+    host.set("database_limit", DATABASE_LIMIT)?;
 
     macro_rules! steps {
         ($($name:ident = |$it:ident $(, $arg:ident: $kind:ty)*| $body:expr;)*) => {
@@ -739,6 +762,16 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
                 other => Err(other),
             })
             .unwrap_or_default()
+        };
+        delete_database = |it, name: Text| it.change_database(DatabaseWish::Delete(name.0));
+        leave_databases = |it| it.change_database(DatabaseWish::Leave);
+        database_names = |it| match it.database(DatabaseWish::Names) {
+            Some(DatabaseReply::Names(names)) => names,
+            _ => Vec::new(),
+        };
+        database_size = |it| match it.database(DatabaseWish::Size) {
+            Some(DatabaseReply::Size(size)) => size as f64,
+            _ => 0.0,
         };
         set_cookie = |it, cookie: Text| it.outbox.send(&FromPage::SetCookie(cookie.0));
         store = |it, is_lasting: bool, key: Option<Text>, value: Option<Text>| {
@@ -915,6 +948,53 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
                 Ok::<_, Error>(Some(size as f64))
             },
         )?,
+    )?;
+    let it = shared.clone();
+    // What is new in a database: first whether that is everything, and then the name and the content
+    // of each change after each other. Other pages wait if this one wants to change something.
+    set(
+        "read_database",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, name: Text, to_change: bool| {
+                let name = name.0;
+                let news = it.database(DatabaseWish::Read { name, to_change });
+                let Some(DatabaseReply::News { is_all, changes }) = news else {
+                    return Ok(vec![false.into_js(&ctx)?]);
+                };
+                let mut values = Vec::with_capacity(1 + 2 * changes.len());
+                values.push(is_all.into_js(&ctx)?);
+                for Change { name, content } in changes {
+                    values.push(name.into_js(&ctx)?);
+                    let bytes =
+                        content.map(|content| TypedArray::<u8>::new(ctx.clone(), content.0));
+                    values.push(bytes.transpose()?.into_js(&ctx)?);
+                }
+                Ok::<_, Error>(values)
+            },
+        )?,
+    )?;
+    let it = shared.clone();
+    // Takes changes in the same way, and gives the problem if there is one.
+    set(
+        "write_database",
+        Function::new(ctx.clone(), move |name: Text, list: Array<'js>| {
+            let mut changes = Vec::with_capacity(list.len() / 2);
+            let mut size = 0;
+            for at in (0..list.len()).step_by(2) {
+                let content: Option<TypedArray<u8>> = list.get(at + 1)?;
+                let content = content.map(|content| Content(bytes_of(&content)));
+                size += content.as_ref().map_or(0, |content| content.0.len());
+                // This would not fit in a message either.
+                if size > DATABASE_LIMIT {
+                    return Ok(Some("full".into()));
+                }
+                let name = list.get::<Text>(at)?.0;
+                changes.push(Change { name, content });
+            }
+            let name = name.0;
+            Ok::<_, Error>(it.change_database(DatabaseWish::Write { name, changes }))
+        })?,
     )?;
     let it = shared.clone();
     // Holds up everything until the answer is there.

@@ -550,7 +550,8 @@ hide(Navigator.prototype, {
   permissions: { async query({ name } = {}) { return Object.assign(new EventTarget(), { name, state: "denied", onchange: null }); } },
   mediaDevices: Object.assign(new EventTarget(), { async enumerateDevices() { return []; }, getUserMedia: none, getSupportedConstraints() { return {}; } }),
   geolocation: { getCurrentPosition(_, failed) { if (failed) later(() => failed({ code: 1, message: "This is not allowed" })); }, watchPosition(_, failed) { this.getCurrentPosition(_, failed); return 0; }, clearWatch() {} },
-  storage: { async estimate() { return { usage: 0, quota: STORAGE_LIMIT }; }, async persisted() { return false; }, async persist() { return false; } },
+  // Only the user deletes what is kept. Local pages do not keep anything.
+  storage: { async estimate() { return { usage: host.database_size(), quota: host.database_limit }; }, async persisted() { return g.origin !== "null"; }, async persist() { return this.persisted(); } },
   locks: { request: async (name, options, callback) => (callback ?? options)({ name, mode: "exclusive" }), query: async () => ({ held: [], pending: [] }) },
   mediaSession: { metadata: null, playbackState: "none", setActionHandler() {}, setPositionState() {} },
 });

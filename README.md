@@ -5,8 +5,7 @@ A terminal-based web browser with images, CSS and Javascript support.
 ## Status
 
 Early development. Pages are laid out with their own CSS and shown with their images. Links and forms
-work, including searches and logins. JavaScript does not run, files cannot be uploaded, and cookies
-are forgotten when you quit.
+work, including searches and logins. JavaScript does not run, and files cannot be uploaded.
 
 ## Usage
 
@@ -39,11 +38,16 @@ To print a page as colored text instead:
 cargo run -- --dump --color news.ycombinator.com | less -R
 ```
 
+Logins are remembered in `~/.local/share/ocelot/cookies.json`, or in `$XDG_DATA_HOME/ocelot` if that
+is set. Delete the file to forget them all.
+
 ## How it works
 
 [Blitz](https://github.com/DioxusLabs/blitz) parses and lays out the page. Ocelot gives it a
 generated font whose characters are exactly one or two terminal cells wide, so the layout lines up
 with the terminal's grid.
+
+Icons that a page draws with CSS are replaced by their name, where there is room for it, or by `◆`.
 
 Images are drawn with block characters, six blocks to a cell, so they work in terminals without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws

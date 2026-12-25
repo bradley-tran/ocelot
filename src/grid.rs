@@ -105,6 +105,21 @@ impl Grid {
         }
     }
 
+    /// Whether an area has nothing to see except its background.
+    pub fn is_blank(&self, cols: Range<usize>, rows: Range<usize>) -> bool {
+        self.rows[rows]
+            .iter()
+            .flat_map(|row| &row[cols.clone()])
+            .all(|cell| cell.image.is_none() && cell.text.trim().is_empty())
+    }
+
+    /// Whether a cell shows only the given background, and does nothing when it is picked.
+    pub fn is_free(&self, col: usize, row: usize, background: Rgb) -> bool {
+        let cell = self.rows.get(row).and_then(|cells| cells.get(col));
+        cell.is_some_and(|cell| cell.action.is_none() && cell.style.bg == background)
+            && self.is_blank(col..col + 1, row..row + 1)
+    }
+
     /// Marks an area as showing an image.
     pub fn set_image(&mut self, cols: Range<i64>, rows: Range<i64>, image: Id) {
         for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {

@@ -125,6 +125,20 @@ fn labels_stand_in_for_hidden_boxes() {
 }
 
 #[test]
+fn panels_that_would_fade_in_appear_at_once() {
+    let mut page = open(
+        "<style>.panel { opacity: 0; visibility: hidden; transition: opacity 1s, visibility 1s }\
+         :checked ~ .panel { opacity: 1; visibility: visible }</style>\
+         <input type=checkbox id=menu style='display:none'><label for=menu>Menu</label>\
+         <div class=panel>open</div>",
+    );
+    assert_eq!(text(&page), "Menu");
+    page.toggle(controls(&page)[0]);
+    page.refit(60, 40, 0).unwrap();
+    assert_eq!(text(&page), "Menu\nopen");
+}
+
+#[test]
 fn details_open_and_close() {
     let mut page = open("<details><summary>More</summary><p>inside</details>");
     assert!(!text(&page).contains("inside"));

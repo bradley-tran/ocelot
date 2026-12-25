@@ -5,6 +5,8 @@ mod external;
 mod fixes;
 mod forms;
 mod grid;
+mod icons;
+mod net;
 mod page;
 mod paint;
 mod picture;
@@ -140,9 +142,18 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
     let url = args.url.ok_or(USAGE)?;
     let start = Instant::now();
     let request = Request::get(url);
-    let load = page::Loader::new().load(request, args.cols, ROWS, page::RESOURCE_TIMEOUT);
+    let loader = page::Loader::new(net::Jar::open_default())?;
+    let load = loader
+        .clone()
+        .load(request, args.cols, ROWS, page::RESOURCE_TIMEOUT);
     let page = runtime.block_on(load)?;
     let loaded = start.elapsed();
+    for problem in [&page.problem, &loader.cookie_problem()]
+        .into_iter()
+        .flatten()
+    {
+        eprintln!("ocelot: {problem}");
+    }
     let grid = &page.painting.grid;
 
     let text = if args.color {

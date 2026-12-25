@@ -4,6 +4,7 @@ use blitz_traits::net::Request;
 use url::Url;
 
 use crate::grid::Grid;
+use crate::net::Jar;
 use crate::page::{self, Page};
 use crate::paint::Action;
 
@@ -280,7 +281,7 @@ fn load(html: &str, cols: usize) -> Page {
     .unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let url = Url::from_file_path(&path).unwrap();
-    let page = runtime.block_on(page::Loader::new().load(
+    let page = runtime.block_on(page::Loader::new(Jar::default()).unwrap().load(
         Request::get(url),
         cols,
         40,
@@ -378,4 +379,130 @@ fn the_same_text_stays_on_top_when_the_page_changes() {
     // The end of a paragraph is still its end.
     let end = page.refit(80, 40, new_top + 4).unwrap();
     assert_eq!(end, top + 2);
+}
+
+const ICON: &str = "<style>.icon { display: inline-block; width: 16px; height: 16px }\
+    .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden }</style>";
+
+/// The text of a page that has icons in it.
+fn with_icons(html: &str, cols: usize) -> Vec<String> {
+    lines(&format!("{ICON}{html}"), cols)
+}
+
+#[test]
+fn icons_are_replaced_by_their_name() {
+    let icon = "<i class=icon></i>";
+    for named in [
+        format!("<a href=x>{icon}<span class=hidden>Search</span></a>"),
+        format!("<a href=x aria-label=Search title=other>{icon}</a>"),
+        "<a href=x><i class=icon title=Search></i></a>".into(),
+        "<a href=x><i class=icon>\u{e001}</i><b class=hidden>Search</b></a>".into(),
+        format!("<form><button aria-label=Search style='background:none'>{icon}</button></form>"),
+    ] {
+        let text = with_icons(&named, 20);
+        assert_eq!(text.join("").trim(), "Search", "{named}");
+    }
+    let vote = "<a href=x><div class=icon title=upvote></div></a>";
+    assert_eq!(with_icons(vote, 20), ["▲"]);
+}
+
+#[test]
+fn icon_names_can_be_picked() {
+    let page = open(
+        &format!("{ICON}<a href=x aria-label=Search><i class=icon></i></a>"),
+        20,
+    );
+    assert_eq!(link_spots(&page), [("x".into(), 0, 0)]);
+}
+
+#[test]
+fn icon_names_only_use_empty_space() {
+    let icon = |name: &str| format!("<a href={name} aria-label={name}><i class=icon></i></a>");
+    let after = |text: &str| with_icons(&format!("{}{text}", icon("Search")), 20);
+    assert_eq!(after("<span style='margin-left:16px'>end"), ["◆   end"]);
+    assert_eq!(after("<span style='margin-left:32px'>end"), ["Sear… end"]);
+    assert_eq!(
+        after("<span style='margin-left:80px'>end"),
+        ["Search      end"]
+    );
+    // At the right edge, a name grows to the left.
+    let right = format!("<div style='text-align:right'>go {}</div>", icon("Menu"));
+    assert_eq!(with_icons(&right, 20), ["               go ◆"]);
+    let right = format!("<div style='text-align:right'>{}</div>", icon("Menu"));
+    assert_eq!(with_icons(&right, 20), ["                Menu"]);
+    // Two icons share the space between them.
+    let two = format!("{}{}", icon("First"), icon("Second"));
+    assert_eq!(with_icons(&two, 20), ["◆ Second"]);
+}
+
+#[test]
+fn icons_that_add_nothing_have_no_name() {
+    let icon = "<i class=icon></i>";
+    for html in [
+        format!("<a href=x>Text {icon}</a>"),
+        format!("<a href=x aria-label=Again>{icon}</a><a href=x>Text</a>"),
+        format!("<a href=x aria-label=Again aria-hidden=true>{icon}</a>Text"),
+        format!("<a href='#here' aria-label=Permalink>{icon}</a>Text"),
+        format!("<a href=x>{icon}</a>Text"),
+        format!("<a href=x aria-label=Gone style='visibility:hidden'>{icon}</a>Text"),
+        "<a href=x aria-label=Skip class=hidden></a>Text".into(),
+        "<div style='position:relative'><a href=x aria-label=Card \
+         style='position:absolute;inset:0'></a>Text</div>"
+            .into(),
+    ] {
+        assert_eq!(with_icons(&html, 20).join("").trim(), "Text", "{html}");
+    }
+}
+
+/// Answers every request to a path with the same response. Gives the server's address.
+fn serve(answers: &'static [(&str, &str)]) -> Url {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0; 4096];
+            let length = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..length]).into_owned();
+            let path = request.split(' ').nth(1).unwrap_or_default();
+            let answer = answers.iter().find(|(served, _)| *served == path);
+            let answer = answer.map_or("404 Not Found\r\n\r\nno such file", |(_, answer)| answer);
+            let _ = write!(stream, "HTTP/1.1 {answer}");
+        }
+    });
+    Url::parse(&address).unwrap()
+}
+
+#[test]
+fn pages_that_explain_a_problem_are_shown() {
+    let server = serve(&[
+        (
+            "/login",
+            "422 Unprocessable Entity\r\n\r\n<title>Log in</title><p>Wrong password<img src=/gone.png>",
+        ),
+        ("/empty", "500 Internal Server Error\r\n\r\n \n"),
+        ("/fine", "200 OK\r\n\r\n<p>fine"),
+    ]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let load = |path: &str| {
+        let loader = page::Loader::new(Jar::default()).unwrap();
+        let request = Request::get(server.join(path).unwrap());
+        runtime.block_on(loader.load(request, 40, 40, page::RESOURCE_TIMEOUT))
+    };
+    let page = load("/login").unwrap();
+    assert!(page.painting.grid.to_text().contains("Wrong password"));
+    let problem = "The server answered 422 Unprocessable Entity";
+    assert_eq!(page.problem.as_deref(), Some(problem));
+    assert_eq!(load("/fine").unwrap().problem, None);
+    let error = load("/empty").err().unwrap();
+    assert!(error.contains("500"), "{error}");
+}
+
+#[test]
+fn problems_are_not_mistaken_for_files() {
+    let server = serve(&[]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let loader = page::Loader::new(Jar::default()).unwrap();
+    let error = runtime.block_on(loader.load_file(server)).unwrap_err();
+    assert!(error.contains("404 Not Found"), "{error}");
 }

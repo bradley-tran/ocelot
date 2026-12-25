@@ -8,13 +8,15 @@ description = "A terminal-based web browser"
 # Blitz is in beta and changes its API between releases, so these are pinned exactly.
 blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["complex-scripts", "floats", "svg"] }
 blitz-html = { version = "=0.3.0-beta.8", default-features = false }
-blitz-net = { version = "=0.3.0-beta.8", default-features = false, features = ["cookies", "http2"] }
 blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
+cookie_store = "0.22"
 crossterm = "0.29"
+data-url = "0.3"
 # Blitz decodes images with this crate too, but leaves every format turned off.
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 kurbo = "0.13"
 parley = { version = "0.14", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["cookies", "http2", "rustls"] }
 resvg = { version = "0.51", default-features = false }
 stylo = "0.26"
 stylo_dom = "0.26"

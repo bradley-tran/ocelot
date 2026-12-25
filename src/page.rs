@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use blitz_dom::{BaseDocument, DocumentConfig, FontContext, NodeId, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
-use blitz_net::{Provider, ProviderError};
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use parley::GenericFamily;
@@ -21,6 +20,7 @@ use crate::cell_font::{self, CELL_H, CELL_W};
 use crate::dom::plain_text;
 use crate::fixes;
 use crate::forms::{self, Choice, Control, Entered};
+use crate::net::{Client, Jar, Response};
 use crate::paint::{self, Area, Painting};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,6 +33,8 @@ pub const RESOURCE_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// Columns are off because they would have to be read by scrolling down and back up, and because
 /// Blitz loses text in columns beside a float.
+///
+/// Transitions are off because time stands still on a page, so they would never get anywhere.
 const CELL_CSS: &str = r#"
 *, *::before, *::after, *::marker {
     font-family: "Ocelot Cell" !important;
@@ -41,6 +43,7 @@ const CELL_CSS: &str = r#"
     word-spacing: normal !important;
     column-count: auto !important;
     column-width: auto !important;
+    transition: none !important;
 }
 :root *, :root *::before, :root *::after, :root *::marker {
     font-size: 16px !important;
@@ -83,6 +86,8 @@ input[type="checkbox"], input[type="radio"] {
 pub struct Page {
     pub url: Url,
     pub title: String,
+    /// What the server said if this page explains why it could not do what was asked.
+    pub problem: Option<String>,
     pub painting: Painting,
     entered: Entered,
     doc: BaseDocument,
@@ -102,6 +107,7 @@ impl Page {
         Ok(Self {
             url,
             title,
+            problem: None,
             painting,
             entered,
             doc,
@@ -287,27 +293,38 @@ pub fn resolve(page: &Url, href: &str) -> Result<Url, String> {
 /// Loads pages. Clones share connections and cookies.
 #[derive(Clone)]
 pub struct Loader {
-    provider: Arc<Provider>,
+    client: Arc<Client>,
 }
 
 impl Loader {
-    pub fn new() -> Self {
-        Self {
-            provider: Arc::new(Provider::new(None)),
-        }
+    pub fn new(jar: Jar) -> Result<Self, String> {
+        Ok(Self {
+            client: Arc::new(Client::new(jar)?),
+        })
     }
 
-    async fn fetch(&self, request: Request) -> Result<(String, Bytes), String> {
+    async fn fetch(&self, request: Request) -> Result<Response, String> {
         let url = request.url.clone();
-        timeout(PAGE_TIMEOUT, self.provider.fetch_async(request))
+        timeout(PAGE_TIMEOUT, self.client.fetch(request))
             .await
-            .map_err(|_| format!("Could not load {url}: the server took too long"))?
-            .map_err(|error| format!("Could not load {url}: {}", describe(&error)))
+            .unwrap_or_else(|_| Err("the server took too long".into()))
+            .map_err(|reason| format!("Could not load {url}: {reason}"))
     }
 
     /// Fetches a file as it is.
     pub async fn load_file(self, url: Url) -> Result<Bytes, String> {
-        Ok(self.fetch(Request::get(url)).await?.1)
+        let response = self.fetch(Request::get(url.clone())).await?;
+        match response.problem {
+            Some(status) => Err(format!(
+                "Could not load {url}: the server answered {status}"
+            )),
+            None => Ok(response.body),
+        }
+    }
+
+    /// What went wrong with storing cookies since the last time this was called, if anything.
+    pub fn cookie_problem(&self) -> Option<String> {
+        self.client.cookie_problem()
     }
 
     /// Loads a page. Images may hold it up for `patience`, and only show after a
@@ -320,17 +337,26 @@ impl Loader {
         patience: Duration,
     ) -> Result<Page, String> {
         let url = request.url.clone();
-        let (final_url, bytes) = self.fetch(request).await?;
-        let html = to_html(&bytes).ok_or_else(|| format!("{url} is not a page of text"))?;
+        let Response {
+            url: mut final_url,
+            body,
+            problem,
+        } = self.fetch(request).await?;
+        // A server that reports a problem usually sends a page that explains it.
+        let problem = problem.map(|status| format!("The server answered {status}"));
+        let html = to_html(&body).filter(|_| !(problem.is_some() && is_blank(&body)));
+        let html = html.ok_or_else(|| match &problem {
+            Some(problem) => format!("Could not load {url}. {problem}"),
+            None => format!("{url} is not a page of text"),
+        })?;
 
-        let mut final_url = Url::parse(&final_url).unwrap_or_else(|_| url.clone());
         if final_url.fragment().is_none() {
             final_url.set_fragment(url.fragment());
         }
 
         let counts = Arc::new(Counts::default());
         let resources = Resources {
-            provider: self.provider,
+            client: self.client,
             counts: counts.clone(),
             allow_files: final_url.scheme() == "file",
         };
@@ -363,7 +389,7 @@ impl Loader {
             guarded(|| doc.resolve_at_time_origin())?;
             if counts.started() == started || out_of_time {
                 let mut page = Page::new(final_url, doc, cols)?;
-                (page.counts, page.used) = (counts, used);
+                (page.counts, page.used, page.problem) = (counts, used, problem);
                 return Ok(page);
             }
         }
@@ -372,7 +398,7 @@ impl Loader {
 
 /// Fetches what one page asks for, and keeps count so that the page knows when it is complete.
 struct Resources {
-    provider: Arc<Provider>,
+    client: Arc<Client>,
     counts: Arc<Counts>,
     allow_files: bool,
 }
@@ -417,11 +443,15 @@ impl NetProvider for Resources {
         }
         self.counts.started.fetch_add(1, Ordering::SeqCst);
         let in_flight = InFlight(self.counts.clone());
-        let provider = self.provider.clone();
+        let client = self.client.clone();
         tokio::spawn(async move {
-            match timeout(RESOURCE_TIMEOUT, provider.fetch_async(request)).await {
-                Ok(Ok((url, bytes))) => handler.bytes(url, bytes),
-                Ok(Err(error)) => handler.error(url, error.to_string()),
+            match timeout(RESOURCE_TIMEOUT, client.fetch(request)).await {
+                Ok(Ok(response)) => match response.problem {
+                    // The explanation is a page, not the image or stylesheet that was asked for.
+                    Some(status) => handler.error(url, status.to_string()),
+                    None => handler.bytes(response.url.into(), response.body),
+                },
+                Ok(Err(error)) => handler.error(url, error),
                 Err(_) => handler.error(url, "timed out".into()),
             }
             drop(in_flight);
@@ -436,20 +466,8 @@ pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
         .map_err(|_| "This page crashed the layout engine".to_string())
 }
 
-/// Explains a failed request by its underlying cause, such as a name that does not exist.
-fn describe(error: &ProviderError) -> String {
-    match error {
-        ProviderError::ReqwestError(error) => {
-            let mut cause: &dyn std::error::Error = error;
-            while let Some(source) = cause.source() {
-                cause = source;
-            }
-            cause.to_string()
-        }
-        ProviderError::HttpStatus { status, .. } => format!("the server answered {status}"),
-        ProviderError::Io(error) => error.to_string(),
-        other => other.to_string(),
-    }
+fn is_blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(u8::is_ascii_whitespace)
 }
 
 /// The page's HTML. Plain text is wrapped to keep its lines, and other files give nothing.

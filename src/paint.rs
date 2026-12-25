@@ -22,15 +22,18 @@ use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
 use crate::dom::{attr, tag};
 use crate::forms::{self, Control, Entered};
 use crate::grid::{Grid, Id, Rgb, Style, blend};
+use crate::icons;
 use crate::picture::{Picture, Placement};
 use crate::prompt::{mask, wrap};
-use crate::screen::fit;
+use crate::screen::{fit, width};
 
 const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
 /// How much of its text color a field's background gets. Borders are not drawn, so an empty field
 /// would be invisible without this.
 const FIELD_SHADE: f32 = 0.1;
+/// Links and buttons smaller than this, in pixels, are hidden on purpose.
+const SMALLEST_ICON: f64 = 4.0;
 /// Stops a broken layout from asking for an enormous grid.
 const MAX_ROWS: f64 = 50_000.0;
 
@@ -74,6 +77,8 @@ pub fn paint(doc: &BaseDocument, entered: &Entered, cols: usize) -> Painting {
         action_nodes: HashMap::new(),
         images: Vec::new(),
         fields: Vec::new(),
+        boxes: Vec::new(),
+        shown: HashSet::new(),
         anchors: HashMap::new(),
         anchored: HashSet::new(),
         rows: Vec::new(),
@@ -84,6 +89,7 @@ pub fn paint(doc: &BaseDocument, entered: &Entered, cols: usize) -> Painting {
         let rows = (height / CELL_H).ceil().clamp(0.0, MAX_ROWS) as usize;
         painter.grid = Grid::new(cols, rows, canvas_color(doc, root));
         painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, f64::MAX));
+        painter.name_icons();
     }
     Painting {
         grid: painter.grid,
@@ -121,6 +127,10 @@ struct Painter<'a> {
     action_nodes: HashMap<NodeId, Id>,
     images: Vec<String>,
     fields: Vec<(NodeId, Area)>,
+    /// The part of each link and button that can be seen. One can have several.
+    boxes: Vec<(NodeId, Rect)>,
+    /// Links and buttons that show something.
+    shown: HashSet<NodeId>,
     anchors: HashMap<String, usize>,
     /// Elements whose row has been recorded.
     anchored: HashSet<NodeId>,
@@ -134,7 +144,7 @@ struct ListMarker {
     clip: Rect,
 }
 
-impl Painter<'_> {
+impl<'a> Painter<'a> {
     /// `origin` is where the box that contains this element starts, in page pixels.
     fn element(&mut self, node: &Node, origin: Point, clip: Rect) {
         let Some(element) = node.element_data() else {
@@ -194,6 +204,13 @@ impl Painter<'_> {
             );
 
         if visible {
+            let seen = border_box.intersect(clip);
+            if seen.width() >= SMALLEST_ICON
+                && seen.height() >= SMALLEST_ICON
+                && let Some(actor) = self.actor(node)
+            {
+                self.boxes.push((actor.id, seen));
+            }
             let inset = layout.border + layout.padding;
             let content_box = Rect::new(
                 border_box.x0 + f64::from(inset.left),
@@ -500,7 +517,8 @@ impl Painter<'_> {
         }
 
         self.anchor(node, row);
-        let action = self.action_of(node);
+        let actor = self.actor(node);
+        let action = actor.and_then(|actor| self.own_action(actor));
         let mut style = self.text_style(&computed);
         let decoration = self.decoration(node_id, inline_root);
         style.underline = decoration.contains(TextDecorationLine::UNDERLINE);
@@ -511,6 +529,12 @@ impl Painter<'_> {
             if contains(clip, x + advance / 2.0, top + CELL_H / 2.0) {
                 let mut col = cell_col(x);
                 for c in text.chars() {
+                    if let Some(actor) = actor
+                        && char_width(c) > 0
+                        && !c.is_whitespace()
+                    {
+                        self.shown.insert(actor.id);
+                    }
                     self.write(col, row, c, style, action);
                     col += char_width(c) as i64;
                 }
@@ -535,6 +559,13 @@ impl Painter<'_> {
             return;
         };
         let data = element.image_data();
+        if tag(node) == "img"
+            && data.is_none()
+            && let Some(actor) = self.actor(node)
+        {
+            // Wait for the image before deciding that there is nothing to see.
+            self.shown.insert(actor.id);
+        }
         let natural = match data {
             Some(ImageData::Raster(image)) => Size::new(image.width.into(), image.height.into()),
             Some(ImageData::Svg(svg)) => Size::new(
@@ -625,16 +656,122 @@ impl Painter<'_> {
         }
     }
 
-    /// What happens when the user picks this element, which may be up to an element around it.
+    /// What happens when the user picks this element.
     fn action_of(&mut self, node: &Node) -> Option<Id> {
-        let mut current = Some(node);
+        let actor = self.actor(node)?;
+        self.own_action(actor)
+    }
+
+    /// The link or control that responds when the user picks this element, which can be an element
+    /// around it.
+    fn actor(&self, node: &Node) -> Option<&'a Node> {
+        let mut current = self.doc.get_node(node.id);
         while let Some(node) = current {
-            if let Some(action) = self.own_action(node) {
-                return Some(action);
+            let is_link = tag(node) == "a" && attr(node, "href").is_some();
+            if is_link || forms::target(self.doc, node).is_some() {
+                return Some(node);
             }
             current = node.parent.and_then(|id| self.doc.get_node(id));
         }
         None
+    }
+
+    /// Writes the name of links and buttons that take up space but show nothing, which are mostly
+    /// icons. A name can use the empty cells beside its icon, but never covers anything.
+    fn name_icons(&mut self) {
+        let icons = self.blank_icons();
+        for (index, (node, area)) in icons.iter().enumerate() {
+            let Some(name) = icons::name(self.doc, node) else {
+                continue;
+            };
+            let row = area.rows.start;
+            let mut cols = area.cols.clone();
+            let background = self.grid.background(cols.start as i64, row as i64);
+            let is_free = |col: usize| {
+                let mut others = icons
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index);
+                self.grid.is_free(col, row, background)
+                    && !others.any(|(_, (_, other))| {
+                        other.cols.contains(&col) && other.rows.contains(&row)
+                    })
+            };
+            // Each step checks one more cell, so that a space stays between the name and the rest.
+            while cols.len() < width(&name)
+                && is_free(cols.end)
+                && (cols.end + 1 == self.grid.cols || is_free(cols.end + 1))
+            {
+                cols.end += 1;
+            }
+            while cols.len() < width(&name)
+                && cols.start > 0
+                && is_free(cols.start - 1)
+                && (cols.start == 1 || is_free(cols.start - 2))
+            {
+                cols.start -= 1;
+            }
+            let name = icons::shorten(&name, cols.len());
+            if width(&name) == 1 {
+                cols = area.cols.clone();
+            }
+            let Some(style) = node.primary_styles().map(|style| self.text_style(&style)) else {
+                continue;
+            };
+            let action = self.own_action(node);
+            let mut col = cols.start + (cols.len() - width(&name).min(cols.len())) / 2;
+            for c in name.chars() {
+                self.write(col as i64, row as i64, c, style, action);
+                col += char_width(c);
+            }
+        }
+    }
+
+    /// Links and buttons that take up space but show nothing, with the cells in the row where their
+    /// name belongs. This leaves out the ones that lie over something else, and links that the page
+    /// also shows in another way.
+    fn blank_icons(&self) -> Vec<(&'a Node, Area)> {
+        let href = |id: NodeId| attr(self.doc.get_node(id)?, "href");
+        let shown_links: HashSet<_> = self.shown.iter().filter_map(|id| href(*id)).collect();
+        let cells = |cols: Range<i64>, rows: Range<i64>| {
+            let everywhere = Rect::new(0.0, 0.0, f64::MAX, f64::MAX);
+            self.visible_cells(cols, rows, everywhere)
+        };
+        let is_blank = |cols: Range<i64>, rows: Range<i64>| {
+            let Some(area) = cells(cols, rows) else {
+                return false;
+            };
+            let overlaps = |a: &Range<usize>, b: &Range<usize>| a.start < b.end && b.start < a.end;
+            let is_field = self.fields.iter().any(|(_, field)| {
+                overlaps(&field.cols, &area.cols) && overlaps(&field.rows, &area.rows)
+            });
+            !is_field && self.grid.is_blank(area.cols, area.rows)
+        };
+
+        let mut icons: Vec<(NodeId, Area)> = Vec::new();
+        let mut filled = self.shown.clone();
+        for (id, area) in &self.boxes {
+            let (left, top) = (cell_col(area.x0), cell_row(area.y0));
+            let cols = left..cell_col(area.x1).max(left + 1);
+            let rows = top..cell_row(area.y1).max(top + 1);
+            if filled.contains(id) || !is_blank(cols.clone(), rows) {
+                filled.insert(*id);
+                continue;
+            }
+            let middle = cell_row(area.center().y - CELL_H / 2.0);
+            // The first box is the outermost one.
+            if !icons.iter().any(|(other, _)| other == id)
+                && let Some(area) = cells(cols, middle..middle + 1)
+            {
+                icons.push((*id, area));
+            }
+        }
+        icons
+            .into_iter()
+            .filter(|(id, _)| !filled.contains(id))
+            .filter(|(id, _)| href(*id).is_none_or(|href| !shown_links.contains(href)))
+            .filter_map(|(id, area)| Some((self.doc.get_node(id)?, area)))
+            .collect()
     }
 
     fn own_action(&mut self, node: &Node) -> Option<Id> {

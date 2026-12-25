@@ -9,7 +9,7 @@ fn page(url: &str, html: &str, cols: usize) -> Page {
 
 /// A browser of 80x10 cells that shows a 50-row page with two links.
 fn viewer() -> Viewer {
-    let mut viewer = Viewer::new(80, 10);
+    let mut viewer = Viewer::new(80, 10, Loader::new(Jar::default()).unwrap());
     show(&mut viewer, "https://a.test/one", &long_page());
     viewer
 }
@@ -249,7 +249,7 @@ const FORM: &str = "<title>Form</title><style>*{margin:0}</style><form action=/s
     <select name=s><option>Red<option>Green<option>Blue</select><br><button>Go</button></form>";
 
 fn form(html: &str) -> Viewer {
-    let mut viewer = Viewer::new(80, 10);
+    let mut viewer = Viewer::new(80, 10, Loader::new(Jar::default()).unwrap());
     show(&mut viewer, "https://a.test/form", html);
     viewer
 }
@@ -365,4 +365,17 @@ fn a_page_that_a_form_redirects_to_can_be_loaded_again() {
     press(&mut viewer, "r");
     let target = Target::Existing(1);
     assert_eq!(loading(&viewer), Some(("https://a.test/done", target)));
+}
+
+#[test]
+fn problems_are_reported_beside_the_page() {
+    let mut viewer = viewer();
+    let mut answer = page("https://a.test/gone", "Try the search instead", 80);
+    answer.problem = Some("The server answered 404 Not Found".into());
+    press(&mut viewer, "fs");
+    viewer.loaded(Ok(answer));
+    let frame = viewer.frame();
+    assert!(frame.contains("404 Not Found") && frame.contains("Try the search instead"));
+    press(&mut viewer, "j");
+    assert_eq!(viewer.message, None);
 }

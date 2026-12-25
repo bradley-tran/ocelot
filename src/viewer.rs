@@ -18,6 +18,7 @@ use crate::address;
 use crate::external::{self, Exports};
 use crate::forms::{Choice, Control};
 use crate::grid::Spot;
+use crate::net::Jar;
 use crate::page::{Loader, Page};
 use crate::paint::Action;
 use crate::prompt::Prompt;
@@ -131,11 +132,12 @@ enum Flow {
 
 /// Runs the browser until the user quits. Without an address it starts by asking for one.
 pub async fn run(url: Option<Url>) -> Result<(), String> {
+    let loader = Loader::new(Jar::open_default())?;
     let explain = |error: io::Error| format!("the terminal is not usable: {error}");
     let (cols, rows) = crossterm::terminal::size().map_err(explain)?;
     let screen = Screen::enter().map_err(explain)?;
     let mut events = read_events();
-    let mut viewer = Viewer::new(cols, rows);
+    let mut viewer = Viewer::new(cols, rows, loader);
     match url {
         Some(url) => viewer.load(Request::get(url), Target::New),
         None => viewer.mode = Mode::Address(Prompt::default()),
@@ -213,16 +215,16 @@ fn read_events() -> UnboundedReceiver<Event> {
 }
 
 impl Viewer {
-    fn new(cols: u16, rows: u16) -> Self {
+    fn new(cols: u16, rows: u16, loader: Loader) -> Self {
         let mut viewer = Self {
-            loader: Loader::new(),
+            message: loader.cookie_problem(),
+            loader,
             history: Vec::new(),
             current: 0,
             mode: Mode::Normal,
             loading: None,
             export: None,
             exports: Rc::default(),
-            message: None,
             cols: 0,
             rows: 0,
         };
@@ -653,6 +655,10 @@ impl Viewer {
             Mode::Address(prompt) => self.mode = Mode::Address(prompt),
             Mode::Edit { field, prompt } => self.keep_text(field, &prompt),
             _ => {}
+        }
+        let problem = page.problem.clone();
+        if let Some(problem) = problem.or_else(|| self.loader.cookie_problem()) {
+            self.message = Some(problem);
         }
         let url = page.url.clone();
         // Servers often answer a form by sending the browser on to an ordinary page.

@@ -119,11 +119,11 @@ impl Grid {
 
     /// Paints a background over an area, hiding whatever was drawn there.
     pub fn fill(&mut self, cols: Range<i64>, rows: Range<i64>, color: [f32; 4]) {
-        for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
-            for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
-                let cell = &mut self.rows[row as usize][col as usize];
-                cell.style.bg = blend(color, cell.style.bg);
-                if color[3] > 0.5 {
+        self.color(cols.clone(), rows.clone(), color);
+        if color[3] > 0.5 {
+            for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
+                for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
+                    let cell = &mut self.rows[row as usize][col as usize];
                     cell.text = " ".into();
                     cell.action = None;
                     cell.image = None;
@@ -131,6 +131,16 @@ impl Grid {
                     cell.style.underline = false;
                     cell.style.strike = false;
                 }
+            }
+        }
+    }
+
+    /// Paints a background behind what is in an area.
+    pub fn color(&mut self, cols: Range<i64>, rows: Range<i64>, color: [f32; 4]) {
+        for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
+            for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
+                let cell = &mut self.rows[row as usize][col as usize];
+                cell.style.bg = blend(color, cell.style.bg);
             }
         }
     }

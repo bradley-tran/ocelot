@@ -728,3 +728,35 @@ fn ads_leave_no_empty_space() {
     };
     assert!(rows(&all) - rows(&text) >= 20, "{all}\n{text}");
 }
+
+#[test]
+fn backgrounds_stay_behind_their_own_text() {
+    let words = "alpha beta gamma <code>delta</code> epsilon zeta eta theta <code>iota</code> kappa lambda mu";
+    for padding in ["0 .3em", "2px 4px", ".3em", ".1em .3em"] {
+        for display in ["inline", "inline-block", "inline-flex"] {
+            // Each paragraph starts at another place within its row.
+            let paragraphs: String = (0..80)
+                .map(|step| {
+                    let top = f64::from(step) * (96.0 + 0.2);
+                    format!("<p style='position:absolute;margin:0;top:{top}px;width:200px'>{words}")
+                })
+                .collect();
+            let style = format!("code {{ display:{display}; padding:{padding}; background:#dde }}");
+            let grid = render(&format!("<style>{style}</style>{paragraphs}"), 40);
+            let what = format!("{display} {padding}:\n{}", grid.to_text());
+            assert_eq!(
+                crate::find::find(&grid, "epsilon zeta eta").len(),
+                80,
+                "{what}"
+            );
+            for word in ["delta", "iota"] {
+                let found = crate::find::find(&grid, word);
+                assert_eq!(found.len(), 80, "{what}");
+                for (row, cols) in found.iter().flat_map(|found| &found.parts) {
+                    let color = grid.background(cols.start as i64, *row as i64);
+                    assert_eq!(color, [0xdd, 0xdd, 0xee], "{word} in row {row} of {what}");
+                }
+            }
+        }
+    }
+}

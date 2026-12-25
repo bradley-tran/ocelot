@@ -35,6 +35,9 @@ const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
 const FIELD_SHADE: f32 = 0.1;
 /// Links and buttons smaller than this, in pixels, are hidden on purpose.
 const SMALLEST_ICON: f64 = 4.0;
+/// Keeps places in the middle of two cells, which are common, from going either way because of tiny
+/// errors in calculations. In pixels.
+const NUDGE: f64 = 0.01;
 /// Stops a broken layout from asking for an enormous grid.
 const MAX_ROWS: f64 = 50_000.0;
 
@@ -245,7 +248,9 @@ impl<'a> Painter<'a> {
             return;
         }
 
-        let layout = node.final_layout();
+        // The final layout has whole pixels, but only for boxes. Text would sometimes end up in another
+        // row than its background, which then covers what is there.
+        let layout = node.unrounded_layout();
         let shift = node
             .transform()
             .as_deref()
@@ -273,7 +278,15 @@ impl<'a> Painter<'a> {
                 Some(Control::Summary) | None => border_box,
                 Some(_) => whole_rows(border_box),
             };
-            self.fill(area.intersect(clip), background_color(&style));
+            let (area, color) = (area.intersect(clip), background_color(&style));
+            let is_in_line = style.clone_display().outside() == DisplayOutside::Inline
+                && style.get_box().position == Position::Static;
+            if is_in_line {
+                // It can reach a bit into the next line, but is never meant to cover that.
+                self.color(area, color);
+            } else {
+                self.fill(area, color);
+            }
         }
 
         let is_root = self
@@ -340,12 +353,7 @@ impl<'a> Painter<'a> {
         if node.flags.is_inline_root()
             && let Some(text) = &element.inline_layout_data
         {
-            let offset = text.content_box_subpixel_offset;
-            let start = content
-                + Vec2::new(
-                    offset.x.into(),
-                    f64::from(offset.y) + f64::from(text.block_offset),
-                );
+            let start = content + Vec2::new(0.0, text.block_offset.into());
             self.text(&text.layout, &text.text, start, node.id, clip);
         }
         self.children(node, scrolled, clip);
@@ -560,44 +568,40 @@ impl<'a> Painter<'a> {
 
     fn children(&mut self, node: &Node, origin: Point, clip: Rect) {
         let stacking = node.stacking_context.as_deref();
-        for child in stacking
+        let below = stacking
             .into_iter()
-            .flat_map(|context| context.neg_z_hoisted_children())
-        {
-            let offset = child.position(node.tree(), node.id);
-            self.child(
-                child.node_id,
-                origin + Vec2::new(offset.x.into(), offset.y.into()),
-                clip,
-            );
+            .flat_map(|s| s.neg_z_hoisted_children());
+        let above = stacking
+            .into_iter()
+            .flat_map(|s| s.pos_z_hoisted_children());
+        for child in below {
+            self.child(child.node_id, node, origin, clip);
         }
         for id in node.paint_children.borrow().iter().flatten() {
-            let offset = node.tree()[*id]
-                .lifted_paint_offset(node.id)
-                .unwrap_or_default();
-            self.child(
-                *id,
-                origin + Vec2::new(offset.x.into(), offset.y.into()),
-                clip,
-            );
+            self.child(*id, node, origin, clip);
         }
-        for child in stacking
-            .into_iter()
-            .flat_map(|context| context.pos_z_hoisted_children())
-        {
-            let offset = child.position(node.tree(), node.id);
-            self.child(
-                child.node_id,
-                origin + Vec2::new(offset.x.into(), offset.y.into()),
-                clip,
-            );
+        for child in above {
+            self.child(child.node_id, node, origin, clip);
         }
     }
 
-    fn child(&mut self, id: NodeId, origin: Point, clip: Rect) {
-        if let Some(node) = self.doc.get_node(id) {
-            self.element(node, origin, clip);
+    /// Draws an element that belongs to the drawing of another one, but may be laid out inside of
+    /// something that comes in between.
+    fn child(&mut self, id: NodeId, painter: &Node, mut origin: Point, clip: Rect) {
+        let Some(node) = self.doc.get_node(id) else {
+            return;
+        };
+        let mut outer = node.containing_block();
+        while let Some(between) = outer.filter(|id| *id != painter.id) {
+            let Some(between) = self.doc.get_node(between) else {
+                break;
+            };
+            let (location, scroll) = (between.unrounded_layout().location, between.scroll_offset());
+            origin +=
+                Vec2::new(location.x.into(), location.y.into()) - Vec2::new(scroll.x, scroll.y);
+            outer = between.containing_block();
         }
+        self.element(node, origin, clip);
     }
 
     fn text(
@@ -978,12 +982,14 @@ impl<'a> Painter<'a> {
     }
 
     fn fill(&mut self, area: Rect, color: [f32; 4]) {
-        if color[3] > 0.0 && area.width() > 0.0 && area.height() > 0.0 {
-            self.grid.fill(
-                cell_col(area.x0)..cell_col(area.x1),
-                cell_row(area.y0)..cell_row(area.y1),
-                color,
-            );
+        if let Some((cols, rows)) = filled_cells(area, color) {
+            self.grid.fill(cols, rows, color);
+        }
+    }
+
+    fn color(&mut self, area: Rect, color: [f32; 4]) {
+        if let Some((cols, rows)) = filled_cells(area, color) {
+            self.grid.color(cols, rows, color);
         }
     }
 
@@ -1069,11 +1075,20 @@ fn largest_source(node: &Node) -> Option<String> {
 }
 
 fn cell_col(x: f64) -> i64 {
-    (x / CELL_W).round() as i64
+    ((x + NUDGE) / CELL_W).round() as i64
 }
 
 fn cell_row(y: f64) -> i64 {
-    (y / CELL_H).round() as i64
+    ((y + NUDGE) / CELL_H).round() as i64
+}
+
+/// The columns and rows that get a color, unless nothing of it can be seen.
+fn filled_cells(area: Rect, color: [f32; 4]) -> Option<(Range<i64>, Range<i64>)> {
+    let is_seen = color[3] > 0.0 && area.width() > 0.0 && area.height() > 0.0;
+    is_seen.then(|| {
+        let cols = cell_col(area.x0)..cell_col(area.x1);
+        (cols, cell_row(area.y0)..cell_row(area.y1))
+    })
 }
 
 fn contains(clip: Rect, x: f64, y: f64) -> bool {

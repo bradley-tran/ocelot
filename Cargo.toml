@@ -1,0 +1,26 @@
+[package]
+name = "ocelot"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal-based web browser"
+
+[dependencies]
+# Blitz is in beta and changes its API between releases, so these are pinned exactly.
+blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["complex-scripts", "floats", "svg"] }
+blitz-html = { version = "=0.3.0-beta.8", default-features = false }
+blitz-net = { version = "=0.3.0-beta.8", default-features = false, features = ["cookies", "http2"] }
+blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
+crossterm = "0.29"
+# Not used directly: Blitz decodes images with this crate but leaves every format turned off.
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+kurbo = "0.13"
+parley = { version = "0.14", default-features = false, features = ["std"] }
+stylo = "0.26"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+unicode-width = "0.2"
+url = "2"
+
+# Layout is far too slow without optimisation; debug info for dependencies only costs disk space.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

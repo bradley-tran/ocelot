@@ -1,0 +1,179 @@
+//! A page drawn as terminal cells.
+
+use std::fmt::Write;
+
+use crate::cell_font::{char_width, is_private_use};
+
+pub type Rgb = [u8; 3];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Style {
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct Cell {
+    /// The character and any combining marks. Empty for the right half of a wide character.
+    text: String,
+    style: Style,
+}
+
+pub struct Grid {
+    pub cols: usize,
+    blank: Cell,
+    rows: Vec<Vec<Cell>>,
+    /// Characters drawn over other characters, which means the page's layout did not fit the grid.
+    pub collisions: usize,
+}
+
+impl Grid {
+    pub fn new(cols: usize, rows: usize, background: Rgb) -> Self {
+        let style = Style {
+            fg: [0; 3],
+            bg: background,
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+        };
+        let blank = Cell {
+            text: " ".into(),
+            style,
+        };
+        Self {
+            cols,
+            rows: vec![vec![blank.clone(); cols]; rows],
+            blank,
+            collisions: 0,
+        }
+    }
+
+    pub fn height(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn background(&self, col: i64, row: i64) -> Rgb {
+        self.index(col, row)
+            .map_or(self.blank.style.bg, |(c, r)| self.rows[r][c].style.bg)
+    }
+
+    /// Paints a background over an area, hiding whatever was drawn there.
+    pub fn fill(
+        &mut self,
+        cols: std::ops::Range<i64>,
+        rows: std::ops::Range<i64>,
+        color: [f32; 4],
+    ) {
+        for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
+            for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
+                let cell = &mut self.rows[row as usize][col as usize];
+                cell.style.bg = blend(color, cell.style.bg);
+                if color[3] > 0.5 {
+                    cell.text = " ".into();
+                    cell.style.underline = false;
+                    cell.style.strike = false;
+                }
+            }
+        }
+    }
+
+    /// Draws one character, keeping the background that is already there.
+    pub fn put(&mut self, col: i64, row: i64, c: char, mut style: Style) {
+        let width = char_width(c);
+        if width == 0 {
+            // A combining mark belongs to the character before it.
+            if !c.is_control()
+                && !is_private_use(c)
+                && let Some((col, row)) = self.index(col - 1, row)
+            {
+                let start = if self.rows[row][col].text.is_empty() {
+                    col.saturating_sub(1)
+                } else {
+                    col
+                };
+                self.rows[row][start].text.push(c);
+            }
+            return;
+        }
+        let Some((col, row)) = self.index(col, row) else {
+            return;
+        };
+        if col + width > self.cols {
+            return;
+        }
+        let cells = &mut self.rows[row][col..col + width];
+        if !c.is_whitespace() && cells.iter().any(|cell| cell.text != " ") {
+            self.collisions += 1;
+        }
+        style.bg = cells[0].style.bg;
+        for cell in cells.iter_mut() {
+            *cell = Cell {
+                text: String::new(),
+                style,
+            };
+        }
+        // Non-breaking spaces only matter to layout, and would be a nuisance in copied text.
+        cells[0].text.push(if c == '\u{a0}' { ' ' } else { c });
+    }
+
+    fn index(&self, col: i64, row: i64) -> Option<(usize, usize)> {
+        let (col, row) = (usize::try_from(col).ok()?, usize::try_from(row).ok()?);
+        (col < self.cols && row < self.rows.len()).then_some((col, row))
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for row in &self.rows {
+            let line: String = row.iter().map(|cell| cell.text.as_str()).collect();
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn to_ansi(&self) -> String {
+        let mut out = String::new();
+        for row in &self.rows {
+            let mut current = None;
+            for cell in row {
+                if current != Some(cell.style) {
+                    write_style(&mut out, &cell.style);
+                    current = Some(cell.style);
+                }
+                out.push_str(&cell.text);
+            }
+            out.push_str("\x1b[0m\n");
+        }
+        out
+    }
+}
+
+fn write_style(out: &mut String, style: &Style) {
+    let ([fr, fg, fb], [br, bg, bb]) = (style.fg, style.bg);
+    out.push_str("\x1b[0");
+    for (on, code) in [
+        (style.bold, 1),
+        (style.italic, 3),
+        (style.underline, 4),
+        (style.strike, 9),
+    ] {
+        if on {
+            let _ = write!(out, ";{code}");
+        }
+    }
+    let _ = write!(out, ";38;2;{fr};{fg};{fb};48;2;{br};{bg};{bb}m");
+}
+
+/// Draws a color with transparency over an opaque one.
+pub fn blend([r, g, b, alpha]: [f32; 4], under: Rgb) -> Rgb {
+    let mix = |over: f32, under: u8| {
+        let value = over.clamp(0.0, 1.0) * 255.0 * alpha + f32::from(under) * (1.0 - alpha);
+        value.round() as u8
+    };
+    [mix(r, under[0]), mix(g, under[1]), mix(b, under[2])]
+}

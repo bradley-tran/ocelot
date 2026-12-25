@@ -2,14 +2,12 @@
 //
 // A node is a small object that knows the number of the real one. Asking for the same node twice
 // has to give the same object, since scripts put their own data on them.
-const ID = Symbol("id"), KIND = Symbol("kind"), NAME = Symbol("name"), SPACE = Symbol("space");
-const SHADOW = Symbol("shadow"), SHADOW_HOST = Symbol("shadow host"), LIST = Symbol("list"), KEPT = Symbol("kept");
+const SPACE = Symbol("space"), SHADOW = Symbol("shadow"), LIST = Symbol("list");
 const HTML = "http://www.w3.org/1999/xhtml", SVG = "http://www.w3.org/2000/svg";
 const nodes = new Map();
 /** Counts changes to which nodes there are and where. */
 let version = 0;
 
-const isNode = (value) => typeof value === "object" && value !== null && value[ID] !== undefined;
 const wrap = (id) => {
   if (!id) return null;
   return nodes.get(id) ?? makeNode(id, host.kind(id), host.name(id), host.space(id));

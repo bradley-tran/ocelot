@@ -33,8 +33,9 @@ class FileReader extends EventTarget {
   readAsText(blob, label) { finishReading(this, () => host.read_text(blob[BYTES], label === undefined ? blob.type : `;charset=${label}`, "utf-8")); }
   readAsArrayBuffer(blob) { finishReading(this, () => blob[BYTES].slice().buffer); }
   readAsBinaryString(blob) { finishReading(this, () => host.decode(blob[BYTES], "latin1")); }
-  readAsDataURL(blob) { finishReading(this, () => `data:${blob.type || "application/octet-stream"};base64,${g.btoa(host.decode(blob[BYTES], "latin1"))}`); }
+  readAsDataURL(blob) { finishReading(this, () => dataUrlOf(blob)); }
 }
+const dataUrlOf = (blob) => `data:${blob.type || "application/octet-stream"};base64,${g.btoa(host.decode(blob[BYTES], "latin1"))}`;
 const finishReading = (reader, read) => {
   reader.readyState = 1;
   later(() => {
@@ -460,7 +461,7 @@ class Response extends Body {
   }
   static json(value, init = {}) { const headers = new Headers(init.headers); if (!headers.has("content-type")) headers.set("content-type", "application/json"); return new Response(JSON.stringify(value), { ...init, headers }); }
   static error() { return describeResponse(new Response(), { status: 0, type: "error" }); }
-  static redirect(url, status = 302) { return new Response(null, { status, headers: { location: new URL(url, document.baseURI).href } }); }
+  static redirect(url, status = 302) { return new Response(null, { status, headers: { location: new URL(url, baseUrl()).href } }); }
 }
 const describeResponse = (response, values) => {
   for (const [name, value] of Object.entries(values)) Object.defineProperty(response, name, { value, configurable: true, enumerable: true });
@@ -470,7 +471,7 @@ class Request extends Body {
   constructor(input, init = {}) {
     super();
     const from = input instanceof Request ? input : null;
-    const url = from ? from.url : host.parse_url(String(input), document.baseURI)?.[0];
+    const url = from ? from.url : host.parse_url(String(input), baseUrl())?.[0];
     if (!url) throw new TypeError(`Invalid URL: ${input}`);
     const method = String(init.method ?? from?.method ?? "GET");
     const values = {
@@ -559,9 +560,8 @@ const headersOf = (list) => {
 };
 /** Files that the page has made itself, or that are part of an address. */
 const localFile = (url) => {
-  if (url.startsWith("blob:")) return blobs.get(url.split("#")[0]) ?? null;
-  const data = host.data_url(url);
-  return data ? new Blob([data[1]], { type: data[0] }) : null;
+  const file = url.startsWith("blob:") ? host.file(url.split("#")[0]) : host.data_url(url);
+  return file ? new Blob([file[1]], { type: file[0] }) : null;
 };
 const fetch = async (input, init) => {
   const request = new Request(input, init), { signal, url, method } = request;
@@ -641,7 +641,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     return request.response;
   }
   open(method, url, isAsync = true) {
-    const full = host.parse_link(String(url), document.baseURI)?.[0];
+    const full = host.parse_link(String(url), baseUrl())?.[0];
     if (!full) throw new DOMException(`Invalid URL: ${url}`, "SyntaxError");
     forgetRequest(this[REQUEST].id);
     Object.assign(this[REQUEST], { method: String(method).toUpperCase(), full, isAsync, headers: new Headers(), got: new Headers(), arrival: null, bytes: null, text: undefined, response: undefined, status: 0, isSent: false, unsent: null });
@@ -771,7 +771,7 @@ class WebSocket extends EventTarget {
   constructor(url, protocols = []) {
     super();
     if (arguments.length === 0) throw new TypeError("A WebSocket needs an address");
-    const full = host.parse_url(String(url), document.baseURI)?.[0].replace(/^http/, "ws");
+    const full = host.parse_url(String(url), baseUrl())?.[0].replace(/^http/, "ws");
     if (!full || !/^wss?:/.test(full) || full.includes("#")) throw new DOMException(`Invalid URL for a WebSocket: ${url}`, "SyntaxError");
     protocols = typeof protocols === "object" && protocols?.[Symbol.iterator] ? [...protocols].map(String) : [String(protocols)];
     if (new Set(protocols).size < protocols.length || !protocols.every((protocol) => TOKEN.test(protocol))) throw new DOMException(`Invalid protocols for a WebSocket: ${protocols}`, "SyntaxError");
@@ -852,7 +852,7 @@ class EventSource extends EventTarget {
   constructor(url, options) {
     super();
     if (arguments.length === 0) throw new TypeError("An EventSource needs an address");
-    const full = host.parse_link(String(url), document.baseURI)?.[0];
+    const full = host.parse_link(String(url), baseUrl())?.[0];
     if (!full) throw new DOMException(`Invalid URL for an EventSource: ${url}`, "SyntaxError");
     hide(this, { [SOURCE]: { id: 0, url: full, origin: "", state: 0, withCredentials: !!options?.withCredentials, last: "", delay: 3000, failures: 0 } });
     tuneIn(this);
@@ -899,3 +899,32 @@ const hearSource = (it, what, news) => {
   dispatch(it, new Event("error"));
 };
 expose({ EventSource });
+
+// === Code ===
+/** Waits until the engine has nothing else to do. Each script gets its own turn, and its own time. */
+const nextTurn = () => new Promise((resolve) => later(resolve));
+const load = (url, charset) =>
+  new Promise((resolve, reject) => {
+    if (/^(blob|data):/.test(url)) {
+      const file = localFile(url);
+      if (file) resolve(host.read_text(file[BYTES], file.type, charset));
+      else reject(new Error("there is no such file"));
+      return;
+    }
+    startRequest("GET", url, [], null, "script", "include", "default", (error, answer) => {
+      if (error || answer.status >= 400) reject(new Error(error ?? `the server answered ${answer.status}`));
+      else resolve(host.read_text(answer.bytes, headersOf(answer.headers).get("content-type") ?? "", charset));
+    });
+  });
+
+/** Modules that wait for what they import. */
+let moduleWaiters = [];
+const checkModules = () => {
+  const all = moduleWaiters;
+  moduleWaiters = [];
+  for (const waiter of all) {
+    if (waiter.urls.every((url) => host.is_ready(url))) waiter.resolve();
+    else moduleWaiters.push(waiter);
+  }
+};
+const modulesReady = (urls) => new Promise((resolve) => { moduleWaiters.push({ urls, resolve }); later(checkModules); });

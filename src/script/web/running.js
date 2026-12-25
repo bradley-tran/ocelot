@@ -1,6 +1,4 @@
 // === Scripts of the page ===
-/** Waits until the engine has nothing else to do. Each script gets its own turn, and its own time. */
-const nextTurn = () => new Promise((resolve) => later(resolve));
 const typeOf = (el) => {
   const type = (host.attr(el[ID], "type") ?? "").trim().toLowerCase();
   if (type === "module") return "module";
@@ -19,36 +17,14 @@ const execute = (el, code, name) => {
   host.run_jobs();
 };
 const charsetOf = (script) => host.attr(script[ID], "charset") ?? "";
-const load = (url, charset) =>
-  new Promise((resolve, reject) => {
-    if (/^(blob|data):/.test(url)) {
-      const file = localFile(url);
-      if (file) resolve(host.read_text(file[BYTES], file.type, charset));
-      else reject(new Error("there is no such file"));
-      return;
-    }
-    startRequest("GET", url, [], null, "script", "include", "default", (error, answer) => {
-      if (error || answer.status >= 400) reject(new Error(error ?? `the server answered ${answer.status}`));
-      else resolve(host.read_text(answer.bytes, headersOf(answer.headers).get("content-type") ?? "", charset));
-    });
-  });
-
-/** Modules that wait for what they import. */
-let moduleWaiters = [];
-const checkModules = () => {
-  const all = moduleWaiters;
-  moduleWaiters = [];
-  for (const waiter of all) {
-    if (waiter.urls.every((url) => host.is_ready(url))) waiter.resolve();
-    else moduleWaiters.push(waiter);
-  }
-};
-const modulesReady = (urls) => new Promise((resolve) => { moduleWaiters.push({ urls, resolve }); later(checkModules); });
 const startModule = (el) => {
   const src = host.attr(el[ID], "src") ?? null;
   if (src === null) return { urls: host.load_imports(host.text(el[ID])) };
   const url = address(src);
-  if (url.startsWith("blob:")) return { urls: host.load_imports(decodeText(blobs.get(url)?.[BYTES] ?? new Uint8Array(0))), code: decodeText(blobs.get(url)?.[BYTES] ?? new Uint8Array(0)) };
+  if (url.startsWith("blob:")) {
+    const code = decodeText(localFile(url)?.[BYTES] ?? new Uint8Array(0));
+    return { urls: host.load_imports(code), code };
+  }
   host.load_module(url);
   return { urls: [url], url };
 };
@@ -174,22 +150,6 @@ const dispatchLoad = () => {
     try { g.onload = new Function("event", code); } catch (error) { reportError(error, "onload"); }
   }
   dispatch(g, new Event("load"));
-};
-
-/** Promises that failed without anyone taking notice. */
-const failures = new Map();
-const rejected = (promise, reason, isHandled) => {
-  if (isHandled) { failures.delete(promise); return; }
-  if (!failures.size) later(tellFailures);
-  failures.set(promise, reason);
-};
-const tellFailures = () => {
-  const all = [...failures];
-  failures.clear();
-  for (const [promise, reason] of all) {
-    report("promise", reason);
-    dispatch(g, new PromiseRejectionEvent("unhandledrejection", { cancelable: true, promise, reason }));
-  }
 };
 
 // === What the user does ===
@@ -362,7 +322,7 @@ const endSweep = () => {
 };
 
 return {
-  start, stopped, answered, arriving, sending, hear, part: checkParts, modules: checkModules, rejected, failed: (error) => reportError(error, "microtask"), frame, isWatching,
+  start, stopped, answered, arriving, sending, hear, heed, part: checkParts, modules: checkModules, rejected, failed: (error) => reportError(error, "microtask"), frame, isWatching,
   next_timer: () => nextTimer()?.time ?? -1, run_timer: runTimer,
   click, type, leave, pick, attach, visit, showPage, resized, scrolled, startSweep, endSweep,
 };

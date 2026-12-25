@@ -1,17 +1,20 @@
 //! Runs a page with its scripts. This happens in a process of its own, which can do nothing but
 //! talk to Ocelot. See [`crate::wire`] for what they say to each other.
 
+mod crew;
 mod document;
 mod engine;
+mod news;
+mod stage;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod worker;
 
 use std::io::{Read, Write};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,18 +24,24 @@ use url::Url;
 use crate::cell_font::CELL_H;
 use crate::dom::plain_text;
 use crate::page;
-use crate::wire::{
-    self, Focus, FromPage, MOST_UNHEARD, More, SocketMessage, SocketNews, ToPage, View,
-};
+use crate::wire::{self, Focus, FromPage, ToPage, View};
+use crew::{Crew, Facts, News, PAGE};
 use document::{Document, Files, text_field};
-use engine::{
-    Delivered, Engine, Inbox, Outbox, Progress, Resources, Shared, answer_values, item_values,
-    more_values, socket_values,
-};
+use engine::{Engine, Limits, Outbox, Resources, Shared, nothing};
+use news::Rest;
+use stage::{Progress, Stage};
 
 /// Scripts and layout both call themselves for each level of a page. Memory that they do not use
 /// costs nothing.
 pub const STACK: usize = 256 << 20;
+
+const LIMITS: Limits = Limits {
+    memory: 1 << 30,
+    // Layout needs the rest.
+    stack: 16 << 20,
+};
+/// How long a script may keep the page busy without a break.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
 
 /// The page is not drawn more often than this.
 const VIEW_PAUSE: Duration = Duration::from_millis(50);
@@ -54,22 +63,27 @@ pub fn run(
     let ToPage::Start(start) = wire::read(&mut input).map_err(explain)? else {
         return Err("Ocelot did not say which page to run".into());
     };
-    let outbox = Arc::new(Outbox::new(output));
-    let (sender, messages) = channel();
-    let closing = outbox.clone();
+    let facts = Facts {
+        user_agent: start.user_agent.clone(),
+        time_zone: start.time_zone.clone(),
+        shows_log: start.shows_log,
+    };
+    let (crew, inbox) = Crew::new(output, facts);
+    let desk = crew.clone();
     let listen = move || {
         while let Ok(message) = wire::read(&mut input) {
-            if sender.send(message).is_err() {
-                break;
-            }
+            desk.hand_out(message);
         }
-        // This also stops a script that is running.
-        closing.is_closed.store(true, Ordering::Relaxed);
+        // This also stops scripts that are running.
+        desk.close();
     };
     thread::Builder::new().spawn(listen).map_err(explain)?;
 
     let base = Url::parse(&start.url).map_err(|error| error.to_string())?;
-    let resources = Arc::new(Resources(outbox.clone()));
+    let outbox = Outbox::new(crew, PAGE, Arc::default());
+    let charset = start.markup.charset;
+    let shared = Rc::new(Shared::new(base, charset, Some(PATIENCE), outbox, inbox));
+    let resources = Arc::new(Resources(shared.outbox.clone()));
     let doc = page::guarded(|| {
         page::parse(
             &start.markup,
@@ -80,16 +94,14 @@ pub fn run(
             &start.hiding,
         )
     })?;
-    let shared = Shared::new(
-        Document::new(doc, start.markup.charset),
-        base,
-        outbox,
-        Inbox::new(messages),
-    );
-    let shared = Rc::new(shared);
+    let stage = Rc::new(Stage::new(shared.clone(), Document::new(doc, charset)));
+    let engine = Engine::new(shared.clone(), stage::WEB, &LIMITS, |ctx, host| {
+        stage::define(ctx, host, &stage, &start)
+    })?;
     Running {
-        engine: Engine::new(shared.clone(), &start)?,
+        engine,
         shared,
+        stage,
         cols: start.cols,
         is_shown: true,
         is_seen: true,
@@ -108,6 +120,7 @@ pub fn run(
 struct Running {
     engine: Engine,
     shared: Rc<Shared>,
+    stage: Rc<Stage>,
     cols: usize,
     /// Whether the user is looking at this page.
     is_shown: bool,
@@ -126,11 +139,6 @@ struct Running {
     last_change: Instant,
 }
 
-/// No arguments for a function of the web's interfaces.
-fn nothing<'js>(_: &Ctx<'js>) -> JsResult<Vec<Value<'js>>> {
-    Ok(Vec::new())
-}
-
 fn one<T: for<'js> IntoJs<'js>>(
     value: T,
 ) -> impl for<'js> FnOnce(&Ctx<'js>) -> JsResult<Vec<Value<'js>>> {
@@ -140,17 +148,18 @@ fn one<T: for<'js> IntoJs<'js>>(
 impl Running {
     fn run(mut self) -> Result<(), String> {
         self.call("start");
-        while !self.shared.outbox.is_closed.load(Ordering::Relaxed) {
+        while !self.shared.outbox.is_over() {
             let patience = self.patience();
             match self.shared.inbox.next(patience) {
-                Ok(message) => {
-                    self.handle(message);
-                    // Some servers talk without a break, and the user wants to see what they say.
+                Ok(news) => {
+                    self.handle(news);
+                    // Some servers and workers talk without a break, and the user wants to see what
+                    // they say.
                     let start = Instant::now();
                     while start.elapsed() < VIEW_PAUSE
-                        && let Ok(message) = self.shared.inbox.next(Duration::ZERO)
+                        && let Ok(news) = self.shared.inbox.next(Duration::ZERO)
                     {
-                        self.handle(message);
+                        self.handle(news);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -169,23 +178,16 @@ impl Running {
         self.engine.call::<_, ()>(name, nothing);
     }
 
-    /// When the next timer goes off, in milliseconds since the start.
-    fn next_timer(&self) -> Option<Duration> {
-        let time: f64 = self.engine.call("next_timer", nothing)?;
-        let time = Duration::try_from_secs_f64(time / 1000.0).ok()?;
-        Some(time.saturating_sub(self.shared.start.elapsed()))
-    }
-
     /// How long there is nothing to do unless a message arrives.
     fn patience(&self) -> Duration {
         if !self.is_shown {
             return Duration::MAX;
         }
-        let mut patience = self.next_timer().unwrap_or(Duration::MAX);
-        if self.shared.wants_frame.get() {
+        let mut patience = self.engine.next_timer().unwrap_or(Duration::MAX);
+        if self.stage.wants_frame.get() {
             patience = patience.min(FRAME_PAUSE.saturating_sub(self.last_frame.elapsed()));
         }
-        if self.is_seen && self.shared.page.borrow().has_changed {
+        if self.is_seen && self.stage.page.borrow().has_changed {
             let pause = if self.has_view {
                 self.view_pause.saturating_sub(self.last_view.elapsed())
             } else {
@@ -199,61 +201,39 @@ impl Running {
         patience
     }
 
-    fn handle(&mut self, message: ToPage) {
-        if message.is_input() {
-            self.handled = self.handled.wrapping_add(1);
-            // Ocelot waits for a view that says so, even if nothing else is new.
-            self.shared.page.borrow_mut().has_changed = true;
+    fn handle(&mut self, news: News) {
+        match &news {
+            News::Crew(_) | News::Ocelot(ToPage::Answer { .. } | ToPage::More { .. }) => {
+                self.last_change = Instant::now();
+            }
+            News::Ocelot(ToPage::Sent { .. }) => {
+                self.is_urgent = true;
+                self.was_settled = false;
+            }
+            News::Ocelot(message) if message.is_input() => {
+                self.handled = self.handled.wrapping_add(1);
+                // Ocelot waits for a view that says so, even if nothing else is new.
+                self.stage.page.borrow_mut().has_changed = true;
+            }
+            News::Ocelot(_) => {}
         }
-        match message {
-            ToPage::Answer { id, result } => {
-                let delivered = self.shared.answer(id, result);
-                self.last_change = Instant::now();
-                match delivered {
-                    Delivered::Script(result) => {
-                        self.engine
-                            .call::<_, ()>("answered", |ctx| answer_values(ctx, id, result));
-                    }
-                    Delivered::Module => self.call("modules"),
-                    Delivered::Part(url, is_good) => {
-                        let mut page = self.shared.page.borrow_mut();
-                        if let Err(error) = page::guarded(|| page.doc.handle_messages()) {
-                            self.shared.report(error);
-                        }
-                        page.touch();
-                        drop(page);
-                        self.engine.call::<_, ()>("part", |ctx| {
-                            Ok(vec![url.into_js(ctx)?, is_good.into_js(ctx)?])
-                        });
-                    }
-                    Delivered::Nobody => {}
+        let message = match self.engine.hear(news) {
+            None => return,
+            Some(Rest::Part(url, is_good)) => {
+                let mut page = self.stage.page.borrow_mut();
+                if let Err(error) = page::guarded(|| page.doc.handle_messages()) {
+                    self.shared.report(error);
                 }
-                return;
-            }
-            ToPage::More { id, more } => {
-                self.last_change = Instant::now();
-                if self.shared.takes(id, &more) {
-                    let tell = |more| {
-                        self.engine
-                            .call::<_, ()>("arriving", |ctx| more_values(ctx, id, more))
-                    };
-                    if tell(more).is_none() {
-                        // Nobody should take an answer with a hole for a good one.
-                        self.shared.cancel(id);
-                        tell(More::Lost("there is no room for it".into()));
-                    }
-                }
-                return;
-            }
-            ToPage::Socket { id, news } => {
-                self.hear(id, news);
-                return;
-            }
-            ToPage::Sent { id, bytes } => {
-                self.engine.call::<_, ()>("sending", |ctx| {
-                    Ok(vec![id.into_js(ctx)?, (bytes as f64).into_js(ctx)?])
+                page.touch();
+                drop(page);
+                self.engine.call::<_, ()>("part", |ctx| {
+                    Ok(vec![url.into_js(ctx)?, is_good.into_js(ctx)?])
                 });
+                return;
             }
+            Some(Rest::Message(message)) => message,
+        };
+        match message {
             ToPage::Seen => {
                 self.is_seen = true;
                 return;
@@ -264,11 +244,11 @@ impl Running {
             }
             ToPage::Resize { cols, rows } => {
                 self.cols = cols;
-                self.shared.page.borrow_mut().resize(cols, rows);
+                self.stage.page.borrow_mut().resize(cols, rows);
                 self.call("resized");
             }
             ToPage::Scroll(row) => {
-                self.shared.page.borrow_mut().scroll = row as f64 * CELL_H;
+                self.stage.page.borrow_mut().scroll = row as f64 * CELL_H;
                 self.call("scrolled");
                 return;
             }
@@ -307,85 +287,43 @@ impl Running {
                     Ok(vec![entry.into_js(ctx)?, url.into_js(ctx)?])
                 });
             }
-            // These only answer questions, which have waited for them.
-            ToPage::Start(_) | ToPage::Database(_) | ToPage::Cookies(_) | ToPage::Reply(_) => {
-                return;
-            }
+            // The engine has dealt with the first ones, and the others only answer questions, which
+            // have waited for them.
+            ToPage::Answer { .. }
+            | ToPage::More { .. }
+            | ToPage::Sent { .. }
+            | ToPage::Socket { .. }
+            | ToPage::Start(_)
+            | ToPage::Database { .. }
+            | ToPage::Cookies(_)
+            | ToPage::Reply(_) => return,
         }
         self.is_urgent = true;
         self.was_settled = false;
     }
 
-    /// Tells scripts what has happened to a connection, and the server's side that there is room for
-    /// more once they have dealt with it.
-    fn hear(&mut self, id: u32, news: SocketNews) {
-        let tell = |news| {
-            self.engine
-                .call::<_, ()>("hear", |ctx| socket_values(ctx, id, news));
-        };
-        let lines = &self.shared.lines;
-        let SocketNews::Message(message) = news else {
-            if !matches!(news, SocketNews::Open(_) | SocketNews::Sent(_)) {
-                lines.borrow_mut().remove(&id);
-            }
-            return tell(news);
-        };
-        let weight = message.weight();
-        let stream = lines
-            .borrow_mut()
-            .get_mut(&id)
-            .and_then(|line| line.stream.take());
-        match (stream, message) {
-            (Some(mut stream), SocketMessage::Bytes(bytes)) => {
-                for item in stream.read(&bytes) {
-                    self.engine
-                        .call::<_, ()>("hear", |ctx| item_values(ctx, id, item));
-                }
-                if stream.is_too_long() {
-                    let goodbye = None;
-                    self.shared.outbox.send(&FromPage::HangUp { id, goodbye });
-                    lines.borrow_mut().remove(&id);
-                    return tell(SocketNews::Refused("a message is too long".into()));
-                }
-                // The page may have closed the connection by now.
-                if let Some(line) = lines.borrow_mut().get_mut(&id) {
-                    line.stream = Some(stream);
-                }
-            }
-            (_, message) => tell(SocketNews::Message(message)),
-        }
-        if let Some(line) = lines.borrow_mut().get_mut(&id) {
-            line.heard += weight;
-            // There is no need to do this for each small message.
-            if line.heard >= MOST_UNHEARD / 4 {
-                let bytes = std::mem::take(&mut line.heard);
-                self.shared.outbox.send(&FromPage::Heard { id, bytes });
-            }
-        }
-    }
-
     /// Does what is due.
     fn work(&mut self) -> Result<(), String> {
-        if self.next_timer().is_some_and(|wait| wait.is_zero()) {
+        if self.engine.next_timer().is_some_and(|wait| wait.is_zero()) {
             self.call("run_timer");
         }
-        if self.shared.page.borrow().needs_sweep() {
+        if self.stage.page.borrow().needs_sweep() {
             self.call("startSweep");
             self.engine.collect_garbage();
             self.call("endSweep");
         }
-        let has_changed = self.shared.page.borrow().has_changed;
+        let has_changed = self.stage.page.borrow().has_changed;
         if has_changed {
             self.last_change = Instant::now();
             let is_watching = self.engine.call::<_, bool>("isWatching", nothing);
             if is_watching == Some(true) {
-                self.shared.wants_frame.set(true);
+                self.stage.wants_frame.set(true);
             }
         }
-        if self.shared.wants_frame.get()
+        if self.stage.wants_frame.get()
             && (self.is_urgent || self.last_frame.elapsed() >= FRAME_PAUSE)
         {
-            self.shared.wants_frame.set(false);
+            self.stage.wants_frame.set(false);
             self.last_frame = Instant::now();
             self.call("frame");
         }
@@ -394,25 +332,26 @@ impl Running {
 
     /// Whether enough of the page is there to show it for the first time.
     fn is_ready(&self) -> bool {
-        self.shared.page.borrow().has_styles()
-            && (self.shared.progress.get() >= Progress::Read
+        self.stage.page.borrow().has_styles()
+            && (self.stage.progress.get() >= Progress::Read
                 || self.shared.start.elapsed() >= START_PATIENCE)
     }
 
     /// Whether the page has loaded and stopped changing.
     fn is_settled(&self) -> bool {
-        if self.shared.progress.get() < Progress::Loaded || self.shared.is_waiting() {
+        let is_waiting = self.shared.is_waiting() || self.shared.outbox.crew.is_busy();
+        if self.stage.progress.get() < Progress::Loaded || is_waiting {
             return false;
         }
-        let next = self.next_timer().unwrap_or(Duration::MAX);
-        let is_busy = self.shared.wants_frame.get() || next < Duration::from_millis(400);
+        let next = self.engine.next_timer().unwrap_or(Duration::MAX);
+        let is_busy = self.stage.wants_frame.get() || next < Duration::from_millis(400);
         let quiet = if is_busy { QUIET_WITH_TIMERS } else { QUIET };
         self.last_change.elapsed() >= quiet
     }
 
     /// Sends a drawing of the page if there is something new to see.
     fn show(&mut self) -> Result<(), String> {
-        if !self.shared.page.borrow().has_changed {
+        if !self.stage.page.borrow().has_changed {
             if !self.was_settled && self.is_settled() {
                 self.was_settled = true;
                 self.shared.outbox.send(&FromPage::Settled);
@@ -429,10 +368,10 @@ impl Running {
             return Ok(());
         }
         let start = Instant::now();
-        let mut page = self.shared.page.borrow_mut();
+        let mut page = self.stage.page.borrow_mut();
         let painting = page.paint(self.cols)?;
         let title = page.doc.find_title_node().map(plain_text);
-        let focus = self.shared.focus.take();
+        let focus = self.stage.focus.take();
         let scroll = std::mem::take(&mut page.has_scrolled).then_some(page.scroll);
         let view = View {
             title: title.unwrap_or_default(),

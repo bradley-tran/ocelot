@@ -17,6 +17,8 @@ use crate::wire::{
     MOST_UNREAD, More, SocketMessage, SocketNews, Start, ToPage, Typed, Upload, View,
 };
 
+mod workers;
+
 const URL: &str = "https://a.test/dir/page?q=1";
 
 /// A page that is running.
@@ -33,7 +35,8 @@ struct Running {
     said: Vec<FromPage>,
     cookies: String,
     databases: Databases,
-    reader: Reader,
+    /// What the page and each of its workers know about the databases.
+    readers: HashMap<u32, Reader>,
 }
 
 impl Running {
@@ -84,7 +87,7 @@ impl Running {
             said: Vec::new(),
             cookies: String::new(),
             databases,
-            reader: Reader::default(),
+            readers: HashMap::new(),
         };
         running.tell(ToPage::Start(Box::new(Start {
             url: URL.into(),
@@ -170,10 +173,21 @@ impl Running {
                 self.tell(ToPage::Cookies(cookies));
             }
             FromPage::SetCookie(cookie) => self.cookies = cookie,
-            FromPage::Database(wish) => {
+            FromPage::Database { asker, wish } => {
                 let page = Url::parse(URL).unwrap();
-                let reply = self.databases.answer(&page, &mut self.reader, wish);
-                self.tell(ToPage::Database(reply));
+                let reader = self.readers.entry(asker).or_default();
+                let reply = self.databases.answer(&page, reader, wish);
+                self.tell(ToPage::Database { asker, reply });
+            }
+            FromPage::LeaveDatabases(asker) => {
+                if let Some(reader) = self.readers.get_mut(&asker) {
+                    reader.leave();
+                }
+                self.said.push(FromPage::LeaveDatabases(asker));
+            }
+            FromPage::Gone(asker) => {
+                self.readers.remove(&asker);
+                self.said.push(FromPage::Gone(asker));
             }
             FromPage::Ask {
                 question,

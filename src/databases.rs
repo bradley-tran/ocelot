@@ -42,6 +42,13 @@ pub struct Reader {
     turn: Option<File>,
 }
 
+impl Reader {
+    /// Lets others make changes.
+    pub fn leave(&mut self) {
+        self.turn = None;
+    }
+}
+
 /// How far a page has read a database.
 #[derive(Clone, Copy, Default)]
 pub struct Place {
@@ -104,10 +111,6 @@ impl Databases {
                     delete(&path)
                 });
                 DatabaseReply::Done(result.map_err(Refusal::from))
-            }
-            DatabaseWish::Leave => {
-                reader.turn = None;
-                DatabaseReply::Done(Ok(()))
             }
             DatabaseWish::Names => {
                 let dir = dir.as_deref();

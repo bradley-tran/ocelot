@@ -50,8 +50,11 @@ pub enum ToPage {
         id: u32,
         news: SocketNews,
     },
-    /// The answer to a [`FromPage::Database`].
-    Database(DatabaseReply),
+    /// The answer to a [`FromPage::Database`], for the same asker.
+    Database {
+        asker: u32,
+        reply: DatabaseReply,
+    },
     /// The cookies that the page asked for with [`FromPage::Cookies`].
     Cookies(String),
     /// The answer to a [`FromPage::Ask`]. Nothing if the user said no.
@@ -219,7 +222,17 @@ pub enum FromPage {
     SetCookie(String),
     Store(Store),
     /// Wants something with the databases of the page's site, and waits for the answer.
-    Database(DatabaseWish),
+    Database {
+        /// Zero for the page itself. Each of its workers has another number, because it knows other
+        /// things about the databases.
+        asker: u32,
+        wish: DatabaseWish,
+    },
+    /// Whoever has this number does not want to change any databases for now, so that others do not
+    /// have to wait for it.
+    LeaveDatabases(u32),
+    /// The worker with this number has ended.
+    Gone(u32),
     /// Goes to another page.
     Open(Open),
     /// Changes the address of the page without loading anything.
@@ -415,8 +428,6 @@ pub enum DatabaseWish {
         /// Whether changes will follow. Then other pages should wait until this one is done.
         to_change: bool,
     },
-    /// Tells other pages that they do not have to wait any longer.
-    Leave,
     /// Either all of these changes are kept or none.
     Write {
         name: String,

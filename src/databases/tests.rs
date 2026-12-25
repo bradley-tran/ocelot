@@ -259,7 +259,7 @@ fn windows_take_turns() {
                     let filler = "x".repeat(50);
                     let changes = format!("{window}-{i}=1 n={count}{filler}");
                     page.write(&changes).unwrap();
-                    page.done(DatabaseWish::Leave).unwrap();
+                    page.reader.leave();
                 }
             });
         }

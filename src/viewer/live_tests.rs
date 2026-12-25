@@ -871,6 +871,49 @@ fn databases_are_there_the_next_time() {
 }
 
 #[test]
+fn workers_run_next_to_the_page() {
+    const PAGE: &str = "200 OK\r\nContent-Type: text/html\r\n\r\n<button id=b>Count</button><a href=/next>Next</a><p id=p>ready<script>\
+         const wait = (request) => new Promise((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });\
+         const count = async () => { const db = await opened, tx = db.transaction('s', 'readwrite'), s = tx.objectStore('s');\
+             for (let i = 0; i < 100; i++) await wait(s.put(((await wait(s.get('n'))) ?? 0) + 1, 'n')); return new Promise((resolve) => { tx.oncomplete = () => resolve('done'); tx.onabort = () => resolve(`${tx.error}`); }); };\
+         const opened = (() => { const opening = indexedDB.open('counts', 1); opening.onupgradeneeded = () => opening.result.createObjectStore('s'); return wait(opening); })();\
+         const stuck = new Worker('stuck.js');\
+         b.onclick = async () => {\
+             await opened; const workers = [1, 2, 3].map((n) => new Worker('count.js', { name: `${n}` }));\
+             const ends = workers.map((w) => new Promise((resolve) => { w.onmessage = (e) => resolve(e.data); w.onerror = (e) => resolve(e.message); w.postMessage(String(count)); }));\
+             const all = await Promise.all([count(), ...ends]), n = await wait((await opened).transaction('s').objectStore('s').get('n'));\
+             p.textContent = `${all.join(' ')} counted to ${n}`; for (const w of workers) w.terminate(); };</script>";
+    const COUNT: &str = "200 OK\r\nContent-Type: text/javascript\r\n\r\nimportScripts('/lib.js'); \
+         const opened = wait(indexedDB.open('counts', 1)); \
+         onmessage = async (e) => { const answer = await eval(e.data)(); postMessage(`${name}:${answer}`); };";
+    const LIB: &str = "200 OK\r\nContent-Type: text/javascript\r\n\r\nconst wait = (request) => new Promise((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });";
+    const STUCK: &str = "200 OK\r\nContent-Type: text/javascript\r\n\r\nfor (;;);";
+    let server = serve(&[
+        ("/", PAGE),
+        ("/next", PAGE),
+        ("/count.js", COUNT),
+        ("/lib.js", LIB),
+        ("/stuck.js", STUCK),
+    ]);
+    let temp = files::Temp::new("workers");
+    let databases = Databases::open(temp.0.clone());
+    let loader = Loader::with_databases(Blocker::open(None, Sites::open(None)), databases);
+    let mut session = Session::with(loader, &server);
+    session.until_shown("ready");
+    session.pick("Count");
+    session.until_shown("done 1:done 2:done 3:done counted to 400");
+    // The page before this one stands still now, with its workers.
+    session.pick("Next");
+    session.until_shown("ready");
+    session.pick("Count");
+    session.until_shown("counted to 800");
+    session.press("H");
+    session.until_shown("counted to 400");
+    session.pick("Count");
+    session.until_shown("counted to 1200");
+}
+
+#[test]
 fn text_shows_up_while_it_arrives() {
     let server = Dripping::start(
         "<p id=p>ready<script>(async () => { const r = await fetch('/parts'); p.textContent = 'start ';

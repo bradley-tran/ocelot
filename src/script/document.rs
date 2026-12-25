@@ -32,7 +32,8 @@ use crate::page::{guarded, viewport};
 use crate::paint::{self, Painting};
 use crate::wire::{FileWish, Upload};
 
-use super::engine::{Shared, bytes_of};
+use super::engine::bytes_of;
+use super::stage::Stage;
 
 /// A number for each part of a page with floating boxes, which changes when something moves that can
 /// be beside them.
@@ -1055,7 +1056,7 @@ macro_rules! steps {
     };
 }
 
-pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Shared>) -> Result<()> {
+pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Result<()> {
     steps! { ctx, host, page;
         root = |it| Id(it.doc.root_node().id);
         kind = |it, id: Id| match it.node(id).map(|node| &node.data) {

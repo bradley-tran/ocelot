@@ -1,0 +1,454 @@
+//! The threads that run the scripts of a page: its own, and one for each of its workers. They all talk
+//! to Ocelot through the same connection. Nothing of a script can be in two of them, so what they send
+//! each other are copies.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::engine::{Inbox, Outbox};
+use super::worker;
+use crate::wire::{self, FromPage, More, SocketNews, ToPage};
+
+/// The number of the page's own thread. Those of workers are never used again.
+pub const PAGE: u32 = 0;
+/// How many workers can be there at the same time. No useful page comes near this.
+const MOST_WORKERS: usize = 64;
+/// How many bytes the files can have that scripts have given an address.
+const MOST_KEPT: usize = 512 << 20;
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a thread is told.
+pub enum News {
+    Ocelot(ToPage),
+    Crew(Word),
+}
+
+/// What a thread hears from another one.
+pub enum Word {
+    /// From the worker with this number, which this thread has started.
+    Worker(u32, Parcel),
+    /// From the thread that has started this worker.
+    Boss(Parcel),
+    /// For the port with this number.
+    Port(u32, Parcel),
+    /// For everyone who listens to the channel with this name.
+    Channel(String, Parcel),
+    /// Nobody in this worker has dealt with an error.
+    Problem(u32, String),
+    /// This worker could not start.
+    Failed(u32, String),
+    /// This worker has ended itself.
+    Over(u32),
+}
+
+/// A message as `web/workers.js` packs it.
+pub struct Parcel {
+    pub text: String,
+    pub bytes: Vec<u8>,
+    /// The numbers of the ports that go along.
+    pub ports: Vec<u32>,
+}
+
+/// What a new worker does.
+pub struct Job {
+    pub url: String,
+    /// What the addresses in its script are relative to.
+    pub base: String,
+    pub name: String,
+    pub is_module: bool,
+    /// The script, if it does not come from a server.
+    pub code: Option<String>,
+}
+
+/// What all threads know from the start.
+pub struct Facts {
+    pub user_agent: String,
+    pub time_zone: String,
+    pub shows_log: bool,
+}
+
+struct Member {
+    to: Sender<News>,
+    boss: u32,
+    status: Arc<Status>,
+}
+
+/// What others can see of a thread.
+#[derive(Default)]
+pub struct Status {
+    is_over: AtomicBool,
+    /// How much of what it was told it has not dealt with yet.
+    unheard: AtomicUsize,
+    /// Whether it waits for something that will come soon.
+    is_waiting: AtomicBool,
+    /// Since when it has had something to do, if it has.
+    busy: Mutex<Option<Instant>>,
+}
+
+/// A file with an address that starts with `blob:`.
+struct Kept {
+    owner: u32,
+    kind: String,
+    content: Arc<Vec<u8>>,
+}
+
+pub struct Crew {
+    pub facts: Facts,
+    out: Mutex<Box<dyn Write + Send>>,
+    /// The number of the last request or connection.
+    last_request: AtomicU32,
+    /// Which workers wait for something, by the number of the request or connection.
+    askers: Mutex<HashMap<u32, u32>>,
+    members: Mutex<HashMap<u32, Member>>,
+    last_member: AtomicU32,
+    /// How many threads there are, with those of workers that have to end. Changes are signalled.
+    threads: Mutex<usize>,
+    has_ended: Condvar,
+    /// Which thread has each port.
+    ports: Mutex<HashMap<u32, u32>>,
+    last_port: AtomicU32,
+    files: Mutex<HashMap<String, Kept>>,
+    is_hidden: AtomicBool,
+    /// Workers sleep on this while the page is hidden.
+    sleeping: Mutex<()>,
+    wake: Condvar,
+    /// Whether Ocelot no longer listens, so that everything has to end.
+    is_closed: AtomicBool,
+}
+
+impl Status {
+    /// Something has come up.
+    fn wake(&self) {
+        self.unheard.fetch_add(1, Ordering::Relaxed);
+        lock(&self.busy).get_or_insert_with(Instant::now);
+    }
+
+    /// The thread has dealt with this many things, and has nothing to do for now.
+    pub fn rest(&self, heard: usize, is_waiting: bool) {
+        self.is_waiting.store(is_waiting, Ordering::Relaxed);
+        let mut busy = lock(&self.busy);
+        let before = self.unheard.fetch_sub(heard, Ordering::Relaxed);
+        if before == heard && !is_waiting {
+            *busy = None;
+        } else {
+            busy.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Whether there is a result to wait for. Some workers never have one.
+    fn is_busy(&self) -> bool {
+        const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+        lock(&self.busy).is_some_and(|since| since.elapsed() < PATIENCE)
+    }
+}
+
+impl Crew {
+    /// Gives also the inbox of the page's own thread.
+    pub fn new(out: Box<dyn Write + Send>, facts: Facts) -> (Arc<Self>, Inbox) {
+        let (to, news) = channel();
+        let page = Member {
+            to,
+            boss: PAGE,
+            status: Arc::default(),
+        };
+        let crew = Self {
+            facts,
+            out: Mutex::new(out),
+            last_request: AtomicU32::new(0),
+            askers: Mutex::default(),
+            members: Mutex::new([(PAGE, page)].into()),
+            last_member: AtomicU32::new(PAGE),
+            threads: Mutex::new(0),
+            has_ended: Condvar::new(),
+            ports: Mutex::default(),
+            last_port: AtomicU32::new(0),
+            files: Mutex::default(),
+            is_hidden: AtomicBool::new(false),
+            sleeping: Mutex::new(()),
+            wake: Condvar::new(),
+            is_closed: AtomicBool::new(false),
+        };
+        (Arc::new(crew), Inbox::new(news))
+    }
+
+    pub fn send(&self, message: &FromPage) {
+        if wire::write(&mut *lock(&self.out), message).is_err() {
+            self.close();
+        }
+    }
+
+    /// Ends all threads.
+    pub fn close(&self) {
+        self.is_closed.store(true, Ordering::Relaxed);
+        // This lets go of the threads that wait for news.
+        lock(&self.members).clear();
+        self.wake_all();
+    }
+
+    /// A number for a request or connection.
+    pub fn next_request(&self, asker: u32) -> u32 {
+        let id = self.last_request.fetch_add(1, Ordering::Relaxed) + 1;
+        if asker != PAGE {
+            lock(&self.askers).insert(id, asker);
+        }
+        id
+    }
+
+    /// Nothing more will come for this request or connection.
+    pub fn forget_request(&self, id: u32) {
+        lock(&self.askers).remove(&id);
+    }
+
+    /// Gives what Ocelot says to the thread that it is for.
+    pub fn hand_out(&self, message: ToPage) {
+        let (id, is_last) = match &message {
+            ToPage::Answer { id, result } => {
+                let is_whole = result.as_ref().is_ok_and(|answer| answer.is_whole);
+                (*id, is_whole || result.is_err())
+            }
+            ToPage::More { id, more } => (*id, !matches!(more, More::Part(_))),
+            ToPage::Socket { id, news } => {
+                use SocketNews::{Closed, Lost, Refused};
+                (*id, matches!(news, Closed(_) | Lost(_) | Refused(_)))
+            }
+            ToPage::Sent { id, .. } => (*id, false),
+            ToPage::Database { asker, .. } => {
+                self.tell(*asker, News::Ocelot(message));
+                return;
+            }
+            _ => {
+                if let ToPage::Shown(is_shown) = &message {
+                    self.is_hidden.store(!is_shown, Ordering::Relaxed);
+                    self.wake_all();
+                }
+                self.tell(PAGE, News::Ocelot(message));
+                return;
+            }
+        };
+        let asker = lock(&self.askers).get(&id).copied().unwrap_or(PAGE);
+        self.tell(asker, News::Ocelot(message));
+        if is_last {
+            self.forget_request(id);
+        }
+    }
+
+    fn tell(&self, member: u32, news: News) {
+        if let Some(member) = lock(&self.members).get(&member) {
+            member.status.wake();
+            // A thread that has just ended does not need to know.
+            let _ = member.to.send(news);
+        }
+    }
+
+    /// Says something to another thread, and gives it the ports that go along.
+    pub fn say(&self, member: u32, word: Word) {
+        if let Word::Worker(_, parcel)
+        | Word::Boss(parcel)
+        | Word::Port(_, parcel)
+        | Word::Channel(_, parcel) = &word
+        {
+            let mut ports = lock(&self.ports);
+            for port in &parcel.ports {
+                ports.insert(*port, member);
+            }
+        }
+        self.tell(member, News::Crew(word));
+    }
+
+    /// Says something to the thread that has started this one.
+    pub fn say_to_boss(&self, me: u32, word: Word) {
+        let boss = lock(&self.members).get(&me).map(|member| member.boss);
+        if let Some(boss) = boss {
+            self.say(boss, word);
+        }
+    }
+
+    pub fn say_to_port(&self, port: u32, parcel: Parcel) {
+        let member = lock(&self.ports).get(&port).copied();
+        if let Some(member) = member {
+            self.say(member, Word::Port(port, parcel));
+        }
+    }
+
+    /// Says something to all other threads. Ports cannot be in more than one of them.
+    pub fn say_to_channel(&self, me: u32, name: &str, parcel: &Parcel) {
+        let mut others: Vec<_> = lock(&self.members).keys().copied().collect();
+        others.retain(|other| *other != me);
+        for other in others {
+            let parcel = Parcel {
+                text: parcel.text.clone(),
+                bytes: parcel.bytes.clone(),
+                ports: Vec::new(),
+            };
+            self.say(other, Word::Channel(name.to_owned(), parcel));
+        }
+    }
+
+    pub fn has_workers(&self) -> bool {
+        lock(&self.members).len() > 1
+    }
+
+    /// Whether a worker has something to do that may change the page.
+    pub fn is_busy(&self) -> bool {
+        let members = lock(&self.members);
+        let mut workers = members.iter().filter(|(number, _)| **number != PAGE);
+        workers.any(|(_, member)| member.status.is_busy())
+    }
+
+    /// Makes two ports that belong together, and gives the number of the first one. That of the
+    /// other one is higher by one.
+    pub fn new_ports(&self, owner: u32) -> u32 {
+        let first = self.last_port.fetch_add(2, Ordering::Relaxed) + 2;
+        lock(&self.ports).extend([(first, owner), (first + 1, owner)]);
+        first
+    }
+
+    pub fn close_port(&self, port: u32) {
+        lock(&self.ports).remove(&port);
+    }
+
+    /// Keeps a file under an address, unless there is no room.
+    pub fn keep_file(&self, owner: u32, url: String, kind: String, content: Vec<u8>) -> bool {
+        let mut files = lock(&self.files);
+        let size: usize = files.values().map(|file| file.content.len()).sum();
+        if size + content.len() > MOST_KEPT {
+            return false;
+        }
+        let content = Arc::new(content);
+        let file = Kept {
+            owner,
+            kind,
+            content,
+        };
+        files.insert(url, file);
+        true
+    }
+
+    /// The type and the content of a file.
+    pub fn file(&self, url: &str) -> Option<(String, Arc<Vec<u8>>)> {
+        let files = lock(&self.files);
+        let file = files.get(url)?;
+        Some((file.kind.clone(), file.content.clone()))
+    }
+
+    pub fn drop_file(&self, url: &str) {
+        lock(&self.files).remove(url);
+    }
+
+    /// Starts a worker and gives its number, unless there are too many.
+    pub fn hire(self: &Arc<Self>, boss: u32, job: Job) -> Option<u32> {
+        self.wait_for_room()?;
+        let number = self.last_member.fetch_add(1, Ordering::Relaxed) + 1;
+        let (to, news) = channel();
+        let status = Arc::<Status>::default();
+        // It has to do its job.
+        status.wake();
+        let member = Member {
+            to,
+            boss,
+            status: status.clone(),
+        };
+        let mut members = lock(&self.members);
+        // Someone may have ended this thread in the meantime.
+        if !members.contains_key(&boss) {
+            return None;
+        }
+        members.insert(number, member);
+        drop(members);
+        *lock(&self.threads) += 1;
+        // If the thread cannot start, this goes away again as well.
+        let place = Place {
+            crew: self.clone(),
+            number,
+        };
+        let outbox = Outbox::new(self.clone(), number, status);
+        let work = move || {
+            let _place = place;
+            worker::run(outbox, Inbox::new(news), &job);
+        };
+        let thread = thread::Builder::new().stack_size(worker::STACK).spawn(work);
+        thread.ok().map(|_| number)
+    }
+
+    /// Waits a little for workers that are about to end, if there are too many.
+    fn wait_for_room(&self) -> Option<()> {
+        const PATIENCE: Duration = Duration::from_secs(1);
+        if lock(&self.members).len() > MOST_WORKERS {
+            return None;
+        }
+        let threads = lock(&self.threads);
+        let is_full = |threads: &mut usize| *threads >= MOST_WORKERS;
+        let result = self
+            .has_ended
+            .wait_timeout_while(threads, PATIENCE, is_full);
+        let is_late = result.unwrap_or_else(PoisonError::into_inner).1.timed_out();
+        (!is_late).then_some(())
+    }
+
+    /// Ends a worker and all those that it has started.
+    pub fn dismiss(&self, number: u32) {
+        if number == PAGE {
+            return;
+        }
+        let mut members = lock(&self.members);
+        let mut gone = vec![number];
+        while let Some(number) = gone.pop() {
+            if let Some(member) = members.remove(&number) {
+                member.status.is_over.store(true, Ordering::Relaxed);
+            }
+            let theirs = members.iter().filter(|(_, member)| member.boss == number);
+            gone.extend(theirs.map(|(number, _)| *number));
+        }
+        drop(members);
+        self.wake_all();
+    }
+
+    fn wake_all(&self) {
+        // Whoever is about to sleep has to notice this.
+        let _sleeping = lock(&self.sleeping);
+        self.wake.notify_all();
+    }
+
+    /// Whether this thread has to end.
+    pub fn is_over(&self, status: &Status) -> bool {
+        self.is_closed.load(Ordering::Relaxed) || status.is_over.load(Ordering::Relaxed)
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.is_hidden.load(Ordering::Relaxed)
+    }
+
+    /// Waits until the user can see the page again.
+    pub fn sleep(&self, status: &Status) {
+        let sleeping = lock(&self.sleeping);
+        let still = |(): &mut ()| self.is_hidden() && !self.is_over(status);
+        drop(self.wake.wait_while(sleeping, still));
+    }
+}
+
+/// A worker's place in the crew. It is given up when the thread ends, whatever the reason is.
+struct Place {
+    crew: Arc<Crew>,
+    number: u32,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let Self { crew, number } = self;
+        crew.dismiss(*number);
+        lock(&crew.askers).retain(|_, asker| asker != number);
+        lock(&crew.ports).retain(|_, owner| owner != number);
+        lock(&crew.files).retain(|_, file| file.owner != *number);
+        crew.send(&FromPage::Gone(*number));
+        *lock(&crew.threads) -= 1;
+        crew.has_ended.notify_all();
+    }
+}

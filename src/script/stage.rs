@@ -1,0 +1,174 @@
+//! What only the page itself has, and not its workers.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use blitz_traits::net::Body;
+use rquickjs::{Ctx, Function, Object, Result};
+use url::Url;
+
+use super::crew::lock;
+use super::document::{self, Document, Id, Text};
+use super::engine::{Shared, host_steps};
+use crate::wire::{self, FromPage, MAX_SENT, Start, Store, ToPage};
+
+/// The page's part of the web's interfaces, which are one program in several files.
+pub const WEB: &str = concat!(
+    "(host) => { 'use strict';\n",
+    include_str!("web/base.js"),
+    include_str!("web/events.js"),
+    include_str!("web/nodes.js"),
+    include_str!("web/elements.js"),
+    include_str!("web/styles.js"),
+    include_str!("web/network.js"),
+    include_str!("web/tools.js"),
+    include_str!("web/window.js"),
+    include_str!("web/workers.js"),
+    include_str!("web/database.js"),
+    include_str!("web/language.js"),
+    include_str!("web/running.js"),
+    "\n}"
+);
+
+pub struct Stage {
+    pub shared: Rc<Shared>,
+    pub page: RefCell<Document>,
+    /// The field that the page wants the user to type in, or zero for none, if that is new.
+    pub focus: Cell<Option<u64>>,
+    /// Whether scripts want to do something before the page is drawn again.
+    pub wants_frame: Cell<bool>,
+    pub progress: Cell<Progress>,
+}
+
+/// How far the page has come with its scripts.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub enum Progress {
+    Starting,
+    /// All scripts that belong to the page from the start have run.
+    Read,
+    Loaded,
+}
+
+impl Stage {
+    pub fn new(shared: Rc<Shared>, page: Document) -> Self {
+        Self {
+            shared,
+            page: RefCell::new(page),
+            focus: Cell::new(None),
+            wants_frame: Cell::new(false),
+            progress: Cell::new(Progress::Starting),
+        }
+    }
+}
+
+/// What the web's interfaces need from the page.
+pub fn define<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    stage: &Rc<Stage>,
+    start: &Start,
+) -> Result<()> {
+    document::define(ctx, host, stage)?;
+    let flat = |pairs: &[(String, String)]| {
+        let pairs = pairs.iter().flat_map(|(name, value)| [name, value]);
+        pairs.cloned().collect::<Vec<_>>()
+    };
+    host.set("url", &start.url)?;
+    host.set("charset", start.markup.charset.name())?;
+    host.set("referrer", &start.referrer)?;
+    host.set("local", flat(&start.local))?;
+    host.set("session", flat(&start.session))?;
+    host_steps! { ctx, host, stage;
+        cookies = |it| {
+            it.shared.outbox.send(&FromPage::Cookies);
+            it.shared.wait(|message| match message {
+                ToPage::Cookies(cookies) => Ok(cookies),
+                other => Err(other),
+            })
+            .unwrap_or_default()
+        };
+        set_cookie = |it, cookie: Text| it.shared.outbox.send(&FromPage::SetCookie(cookie.0));
+        store = |it, is_lasting: bool, key: Option<Text>, value: Option<Text>| {
+            it.shared.outbox.send(&FromPage::Store(Store {
+                is_lasting,
+                key: key.map(|key| key.0),
+                value: value.map(|value| value.0),
+            }));
+        };
+        say = |it, message: Text| it.shared.outbox.send(&FromPage::Say(message.0));
+        ask = |it, question: Text, suggestion: Option<Text>| {
+            it.shared.outbox.send(&FromPage::Ask {
+                question: question.0,
+                suggestion: suggestion.map(|text| text.0),
+            });
+            it.shared.wait(|message| match message {
+                ToPage::Reply(reply) => Ok(reply),
+                other => Err(other),
+            })
+            .flatten()
+        };
+        open = |it, url: Text, is_replacement: bool| {
+            it.shared.outbox.send(&FromPage::Open(wire::Open {
+                url: url.0,
+                form: None,
+                is_replacement,
+            }));
+        };
+        send_form = |it, address: Text, form: Id, button: Id| {
+            let request = it.page.borrow().submission(&address.0, form, button);
+            let Some(request) = request else {
+                return;
+            };
+            let body: Vec<u8> = match request.body {
+                Body::Bytes(body) => body.into(),
+                _ => Vec::new(),
+            };
+            if body.len() > MAX_SENT {
+                let problem = "This form is too large to send".into();
+                return it.shared.outbox.send(&FromPage::Say(problem));
+            }
+            it.shared.outbox.send(&FromPage::Open(wire::Open {
+                url: request.url.into(),
+                form: request.content_type.map(|kind| (kind, body)),
+                is_replacement: false,
+            }));
+        };
+        pick_file = |it, field: Id| {
+            let wish = it.page.borrow().file_wish(field);
+            if let Some(wish) = wish {
+                it.shared.outbox.send(&FromPage::Pick(wish));
+            }
+        };
+        add_entry = |it, entry: u32, url: Text, is_replacement: bool| {
+            if let Ok(url) = Url::parse(&url.0) {
+                *it.shared.base.borrow_mut() = url;
+            }
+            let url = url.0;
+            it.shared.outbox.send(&FromPage::Entry { entry, url, is_replacement });
+        };
+        go = |it, steps: i32| it.shared.outbox.send(&FromPage::Go(steps));
+        set_base = |it, url: Text| {
+            if let Ok(url) = Url::parse(&url.0) {
+                *it.shared.base.borrow_mut() = url;
+            }
+        };
+        focus = |it, id: f64| it.focus.set(Some(id as u64));
+        want_frame = |it| it.wants_frame.set(true);
+        advance = |it, progress: Text| it.progress.set(match progress.0.as_str() {
+            "loaded" => Progress::Loaded,
+            _ => Progress::Read,
+        });
+        // 0 if it was never asked for, 1 if it is on its way, 2 if it is here and 3 if it failed.
+        part_state = |it, url: Text| match lock(&it.shared.outbox.parts).get(&url.0) {
+            None => 0,
+            Some(None) => 1,
+            Some(Some(true)) => 2,
+            Some(Some(false)) => 3,
+        };
+
+        map_import = |it, name: Text, target: Text| {
+            it.shared.imports.borrow_mut().push((name.0, target.0));
+        };
+    }
+    Ok(())
+}

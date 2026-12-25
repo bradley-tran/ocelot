@@ -1,9 +1,18 @@
 // The parts that everything else is built with.
 //
-// All files in this folder are one function, which gets `host`: what the page's process can do for
-// scripts. Nothing here is visible to the page unless it is exposed.
+// The files in this folder are one function, which gets `host`: what the page's process can do for
+// scripts. Nothing here is visible to the page unless it is exposed. Workers have a function of their
+// own that leaves out some of the files, see `engine.rs`.
 
 const g = globalThis;
+
+/** What nodes have. Workers have none, but the files that they share with pages look for them. */
+const ID = Symbol("id"), KIND = Symbol("kind"), NAME = Symbol("name"), SHADOW_HOST = Symbol("shadow host"), KEPT = Symbol("kept");
+const isNode = (value) => typeof value === "object" && value !== null && value[ID] !== undefined;
+
+// Memory that threads share. Browsers only offer it to the few sites that keep all others out, and
+// here it cannot be sent to a worker, so scripts should not count on it.
+delete g.SharedArrayBuffer;
 
 /** Adds members that do not show up when a script lists what an object has. */
 const hide = (target, members) => {
@@ -213,8 +222,6 @@ class URLSearchParams {
   toString() { return this.#list.map(([name, value]) => `${encodeForm(name)}=${encodeForm(value)}`).join("&"); }
 }
 
-const blobs = new Map();
-
 class URL {
   #parts;
   #query = null;
@@ -226,10 +233,11 @@ class URL {
   static parse(url, base) { return URL.canParse(url, base) ? new URL(url, base) : null; }
   static createObjectURL(blob) {
     const url = `blob:${g.origin}/${crypto.randomUUID()}`;
-    blobs.set(url, blob);
+    // Everything that belongs to the page can use this address, also its workers.
+    if (!host.keep_file(url, blob.type, blob[BYTES])) throw new DOMException("There is no more room", "QuotaExceededError");
     return url;
   }
-  static revokeObjectURL(url) { blobs.delete(String(url)); }
+  static revokeObjectURL(url) { host.drop_file(String(url)); }
   static {
     URL_PARTS.forEach((part, index) => {
       Object.defineProperty(URL.prototype, part, {
@@ -256,12 +264,20 @@ expose({ URL, URLSearchParams });
 
 // === Copies ===
 const cannotCopy = (value) => new DOMException(`${typeof value === "function" ? "A function" : Object.prototype.toString.call(value)} could not be cloned`, "DataCloneError");
+const cannotLeave = (value) => value instanceof EventTarget || value instanceof Promise || value instanceof WeakMap || value instanceof WeakSet || value instanceof Event;
+/** Scripts can replace these. */
+const { getPrototypeOf, keys: keysOf } = Object;
+const isPlain = (value) => { const proto = getPrototypeOf(value); return proto === Object.prototype || proto === null; };
 
 const copyValue = (value, known = new Map()) => {
   if (typeof value === "function" || typeof value === "symbol") throw cannotCopy(value);
   if (typeof value !== "object" || value === null) return value;
   if (known.has(value)) return known.get(value);
   const keep = (copy) => { known.set(value, copy); return copy; };
+  const fill = (copy) => { for (const key of keysOf(value)) copy[key] = copyValue(value[key], known); return copy; };
+  // Most objects are like this, and the checks below take a while.
+  if (Array.isArray(value)) return fill(keep(new Array(value.length)));
+  if (isPlain(value)) return fill(keep({}));
   if (value instanceof Date) return keep(new Date(value.getTime()));
   if (value instanceof RegExp) return keep(new RegExp(value.source, value.flags));
   if (value instanceof ArrayBuffer) return keep(value.slice(0));
@@ -280,18 +296,17 @@ const copyValue = (value, known = new Map()) => {
     for (const item of value) copy.add(copyValue(item, known));
     return copy;
   }
+  if (value instanceof DOMException) return keep(new DOMException(value.message, value.name));
   if (value instanceof Error) {
     const made = keep(new ({ EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }[value.name] ?? Error)(value.message));
     if ("cause" in value) hide(made, { cause: copyValue(value.cause, known) });
     return made;
   }
   if (g.Blob && value instanceof g.Blob) return keep(value);
-  if (value instanceof EventTarget || value instanceof Promise || value instanceof WeakMap || value instanceof WeakSet || value instanceof Event) throw cannotCopy(value);
-  const copy = keep(Array.isArray(value) ? new Array(value.length) : {});
-  for (const key of Object.keys(value)) copy[key] = copyValue(value[key], known);
-  return copy;
+  if (cannotLeave(value)) throw cannotCopy(value);
+  return fill(keep({}));
 };
-expose({ structuredClone: function structuredClone(value) { return copyValue(value); } });
+expose({ structuredClone: function structuredClone(value, options) { return copyMessage(value, movedOf(options)); } });
 
 // === Patterns ===
 /** The same pattern, but it does not look further than the start of the text. */

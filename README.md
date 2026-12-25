@@ -195,8 +195,13 @@ Pages can also have connections that stay open (WebSockets and EventSource), whi
 scores use to update themselves. Ocelot checks and blocks them like any other request, and closes them when you go to
 another page. Most pages connect again when you come back.
 
+Pages can have long work done next to them, so that they still react to you (web workers). Sites use
+this to search documentation or to check code while you type, for example. Workers run in the locked-in
+process of their page, up to 64 at once with up to 512 MB each. They may take as long as they like, but
+they stand still while you look at another page.
+
 Databases (IndexedDB) stay when you close a page, so sites can keep a login or a draft there. If you
 have the same site open in several windows, they take turns when they change something. Pages that you
 open from your own disk only have their databases until they are closed.
 
-What scripts cannot use yet includes workers, canvas, video and WebAssembly.
+What scripts cannot use yet includes canvas, video and WebAssembly.

@@ -38,44 +38,57 @@ const checkKey = (key) => {
 const { stringify, parse } = JSON;
 const VIEWS = new Map([DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array, Float32Array, Float64Array, g.Float16Array].filter(Boolean).map((kind) => [kind.name, kind]));
 /**
- * Writes a value that `copyValue` has made as JSON. Everything that JSON does not have is a list that
- * starts with a letter. That goes for lists as well. The bytes of buffers go into another list.
+ * Writes a value as JSON, with everything that `copyValue` can copy. What JSON does not have is a list
+ * that starts with a letter. That goes for lists as well. The bytes of buffers go into another list,
+ * and ports are only given by their place in the list of those that go along.
  */
-const jsonOf = (value, buffers = []) => {
+const jsonOf = (value, buffers = [], ports = []) => {
   const known = new Map();
   let size = 0;
   const addBytes = (bytes) => { buffers.push(bytes); size += bytes.length; return `${size - bytes.length},${bytes.length}`; };
   const list = (kind, items) => { let text = `["${kind}"`; for (const item of items) text += `,${write(item)}`; return `${text}]`; };
+  const writePlain = (value) => {
+    let text = "{";
+    for (const name of keysOf(value)) {
+      const item = value[name];
+      text += `${text === "{" ? "" : ","}${stringify(name)}:${typeof item === "string" ? stringify(item) : write(item)}`;
+    }
+    return `${text}}`;
+  };
   const write = (value) => {
     if (typeof value === "string") return stringify(value);
     if (typeof value === "number") return Object.is(value, -0) ? '["n","-0"]' : Number.isFinite(value) ? `${value}` : `["n","${value}"]`;
     if (value === undefined) return '["u"]';
     if (typeof value === "bigint") return `["i","${value}"]`;
+    if (typeof value === "function" || typeof value === "symbol") throw cannotCopy(value);
     if (typeof value !== "object" || value === null) return `${value}`;
     if (known.has(value)) return `["=",${known.get(value)}]`;
     known.set(value, known.size);
     if (Array.isArray(value)) {
-      const names = Object.keys(value), { length } = value;
+      const names = keysOf(value), { length } = value;
       if (names.length === length && (!length || names[length - 1] === `${length - 1}`)) return list("a", value);
       return list("A", [length, ...names.flatMap((name) => [name, value[name]])]);
     }
+    // Most objects are like this, and the checks below take a while.
+    if (isPlain(value)) return writePlain(value);
     if (value instanceof Date) return list("d", [value.getTime()]);
     if (value instanceof RegExp) return list("r", [value.source, value.flags]);
     if (value instanceof ArrayBuffer) return `["b",${addBytes(new Uint8Array(value))}]`;
     if (ArrayBuffer.isView(value)) return list("v", [value instanceof DataView ? "DataView" : value[Symbol.toStringTag], value.buffer, value.byteOffset, value.length ?? value.byteLength]);
     if (value instanceof Map) return list("m", [...value].flat());
     if (value instanceof Set) return list("s", value);
+    if (value instanceof DOMException) return list("x", [value.message, value.name]);
     if (value instanceof Error) return list("e", [value.name, value.message, ..."cause" in value ? [value.cause] : []]);
     if (value instanceof File) return `["F",${addBytes(value[BYTES])},${stringify(value.type)},${stringify(value.name)},${value.lastModified}]`;
     if (value instanceof Blob) return `["B",${addBytes(value[BYTES])},${stringify(value.type)}]`;
     if (value instanceof Boolean || value instanceof Number || value instanceof String) return list("o", [value.valueOf()]);
-    let text = "";
-    for (const name of Object.keys(value)) text += `${text ? "," : ""}${stringify(name)}:${write(value[name])}`;
-    return `{${text}}`;
+    if (ports.includes(value)) return `["p",${ports.indexOf(value)}]`;
+    if (cannotLeave(value)) throw cannotCopy(value);
+    return writePlain(value);
   };
   return write(value);
 };
-const valueOfJson = (text, bytes) => {
+const valueOfJson = (text, bytes, ports) => {
   const known = [];
   // Whatever others can refer to has to be known before its content.
   const keep = (value, fill) => { known.push(value); fill?.(value); return value; };
@@ -100,6 +113,8 @@ const valueOfJson = (text, bytes) => {
       case "m": return keep(new Map(), (map) => { for (let i = 1; i < part.length; i += 2) map.set(read(part[i]), read(part[i + 1])); });
       case "s": return keep(new Set(), (set) => { for (let i = 1; i < part.length; i++) set.add(read(part[i])); });
       case "e": return keep(copyValue(Object.assign(new Error(two), { name: one })), (error) => { if (part.length > 3) hide(error, { cause: read(three) }); });
+      case "x": return keep(new DOMException(one, two));
+      case "p": return keep(ports[one]);
       case "F": return keep(new File([bytes.subarray(one, one + two)], four, { type: three, lastModified: five }));
       case "B": return keep(new Blob([bytes.subarray(one, one + two)], { type: three }));
       case "o": return keep(Object(read(one)));

@@ -189,6 +189,8 @@ class XPathExpression { evaluate() { return new XPathResult(); } }
 class XPathEvaluator { createExpression() { return new XPathExpression(); } evaluate() { return new XPathResult(); } }
 const document = wrap(host.root());
 Object.setPrototypeOf(document, HTMLDocument.prototype);
+/** What addresses that scripts give are relative to. */
+const baseUrl = () => document.baseURI;
 const selection = new Selection();
 
 /** A document that is never shown. */
@@ -332,75 +334,14 @@ const storage = (isLasting, pairs) => {
 for (const name of ["getItem", "setItem", "removeItem", "clear", "key"]) hide(Storage.prototype, { [name](...args) { return this[name](...args); } });
 expose({ Storage, localStorage: storage(true, host.local), sessionStorage: storage(false, host.session) });
 
-// === Time and chance ===
-const marks = [];
-class PerformanceEntry {
-  constructor() { illegal(); }
-  toJSON() { return { ...this }; }
-}
-const makeEntry = (name, entryType, startTime, duration, detail) => Object.assign(Object.create(PerformanceEntry.prototype), { name: String(name), entryType, startTime, duration, detail: detail ?? null });
-class Performance extends EventTarget {
-  get timeOrigin() { return started; }
-  now() { return host.now(); }
-  mark(name, options = {}) { const made = makeEntry(name, "mark", options.startTime ?? host.now(), 0, options.detail); marks.push(made); return made; }
-  measure(name, from, to) {
-    const options = typeof from === "object" && from ? from : { start: from, end: to };
-    const timeOf = (mark, other) => (typeof mark === "number" ? mark : marks.findLast((made) => made.name === mark)?.startTime ?? other);
-    const start = timeOf(options.start, 0), end = timeOf(options.end, host.now());
-    const made = makeEntry(name, "measure", start, options.duration ?? end - start, options.detail);
-    marks.push(made);
-    return made;
-  }
-  clearMarks(name) { clearEntries("mark", name); }
-  clearMeasures(name) { clearEntries("measure", name); }
-  clearResourceTimings() {}
-  setResourceTimingBufferSize() {}
-  getEntries() { return [...marks]; }
-  getEntriesByType(type) { return type === "navigation" ? [navigation] : marks.filter((made) => made.entryType === type); }
-  getEntriesByName(name, type) { return marks.filter((made) => made.name === name && (!type || made.entryType === type)); }
-  toJSON() { return { timeOrigin: started }; }
-}
-const clearEntries = (type, name) => {
-  for (let i = marks.length - 1; i >= 0; i--) if (marks[i].entryType === type && (name === undefined || marks[i].name === name)) marks.splice(i, 1);
-};
-const started = Date.now() - host.now();
-const navigation = Object.assign(makeEntry(host.url, "navigation", 0, 0), { type: "navigate", redirectCount: 0, domContentLoadedEventEnd: 0, domInteractive: 0, loadEventEnd: 0, responseStart: 1, responseEnd: 1, requestStart: 0, fetchStart: 0, transferSize: 0, activationStart: 0, nextHopProtocol: "h2" });
+// === How the page was loaded ===
 class PerformanceNavigationTiming extends PerformanceEntry {}
-Object.setPrototypeOf(navigation, PerformanceNavigationTiming.prototype);
-expose({ PerformanceNavigationTiming, PerformanceResourceTiming: emptyClass("PerformanceResourceTiming") });
-const performance = Object.assign(new Performance(), {
+loaded.push(Object.assign(Object.create(PerformanceNavigationTiming.prototype), makeEntry(host.url, "navigation", 0, 0), { type: "navigate", redirectCount: 0, domContentLoadedEventEnd: 0, domInteractive: 0, loadEventEnd: 0, responseStart: 1, responseEnd: 1, requestStart: 0, fetchStart: 0, transferSize: 0, activationStart: 0, nextHopProtocol: "h2" }));
+Object.assign(performance, {
   timing: new Proxy({}, { get: (_, key) => (key === "toJSON" ? () => ({}) : Math.round(started)) }),
   navigation: { type: 0, redirectCount: 0 },
 });
-class PerformanceObserver { observe() {} disconnect() {} takeRecords() { return []; } }
-hide(PerformanceObserver, { supportedEntryTypes: Object.freeze([]) });
-class Crypto {
-  constructor() { illegal(); }
-  getRandomValues(array) {
-    if (!ArrayBuffer.isView(array)) throw new TypeError("This is not an array of numbers");
-    if (array.byteLength > 65536) throw new DOMException("This is too much at once", "QuotaExceededError");
-    bytesOf(array).set(host.random(array.byteLength));
-    return array;
-  }
-  randomUUID() {
-    const bytes = host.random(16);
-    bytes[6] = (bytes[6] & 15) | 64;
-    bytes[8] = (bytes[8] & 63) | 128;
-    return [...bytes].map((byte, index) => ([4, 6, 8, 10].includes(index) ? "-" : "") + byte.toString(16).padStart(2, "0")).join("");
-  }
-  get subtle() { return subtle; }
-}
-const HASHES = ["SHA-1", "SHA-256", "SHA-384", "SHA-512"];
-const subtle = {
-  async digest(kind, data) {
-    const name = String(kind?.name ?? kind).toUpperCase();
-    if (!HASHES.includes(name)) throw new DOMException(`${name} is not supported`, "NotSupportedError");
-    return host.digest(name, bytesOf(data).slice()).buffer;
-  },
-};
-for (const name of ["encrypt", "decrypt", "sign", "verify", "generateKey", "deriveKey", "deriveBits", "importKey", "exportKey", "wrapKey", "unwrapKey"]) subtle[name] = async () => { throw new DOMException(`${name} is not supported`, "NotSupportedError"); };
-const crypto = Object.create(Crypto.prototype);
-expose({ performance, Performance, PerformanceEntry, PerformanceObserver, PerformanceMark: PerformanceEntry, PerformanceMeasure: PerformanceEntry, Crypto, crypto, SubtleCrypto: emptyClass("SubtleCrypto"), CryptoKey: emptyClass("CryptoKey") });
+expose({ PerformanceNavigationTiming, PerformanceResourceTiming: emptyClass("PerformanceResourceTiming") });
 
 // === Seeing and measuring ===
 let frames = [], lastFrame = 0;
@@ -530,77 +471,30 @@ const scrolled = () => {
 };
 const scrollToElement = (el) => { if (host.rects(el[ID]).length) scrollTo(g.scrollY + el.getBoundingClientRect().top); };
 
-// === The browser ===
+// === What only pages ask the browser ===
 const none = async () => { throw new DOMException("This is not allowed", "NotAllowedError"); };
+const NOTHING = Object.freeze({ length: 0, item: () => null, namedItem: () => null, refresh() {}, [Symbol.iterator]: () => [][Symbol.iterator]() });
 class Navigator { constructor() { illegal(); } }
+hide(Navigator.prototype, browser);
 hide(Navigator.prototype, {
-  get userAgent() { return host.user_agent; }, get appVersion() { return "5.0 (X11)"; }, get appName() { return "Netscape"; }, get appCodeName() { return "Mozilla"; },
-  get product() { return "Gecko"; }, get productSub() { return "20100101"; }, get vendor() { return ""; }, get vendorSub() { return ""; }, get platform() { return "Linux x86_64"; }, get oscpu() { return "Linux x86_64"; },
-  get language() { return "en-US"; }, get languages() { return LANGUAGES; }, get onLine() { return true; }, get cookieEnabled() { return true; }, get doNotTrack() { return "unspecified"; },
-  get maxTouchPoints() { return 0; }, get hardwareConcurrency() { return 4; }, get webdriver() { return false; }, get pdfViewerEnabled() { return false; }, get plugins() { return NOTHING; }, get mimeTypes() { return NOTHING; },
+  get productSub() { return "20100101"; }, get vendor() { return ""; }, get vendorSub() { return ""; }, get oscpu() { return "Linux x86_64"; }, get cookieEnabled() { return true; }, get doNotTrack() { return "unspecified"; },
+  get maxTouchPoints() { return 0; }, get webdriver() { return false; }, get pdfViewerEnabled() { return false; }, get plugins() { return NOTHING; }, get mimeTypes() { return NOTHING; },
   javaEnabled() { return false; }, vibrate() { return false; }, registerProtocolHandler() {},
   sendBeacon(url, body = null) {
-    const full = host.parse_url(String(url), document.baseURI)?.[0];
+    const full = host.parse_url(String(url), baseUrl())?.[0];
     if (!full) throw new TypeError(`Invalid URL: ${url}`);
     const [bytes, type] = body === null ? [null, null] : encodeBody(body);
     startRequest("POST", full, type ? ["content-type", type] : [], bytes, "notice", "include", "default", () => {});
     return true;
   },
   clipboard: Object.assign(new EventTarget(), { writeText: none, readText: none, write: none, read: none }),
-  permissions: { async query({ name } = {}) { return Object.assign(new EventTarget(), { name, state: "denied", onchange: null }); } },
   mediaDevices: Object.assign(new EventTarget(), { async enumerateDevices() { return []; }, getUserMedia: none, getSupportedConstraints() { return {}; } }),
   geolocation: { getCurrentPosition(_, failed) { if (failed) later(() => failed({ code: 1, message: "This is not allowed" })); }, watchPosition(_, failed) { this.getCurrentPosition(_, failed); return 0; }, clearWatch() {} },
-  // Only the user deletes what is kept. Local pages do not keep anything.
-  storage: { async estimate() { return { usage: host.database_size(), quota: host.database_limit }; }, async persisted() { return g.origin !== "null"; }, async persist() { return this.persisted(); } },
-  locks: { request: async (name, options, callback) => (callback ?? options)({ name, mode: "exclusive" }), query: async () => ({ held: [], pending: [] }) },
   mediaSession: { metadata: null, playbackState: "none", setActionHandler() {}, setPositionState() {} },
 });
-const LANGUAGES = Object.freeze(["en-US", "en"]);
-const NOTHING = Object.freeze({ length: 0, item: () => null, namedItem: () => null, refresh() {}, [Symbol.iterator]: () => [][Symbol.iterator]() });
 const navigator = Object.create(Navigator.prototype);
-
-// === Messages between parts of a page ===
-class MessagePort extends EventTarget {
-  constructor() { illegal(); }
-  postMessage(data, options) {
-    const { other } = this[STATE];
-    if (other) receiveMessage(other, copyValue(data), Array.isArray(options) ? options : options?.transfer ?? []);
-  }
-  start() { const state = this[STATE]; state.isStarted = true; for (const event of state.waiting.splice(0)) later(() => dispatch(this, event)); }
-  close() { this[STATE].other = null; }
-  get onmessage() { return handlerOf(this, "message"); }
-  set onmessage(run) { startHandler.call(this, run); this.start(); }
-}
-handlers(MessagePort.prototype, ["messageerror"]);
-const startHandler = (() => { const holder = {}; handlers(holder, ["message"]); return Object.getOwnPropertyDescriptor(holder, "onmessage").set; })();
-const receiveMessage = (port, data, moved) => {
-  const event = new MessageEvent("message", { data, ports: moved.filter((value) => value instanceof MessagePort) });
-  if (port[STATE].isStarted) later(() => dispatch(port, event));
-  else port[STATE].waiting.push(event);
-};
-class MessageChannel {
-  constructor() {
-    const [port1, port2] = [0, 1].map(() => hide(Object.create(MessagePort.prototype), { [STATE]: { other: null, isStarted: false, waiting: [] } }));
-    port1[STATE].other = port2;
-    port2[STATE].other = port1;
-    Object.assign(this, { port1, port2 });
-  }
-}
-const channels = new Set();
-class BroadcastChannel extends EventTarget {
-  constructor(name) { super(); this.name = String(name); channels.add(this); }
-  postMessage(data) { for (const other of channels) if (other !== this && other.name === this.name) { const copy = copyValue(data); later(() => dispatch(other, new MessageEvent("message", { data: copy, origin: here.origin }))); } }
-  close() { channels.delete(this); }
-}
-handlers(BroadcastChannel.prototype, ["message", "messageerror"]);
-class Worker extends EventTarget {
-  constructor() { super(); later(() => dispatch(this, new ErrorEvent("error", { message: "There are no workers", cancelable: true }))); }
-  postMessage() {}
-  terminate() {}
-}
-handlers(Worker.prototype, ["message", "messageerror", "error"]);
 class Notification extends EventTarget { static get permission() { return "denied"; } static async requestPermission() { return "denied"; } close() {} }
-expose({ MessagePort, MessageChannel, BroadcastChannel, Worker, Notification, Navigator, navigator, clientInformation: navigator });
+expose({ Notification, Navigator, navigator, clientInformation: navigator });
 
 // === The window ===
 class Window extends EventTarget { constructor() { illegal(); } }
@@ -644,16 +538,3 @@ expose({
 Object.defineProperty(g, "length", { value: 0, writable: true, configurable: true });
 expose({ scroll: g.scrollTo });
 hide(g, { [Symbol.toStringTag]: "Window" });
-
-const console = {};
-const showValue = (value) => {
-  if (typeof value === "string") return value;
-  if (value instanceof Error || value instanceof DOMException) return describe(value);
-  if (isNode(value)) return value[KIND] === 1 ? `<${value[NAME]}>` : value.nodeName;
-  try { return typeof value === "object" && value !== null ? JSON.stringify(value).slice(0, 300) : String(value); } catch { return Object.prototype.toString.call(value); }
-};
-for (const name of ["log", "info", "debug", "trace", "dir", "dirxml", "table", "group", "groupCollapsed", "groupEnd", "time", "timeEnd", "timeLog", "timeStamp", "count", "countReset", "clear", "profile", "profileEnd"]) console[name] = () => {};
-for (const name of ["error", "warn"]) console[name] = (...args) => host.report(`console.${name}: ${args.slice(0, 6).map(showValue).join(" ")}`.slice(0, 2000));
-if (host.shows_log) console.log = (...args) => host.report(`log: ${args.map(showValue).join(" ")}`);
-console.assert = (isTrue, ...args) => { if (!isTrue) console.error("Assertion failed", ...args); };
-expose({ console });

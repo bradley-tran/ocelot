@@ -2,68 +2,48 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use blitz_traits::net::{Body, Bytes, NetHandler, NetProvider, Request};
+use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use encoding_rs::{DecoderResult, Encoding, UTF_8};
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Rest;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{
-    Array, ArrayBuffer, CatchResultExt, Context, Ctx, Error, Exception, FromJs, Function, IntoJs,
-    Module, Object, Persistent, Result, Runtime, TypedArray, Value,
+    Array, CatchResultExt, Context, Ctx, Error, Exception, FromJs, Function, IntoJs, Module,
+    Object, Persistent, Result, Runtime, TypedArray, Value,
 };
 use url::Url;
 
-use super::document::{Document, Id, Text, define};
-use super::stream::{Item, Stream};
+use super::crew::{Crew, Job, News, PAGE, Parcel, Status, Word, lock};
+use super::document::Text;
+use super::news::answer_values;
+use super::stream::Stream;
 use crate::charset::{self, Charset};
 use crate::net::{decode_data, for_layout};
 use crate::page::guarded;
 use crate::wire::{
-    self, Answer, Change, Connect, Content, Credentials, DATABASE_LIMIT, DatabaseReply,
-    DatabaseWish, Fetch, FromPage, Goodbye, Kind, Listen, MAX_SENT, MOST_UNREAD, MOST_UNSENT, More,
-    Purpose, Refusal, Reuse, SocketMessage, SocketNews, Start, Store, ToPage,
+    Answer, Change, Connect, Content, Credentials, DATABASE_LIMIT, DatabaseReply, DatabaseWish,
+    Fetch, FromPage, Goodbye, Kind, Listen, MAX_SENT, MOST_UNREAD, MOST_UNSENT, More, Purpose,
+    Refusal, Reuse, SocketMessage, ToPage,
 };
 
-/// The web's interfaces, which are one program in several files.
-const WEB: &str = concat!(
-    "(host) => { 'use strict';\n",
-    include_str!("web/base.js"),
-    include_str!("web/events.js"),
-    include_str!("web/nodes.js"),
-    include_str!("web/elements.js"),
-    include_str!("web/styles.js"),
-    include_str!("web/network.js"),
-    include_str!("web/window.js"),
-    include_str!("web/database.js"),
-    include_str!("web/language.js"),
-    include_str!("web/running.js"),
-    "\n}"
-);
-
-/// How long a script may keep the page busy without a break.
-const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
-/// How much memory the scripts of a page may use.
-const MEMORY: usize = 1 << 30;
-/// How deep scripts can call themselves. Layout needs the rest of [`super::STACK`].
-const STACK: usize = 16 << 20;
-
-/// Sends messages to Ocelot, and remembers who is waiting for which answer.
+/// Sends messages for a thread, and remembers what it is waiting for.
 pub struct Outbox {
-    out: Mutex<Box<dyn Write + Send>>,
+    pub crew: Arc<Crew>,
+    /// The number of the thread.
+    pub me: u32,
+    status: Arc<Status>,
+    /// Whether the thread wants to end after what it is doing now.
+    pub is_finishing: AtomicBool,
     waiting: Mutex<HashMap<u32, Waiting>>,
     /// The stylesheets and images that the page has asked for, and how that went.
-    parts: Mutex<HashMap<String, Option<bool>>>,
-    last: AtomicU32,
-    /// Whether Ocelot no longer listens, so that the page has to end.
-    pub is_closed: AtomicBool,
+    pub parts: Mutex<HashMap<String, Option<bool>>>,
 }
 
 enum Waiting {
@@ -82,29 +62,38 @@ pub enum Delivered {
     Nobody,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl Outbox {
-    pub fn new(out: Box<dyn Write + Send>) -> Self {
+    pub fn new(crew: Arc<Crew>, me: u32, status: Arc<Status>) -> Self {
         Self {
-            out: Mutex::new(out),
+            crew,
+            me,
+            status,
+            is_finishing: AtomicBool::new(false),
             waiting: Mutex::default(),
             parts: Mutex::default(),
-            last: AtomicU32::new(0),
-            is_closed: AtomicBool::new(false),
         }
     }
 
     pub fn send(&self, message: &FromPage) {
-        if wire::write(&mut *lock(&self.out), message).is_err() {
-            self.is_closed.store(true, Ordering::Relaxed);
+        self.crew.send(message);
+    }
+
+    /// Whether the thread has to end.
+    pub fn is_over(&self) -> bool {
+        self.crew.is_over(&self.status)
+    }
+
+    /// Lets a worker stand still while the user cannot see the page.
+    pub fn rest_if_hidden(&self) {
+        if self.me != PAGE && self.crew.is_hidden() {
+            // Other windows should not have to wait for it.
+            self.send(&FromPage::LeaveDatabases(self.me));
+            self.crew.sleep(&self.status);
         }
     }
 
-    fn next_id(&self) -> u32 {
-        self.last.fetch_add(1, Ordering::Relaxed) + 1
+    pub fn next_id(&self) -> u32 {
+        self.crew.next_request(self.me)
     }
 
     fn fetch(&self, waiting: Waiting, mut fetch: Fetch) -> u32 {
@@ -140,31 +129,45 @@ impl NetProvider for Resources {
     }
 }
 
-/// Messages from Ocelot. A script can wait for a certain one, and the others are kept until then.
+/// What a thread is told. A script can wait for something certain, and the rest is kept until then.
 pub struct Inbox {
-    messages: Receiver<ToPage>,
-    kept: RefCell<VecDeque<ToPage>>,
+    news: Receiver<News>,
+    kept: RefCell<VecDeque<News>>,
+    /// How many of the news have been handed out since the thread last had nothing to do.
+    heard: Cell<usize>,
 }
 
 impl Inbox {
-    pub fn new(messages: Receiver<ToPage>) -> Self {
+    pub fn new(news: Receiver<News>) -> Self {
         Self {
-            messages,
+            news,
             kept: RefCell::default(),
+            heard: Cell::new(0),
         }
     }
 
-    /// The next message, if one arrives in time.
-    pub fn next(&self, patience: Duration) -> std::result::Result<ToPage, RecvTimeoutError> {
+    /// Notes down that something is about to be dealt with.
+    pub fn count(&self) {
+        self.heard.set(self.heard.get() + 1);
+    }
+
+    /// What is next, if there is something in time.
+    pub fn next(&self, patience: Duration) -> std::result::Result<News, RecvTimeoutError> {
         let kept = self.kept.borrow_mut().pop_front();
-        kept.map_or_else(|| self.messages.recv_timeout(patience), Ok)
+        let news = kept.map_or_else(|| self.news.recv_timeout(patience), Ok)?;
+        self.count();
+        Ok(news)
     }
 
     fn wait<T>(&self, pick: impl Fn(ToPage) -> std::result::Result<T, ToPage>) -> Option<T> {
+        let pick = |news| match news {
+            News::Ocelot(message) => pick(message).map_err(News::Ocelot),
+            other => Err(other),
+        };
         let mut found = None;
-        for message in self.kept.take() {
+        for news in self.kept.take() {
             let other = if found.is_none() {
-                match pick(message) {
+                match pick(news) {
                     Ok(wanted) => {
                         found = Some(wanted);
                         continue;
@@ -172,42 +175,41 @@ impl Inbox {
                     Err(other) => other,
                 }
             } else {
-                message
+                news
             };
             self.kept.borrow_mut().push_back(other);
         }
         while found.is_none() {
-            match pick(self.messages.recv().ok()?) {
+            match pick(self.news.recv().ok()?) {
                 Ok(wanted) => found = Some(wanted),
                 Err(other) => self.kept.borrow_mut().push_back(other),
             }
         }
+        self.count();
         found
     }
 }
 
-/// What the scripts of a page share with the rest of its process.
+/// What the scripts of a thread share with everything else in it.
 pub struct Shared {
-    pub page: RefCell<Document>,
     pub outbox: Arc<Outbox>,
     pub inbox: Inbox,
+    /// The character set of the page.
+    pub charset: Charset,
+    /// How long a script may keep the thread busy without a break, if there is a limit.
+    patience: Option<Duration>,
     /// When the script that is running has to be done.
     deadline: Cell<Option<Instant>>,
     was_stopped: Cell<bool>,
     modules: RefCell<HashMap<String, Source>>,
     /// Short names for modules, from the page's import maps.
-    imports: RefCell<Vec<(String, String)>>,
-    base: RefCell<Url>,
-    /// The field that the page wants the user to type in, or zero for none, if that is new.
-    pub focus: Cell<Option<u64>>,
-    /// Whether scripts want to do something before the page is drawn again.
-    pub wants_frame: Cell<bool>,
-    pub progress: Cell<Progress>,
+    pub imports: RefCell<Vec<(String, String)>>,
+    pub base: RefCell<Url>,
     /// The connections that stay open, by their number.
     pub lines: RefCell<HashMap<u32, Line>>,
     /// The answers that scripts get in parts, by the number of the request.
     arriving: RefCell<HashMap<u32, Arriving>>,
-    /// Functions that the page's process calls, by name.
+    /// Functions that the thread calls, by name.
     web: RefCell<Option<Persistent<Object<'static>>>>,
     pub start: Instant,
 }
@@ -233,34 +235,29 @@ struct Arriving {
     last: Instant,
 }
 
-/// How far the page has come with its scripts.
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
-pub enum Progress {
-    Starting,
-    /// All scripts that belong to the page from the start have run.
-    Read,
-    Loaded,
-}
-
 enum Source {
     Coming,
     Here(std::result::Result<String, String>),
 }
 
 impl Shared {
-    pub fn new(page: Document, base: Url, outbox: Arc<Outbox>, inbox: Inbox) -> Self {
+    pub fn new(
+        base: Url,
+        charset: Charset,
+        patience: Option<Duration>,
+        outbox: Outbox,
+        inbox: Inbox,
+    ) -> Self {
         Self {
-            page: RefCell::new(page),
-            outbox,
+            outbox: Arc::new(outbox),
             inbox,
+            charset,
+            patience,
             deadline: Cell::new(None),
             was_stopped: Cell::new(false),
             modules: RefCell::default(),
             imports: RefCell::default(),
             base: RefCell::new(base),
-            focus: Cell::new(None),
-            wants_frame: Cell::new(false),
-            progress: Cell::new(Progress::Starting),
             lines: RefCell::default(),
             arriving: RefCell::default(),
             web: RefCell::new(None),
@@ -268,17 +265,43 @@ impl Shared {
         }
     }
 
+    /// Lets a script run for as long as it may.
+    fn give_time(&self) {
+        let deadline = self.patience.map(|patience| Instant::now() + patience);
+        self.deadline.set(deadline);
+    }
+
     pub fn report(&self, message: String) {
         self.outbox.send(&FromPage::Report(message));
     }
 
-    /// One of the functions that the web's interfaces have for the page's process.
+    /// Tells others that the thread has dealt with everything that it got, and whether it is waiting
+    /// for something that will come soon.
+    pub fn rest(&self, is_waiting: bool) {
+        let heard = self.inbox.heard.take();
+        self.outbox.status.rest(heard, is_waiting);
+    }
+
+    /// Ends everything that is still going on.
+    pub fn cancel_all(&self) {
+        let waiting: Vec<_> = lock(&self.outbox.waiting).keys().copied().collect();
+        let arriving: Vec<_> = self.arriving.borrow().keys().copied().collect();
+        for id in waiting.into_iter().chain(arriving) {
+            self.cancel(id);
+        }
+        for (id, _) in self.lines.borrow_mut().drain() {
+            let goodbye = None;
+            self.outbox.send(&FromPage::HangUp { id, goodbye });
+        }
+    }
+
+    /// One of the functions that the web's interfaces have for the thread.
     fn web_function<'js>(&self, ctx: &Ctx<'js>, name: &str) -> Option<Function<'js>> {
         let web = self.web.borrow().clone()?.restore(ctx).ok()?;
         web.get(name).ok()
     }
 
-    /// Whether the page waits for answers. One that has a longer break may never end.
+    /// Whether scripts wait for answers. One that has a longer break may never end.
     pub fn is_waiting(&self) -> bool {
         const BREAK: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
         let is_coming = |arriving: &Arriving| arriving.last.elapsed() < BREAK;
@@ -324,6 +347,7 @@ impl Shared {
         let was_waiting = lock(&self.outbox.waiting).remove(&id).is_some();
         let was_arriving = self.arriving.borrow_mut().remove(&id).is_some();
         if was_waiting || was_arriving {
+            self.outbox.crew.forget_request(id);
             self.outbox.send(&FromPage::Cancel(id));
         }
     }
@@ -370,8 +394,7 @@ impl Shared {
                 lock(&self.outbox.parts).insert(url.clone(), Some(is_good));
                 match result {
                     Ok(answer) => {
-                        let charset = self.page.borrow().charset;
-                        handler.bytes(answer.url.clone(), usable_part(answer, charset));
+                        handler.bytes(answer.url.clone(), usable_part(answer, self.charset));
                     }
                     Err(error) => handler.error(url.clone(), error),
                 }
@@ -469,7 +492,7 @@ impl Shared {
     }
 
     /// Waits for a message, without counting the time against the script that is running.
-    fn wait<T>(&self, pick: impl Fn(ToPage) -> std::result::Result<T, ToPage>) -> Option<T> {
+    pub fn wait<T>(&self, pick: impl Fn(ToPage) -> std::result::Result<T, ToPage>) -> Option<T> {
         let start = Instant::now();
         let found = self.inbox.wait(pick);
         let deadline = self.deadline.get();
@@ -480,9 +503,10 @@ impl Shared {
 
     /// Gives nothing if the page is about to be closed.
     fn database(&self, wish: DatabaseWish) -> Option<DatabaseReply> {
-        self.outbox.send(&FromPage::Database(wish));
+        let asker = self.outbox.me;
+        self.outbox.send(&FromPage::Database { asker, wish });
         self.wait(|message| match message {
-            ToPage::Database(reply) => Ok(reply),
+            ToPage::Database { reply, .. } => Ok(reply),
             other => Err(other),
         })
     }
@@ -598,8 +622,13 @@ impl Loader for Modules {
     }
 }
 
+/// No arguments for a function of the web's interfaces.
+pub fn nothing<'js>(_: &Ctx<'js>) -> Result<Vec<Value<'js>>> {
+    Ok(Vec::new())
+}
+
 pub struct Engine {
-    shared: Rc<Shared>,
+    pub shared: Rc<Shared>,
     context: Context,
 }
 
@@ -610,15 +639,29 @@ impl Drop for Engine {
     }
 }
 
+/// How much the scripts of a thread can use.
+pub struct Limits {
+    pub memory: usize,
+    /// How deep scripts can call themselves.
+    pub stack: usize,
+}
+
 impl Engine {
-    pub fn new(shared: Rc<Shared>, page: &Start) -> std::result::Result<Self, String> {
+    /// Runs the web's interfaces, which get what `define` adds to what all threads have.
+    pub fn new(
+        shared: Rc<Shared>,
+        web: &str,
+        limits: &Limits,
+        define_more: impl for<'js> FnOnce(&Ctx<'js>, &Object<'js>) -> Result<()>,
+    ) -> std::result::Result<Self, String> {
         let explain = |error: Error| format!("could not start JavaScript: {error}");
         let runtime = Runtime::new().map_err(explain)?;
-        runtime.set_memory_limit(MEMORY);
-        runtime.set_max_stack_size(STACK);
+        runtime.set_memory_limit(limits.memory);
+        runtime.set_max_stack_size(limits.stack);
         runtime.set_loader(Modules(shared.clone()), Modules(shared.clone()));
         let watched = shared.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || {
+            watched.outbox.rest_if_hidden();
             let is_late = watched
                 .deadline
                 .get()
@@ -626,7 +669,7 @@ impl Engine {
             if is_late {
                 watched.was_stopped.set(true);
             }
-            is_late || watched.outbox.is_closed.load(Ordering::Relaxed)
+            is_late || watched.outbox.is_over()
         })));
         let watched = shared.clone();
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
@@ -639,8 +682,10 @@ impl Engine {
         let context = Context::full(&runtime).map_err(explain)?;
         let engine = Self { shared, context };
         engine.context.with(|ctx| {
-            let web = define_host(&ctx, &engine.shared, page).and_then(|host| {
-                let start: Function = eval(&ctx, WEB, "ocelot")?;
+            let web = Object::new(ctx.clone()).and_then(|host| {
+                define(&ctx, &host, &engine.shared)?;
+                define_more(&ctx, &host)?;
+                let start: Function = eval(&ctx, web, "ocelot")?;
                 start.call::<_, Object>((host,))
             });
             let web = web.catch(&ctx).map_err(|error| error.to_string())?;
@@ -655,14 +700,21 @@ impl Engine {
         self.context.runtime().run_gc();
     }
 
-    /// Calls one of the functions that the web's interfaces have for the page's process.
+    /// When the next timer goes off.
+    pub fn next_timer(&self) -> Option<Duration> {
+        let time: f64 = self.call("next_timer", nothing)?;
+        let time = Duration::try_from_secs_f64(time / 1000.0).ok()?;
+        Some(time.saturating_sub(self.shared.start.elapsed()))
+    }
+
+    /// Calls one of the functions that the web's interfaces have for the thread.
     pub fn call<A, R>(&self, name: &str, args: A) -> Option<R>
     where
         A: for<'js> FnOnce(&Ctx<'js>) -> Result<Vec<Value<'js>>>,
         R: for<'js> FromJs<'js>,
     {
         let shared = &self.shared;
-        shared.deadline.set(Some(Instant::now() + PATIENCE));
+        shared.give_time();
         shared.was_stopped.set(false);
         let work = |ctx: Ctx| {
             let function = shared.web_function(&ctx, name).ok_or(Error::Unknown)?;
@@ -692,7 +744,9 @@ impl Engine {
             Ok(Ok(Err(error))) | Err(error) => error,
             Ok(Err(error)) => error.to_string(),
         };
-        shared.report(format!("{name}: {problem}"));
+        if !shared.outbox.is_over() {
+            shared.report(format!("{name}: {problem}"));
+        }
         None
     }
 }
@@ -700,7 +754,7 @@ impl Engine {
 /// Runs what scripts have put off until they are done, such as the parts after an `await`.
 fn run_jobs(ctx: &Ctx, shared: &Shared) {
     while let Err(error) = ctx.drain_jobs() {
-        if shared.was_stopped.get() || shared.outbox.is_closed.load(Ordering::Relaxed) {
+        if shared.was_stopped.get() || shared.outbox.is_over() {
             break;
         }
         if let Some(tell) = shared.web_function(ctx, "failed") {
@@ -722,49 +776,35 @@ fn throw(ctx: &Ctx, message: &str) -> Error {
     Exception::throw_type(ctx, message)
 }
 
-/// Everything that scripts' interfaces need from the rest of the page's process.
-fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result<Object<'js>> {
-    let host = Object::new(ctx.clone())?;
-    define(ctx, &host, shared)?;
-    let flat = |pairs: &[(String, String)]| {
-        let pairs = pairs.iter().flat_map(|(name, value)| [name, value]);
-        pairs.cloned().collect::<Vec<_>>()
+/// Defines functions that get something shared before what a script gives them.
+macro_rules! host_steps {
+    ($ctx:ident, $host:ident, $shared:ident;
+     $($name:ident = |$it:ident $(, $arg:ident: $kind:ty)*| $body:expr;)*) => {
+        $({
+            let shared = $shared.clone();
+            let step = move |$($arg: $kind),*| {
+                let $it = &*shared;
+                $body
+            };
+            $host.set(stringify!($name), Function::new($ctx.clone(), step)?)?;
+        })*
     };
-    host.set("url", &page.url)?;
-    host.set("charset", page.markup.charset.name())?;
-    host.set("referrer", &page.referrer)?;
-    host.set("user_agent", &page.user_agent)?;
-    host.set("time_zone", &page.time_zone)?;
-    host.set("local", flat(&page.local))?;
-    host.set("session", flat(&page.session))?;
-    host.set("shows_log", page.shows_log)?;
+}
+pub(super) use host_steps;
+
+/// What the web's interfaces need from any thread.
+fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Result<()> {
+    let facts = &shared.outbox.crew.facts;
+    host.set("user_agent", &facts.user_agent)?;
+    host.set("time_zone", &facts.time_zone)?;
+    host.set("shows_log", facts.shows_log)?;
     host.set("database_limit", DATABASE_LIMIT)?;
 
-    macro_rules! steps {
-        ($($name:ident = |$it:ident $(, $arg:ident: $kind:ty)*| $body:expr;)*) => {
-            $({
-                let shared = shared.clone();
-                let step = move |$($arg: $kind),*| {
-                    let $it = &*shared;
-                    $body
-                };
-                host.set(stringify!($name), Function::new(ctx.clone(), step)?)?;
-            })*
-        };
-    }
-    steps! {
+    host_steps! { ctx, host, shared;
         report = |it, message: Text| it.report(message.0);
         now = |it| it.start.elapsed().as_secs_f64() * 1000.0;
-        cookies = |it| {
-            it.outbox.send(&FromPage::Cookies);
-            it.wait(|message| match message {
-                ToPage::Cookies(cookies) => Ok(cookies),
-                other => Err(other),
-            })
-            .unwrap_or_default()
-        };
         delete_database = |it, name: Text| it.change_database(DatabaseWish::Delete(name.0));
-        leave_databases = |it| it.change_database(DatabaseWish::Leave);
+        leave_databases = |it| it.outbox.send(&FromPage::LeaveDatabases(it.outbox.me));
         database_names = |it| match it.database(DatabaseWish::Names) {
             Some(DatabaseReply::Names(names)) => names,
             _ => Vec::new(),
@@ -773,85 +813,6 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
             Some(DatabaseReply::Size(size)) => size as f64,
             _ => 0.0,
         };
-        set_cookie = |it, cookie: Text| it.outbox.send(&FromPage::SetCookie(cookie.0));
-        store = |it, is_lasting: bool, key: Option<Text>, value: Option<Text>| {
-            it.outbox.send(&FromPage::Store(Store {
-                is_lasting,
-                key: key.map(|key| key.0),
-                value: value.map(|value| value.0),
-            }));
-        };
-        say = |it, message: Text| it.outbox.send(&FromPage::Say(message.0));
-        ask = |it, question: Text, suggestion: Option<Text>| {
-            it.outbox.send(&FromPage::Ask {
-                question: question.0,
-                suggestion: suggestion.map(|text| text.0),
-            });
-            it.wait(|message| match message {
-                ToPage::Reply(reply) => Ok(reply),
-                other => Err(other),
-            })
-            .flatten()
-        };
-        open = |it, url: Text, is_replacement: bool| {
-            it.outbox.send(&FromPage::Open(wire::Open {
-                url: url.0,
-                form: None,
-                is_replacement,
-            }));
-        };
-        send_form = |it, address: Text, form: Id, button: Id| {
-            let request = it.page.borrow().submission(&address.0, form, button);
-            let Some(request) = request else {
-                return;
-            };
-            let body: Vec<u8> = match request.body {
-                Body::Bytes(body) => body.into(),
-                _ => Vec::new(),
-            };
-            if body.len() > MAX_SENT {
-                let problem = "This form is too large to send".into();
-                return it.outbox.send(&FromPage::Say(problem));
-            }
-            it.outbox.send(&FromPage::Open(wire::Open {
-                url: request.url.into(),
-                form: request.content_type.map(|kind| (kind, body)),
-                is_replacement: false,
-            }));
-        };
-        pick_file = |it, field: Id| {
-            let wish = it.page.borrow().file_wish(field);
-            if let Some(wish) = wish {
-                it.outbox.send(&FromPage::Pick(wish));
-            }
-        };
-        add_entry = |it, entry: u32, url: Text, is_replacement: bool| {
-            if let Ok(url) = Url::parse(&url.0) {
-                *it.base.borrow_mut() = url;
-            }
-            let url = url.0;
-            it.outbox.send(&FromPage::Entry { entry, url, is_replacement });
-        };
-        go = |it, steps: i32| it.outbox.send(&FromPage::Go(steps));
-        set_base = |it, url: Text| {
-            if let Ok(url) = Url::parse(&url.0) {
-                *it.base.borrow_mut() = url;
-            }
-        };
-        focus = |it, id: f64| it.focus.set(Some(id as u64));
-        want_frame = |it| it.wants_frame.set(true);
-        advance = |it, progress: Text| it.progress.set(match progress.0.as_str() {
-            "loaded" => Progress::Loaded,
-            _ => Progress::Read,
-        });
-        // 0 if it was never asked for, 1 if it is on its way, 2 if it is here and 3 if it failed.
-        part_state = |it, url: Text| match lock(&it.outbox.parts).get(&url.0) {
-            None => 0,
-            Some(None) => 1,
-            Some(Some(true)) => 2,
-            Some(Some(false)) => 3,
-        };
-
         cancel = |it, id: u32| it.cancel(id);
         // A script has read this much of an answer that is still arriving.
         taken = |it, id: u32, bytes: usize| {
@@ -884,12 +845,10 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
         hang_up = |it, id: u32, goodbye: bool, code: Option<u16>, reason: Text| {
             if !goodbye {
                 it.lines.borrow_mut().remove(&id);
+                it.outbox.crew.forget_request(id);
             }
             let goodbye = goodbye.then_some(Goodbye { code, reason: reason.0 });
             it.outbox.send(&FromPage::HangUp { id, goodbye });
-        };
-        map_import = |it, name: Text, target: Text| {
-            it.imports.borrow_mut().push((name.0, target.0));
         };
         load_module = |it, url: Text| it.load_module(&url.0);
         is_ready = |it, url: Text| it.is_ready(&url.0);
@@ -906,15 +865,37 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
 
         parse_url = |_it, url: Text, base: Text| parse_url(&url.0, &base.0, UTF_8);
         // The same for an address in the page itself.
-        parse_link = |it, url: Text, base: Text| {
-            parse_url(&url.0, &base.0, it.page.borrow().charset)
-        };
+        parse_link = |it, url: Text, base: Text| parse_url(&url.0, &base.0, it.charset);
         change_url = |_it, url: Text, part: Text, value: Text| {
             let mut url = Url::parse(&url.0).ok()?;
             // Browsers ignore values that do not fit.
             let _ = change_url(&mut url, &part.0, &value.0);
             Some(url_parts(&url))
         };
+
+        // Gives nothing if there cannot be another worker.
+        hire = |it, url: Text, base: Text, name: Text, is_module: bool, code: Option<Text>| {
+            let job = Job {
+                url: url.0,
+                base: base.0,
+                name: name.0,
+                is_module,
+                code: code.map(|code| code.0),
+            };
+            it.outbox.crew.hire(it.outbox.me, job)
+        };
+        dismiss = |it, worker: u32| it.outbox.crew.dismiss(worker);
+        tell_worker = |it, worker: u32, parcel: Parcel| {
+            it.outbox.crew.say(worker, Word::Boss(parcel));
+        };
+        tell_port = |it, port: u32, parcel: Parcel| it.outbox.crew.say_to_port(port, parcel);
+        tell_channel = |it, name: Text, parcel: Parcel| {
+            it.outbox.crew.say_to_channel(it.outbox.me, &name.0, &parcel);
+        };
+        has_company = |it| it.outbox.crew.has_workers();
+        new_ports = |it| it.outbox.crew.new_ports(it.outbox.me);
+        close_port = |it, port: u32| it.outbox.crew.close_port(port);
+        drop_file = |it, url: Text| it.outbox.crew.drop_file(&url.0);
     }
 
     // The rest needs the engine itself.
@@ -1012,6 +993,27 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
             answer_values(&ctx, id, result).map(|values| values[1..].to_vec())
         })?,
     )?;
+    let it = shared.clone();
+    set(
+        "keep_file",
+        Function::new(
+            ctx.clone(),
+            move |url: Text, kind: Text, content: TypedArray<'js, u8>| {
+                let Outbox { crew, me, .. } = &*it.outbox;
+                crew.keep_file(*me, url.0, kind.0, bytes_of(&content))
+            },
+        )?,
+    )?;
+    let it = shared.clone();
+    set(
+        "file",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, url: Text| {
+            let Some((kind, content)) = it.outbox.crew.file(&url.0) else {
+                return Ok(None);
+            };
+            file_values(&ctx, kind, TypedArray::new_copy(ctx.clone(), &*content)?).map(Some)
+        })?,
+    )?;
     set(
         "data_url",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, url: Text| {
@@ -1019,10 +1021,7 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
             let Some((kind, bytes)) = url.and_then(|url| decode_data(&url).ok()) else {
                 return Ok(None);
             };
-            let list = Array::new(ctx.clone())?;
-            list.set(0, kind)?;
-            list.set(1, TypedArray::<u8>::new(ctx, bytes)?)?;
-            Ok::<_, Error>(Some(list))
+            file_values(&ctx, kind, TypedArray::new(ctx.clone(), bytes)?).map(Some)
         })?,
     )?;
     set(
@@ -1053,7 +1052,7 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
                     // This would also stop the code that runs the next script, so make it an
                     // ordinary error.
                     ctx.catch();
-                    it.deadline.set(Some(Instant::now() + PATIENCE));
+                    it.give_time();
                     return Err(throw(&ctx, "the script ran for too long"));
                 }
                 result
@@ -1112,7 +1111,7 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
             ctx.clone(),
             move |bytes: TypedArray<'js, u8>, kind: Text, charset: Text| {
                 let charset = Encoding::for_label(charset.0.as_bytes());
-                let charset = charset.unwrap_or(it.page.borrow().charset);
+                let charset = charset.unwrap_or(it.charset);
                 charset::read(&bytes_of(&bytes), &kind.0, charset).into_owned()
             },
         )?,
@@ -1126,7 +1125,35 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
             TypedArray::<u8>::new(ctx, bytes)
         })?,
     )?;
-    Ok(host)
+    Ok(())
+}
+
+/// A file as `web/network.js` gets it.
+fn file_values<'js>(
+    ctx: &Ctx<'js>,
+    kind: String,
+    content: TypedArray<'js, u8>,
+) -> Result<Array<'js>> {
+    let list = Array::new(ctx.clone())?;
+    list.set(0, kind)?;
+    list.set(1, content)?;
+    Ok(list)
+}
+
+/// Reads what `web/workers.js` makes of a message: a text, a list with bytes, and the ports.
+impl<'js> FromJs<'js> for Parcel {
+    fn from_js(_: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        let parts = Array::from_value(value)?;
+        let mut bytes = Vec::new();
+        for part in parts.get::<Array>(1)?.iter::<TypedArray<u8>>() {
+            bytes.append(&mut bytes_of(&part?));
+        }
+        Ok(Self {
+            text: parts.get::<Text>(0)?.0,
+            bytes,
+            ports: parts.get(2)?,
+        })
+    }
 }
 
 /// Reads an address, which can be relative to another one. Its query is stored like the page.
@@ -1277,80 +1304,4 @@ fn url_parts(url: &Url) -> Vec<String> {
     ]
     .map(str::to_owned)
     .into()
-}
-
-/// What the web's interfaces are told about a connection that stays open.
-pub fn socket_values<'js>(ctx: &Ctx<'js>, id: u32, news: SocketNews) -> Result<Vec<Value<'js>>> {
-    let text = |text: &str| text.into_js(ctx);
-    let mut values = vec![id.into_js(ctx)?];
-    values.extend(match news {
-        SocketNews::Open(protocol) => [text("open")?, text(&protocol)?].to_vec(),
-        SocketNews::Message(SocketMessage::Text(message)) => {
-            [text("message")?, text(&message)?].to_vec()
-        }
-        SocketNews::Message(SocketMessage::Bytes(bytes)) => {
-            let bytes = ArrayBuffer::new(ctx.clone(), bytes)?.into_js(ctx)?;
-            [text("message")?, bytes].to_vec()
-        }
-        SocketNews::Sent(bytes) => [text("sent")?, (bytes as f64).into_js(ctx)?].to_vec(),
-        SocketNews::Closed(Goodbye { code, reason }) => {
-            [text("closed")?, code.into_js(ctx)?, text(&reason)?].to_vec()
-        }
-        SocketNews::Lost(problem) => [text("lost")?, text(&problem)?].to_vec(),
-        SocketNews::Refused(problem) => [text("refused")?, text(&problem)?].to_vec(),
-    });
-    Ok(values)
-}
-
-/// The same for what a server says on a connection where only it can talk.
-pub fn item_values<'js>(ctx: &Ctx<'js>, id: u32, item: Item) -> Result<Vec<Value<'js>>> {
-    let text = |text: &str| text.into_js(ctx);
-    let mut values = vec![id.into_js(ctx)?];
-    values.extend(match item {
-        Item::Event { kind, data, id } => {
-            [text("event")?, text(&id)?, text(&kind)?, text(&data)?].to_vec()
-        }
-        Item::Id(id) => [text("id")?, text(&id)?].to_vec(),
-        Item::Retry(delay) => [text("retry")?, delay.into_js(ctx)?].to_vec(),
-    });
-    Ok(values)
-}
-
-/// What the rest of an answer looks like to the web's interfaces: a part of it, or nothing at the
-/// end. An error comes after that.
-pub fn more_values<'js>(ctx: &Ctx<'js>, id: u32, more: More) -> Result<Vec<Value<'js>>> {
-    let id = id.into_js(ctx)?;
-    let nothing = Value::new_null(ctx.clone());
-    Ok(match more {
-        // Scripts can keep these, so they count as their memory.
-        More::Part(part) => vec![id, ArrayBuffer::new_copy(ctx.clone(), part)?.into_js(ctx)?],
-        More::End => vec![id, nothing],
-        More::Lost(error) => vec![id, nothing, error.into_js(ctx)?],
-    })
-}
-
-/// What an answer looks like to the web's interfaces: an error, or its status, address, headers
-/// and content, and whether that is all of it.
-pub fn answer_values<'js>(
-    ctx: &Ctx<'js>,
-    id: u32,
-    result: std::result::Result<Answer, String>,
-) -> Result<Vec<Value<'js>>> {
-    let id = id.into_js(ctx)?;
-    match result {
-        Err(error) => Ok(vec![id, error.into_js(ctx)?]),
-        Ok(answer) => {
-            let headers = answer.headers.into_iter();
-            let headers: Vec<_> = headers.flat_map(|(name, value)| [name, value]).collect();
-            Ok(vec![
-                id,
-                Value::new_null(ctx.clone()),
-                answer.status.into_js(ctx)?,
-                answer.url.into_js(ctx)?,
-                headers.into_js(ctx)?,
-                ArrayBuffer::new(ctx.clone(), answer.body)?.into_js(ctx)?,
-                answer.is_whole.into_js(ctx)?,
-            ])
-        }
-    }
 }

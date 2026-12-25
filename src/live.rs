@@ -33,7 +33,8 @@ use crate::sockets::{Backlog, Sockets};
 use crate::storage::{Sites, Storage};
 use crate::uploads::Sent;
 use crate::wire::{
-    self, Answer, Fetch, FromPage, MOST_UNREAD, More, Open, Purpose, Reuse, Start, ToPage,
+    self, Answer, DatabaseWish, Fetch, FromPage, MOST_UNREAD, More, Open, Purpose, Reuse, Start,
+    ToPage,
 };
 
 /// Tells Ocelot that it is the process of a page.
@@ -42,6 +43,9 @@ pub const PROCESS_FLAG: &str = "--page-process";
 const WAITING: usize = 32;
 /// How many answers a page can wait for. No useful page comes near this.
 const MAX_REQUESTS: usize = 1000;
+/// How many of a page's threads can use its databases at the same time. There cannot be more threads
+/// unless the page is up to no good.
+const MAX_READERS: usize = 200;
 
 /// Everything that pages with scripts share.
 pub struct Scripts {
@@ -304,7 +308,9 @@ impl Office {
 
     /// Handles what the page says until it ends.
     fn listen(self: &Arc<Self>, mut from: UnixStream, viewer: &Sender<FromPage>) {
-        let mut reader = Reader::default();
+        // One can wait for another one, so each has a thread here. It ends when nobody can ask it any
+        // more.
+        let mut readers = HashMap::new();
         while let Ok(message) = wire::read(&mut from) {
             let page = lock(&self.asker).page.clone();
             let jar = self.scripts.gate.client.jar();
@@ -336,9 +342,23 @@ impl Office {
                 FromPage::Cookies => self.tell(ToPage::Cookies(jar.for_scripts(&page))),
                 FromPage::SetCookie(cookie) => jar.set_for_script(&page, &cookie),
                 FromPage::Store(store) => self.scripts.storage.change(&page, store),
-                FromPage::Database(wish) => {
-                    let reply = self.scripts.databases.answer(&page, &mut reader, wish);
-                    self.tell(ToPage::Database(reply));
+                FromPage::Database { asker, wish } => {
+                    if readers.len() >= MAX_READERS && !readers.contains_key(&asker) {
+                        return;
+                    }
+                    let reader = readers
+                        .entry(asker)
+                        .or_insert_with(|| self.read(asker, page));
+                    // This is only gone if something is very wrong. The page waits forever then.
+                    let _ = reader.send(Some(wish));
+                }
+                FromPage::LeaveDatabases(asker) => {
+                    if let Some(reader) = readers.get(&asker) {
+                        let _ = reader.send(None);
+                    }
+                }
+                FromPage::Gone(asker) => {
+                    readers.remove(&asker);
                 }
                 message => {
                     if let FromPage::Entry { url, .. } = &message {
@@ -360,6 +380,27 @@ impl Office {
                 }
             }
         }
+    }
+
+    /// Starts to answer what a page or one of its workers wants with its databases. Nothing means that
+    /// it does not want to change them for now.
+    fn read(self: &Arc<Self>, asker: u32, page: Url) -> mpsc::SyncSender<Option<DatabaseWish>> {
+        // Whoever asks waits for the answer, unless it is up to no good.
+        let (sender, wishes) = mpsc::sync_channel(4);
+        let office = self.clone();
+        thread::spawn(move || {
+            let mut reader = Reader::default();
+            while let Ok(wish) = wishes.recv() {
+                let Some(wish) = wish else {
+                    reader.leave();
+                    continue;
+                };
+                let databases = &office.scripts.databases;
+                let reply = databases.answer(&page, &mut reader, wish);
+                office.tell(ToPage::Database { asker, reply });
+            }
+        });
+        sender
     }
 
     fn fetch(self: &Arc<Self>, fetch: Fetch) {

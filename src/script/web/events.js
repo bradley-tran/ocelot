@@ -97,6 +97,11 @@ const ToggleEvent = eventClass("ToggleEvent", Event, { oldState: "", newState: "
 eventClass("FormDataEvent", Event, { formData: null });
 eventClass("SecurityPolicyViolationEvent", Event, { blockedURI: "", violatedDirective: "" });
 
+/** Tells whoever has started this worker about an error. The page itself has nobody to tell. */
+let passOn = () => {};
+const tellError = (message, error = null) => {
+  if (dispatch(g, new ErrorEvent("error", { cancelable: true, message, error }))) passOn(message);
+};
 let isReporting = false;
 /** Tells the page, and people who write pages, that a script failed. */
 const reportError = (error, what) => {
@@ -104,12 +109,27 @@ const reportError = (error, what) => {
   if (isReporting) return;
   isReporting = true;
   try {
-    const message = error instanceof Error ? `Uncaught ${error.name}: ${error.message}` : `Uncaught ${String(error)}`;
-    dispatch(g, new ErrorEvent("error", { cancelable: true, message, error }));
+    tellError(error instanceof Error ? `Uncaught ${error.name}: ${error.message}` : `Uncaught ${String(error)}`, error);
   } catch {
     // The error itself could not be turned into text.
   } finally {
     isReporting = false;
+  }
+};
+
+/** Promises that failed without anyone taking notice. */
+const failures = new Map();
+const rejected = (promise, reason, isHandled) => {
+  if (isHandled) { failures.delete(promise); return; }
+  if (!failures.size) later(tellFailures);
+  failures.set(promise, reason);
+};
+const tellFailures = () => {
+  const all = [...failures];
+  failures.clear();
+  for (const [promise, reason] of all) {
+    report("promise", reason);
+    dispatch(g, new PromiseRejectionEvent("unhandledrejection", { cancelable: true, promise, reason }));
   }
 };
 

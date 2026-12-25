@@ -2,27 +2,43 @@ mod address;
 mod cell_font;
 mod dom;
 mod external;
+mod files;
 mod fixes;
 mod forms;
 mod grid;
 mod icons;
+mod live;
 mod net;
 mod page;
 mod paint;
 mod picture;
+mod policy;
 mod prompt;
+mod sandbox;
 mod screen;
+mod script;
+mod storage;
 #[cfg(test)]
 mod tests;
 mod viewer;
+mod wire;
 
+use std::future::poll_fn;
 use std::io::{IsTerminal, Write};
+use std::pin::pin;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use blitz_traits::net::Request;
 use tokio::runtime::Runtime;
+use tokio::time::sleep;
 use url::Url;
+
+use page::{Allow, Manner, Page};
+use wire::{FromPage, ToPage};
+
+/// Some pages never stop changing, so they are printed as they are after this time.
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(25);
 
 const USAGE: &str = "\
 Usage: ocelot [URL or file]
@@ -40,6 +56,7 @@ Keys:
   H L                Go back or forward
   o O                Open an address, or edit the current one
   r                  Load the page again
+  s                  Turn scripts on or off for this site, and load the page again
   Esc                Stop loading
   q                  Quit
 
@@ -51,17 +68,22 @@ In a text field:
 Options for --dump:
   --cols <N>   Page width in columns (default: the terminal's width, or 120)
   --color      Print colors even if the output is not a terminal
-  --stats      Report timings and layout problems on stderr";
+  --js         Run the page's scripts
+  --stats      Report timings, layout problems and what scripts log on stderr";
 
 struct Args {
     url: Option<Url>,
     dump: bool,
     cols: usize,
     color: bool,
+    js: bool,
     stats: bool,
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(live::PROCESS_FLAG) {
+        return live::run_page();
+    }
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(Some(args)) => args,
         Ok(None) => {
@@ -109,6 +131,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
         dump: false,
         cols: usize::from(terminal_cols).max(1),
         color: is_terminal,
+        js: false,
         stats: false,
     };
     while let Some(arg) = args.next() {
@@ -116,6 +139,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
             "-h" | "--help" => return Ok(None),
             "--dump" => parsed.dump = true,
             "--color" => parsed.color = true,
+            "--js" => parsed.js = true,
             "--stats" => parsed.stats = true,
             "--cols" => {
                 parsed.cols = args
@@ -138,16 +162,35 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
 }
 
 fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
-    const ROWS: usize = 40;
     let url = args.url.ok_or(USAGE)?;
     let start = Instant::now();
-    let request = Request::get(url);
-    let loader = page::Loader::new(net::Jar::open_default())?;
-    let load = loader
-        .clone()
-        .load(request, args.cols, ROWS, page::RESOURCE_TIMEOUT);
-    let page = runtime.block_on(load)?;
+    let loader = page::Loader::open(args.stats)?;
+    let manner = Manner {
+        cols: args.cols,
+        rows: 40,
+        patience: page::RESOURCE_TIMEOUT,
+        scripts: if args.js { Allow::All } else { Allow::None },
+    };
+    let load = async {
+        let mut request = Request::get(url);
+        let mut limit = pin!(sleep(SCRIPT_TIMEOUT));
+        loop {
+            let mut page = loader.clone().load(request, manner).await?;
+            tokio::select! {
+                next = finish(&mut page) => match next? {
+                    Some(next) => request = next,
+                    None => return Ok::<_, String>(page),
+                },
+                () = &mut limit => {
+                    eprintln!("ocelot: the page was not finished yet");
+                    return Ok(page);
+                }
+            }
+        }
+    };
+    let mut page = runtime.block_on(load)?;
     let loaded = start.elapsed();
+    let memory = page.as_live().and_then(|live| live.memory());
     for problem in [&page.problem, &loader.cookie_problem()]
         .into_iter()
         .flatten()
@@ -170,6 +213,28 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
             grid.height(),
             grid.collisions
         );
+        if let Some(memory) = memory {
+            eprintln!("the page's process used {memory} MB");
+        }
     }
     Ok(())
+}
+
+/// Waits until a page with scripts has stopped changing. Gives a request if it goes to another
+/// page instead.
+async fn finish(page: &mut Page) -> Result<Option<Request>, String> {
+    while let Some(live) = page.as_live() {
+        let message = poll_fn(|cx| live.poll_message(cx)).await;
+        match message.ok_or("the page has crashed")? {
+            FromPage::View(view) => {
+                page.show(*view, 0);
+            }
+            FromPage::Settled => return Ok(None),
+            FromPage::Open(open) => return live::request(&page.url, open).map(Some),
+            FromPage::Ask { .. } => live.tell(ToPage::Reply(None)),
+            FromPage::Say(message) | FromPage::Report(message) => eprintln!("js: {message}"),
+            _ => {}
+        }
+    }
+    Ok(None)
 }

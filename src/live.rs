@@ -1,0 +1,399 @@
+//! Runs pages with scripts. Each one has a process of its own that can do nothing but talk to this
+//! module, which does not trust it. See [`crate::script`] for the other side.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Poll};
+use std::thread;
+use std::time::Instant;
+
+use blitz_traits::net::Request;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::task::AbortHandle;
+use url::{Origin, Url};
+
+use crate::forms;
+use crate::net::{Client, USER_AGENT, lock};
+use crate::page::resolve;
+use crate::policy::{Asker, Gate};
+use crate::sandbox;
+use crate::script;
+use crate::storage::{Sites, Storage};
+use crate::wire::{self, Fetch, FromPage, Open, Start, ToPage};
+
+/// Tells Ocelot that it is the process of a page.
+pub const PROCESS_FLAG: &str = "--page-process";
+/// Messages that wait until the viewer has time for them. A page that sends more has to wait too.
+const WAITING: usize = 32;
+/// How many answers a page can wait for. No useful page comes near this.
+const MAX_REQUESTS: usize = 1000;
+
+/// Everything that pages with scripts share.
+pub struct Scripts {
+    client: Arc<Client>,
+    gate: Gate,
+    storage: Storage,
+    /// Where the user has turned scripts on.
+    pub sites: Mutex<Sites>,
+    /// Whether to show what scripts log and what goes wrong in them.
+    pub shows_log: bool,
+}
+
+impl Scripts {
+    pub fn new(client: Arc<Client>, storage: Storage, sites: Sites) -> Result<Self, String> {
+        Ok(Self {
+            gate: Gate::new(client.clone())?,
+            client,
+            storage,
+            sites: Mutex::new(sites),
+            shows_log: false,
+        })
+    }
+}
+
+/// A page with scripts that is running.
+pub struct Live {
+    process: Child,
+    office: Arc<Office>,
+    messages: Receiver<FromPage>,
+    /// Messages that arrived when nobody could use them yet.
+    kept: VecDeque<FromPage>,
+    /// Whether the process has ended.
+    is_over: bool,
+    size: (usize, usize),
+    is_shown: bool,
+    row: usize,
+    /// How many things that the user did the page has been told of.
+    pub told: u32,
+}
+
+/// Does what a page asks for.
+struct Office {
+    scripts: Arc<Scripts>,
+    asker: Mutex<Asker>,
+    to: mpsc::Sender<ToPage>,
+    requests: Mutex<HashMap<u32, AbortHandle>>,
+    runtime: Handle,
+}
+
+/// A page to run.
+pub struct Source {
+    pub url: Url,
+    pub html: String,
+    /// Whether it comes from the user's own computer or network.
+    pub is_local: bool,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl Live {
+    pub fn start(scripts: Arc<Scripts>, source: Source) -> Result<Self, String> {
+        let explain = |error: io::Error| format!("could not run the page: {error}");
+        let Source {
+            url,
+            html,
+            is_local,
+            cols,
+            rows,
+        } = source;
+        let (ours, theirs) = UnixStream::pair().map_err(explain)?;
+        let mut command = command();
+        command
+            // The page has no business knowing the user's name or folders.
+            .env_clear()
+            .stdin(OwnedFd::from(theirs))
+            .stdout(Stdio::null())
+            .stderr(if scripts.shows_log {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            });
+        for name in ["TZ", "RUST_BACKTRACE"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let process = command.spawn().map_err(explain)?;
+        // This has the page's end of the connection, which has to close when the process ends.
+        drop(command);
+
+        let (to, outgoing) = mpsc::channel();
+        let (sender, messages) = channel(WAITING);
+        let start = Start {
+            url: url.to_string(),
+            html,
+            referrer: String::new(),
+            cols,
+            rows,
+            local: scripts.storage.lasting(&url),
+            session: scripts.storage.for_session(&url),
+            user_agent: USER_AGENT.into(),
+            time_zone: time_zone().unwrap_or_default(),
+            shows_log: scripts.shows_log,
+        };
+        let office = Arc::new(Office {
+            scripts,
+            asker: Mutex::new(Asker {
+                page: url,
+                is_local,
+            }),
+            to,
+            requests: Mutex::default(),
+            runtime: Handle::current(),
+        });
+        office.tell(ToPage::Start(Box::new(start)));
+        // Both threads end when the connection closes.
+        let mut writing = ours.try_clone().map_err(explain)?;
+        thread::spawn(move || {
+            while let Ok(message) = outgoing.recv() {
+                if wire::write(&mut writing, &message).is_err() {
+                    break;
+                }
+            }
+        });
+        let reader = office.clone();
+        thread::spawn(move || reader.listen(ours, &sender));
+        Ok(Self {
+            process,
+            office,
+            messages,
+            kept: VecDeque::new(),
+            is_over: false,
+            size: (cols, rows),
+            is_shown: true,
+            row: 0,
+            told: 0,
+        })
+    }
+
+    /// The next message from the page. Gives nothing once, when its process has ended, and never
+    /// anything after that.
+    pub fn poll_message(&mut self, cx: &mut Context) -> Poll<Option<FromPage>> {
+        if let Some(message) = self.kept.pop_front() {
+            return Poll::Ready(Some(message));
+        }
+        if self.is_over {
+            return Poll::Pending;
+        }
+        let message = self.messages.poll_recv(cx);
+        self.is_over = matches!(message, Poll::Ready(None));
+        message
+    }
+
+    /// Puts messages back that will be of use later.
+    pub fn keep(&mut self, messages: impl IntoIterator<Item = FromPage>) {
+        self.kept.extend(messages);
+    }
+
+    pub fn tell(&mut self, message: ToPage) {
+        if message.is_input() {
+            self.told = self.told.wrapping_add(1);
+        }
+        self.office.tell(message);
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        if self.size != (cols, rows) {
+            self.size = (cols, rows);
+            self.tell(ToPage::Resize { cols, rows });
+        }
+    }
+
+    /// Pages that nobody looks at stand still.
+    pub fn set_shown(&mut self, is_shown: bool) {
+        if self.is_shown != is_shown {
+            self.is_shown = is_shown;
+            self.tell(ToPage::Shown(is_shown));
+        }
+    }
+
+    pub fn scroll(&mut self, row: usize) {
+        if self.row != row {
+            self.row = row;
+            self.tell(ToPage::Scroll(row));
+        }
+    }
+
+    /// Goes to an address that the page has added to the history.
+    pub fn visit(&mut self, entry: u32, url: &Url) {
+        lock(&self.office.asker).page = url.clone();
+        let url = url.to_string();
+        self.tell(ToPage::Visit { entry, url });
+    }
+
+    /// Ends the process as if it had crashed.
+    #[cfg(test)]
+    pub fn crash(&mut self) {
+        self.process.kill().unwrap();
+    }
+
+    /// The most memory that the page has used, in megabytes.
+    pub fn memory(&self) -> Option<u64> {
+        let file = format!("/proc/{}/status", self.process.id());
+        let status = std::fs::read_to_string(file).ok()?;
+        let line = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))?;
+        let kilobytes: u64 = line.trim().strip_suffix(" kB")?.parse().ok()?;
+        Some(kilobytes >> 10)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        for (_, request) in lock(&self.office.requests).drain() {
+            request.abort();
+        }
+        // This only fails if it has ended by itself.
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Office {
+    fn tell(&self, message: ToPage) {
+        // A page that has ended does not need to know.
+        let _ = self.to.send(message);
+    }
+
+    /// Handles what the page says until it ends.
+    fn listen(self: &Arc<Self>, mut from: UnixStream, viewer: &Sender<FromPage>) {
+        while let Ok(message) = wire::read(&mut from) {
+            let page = lock(&self.asker).page.clone();
+            let jar = self.scripts.client.jar();
+            match message {
+                FromPage::Fetch(fetch) => self.fetch(fetch),
+                FromPage::Cancel(id) => {
+                    if let Some(request) = lock(&self.requests).remove(&id) {
+                        request.abort();
+                    }
+                }
+                FromPage::Cookies => self.tell(ToPage::Cookies(jar.for_scripts(&page))),
+                FromPage::SetCookie(cookie) => jar.set_for_script(&page, &cookie),
+                FromPage::Store(store) => self.scripts.storage.change(&page, store),
+                message => {
+                    if let FromPage::Entry { url, .. } = &message {
+                        match own_address(&page, url) {
+                            Some(url) => lock(&self.asker).page = url,
+                            // The engine does not let scripts do this.
+                            None => return,
+                        }
+                    }
+                    if matches!(&message, FromPage::View(view) if !view.painting.is_valid())
+                        || viewer.blocking_send(message).is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn fetch(self: &Arc<Self>, fetch: Fetch) {
+        let id = fetch.id;
+        let mut requests = lock(&self.requests);
+        if requests.len() >= MAX_REQUESTS {
+            let result = Err("the page asks for too much at once".into());
+            return self.tell(ToPage::Answer { id, result });
+        }
+        let office = self.clone();
+        let asker = lock(&self.asker).clone();
+        let task = self.runtime.spawn(async move {
+            let what = format!("{} {:.150}", fetch.method, fetch.url);
+            let start = Instant::now();
+            let result = office.scripts.gate.fetch(&asker, fetch).await;
+            if office.scripts.shows_log {
+                let time = start.elapsed().as_millis();
+                match &result {
+                    Ok(answer) => {
+                        let (status, size) = (answer.status, answer.body.len() >> 10);
+                        eprintln!("net: {time} ms, {status}, {size} kB, {what}");
+                    }
+                    Err(error) => eprintln!("net: {time} ms, {error}, {what}"),
+                }
+            }
+            // Waits until the request is in the list below.
+            lock(&office.requests).remove(&id);
+            office.tell(ToPage::Answer { id, result });
+        });
+        requests.insert(id, task.abort_handle());
+    }
+}
+
+/// An address that a page gives itself, which has to belong to the same site.
+fn own_address(page: &Url, url: &str) -> Option<Url> {
+    let url = Url::parse(url).ok()?;
+    let is_same = match (page.origin(), url.origin()) {
+        (Origin::Opaque(_), Origin::Opaque(_)) => {
+            page.scheme() == url.scheme() && page.path() == url.path()
+        }
+        (page, url) => page == url,
+    };
+    is_same.then_some(url)
+}
+
+/// The request for a page that another page wants to go to.
+pub fn request(page: &Url, open: Open) -> Result<Request, String> {
+    let url = resolve(page, &open.url)?;
+    Ok(match open.form {
+        Some((content_type, body)) if url.scheme() != "file" => {
+            forms::post(page, url, content_type, body)
+        }
+        _ => Request::get(url),
+    })
+}
+
+/// The name of the user's time zone, such as `Europe/Berlin`.
+fn time_zone() -> Option<String> {
+    if let Ok(name) = std::env::var("TZ") {
+        return Some(name.trim_start_matches(':').to_owned()).filter(|name| !name.is_empty());
+    }
+    let link = std::fs::read_link("/etc/localtime").ok()?;
+    let (_, name) = link.to_str()?.split_once("zoneinfo/")?;
+    Some(name.to_owned())
+}
+
+#[cfg(not(test))]
+fn command() -> Command {
+    // This is the running program even if there is a newer one in its place by now.
+    let mut command = Command::new("/proc/self/exe");
+    command.arg(PROCESS_FLAG);
+    command
+}
+
+/// In tests, the program that runs is the one with the tests. One of them is a page.
+#[cfg(test)]
+fn command() -> Command {
+    let mut command = Command::new("/proc/self/exe");
+    command.args(["live::tests::page_process", "--exact", "--ignored"]);
+    command
+}
+
+/// What the process of a page does from start to end.
+pub fn run_page() -> ExitCode {
+    let result = sandbox::enter().and_then(|()| {
+        // SAFETY: Ocelot has put the connection there, and nothing else uses it.
+        let connection = Arc::new(unsafe { File::from_raw_fd(0) });
+        let run = move || script::run(connection.clone(), Box::new(connection));
+        let page = thread::Builder::new().stack_size(script::STACK).spawn(run);
+        let page = page.map_err(|error| error.to_string())?;
+        page.join()
+            .unwrap_or_else(|_| Err("the page crashed".into()))
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("ocelot: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

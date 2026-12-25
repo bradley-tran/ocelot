@@ -1,5 +1,7 @@
 //! Corrects a page where Blitz's layout differs from what CSS asks for.
 
+use std::collections::{HashMap, HashSet};
+
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeData, NodeId, qual_name};
 use style::computed_values::box_sizing::T as BoxSizing;
 use style::properties::ComputedValues;
@@ -12,14 +14,49 @@ use crate::dom::{attr, inside, tag};
 use crate::forms::{self, Control};
 use crate::screen::width;
 
-/// Applies every correction. The page must have been laid out once, because the corrections depend
-/// on its computed styles.
-pub fn apply(doc: &mut BaseDocument) {
-    fill_controls(doc);
-    space_inline_elements(doc);
-    reserve_image_space(doc);
-    size_fields(doc);
-    refit(doc);
+/// The text that was added to a page to correct it. The page's scripts must not see it.
+#[derive(Default)]
+pub struct Fixes {
+    /// Spaces beside inline elements, with whether they are before the element or after it.
+    spaces: HashMap<(NodeId, bool), Added>,
+    /// What gives form controls their size.
+    labels: HashMap<NodeId, Added>,
+    nodes: HashSet<NodeId>,
+}
+
+struct Added {
+    node: NodeId,
+    text: String,
+}
+
+impl Fixes {
+    /// Applies every correction. The page must have been laid out before, because the corrections
+    /// depend on its computed styles. This can be repeated after the page has changed.
+    pub fn apply(&mut self, doc: &mut BaseDocument) {
+        self.fill_controls(doc);
+        self.space_inline_elements(doc);
+        reserve_image_space(doc);
+        size_fields(doc);
+        refit(doc);
+    }
+
+    /// Whether a node is not part of the page itself.
+    pub fn is_added(&self, node: NodeId) -> bool {
+        self.nodes.contains(&node)
+    }
+
+    fn create(&mut self, doc: &mut BaseDocument, text: String) -> Added {
+        let node = doc.create_text_node(&text);
+        self.nodes.insert(node);
+        Added { node, text }
+    }
+
+    fn drop(&mut self, doc: &mut BaseDocument, added: &Added) {
+        self.nodes.remove(&added.node);
+        if doc.get_node(added.node).is_some() {
+            doc.mutate().remove_and_drop_node(added.node);
+        }
+    }
 }
 
 /// Lays out a corrected page again after its viewport changed.
@@ -44,16 +81,15 @@ enum Item {
     Break,
 }
 
-/// Turns horizontal margins and padding on inline elements into spaces, because Blitz's text layout
-/// leaves them out. Without this, words that a page separates only with a margin run together.
-fn space_inline_elements(doc: &mut BaseDocument) {
+/// The spaces that a page needs beside its inline elements.
+fn spaces(doc: &BaseDocument, fixes: &Fixes) -> HashMap<(NodeId, bool), String> {
     let mut items = vec![Item::Break];
     if let Some(root) = doc.try_root_element() {
-        collect_items(doc, root, &mut items);
+        collect_items(doc, fixes, root, &mut items);
     }
     items.push(Item::Break);
 
-    let mut insertions = Vec::new();
+    let mut spaces = HashMap::new();
     let mut before = 0;
     for after in 1..items.len() {
         if matches!(items[after], Item::Edge { .. }) {
@@ -90,24 +126,63 @@ fn space_inline_elements(doc: &mut BaseDocument) {
             } if *width > 0.0 => Some((*node, *is_start)),
             _ => None,
         });
-        if let Some((node, is_start)) = edge.filter(|_| cells > 0) {
-            insertions.push((node, is_start, "\u{a0}".repeat(cells)));
+        if let Some(place) = edge.filter(|_| cells > 0) {
+            spaces.insert(place, "\u{a0}".repeat(cells));
         }
         before = after;
     }
+    spaces
+}
 
-    for (node, is_start, spaces) in insertions {
-        let text = doc.create_text_node(&spaces);
-        let mut mutator = doc.mutate();
-        if is_start {
-            mutator.insert_nodes_before(node, &[text]);
-        } else {
-            mutator.insert_nodes_after(node, &[text]);
+impl Fixes {
+    /// Turns horizontal margins and padding on inline elements into spaces, because Blitz's text
+    /// layout leaves them out. Without this, words that a page separates only with a margin run
+    /// together.
+    fn space_inline_elements(&mut self, doc: &mut BaseDocument) {
+        let mut needed = spaces(doc, self);
+        // Leave alone what is still right, so that a small change does not lay out everything.
+        let is_in_place = |(element, is_before): (NodeId, bool), space: NodeId| {
+            let parent = doc.get_node(element)?.parent?;
+            let siblings = &doc.get_node(parent)?.children;
+            let at = siblings.iter().position(|id| *id == element)?;
+            let at = if is_before {
+                at.checked_sub(1)?
+            } else {
+                at + 1
+            };
+            siblings.get(at).map(|id| *id == space)
+        };
+        let (kept, gone) =
+            std::mem::take(&mut self.spaces)
+                .into_iter()
+                .partition(|(place, space)| {
+                    needed.get(place) == Some(&space.text)
+                        && is_in_place(*place, space.node) == Some(true)
+                });
+        self.spaces = kept;
+        let gone: HashMap<_, _> = gone;
+        for space in gone.values() {
+            self.drop(doc, space);
+        }
+        needed.retain(|place, _| !self.spaces.contains_key(place));
+        for ((element, is_before), text) in needed {
+            let space = self.create(doc, text);
+            let mut mutator = doc.mutate();
+            if is_before {
+                mutator.insert_nodes_before(element, &[space.node]);
+            } else {
+                mutator.insert_nodes_after(element, &[space.node]);
+            }
+            drop(mutator);
+            self.spaces.insert((element, is_before), space);
         }
     }
 }
 
-fn collect_items(doc: &BaseDocument, node: &Node, items: &mut Vec<Item>) {
+fn collect_items(doc: &BaseDocument, fixes: &Fixes, node: &Node, items: &mut Vec<Item>) {
+    if fixes.is_added(node.id) {
+        return;
+    }
     if let NodeData::Text(text) = &node.data {
         if !text.content.is_empty() {
             items.push(Item::Text {
@@ -135,7 +210,7 @@ fn collect_items(doc: &BaseDocument, node: &Node, items: &mut Vec<Item>) {
 
     items.push(edges.map_or(Item::Break, |(start, _)| edge(true, start)));
     for child in node.children.iter().filter_map(|id| doc.get_node(*id)) {
-        collect_items(doc, child, items);
+        collect_items(doc, fixes, child, items);
     }
     items.push(edges.map_or(Item::Break, |(_, end)| edge(false, end)));
 }
@@ -158,9 +233,45 @@ fn inline_edges(style: &ComputedValues) -> (f64, f64) {
     )
 }
 
-/// Gives form controls a label, or empty space for the value that is drawn over it, where Blitz
-/// would leave them without a size.
-fn fill_controls(doc: &mut BaseDocument) {
+impl Fixes {
+    /// Gives form controls a label, or empty space for the value that is drawn over it, where Blitz
+    /// would leave them without a size.
+    fn fill_controls(&mut self, doc: &mut BaseDocument) {
+        let (kinds, needed) = control_labels(doc, self);
+        for (control, kind) in kinds {
+            doc.mutate()
+                .set_attribute(control, qual_name!("type"), &kind);
+        }
+        let is_in_place = |control: NodeId, label: NodeId| {
+            doc.get_node(control)
+                .is_some_and(|node| node.children.contains(&label))
+        };
+        let (kept, gone) =
+            std::mem::take(&mut self.labels)
+                .into_iter()
+                .partition(|(control, label)| {
+                    needed.get(control) == Some(&label.text) && is_in_place(*control, label.node)
+                });
+        self.labels = kept;
+        let gone: HashMap<_, _> = gone;
+        for label in gone.values() {
+            self.drop(doc, label);
+        }
+        for (control, text) in needed {
+            if !self.labels.contains_key(&control) {
+                let label = self.create(doc, text);
+                doc.mutate().append_children(control, &[label.node]);
+                self.labels.insert(control, label);
+            }
+        }
+    }
+}
+
+/// The kinds of controls that have to be written differently, and the text that controls need.
+fn control_labels(
+    doc: &BaseDocument,
+    fixes: &Fixes,
+) -> (Vec<(NodeId, String)>, HashMap<NodeId, String>) {
     const FIELD_WIDTH: usize = 20;
     const WIDEST_MENU: usize = 40;
     // Blitz makes room for these itself, but only if they are in lower case.
@@ -168,7 +279,7 @@ fn fill_controls(doc: &mut BaseDocument) {
         "text", "password", "email", "number", "search", "tel", "url",
     ];
     let space = |cells| "\u{a0}".repeat(cells);
-    let (mut kinds, mut labels) = (Vec::new(), Vec::new());
+    let (mut kinds, mut labels) = (Vec::new(), HashMap::new());
     for node in inside(doc, doc.root_node().id) {
         let Some(control) = Control::of(node) else {
             continue;
@@ -192,7 +303,7 @@ fn fill_controls(doc: &mut BaseDocument) {
             }
             Control::File => "No file chosen".into(),
             Control::Submit | Control::Reset if tag(node) == "input" => {
-                let has_label = !node.children.is_empty();
+                let has_label = node.children.iter().any(|id| !fixes.is_added(*id));
                 let default = if control == Control::Reset {
                     "Reset"
                 } else {
@@ -214,16 +325,9 @@ fn fill_controls(doc: &mut BaseDocument) {
             } if !KNOWN_FIELDS.contains(&&*known_kind) => space(FIELD_WIDTH),
             _ => continue,
         };
-        labels.push((node.id, label));
+        labels.insert(node.id, label);
     }
-    for (control, kind) in kinds {
-        doc.mutate()
-            .set_attribute(control, qual_name!("type"), &kind);
-    }
-    for (control, label) in labels {
-        let text = doc.create_text_node(&label);
-        doc.mutate().append_children(control, &[text]);
-    }
+    (kinds, labels)
 }
 
 /// Makes text fields as wide as the page says in characters, unless its styles set a width. Blitz

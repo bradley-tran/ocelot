@@ -2,9 +2,11 @@
 
 use std::cell::RefCell;
 use std::fmt::Write;
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
 
 use blitz_dom::NodeId;
@@ -18,13 +20,16 @@ use crate::address;
 use crate::external::{self, Exports};
 use crate::forms::{Choice, Control};
 use crate::grid::Spot;
-use crate::net::Jar;
-use crate::page::{Loader, Page};
+use crate::live;
+use crate::net::lock;
+use crate::page::{Allow, Loader, Manner, Page};
 use crate::paint::Action;
 use crate::prompt::Prompt;
 use crate::screen::{Screen, fit, width};
+use crate::storage::site_name;
+use crate::wire::{Focus, FromPage, ToPage, Typed, View};
 
-const KEYS: &str = "f:pick  Tab:type  i:image  o:open  H:back  q:quit";
+const KEYS: &str = "f:pick  Tab:type  i:image  o:open  s:scripts  H:back  q:quit";
 /// Black on light yellow, for the field or menu that the user is working in.
 const ACTIVE: &str = "\x1b[0;38;2;0;0;0;48;2;255;240;170m";
 /// Black on gray, for the rest of a menu.
@@ -38,6 +43,12 @@ const HINT_LETTERS: &[u8] = b"sadfjklewcmpgh";
 /// Pages further than this from the current one in the history are loaded again when visited,
 /// because a laid-out page takes a lot of memory.
 const KEPT_PAGES: usize = 5;
+/// The same for pages that run scripts, which take even more.
+const KEPT_LIVE: usize = 2;
+/// How many entries a page can add to the history.
+const MAX_ENTRIES: usize = 50;
+/// After this many questions in a row, a page is not allowed to ask more.
+const MAX_QUESTIONS: usize = 5;
 
 pub struct Viewer {
     loader: Loader,
@@ -50,6 +61,8 @@ pub struct Viewer {
     export: Option<Work<()>>,
     exports: Rc<RefCell<Exports>>,
     message: Option<String>,
+    /// What the page has asked since the user last did something else than answer.
+    questions: usize,
     cols: usize,
     /// Rows for the page. The status bar takes one more.
     rows: usize,
@@ -62,6 +75,8 @@ struct Entry {
     scroll: usize,
     /// Whether the page is a server's answer to a form, which must not be sent again unasked.
     is_answer: bool,
+    /// What the page's scripts call this entry. The one that the page started with is zero.
+    state: u32,
 }
 
 enum Mode {
@@ -78,6 +93,12 @@ enum Mode {
         prompt: Prompt,
     },
     Choose(Menu),
+    /// Answering something that the page wants to know.
+    Question {
+        text: String,
+        /// Nothing if it can only be yes or no.
+        reply: Option<Prompt>,
+    },
 }
 
 /// An open menu on the page.
@@ -102,6 +123,8 @@ impl Menu {
 
 struct Loading {
     url: Url,
+    /// Says what is going on, before the address.
+    label: &'static str,
     /// Whether this sends a form that may change something on the server.
     is_post: bool,
     target: Target,
@@ -132,7 +155,7 @@ enum Flow {
 
 /// Runs the browser until the user quits. Without an address it starts by asking for one.
 pub async fn run(url: Option<Url>) -> Result<(), String> {
-    let loader = Loader::new(Jar::open_default())?;
+    let loader = Loader::open(false)?;
     let explain = |error: io::Error| format!("the terminal is not usable: {error}");
     let (cols, rows) = crossterm::terminal::size().map_err(explain)?;
     let screen = Screen::enter().map_err(explain)?;
@@ -144,8 +167,10 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     }
     let mut refresh_at = Instant::now();
     loop {
+        viewer.tell_scroll();
         screen.show(&viewer.frame()).map_err(explain)?;
         let page = viewer.changing_page();
+        let live = page.clone().filter(|_| viewer.can_listen());
         tokio::select! {
             event = events.recv() => {
                 // Handle everything that is waiting before drawing again, so that holding a key
@@ -167,6 +192,7 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
                 viewer.export = None;
                 viewer.message = result.err();
             }
+            message = live_message(live) => viewer.message_from_page(message),
             () = late_images(page, refresh_at) => {
                 viewer.refresh();
                 refresh_at = Instant::now() + REFRESH;
@@ -181,6 +207,18 @@ async fn finished<T>(work: Option<&mut Work<T>>) -> Result<T, String> {
         Some(work) => work.as_mut().await,
         None => std::future::pending().await,
     }
+}
+
+/// The next message from a page that runs scripts.
+async fn live_message(page: Option<Rc<RefCell<Page>>>) -> Option<FromPage> {
+    let Some(page) = page.filter(|page| page.borrow().is_live()) else {
+        return std::future::pending().await;
+    };
+    poll_fn(|cx| match page.borrow_mut().as_live() {
+        Some(live) => live.poll_message(cx),
+        None => Poll::Pending,
+    })
+    .await
 }
 
 /// Waits until a page has images to add, but not before the given time.
@@ -225,6 +263,7 @@ impl Viewer {
             loading: None,
             export: None,
             exports: Rc::default(),
+            questions: 0,
             cols: 0,
             rows: 0,
         };
@@ -241,12 +280,18 @@ impl Viewer {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
             Event::Paste(text) => {
+                let before = self.typed_text();
                 if let Mode::Address(prompt)
                 | Mode::Edit { prompt, .. }
+                | Mode::Question {
+                    reply: Some(prompt),
+                    ..
+                }
                 | Mode::Choose(Menu { filter: prompt, .. }) = &mut self.mode
                 {
                     prompt.insert(&text);
                 }
+                self.tell_text("", before);
             }
             Event::Resize(cols, rows) => {
                 self.resize(cols, rows);
@@ -265,12 +310,16 @@ impl Viewer {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Flow::Quit;
         }
+        if !matches!(self.mode, Mode::Question { .. }) {
+            self.questions = 0;
+        }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => return self.normal_key(key),
             Mode::Hints { kind, hints, typed } => self.hint_key(key, kind, hints, typed),
             Mode::Address(prompt) => self.address_key(key, prompt),
             Mode::Edit { field, prompt } => self.edit_key(key, field, prompt),
             Mode::Choose(menu) => self.menu_key(key, menu),
+            Mode::Question { text, reply } => self.question_key(key, text, reply),
         }
         Flow::Continue
     }
@@ -305,6 +354,7 @@ impl Viewer {
                 }
                 None => {}
             },
+            KeyCode::Char('s') if !control => self.toggle_scripts(),
             KeyCode::Char('o') => self.mode = Mode::Address(Prompt::default()),
             KeyCode::Char('O') => {
                 let url = self
@@ -324,6 +374,7 @@ impl Viewer {
 
     fn edit_key(&mut self, key: KeyEvent, field: NodeId, mut prompt: Prompt) {
         let Some(page) = self.page() else { return };
+        let before = prompt.text().to_owned();
         let is_multiline = matches!(
             page.borrow().control(field),
             Some(Control::Text {
@@ -338,6 +389,8 @@ impl Viewer {
         match key.code {
             KeyCode::Up => prompt.move_line(-1, cols),
             KeyCode::Down => prompt.move_line(1, cols),
+            // The page decides what this does, and the user may go on typing.
+            KeyCode::Enter if !is_multiline && page.borrow().is_live() => {}
             KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => {
                 self.keep_text(field, &prompt);
                 if key.code != KeyCode::Esc {
@@ -352,6 +405,30 @@ impl Viewer {
             _ => prompt.key(key),
         }
         self.mode = Mode::Edit { field, prompt };
+        self.tell_text(&key_name(key), before);
+    }
+
+    /// What is in the field that the user is typing in.
+    fn typed_text(&self) -> String {
+        match &self.mode {
+            Mode::Edit { prompt, .. } => prompt.text().to_owned(),
+            _ => String::new(),
+        }
+    }
+
+    /// Tells a page with scripts which key the user has pressed in a field, and what that did.
+    fn tell_text(&mut self, key: &str, before: String) {
+        let (Mode::Edit { field, prompt }, Some(page)) = (&self.mode, self.page()) else {
+            return;
+        };
+        if let Some(live) = page.borrow_mut().as_live() {
+            live.tell(ToPage::Type(Typed {
+                field: *field,
+                key: key.to_owned(),
+                before,
+                text: prompt.text().to_owned(),
+            }));
+        }
     }
 
     /// Stores what the user has typed in the page.
@@ -385,28 +462,22 @@ impl Viewer {
             }
         };
         match fields.get(next) {
-            Some((field, _)) => self.use_control(*field),
+            Some((field, _)) => {
+                self.edit(*field);
+                self.tell_text("", self.typed_text());
+            }
             None => self.message = Some("No text fields on this page".into()),
         }
     }
 
     fn use_control(&mut self, control: NodeId) {
         let Some(page) = self.page() else { return };
+        if let Some(live) = page.borrow_mut().as_live() {
+            live.tell(ToPage::Click(control));
+        }
         let kind = page.borrow().control(control);
         match kind {
-            Some(Control::Text { multiline, .. }) => {
-                let text = page.borrow().text(control);
-                let prompt = if multiline {
-                    Prompt::multiline(text)
-                } else {
-                    Prompt::new(text)
-                };
-                self.mode = Mode::Edit {
-                    field: control,
-                    prompt,
-                };
-                self.show_active();
-            }
+            Some(Control::Text { .. }) => self.edit(control),
             Some(Control::Select) => {
                 let page = page.borrow();
                 let choices = page.choices(control);
@@ -436,6 +507,21 @@ impl Viewer {
             Some(Control::File) => self.message = Some("Files cannot be uploaded yet".into()),
             None => {}
         }
+    }
+
+    /// Lets the user type in a text field.
+    fn edit(&mut self, field: NodeId) {
+        let Some(page) = self.page() else { return };
+        let page = page.borrow();
+        let prompt = match page.control(field) {
+            Some(Control::Text {
+                multiline: true, ..
+            }) => Prompt::multiline(page.text(field)),
+            Some(Control::Text { .. }) => Prompt::new(page.text(field)),
+            _ => return,
+        };
+        self.mode = Mode::Edit { field, prompt };
+        self.show_active();
     }
 
     fn submit(&mut self, control: NodeId) {
@@ -572,6 +658,11 @@ impl Viewer {
                 }
             }
             Some(Action::Use(control)) => self.use_control(control),
+            Some(Action::Click(node)) => {
+                if let Some(live) = page.borrow_mut().as_live() {
+                    live.tell(ToPage::Click(node));
+                }
+            }
             None => {}
         }
     }
@@ -601,8 +692,10 @@ impl Viewer {
 
     /// Goes to an address, without loading anything if it is a part of the current page.
     fn open(&mut self, url: Url) {
+        // Pages with scripts can do anything with their address, so they start again.
+        let is_still = |page: &Rc<RefCell<Page>>| !page.borrow().is_live();
         let same_page = self.history.get(self.current).filter(|entry| {
-            entry.page.is_some()
+            entry.page.as_ref().is_some_and(is_still)
                 && url.fragment().is_some()
                 && entry.url[..Position::AfterQuery] == url[..Position::AfterQuery]
         });
@@ -619,6 +712,7 @@ impl Viewer {
                 page,
                 scroll: row,
                 is_answer,
+                state: 0,
             }),
             None => {
                 self.message = Some(format!(
@@ -630,13 +724,219 @@ impl Viewer {
     }
 
     fn load(&mut self, request: Request, target: Target) {
-        let loader = self.loader.clone();
+        let manner = Manner {
+            cols: self.cols,
+            rows: self.rows,
+            patience: IMAGE_PATIENCE,
+            scripts: Allow::Chosen,
+        };
+        let is_post = request.method == Method::POST;
         self.loading = Some(Loading {
             url: request.url.clone(),
-            is_post: request.method == Method::POST,
+            label: if is_post {
+                "Sending the form to"
+            } else {
+                "Loading"
+            },
+            is_post,
             target,
-            page: Box::pin(loader.load(request, self.cols, self.rows, IMAGE_PATIENCE)),
+            page: Box::pin(self.loader.clone().load(request, manner)),
         });
+    }
+
+    /// Turns scripts on or off for the site of the current page, and loads it again.
+    fn toggle_scripts(&mut self) {
+        let Some(entry) = self.history.get(self.current) else {
+            return;
+        };
+        let (url, is_answer) = (entry.url.clone(), entry.is_answer);
+        let result = {
+            let mut sites = lock(&self.loader.scripts.sites);
+            let is_on = !sites.contains(&url);
+            sites.set(&url, is_on).map(|()| is_on)
+        };
+        let is_on = match result {
+            Ok(is_on) => is_on,
+            Err(message) => return self.message = Some(message),
+        };
+        if is_answer {
+            let state = if is_on { "on" } else { "off" };
+            self.message = Some(format!(
+                "Scripts are {state} for {}, but not on this page, because it answers a form",
+                site_name(&url)
+            ));
+            return;
+        }
+        self.load(Request::get(url), Target::Existing(self.current));
+        if let Some(loading) = &mut self.loading {
+            loading.label = if is_on {
+                "Loading with scripts:"
+            } else {
+                "Loading without scripts:"
+            };
+        }
+    }
+
+    /// Does what a page with scripts asks for. Nothing means that it has crashed.
+    fn message_from_page(&mut self, message: Option<FromPage>) {
+        let Some(page) = self.page() else { return };
+        match message {
+            Some(FromPage::View(view)) => self.show_view(&page, *view),
+            Some(FromPage::Open(open)) => {
+                let is_replacement = open.is_replacement;
+                let request = live::request(&page.borrow().url, open);
+                let target = if is_replacement {
+                    Target::Existing(self.current)
+                } else {
+                    Target::New
+                };
+                match request {
+                    Ok(request) => self.load(request, target),
+                    Err(message) => self.message = Some(message),
+                }
+            }
+            Some(FromPage::Entry {
+                entry: state,
+                url,
+                is_replacement,
+            }) => {
+                let Ok(url) = Url::parse(&url) else { return };
+                page.borrow_mut().url = url.clone();
+                let own = self.history.iter().filter(|entry| {
+                    let other = entry.page.as_ref();
+                    other.is_some_and(|other| Rc::ptr_eq(other, &page))
+                });
+                if is_replacement || own.count() >= MAX_ENTRIES {
+                    let entry = &mut self.history[self.current];
+                    (entry.url, entry.state) = (url, state);
+                } else {
+                    let scroll = self.history[self.current].scroll;
+                    self.push(Entry {
+                        url,
+                        page: Some(page),
+                        scroll,
+                        is_answer: false,
+                        state,
+                    });
+                }
+            }
+            Some(FromPage::Go(steps)) => {
+                let target = self.current.checked_add_signed(steps as isize);
+                if target.is_some_and(|target| target < self.history.len()) {
+                    self.go(steps as isize);
+                }
+            }
+            Some(FromPage::Say(text)) => self.message = Some(one_line(&text)),
+            Some(FromPage::Ask {
+                question,
+                suggestion,
+            }) => {
+                self.questions += 1;
+                if self.questions > MAX_QUESTIONS {
+                    self.message = Some("This page keeps asking, so the answer is no".into());
+                    return self.reply(None);
+                }
+                self.mode = Mode::Question {
+                    text: one_line(&question),
+                    reply: suggestion.map(Prompt::new),
+                };
+            }
+            // The others are answered before they get here, or are only for people who write pages.
+            Some(_) => {}
+            None => {
+                self.message =
+                    Some("This page has stopped working. Press r to load it again".into());
+            }
+        }
+    }
+
+    fn show_view(&mut self, page: &Rc<RefCell<Page>>, view: View) {
+        let (focus, handled) = (view.focus, view.handled);
+        let entry = &mut self.history[self.current];
+        entry.scroll = page.borrow_mut().show(view, entry.scroll);
+        self.scroll_by(0);
+        let told = page.borrow_mut().as_live().map(|live| live.told);
+        if told != Some(handled) {
+            // The page has yet to learn about something that the user has done since.
+            return;
+        }
+        let is_there = |control| page.borrow().control(control).is_some();
+        match &mut self.mode {
+            Mode::Edit { field, prompt } if is_there(*field) => {
+                // Pages change what is typed, or empty the field after using it.
+                let text = page.borrow().text(*field);
+                if text != prompt.text() {
+                    prompt.set_text(text);
+                }
+            }
+            Mode::Choose(menu) if is_there(menu.select) => {}
+            Mode::Edit { .. } | Mode::Choose(_) => self.mode = Mode::Normal,
+            _ => {}
+        }
+        match focus {
+            Focus::Nothing if matches!(self.mode, Mode::Edit { .. }) => self.mode = Mode::Normal,
+            Focus::Field(field)
+                if self.active() != Some(field)
+                    && matches!(self.mode, Mode::Normal | Mode::Edit { .. }) =>
+            {
+                self.edit(field);
+            }
+            _ => {}
+        }
+        self.show_active();
+    }
+
+    /// Answers what the page has asked.
+    fn reply(&mut self, reply: Option<String>) {
+        if let Some(page) = self.page()
+            && let Some(live) = page.borrow_mut().as_live()
+        {
+            live.tell(ToPage::Reply(reply));
+        }
+    }
+
+    fn question_key(&mut self, key: KeyEvent, text: String, mut reply: Option<Prompt>) {
+        match (key.code, &mut reply) {
+            (KeyCode::Esc, _) | (KeyCode::Char('n' | 'N'), None) => return self.reply(None),
+            (KeyCode::Char('y' | 'Y') | KeyCode::Enter, None) => {
+                return self.reply(Some(String::new()));
+            }
+            (KeyCode::Enter, Some(prompt)) => {
+                let text = prompt.text().to_owned();
+                return self.reply(Some(text));
+            }
+            (_, Some(prompt)) => prompt.key(key),
+            _ => {}
+        }
+        self.mode = Mode::Question { text, reply };
+    }
+
+    /// Whether the user can take notice of what a page with scripts does now.
+    fn can_listen(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::Normal | Mode::Edit { .. } | Mode::Choose(_)
+        )
+    }
+
+    /// Tells a page with scripts what is on screen.
+    fn tell_scroll(&mut self) {
+        if let Some(entry) = self.history.get(self.current)
+            && let Some(page) = &entry.page
+            && let Some(live) = page.borrow_mut().as_live()
+        {
+            live.scroll(entry.scroll);
+        }
+    }
+
+    /// Ends what the user was doing on the page that is about to go off screen.
+    fn leave_page(&mut self) {
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Address(prompt) => self.mode = Mode::Address(prompt),
+            Mode::Edit { field, prompt } => self.keep_text(field, &prompt),
+            Mode::Question { .. } => self.reply(None),
+            _ => {}
+        }
     }
 
     fn loaded(&mut self, result: Result<Page, String>) {
@@ -650,15 +950,16 @@ impl Viewer {
                 return;
             }
         };
-        // Everything but the address prompt belongs to the page that was on screen.
-        match std::mem::replace(&mut self.mode, Mode::Normal) {
-            Mode::Address(prompt) => self.mode = Mode::Address(prompt),
-            Mode::Edit { field, prompt } => self.keep_text(field, &prompt),
-            _ => {}
-        }
+        self.leave_page();
+        self.questions = 0;
         let problem = page.problem.clone();
         if let Some(problem) = problem.or_else(|| self.loader.cookie_problem()) {
             self.message = Some(problem);
+        } else if page.needs_scripts() {
+            self.message = Some(format!(
+                "This page needs scripts. Press s to turn them on for {}",
+                site_name(&page.url)
+            ));
         }
         let url = page.url.clone();
         // Servers often answer a form by sending the browser on to an ordinary page.
@@ -668,7 +969,16 @@ impl Viewer {
         match loading.target {
             Target::Existing(index) if index < self.history.len() => {
                 let entry = &mut self.history[index];
-                (entry.url, entry.page, entry.is_answer) = (url, page, is_answer);
+                if entry.url != url {
+                    entry.scroll = row;
+                }
+                *entry = Entry {
+                    url,
+                    page,
+                    scroll: entry.scroll,
+                    is_answer,
+                    state: 0,
+                };
                 self.visit(index);
             }
             _ => self.push(Entry {
@@ -676,6 +986,7 @@ impl Viewer {
                 page,
                 scroll: row,
                 is_answer,
+                state: 0,
             }),
         }
         self.fit_page();
@@ -705,7 +1016,20 @@ impl Viewer {
             return;
         };
         self.loading = None;
-        if self.history[index].page.is_some() {
+        if let Some(page) = self.history[index].page.clone() {
+            let is_same = self.page().is_some_and(|other| Rc::ptr_eq(&page, &other));
+            if !is_same {
+                self.leave_page();
+            }
+            let entry = &self.history[index];
+            let mut page = page.borrow_mut();
+            if page.url != entry.url
+                && let Some(live) = page.as_live()
+            {
+                live.visit(entry.state, &entry.url);
+                page.url = entry.url.clone();
+            }
+            drop(page);
             self.visit(index);
         } else {
             let request = Request::get(self.history[index].url.clone());
@@ -715,11 +1039,26 @@ impl Viewer {
 
     fn visit(&mut self, index: usize) {
         self.current = index;
-        for (other, entry) in self.history.iter_mut().enumerate() {
-            // The answer to a form could only be loaded again by sending the form again.
-            if other.abs_diff(index) > KEPT_PAGES && !entry.is_answer {
-                entry.page = None;
+        let current = self.page();
+        let mut kept = Vec::new();
+        for (other, entry) in self.history.iter().enumerate() {
+            let Some(page) = &entry.page else { continue };
+            let mut distance = KEPT_PAGES;
+            if let Some(live) = page.borrow_mut().as_live() {
+                let is_current = current.as_ref().is_some_and(|c| Rc::ptr_eq(c, page));
+                live.set_shown(is_current);
+                distance = KEPT_LIVE;
             }
+            // The answer to a form could only be loaded again by sending the form again.
+            if other.abs_diff(index) <= distance || entry.is_answer {
+                kept.push(page.clone());
+            }
+        }
+        for entry in &mut self.history {
+            // All entries of a page have to stay, or going back to one would start it again.
+            entry
+                .page
+                .take_if(|page| !kept.iter().any(|kept| Rc::ptr_eq(kept, page)));
         }
         self.fit_page();
         self.scroll_by(0);
@@ -727,10 +1066,11 @@ impl Viewer {
 
     /// Lays the current page out again if the terminal's width has changed.
     fn fit_page(&mut self) {
-        if self
-            .page()
-            .is_some_and(|page| page.borrow().painting.grid.cols != self.cols)
-        {
+        let is_unfit = |page: Rc<RefCell<Page>>| {
+            let page = page.borrow();
+            page.is_live() || page.painting.grid.cols != self.cols
+        };
+        if self.page().is_some_and(is_unfit) {
             self.refresh();
         }
         self.scroll_by(0);
@@ -912,8 +1252,16 @@ impl Viewer {
 
     /// Draws the status bar. Gives the row and column of the cursor if it belongs there.
     fn write_status(&self, out: &mut String) -> Option<(usize, usize)> {
+        let question;
         let prompt = match &self.mode {
             Mode::Address(prompt) => Some((" Go to: ", prompt, "")),
+            Mode::Question {
+                text,
+                reply: Some(prompt),
+            } => {
+                question = fit(&format!(" {text} "), (width(text) + 2).min(self.cols / 2));
+                Some((question.as_str(), prompt, ""))
+            }
             Mode::Choose(menu) => {
                 let is_several = self
                     .page()
@@ -929,25 +1277,22 @@ impl Viewer {
         };
         if let (Some((label, prompt, help)), None) = (prompt, &self.message) {
             let help = if self.cols >= 80 { help } else { "" };
-            let space = self.cols.saturating_sub(label.len() + help.len());
+            let space = self.cols.saturating_sub(width(label) + help.len());
             let view = prompt.view(space, 1);
-            out.push_str(&fit(label, label.len().min(self.cols)));
+            out.push_str(&fit(label, width(label).min(self.cols)));
             out.push_str(&fit(&view.lines[0], space));
             out.push_str(help);
             out.push_str("\x1b[0m");
-            let col = label.len() + view.cursor.1;
+            let col = width(label) + view.cursor.1;
             return Some((self.rows, col.min(self.cols - 1)));
         }
         let entry = self.history.get(self.current);
-        let left = if let Some(message) = &self.message {
+        let left = if let Mode::Question { text, .. } = &self.mode {
+            format!("{text}  (y: yes, n: no)")
+        } else if let Some(message) = &self.message {
             message.clone()
         } else if let Some(loading) = &self.loading {
-            let what = if loading.is_post {
-                "Sending the form to"
-            } else {
-                "Loading"
-            };
-            format!("{what} {}  (Esc to stop)", loading.url)
+            format!("{} {}  (Esc to stop)", loading.label, loading.url)
         } else if self.export.is_some() {
             "Opening the image in another program".into()
         } else if let Mode::Hints { kind, .. } = self.mode {
@@ -984,7 +1329,9 @@ impl Viewer {
             (Some(entry), last) => format!("{}%", entry.scroll * 100 / last),
         };
         // The keys are only worth showing if they leave enough room for the title.
-        let mut right = format!(" {position:>4} ");
+        let is_live = self.page().is_some_and(|page| page.borrow().is_live());
+        let scripts = if is_live { " JS" } else { "" };
+        let mut right = format!("{scripts} {position:>4} ");
         if self.cols >= 100 && self.message.is_none() {
             right.insert_str(0, &format!("  {KEYS} "));
         }
@@ -994,6 +1341,32 @@ impl Viewer {
         out.push_str("\x1b[0m");
         None
     }
+}
+
+/// Text from a page for the status bar.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What scripts call a key, if they know it.
+fn key_name(key: KeyEvent) -> String {
+    let is_shortcut = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let name = match key.code {
+        KeyCode::Char(c) if !is_shortcut => return c.into(),
+        KeyCode::Enter => "Enter",
+        KeyCode::Backspace => "Backspace",
+        KeyCode::Delete => "Delete",
+        KeyCode::Left => "ArrowLeft",
+        KeyCode::Right => "ArrowRight",
+        KeyCode::Up => "ArrowUp",
+        KeyCode::Down => "ArrowDown",
+        KeyCode::Home => "Home",
+        KeyCode::End => "End",
+        _ => "",
+    };
+    name.into()
 }
 
 /// The row that an address's `#fragment` points to.
@@ -1042,5 +1415,7 @@ fn hint_labels(count: usize) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod tests;

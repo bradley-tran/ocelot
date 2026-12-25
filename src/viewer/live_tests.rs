@@ -1,0 +1,336 @@
+//! Uses pages with scripts as a person would, each in its own process.
+
+use tokio::runtime::Runtime;
+use tokio::time::timeout;
+
+use super::*;
+use crate::tests::serve;
+
+struct Session {
+    runtime: Runtime,
+    viewer: Viewer,
+}
+
+impl Session {
+    /// Opens a page of a server where scripts are on.
+    fn open(url: &Url) -> Self {
+        let viewer = Viewer::new(80, 12, Loader::forgetful());
+        let runtime = Runtime::new().unwrap();
+        let mut session = Self { runtime, viewer };
+        let sites = &session.viewer.loader.scripts.sites;
+        lock(sites).set(url, true).unwrap();
+        session.viewer.open(url.clone());
+        session
+    }
+
+    /// Runs the browser until something is true.
+    fn until(&mut self, what: &str, is_true: impl Fn(&Viewer) -> bool) {
+        let viewer = &mut self.viewer;
+        let run = async {
+            while !is_true(viewer) {
+                viewer.tell_scroll();
+                let live = viewer.changing_page().filter(|_| viewer.can_listen());
+                let loading = viewer.loading.as_mut().map(|loading| &mut loading.page);
+                tokio::select! {
+                    result = finished(loading) => viewer.loaded(result),
+                    message = live_message(live) => viewer.message_from_page(message),
+                }
+            }
+        };
+        let limit = Duration::from_secs(8);
+        let result = self.runtime.block_on(async { timeout(limit, run).await });
+        assert!(
+            result.is_ok(),
+            "{what} did not happen:\n{}",
+            screen(&self.viewer)
+        );
+    }
+
+    fn until_shown(&mut self, text: &str) {
+        self.until(text, |viewer| screen(viewer).contains(text));
+    }
+
+    fn press(&mut self, keys: &str) {
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\t' => KeyCode::Tab,
+                '\x1b' => KeyCode::Esc,
+                '\x08' => KeyCode::Backspace,
+                _ => KeyCode::Char(c),
+            };
+            assert_eq!(self.viewer.event(Event::Key(code.into())), Flow::Continue);
+        }
+    }
+
+    /// Picks the link or control that a text belongs to.
+    fn pick(&mut self, text: &str) {
+        self.press("f");
+        let Mode::Hints { hints, .. } = &self.viewer.mode else {
+            panic!("nothing can be picked:\n{}", screen(&self.viewer))
+        };
+        let page = self.viewer.page().unwrap();
+        let lines = page.borrow().painting.grid.to_text();
+        let (row, line) = lines
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(text))
+            .unwrap();
+        let col = width(&line[..line.find(text).unwrap()]);
+        let label = hints
+            .iter()
+            .filter(|(_, spot)| spot.row == row && spot.col <= col)
+            .max_by_key(|(_, spot)| spot.col)
+            .map(|(label, _)| label.clone());
+        self.press(&label.unwrap());
+    }
+
+    fn address(&self) -> &str {
+        self.viewer.history[self.viewer.current].url.path()
+    }
+}
+
+/// What is on screen, without colors.
+fn screen(viewer: &Viewer) -> String {
+    let frame = viewer.frame();
+    let mut text = String::new();
+    let mut parts = frame.split("\x1b[");
+    text.push_str(parts.next().unwrap());
+    for part in parts {
+        let end = part.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+        // Other commands than going somewhere else only change how it looks.
+        if part.as_bytes()[end] == b'H' {
+            text.push('\n');
+        }
+        text.push_str(&part[end + 1..]);
+    }
+    text
+}
+
+#[test]
+fn scripts_only_run_where_the_user_wants_them() {
+    let server = serve(&[
+        (
+            "/",
+            "200 OK\r\nContent-Type: text/html\r\n\r\n<title>App</title><p id=p>empty<script src=/app.js></script>",
+        ),
+        (
+            "/app.js",
+            "200 OK\r\nContent-Type: text/javascript\r\n\r\np.textContent = 'made by a script'",
+        ),
+    ]);
+    let mut session = Session::open(&server);
+    session.until_shown("made by a script");
+    assert!(screen(&session.viewer).contains(" JS "));
+    session.press("s");
+    session.until_shown("empty");
+    let message = "This page needs scripts. Press s to turn them on for 127.0.0.1";
+    assert!(screen(&session.viewer).contains(message));
+    assert!(!screen(&session.viewer).contains(" JS "));
+    session.press("s");
+    session.until_shown("made by a script");
+    assert_eq!(session.viewer.history.len(), 1);
+}
+
+#[test]
+fn people_can_use_what_scripts_have_made() {
+    let server = serve(&[(
+        "/",
+        "200 OK\r\nContent-Type: text/html\r\n\r\n<input id=i><button id=b>Count</button><select id=s><option>Red<option>Blue</select>\
+         <p id=p><p id=q>0<ul id=l></ul><script>\
+         i.onkeydown = (e) => { if (e.key === 'Enter') { l.append(Object.assign(document.createElement('li'), { textContent: i.value })); i.value = ''; } };\
+         i.oninput = () => { p.textContent = `typed ${i.value}`; };\
+         b.onclick = () => { q.textContent = `${++q.dataset.n || (q.dataset.n = 1)} clicks`; i.focus(); };\
+         s.onchange = () => { q.textContent = `chose ${s.value}`; };\
+         i.onblur = () => { p.textContent = 'left'; }; p.textContent = 'ready';</script>",
+    )]);
+    let mut session = Session::open(&server);
+    session.until_shown("ready");
+    // None of these wait for the page.
+    session.press("\tmilk\ntea\nx");
+    session.until_shown("typed x");
+    let screen = screen(&session.viewer);
+    assert!(
+        screen.contains("milk") && screen.contains("tea"),
+        "{screen}"
+    );
+    let is_editing = |viewer: &Viewer| viewer.active().is_some();
+    assert!(is_editing(&session.viewer));
+    assert_eq!(session.viewer.typed_text(), "x");
+    session.press("\x1b");
+    session.until_shown("left");
+    assert!(!is_editing(&session.viewer));
+    // The page moves the user to the field.
+    session.pick("Count");
+    session.until("typing", is_editing);
+    session.until_shown("1 clicks");
+    session.press("\x1b");
+    session.pick("Red");
+    session.press("bl\n");
+    session.until_shown("chose Blue");
+}
+
+#[test]
+fn pages_can_ask_and_say_things() {
+    let server = serve(&[(
+        "/",
+        "200 OK\r\nContent-Type: text/html\r\n\r\n<button id=a>Ask</button><button id=b>Name</button><button id=c>Many</button>\
+         <button id=d>Say</button><p id=p><script>\
+         a.onclick = () => { p.textContent = `sure: ${confirm('Are you\\nsure?')}`; };\
+         b.onclick = () => { p.textContent = `name: ${prompt('Your name?', 'Bob')}`; };\
+         c.onclick = () => { let n = 0; while (confirm('More?')) n++; p.textContent = `stopped after ${n}`; };\
+         d.onclick = () => { alert('Hello\\x1b[31m there'); p.textContent = 'said'; }; p.textContent = 'ready';</script>",
+    )]);
+    let mut session = Session::open(&server);
+    session.until_shown("ready");
+    for (key, answer) in [
+        ("y", "true"),
+        ("n", "false"),
+        ("\n", "true"),
+        ("\x1b", "false"),
+    ] {
+        session.pick("Ask");
+        session.until_shown("Are you sure?  (y: yes, n: no)");
+        // Other keys do nothing.
+        session.press("q");
+        session.press(key);
+        session.until_shown(&format!("sure: {answer}"));
+    }
+    session.pick("Name");
+    session.until_shown("Your name? Bob");
+    session.press("by\n");
+    session.until_shown("name: Bobby");
+    session.pick("Name");
+    session.until_shown("Your name? Bob");
+    session.press("\x1b");
+    session.until_shown("name: null");
+    session.pick("Many");
+    for _ in 0..MAX_QUESTIONS {
+        session.until_shown("More?");
+        session.press("y");
+    }
+    session.until_shown("stopped after 5");
+    session.pick("Say");
+    session.until_shown("said");
+    let frame = session.viewer.frame();
+    assert!(frame.contains("Hello") && !frame.contains("\x1b[31m there"));
+}
+
+#[test]
+fn scripts_and_people_share_the_history() {
+    let server = serve(&[
+        (
+            "/",
+            "200 OK\r\nContent-Type: text/html\r\n\r\n<button id=a>Next</button><button id=b>Leave</button><button id=c>Home</button><p id=p><script>\
+             let n = 0;\
+             a.onclick = () => { n += 1; history.pushState(n, '', `/page/${n}`); p.textContent = `page ${n}`; };\
+             b.onclick = () => { location.href = '/other'; };\
+             c.onclick = () => { history.go(-n); };\
+             onpopstate = (e) => { p.textContent = `page ${e.state ?? 0} again`; }; p.textContent = 'page 0';</script>",
+        ),
+        (
+            "/other",
+            "200 OK\r\nContent-Type: text/html\r\n\r\n<p id=p>elsewhere<script>p.append('!')</script>",
+        ),
+    ]);
+    let mut session = Session::open(&server);
+    session.until_shown("page 0");
+    session.pick("Next");
+    session.until_shown("page 1");
+    session.pick("Next");
+    session.until_shown("page 2");
+    assert_eq!(
+        (session.address(), session.viewer.history.len()),
+        ("/page/2", 3)
+    );
+    session.press("H");
+    session.until_shown("page 1 again");
+    assert_eq!(session.address(), "/page/1");
+    session.press("L");
+    session.until_shown("page 2 again");
+    session.pick("Leave");
+    session.until_shown("elsewhere!");
+    assert_eq!(
+        (session.address(), session.viewer.history.len()),
+        ("/other", 4)
+    );
+    // The page is still as it was, and goes on from there.
+    session.press("H");
+    assert!(screen(&session.viewer).contains("page 2 again"));
+    session.pick("Home");
+    session.until_shown("page 0 again");
+    assert_eq!((session.address(), session.viewer.current), ("/", 0));
+}
+
+#[test]
+fn pages_that_only_lead_to_another_one_are_skipped() {
+    let server = serve(&[
+        (
+            "/",
+            "200 OK\r\nContent-Type: text/html\r\n\r\n<script>location.replace('/two')</script>wait",
+        ),
+        (
+            "/two",
+            "200 OK\r\nContent-Type: text/html\r\n\r\n<script>document.write('arrived')</script>",
+        ),
+        (
+            "/loop",
+            "200 OK\r\nContent-Type: text/html\r\n\r\n<script>location.href = '/loop?'</script>",
+        ),
+        (
+            "/loop?",
+            "200 OK\r\nContent-Type: text/html\r\n\r\n<script>location.href = '/loop'</script>",
+        ),
+    ]);
+    let mut session = Session::open(&server);
+    session.until_shown("arrived");
+    assert_eq!(
+        (session.address(), session.viewer.history.len()),
+        ("/two", 1)
+    );
+    session.viewer.open(server.join("/loop").unwrap());
+    session.until_shown("The pages keep sending each other on");
+    assert_eq!(session.address(), "/two");
+}
+
+#[test]
+fn scripts_know_what_is_on_screen() {
+    let server = serve(&[(
+        "/",
+        "200 OK\r\nContent-Type: text/html\r\n\r\n<style>*{margin:0} #p{position:fixed;top:0}</style><p id=p>start<div style='height:1600px'></div><p>end<script>\
+         const say = () => { document.title = `${innerWidth} ${innerHeight} ${scrollY}`; };\
+         onscroll = say; onresize = say; say();</script>",
+    )]);
+    let mut session = Session::open(&server);
+    let shows = |title: &'static str| {
+        move |viewer: &Viewer| {
+            let page = viewer.page();
+            page.is_some_and(|page| page.borrow().title == title)
+        }
+    };
+    session.until("the start", shows("640 176 0"));
+    session.press("jj");
+    session.until("scrolling", shows("640 176 32"));
+    session.viewer.event(Event::Resize(60, 21));
+    session.viewer.fit_page();
+    session.until("resizing", shows("480 320 32"));
+}
+
+#[test]
+fn a_page_that_crashes_takes_nothing_else_with_it() {
+    let server = serve(&[(
+        "/",
+        "200 OK\r\nContent-Type: text/html\r\n\r\n<p id=p><script>p.append('alive')</script>",
+    )]);
+    let mut session = Session::open(&server);
+    session.until_shown("alive");
+    let page = session.viewer.page().unwrap();
+    page.borrow_mut().as_live().unwrap().crash();
+    session.until_shown("This page has stopped working. Press r to load it again");
+    // What it showed last is still there, and nothing else happens.
+    assert!(screen(&session.viewer).contains("alive"));
+    session.press("jfH");
+    session.press("r");
+    session.until("loading", |viewer| viewer.loading.is_none());
+    assert!(!Rc::ptr_eq(&page, &session.viewer.page().unwrap()));
+}

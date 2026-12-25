@@ -1,0 +1,944 @@
+// === Kinds of elements ===
+const HAS_RUN = Symbol("has run"), HAS_LOADED = Symbol("has loaded"), CHOSEN = Symbol("chosen");
+const makeElement = (name, space = HTML) => makeNode(host.create(name, space), 1, name, space);
+
+/** Adds properties that stand for attributes. A name can be followed by that of the attribute. */
+const reflect = (made, kind, names, fallback) => {
+  for (const entry of names.split(" ")) {
+    const [name, attribute = name.toLowerCase()] = entry.split("=");
+    const read = (el) => host.attr(el[ID], attribute) ?? null;
+    const access = {
+      text: { get() { return read(this) ?? fallback ?? ""; }, set(value) { setAttr(this, attribute, value); } },
+      flag: { get() { return read(this) !== null; }, set(value) { if (value) setAttr(this, attribute, ""); else removeAttr(this, attribute); } },
+      number: {
+        get() { const number = parseInt(read(this), 10); return Number.isNaN(number) ? fallback ?? 0 : number; },
+        set(value) { setAttr(this, attribute, Math.trunc(Number(value)) || 0); },
+      },
+      url: { get() { const value = read(this); return value === null ? "" : address(value); }, set(value) { setAttr(this, attribute, value); } },
+      // Nothing is different from an empty text for these.
+      maybe: { get() { return read(this); }, set(value) { if (value === null || value === undefined) removeAttr(this, attribute); else setAttr(this, attribute, value); } },
+      tokens: { get() { return tokenList(this, attribute); }, set(value) { setAttr(this, attribute, value); } },
+    }[kind];
+    Object.defineProperty(made.prototype, name, { get: access.get, set: access.set, configurable: true, enumerable: true });
+  }
+};
+/** The full address for what an attribute says. */
+const address = (value) => host.parse_url(String(value), document.baseURI)?.[0] ?? String(value);
+
+/** Lets scripts use the `id` of an element as if it was a variable. */
+const nameGlobally = (id) => {
+  if (id in g || !/^[A-Za-z_$][\w$]*$/.test(id)) return;
+  Object.defineProperty(g, id, {
+    configurable: true, enumerable: false,
+    get: () => wrap(host.by_id(id)) ?? undefined,
+    set(value) { Object.defineProperty(g, id, { value, writable: true, configurable: true, enumerable: true }); },
+  });
+};
+
+const nameInData = (key) => "data-" + String(key).replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase());
+class DOMStringMap { constructor() { illegal(); } }
+const dataMembers = {
+  get(target, key) { return typeof key === "string" ? host.attr(target[ID], nameInData(key)) ?? target[key] : target[key]; },
+  set(target, key, value) { setAttr(wrap(target[ID]), nameInData(key), value); return true; },
+  has(target, key) { return (typeof key === "string" && (host.attr(target[ID], nameInData(key)) ?? null) !== null) || key in target; },
+  deleteProperty(target, key) { removeAttr(wrap(target[ID]), nameInData(key)); return true; },
+  ownKeys(target) {
+    const names = host.attrs(target[ID]).filter((name) => name.startsWith("data-"));
+    return names.map((name) => name.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()));
+  },
+  getOwnPropertyDescriptor(target, key) {
+    const value = typeof key === "string" ? host.attr(target[ID], nameInData(key)) ?? null : null;
+    return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
+  },
+};
+
+/** What elements of every language have. */
+const everyElement = {
+  get dataset() {
+    return keep(this, "dataset", () => new Proxy(hide(Object.create(DOMStringMap.prototype), { [ID]: this[ID] }), dataMembers));
+  },
+  get style() { return keep(this, "style", () => styleOf(this)); },
+  set style(text) { setAttr(this, "style", text); },
+  get tabIndex() {
+    const number = parseInt(host.attr(this[ID], "tabindex"), 10);
+    return Number.isNaN(number) ? (isFocusable(this) ? 0 : -1) : number;
+  },
+  set tabIndex(value) { setAttr(this, "tabindex", Number(value) || 0); },
+  focus() { moveFocus(isFocusable(this) ? this : null, this); },
+  blur() { if (focused === this) moveFocus(null); },
+};
+const FOCUSABLE = new Set(["button", "input", "select", "textarea", "summary", "iframe"]);
+const isFocusable = (el) => {
+  if (el[KIND] !== 1 || !el.isConnected) return false;
+  if ((host.attr(el[ID], "tabindex") ?? null) !== null || (host.attr(el[ID], "contenteditable") ?? "false") !== "false") return true;
+  return FOCUSABLE.has(el[NAME]) ? !host.is_disabled(el[ID]) : el[NAME] === "a" && (host.attr(el[ID], "href") ?? null) !== null;
+};
+let focused = null;
+const moveFocus = (el, asked = el) => {
+  // Asking for something that cannot have it changes nothing.
+  if (el === focused || (asked && !el)) return;
+  const old = focused;
+  focused = el;
+  if (old?.isConnected) {
+    tellChange(old);
+    dispatch(old, new FocusEvent("blur", { relatedTarget: el, composed: true }));
+    dispatch(old, new FocusEvent("focusout", { relatedTarget: el, bubbles: true, composed: true }));
+  }
+  if (el && focused === el) {
+    dispatch(el, new FocusEvent("focus", { relatedTarget: old, composed: true }));
+    dispatch(el, new FocusEvent("focusin", { relatedTarget: old, bubbles: true, composed: true }));
+  }
+};
+
+class HTMLElement extends Element {
+  constructor() {
+    const definition = constructors.get(new.target);
+    if (!definition) illegal();
+    // This is either called to make an element, or to improve one that is already there.
+    let el = upgrading.at(-1);
+    if (el?.[DEFINITION] === definition) upgrading.pop();
+    else el = hide(makeElement(definition.name), { [DEFINITION]: definition });
+    return Object.setPrototypeOf(el, new.target.prototype);
+  }
+  get innerText() { return host.inner_text(this[ID]); }
+  set innerText(value) {
+    const lines = String(value ?? "").split(/\r\n|\r|\n/);
+    if (lines.length === 1) this.textContent = lines[0];
+    else OWN.replaceChildren.call(this, ...lines.flatMap((line, index) => (index ? [makeElement("br"), line] : [line])).filter((part) => part !== ""));
+  }
+  get outerText() { return this.innerText; }
+  set outerText(value) { OWN.replaceWith.call(this, document.createTextNode(String(value))); }
+  get offsetWidth() { return Math.round(host.offset(this[ID])?.[2] ?? 0); }
+  get offsetHeight() { return Math.round(host.offset(this[ID])?.[3] ?? 0); }
+  get offsetLeft() { return Math.round(host.offset(this[ID])?.[0] ?? 0); }
+  get offsetTop() { return Math.round(host.offset(this[ID])?.[1] ?? 0); }
+  get offsetParent() {
+    // Scripts go from one to the next until there is none, so this must never lead back.
+    if (this === document.body || this === document.documentElement || !host.rects(this[ID]).length) return null;
+    const { body } = document, found = wrap(host.offset_parent(this[ID]));
+    return found && found !== document.documentElement ? found : body?.contains(this) ? body : null;
+  }
+  get contentEditable() { return host.attr(this[ID], "contenteditable") ?? "inherit"; }
+  set contentEditable(value) { setAttr(this, "contenteditable", value); }
+  get isContentEditable() { return false; }
+  get spellcheck() { return host.attr(this[ID], "spellcheck") !== "false"; }
+  set spellcheck(value) { setAttr(this, "spellcheck", !!value); }
+  get draggable() { return host.attr(this[ID], "draggable") === "true"; }
+  set draggable(value) { setAttr(this, "draggable", !!value); }
+  get translate() { return host.attr(this[ID], "translate") !== "no"; }
+  set translate(value) { setAttr(this, "translate", value ? "yes" : "no"); }
+  get accessKeyLabel() { return ""; }
+  click() {
+    if (host.is_disabled(this[ID]) && this.form !== undefined) return;
+    dispatch(this, new PointerEvent("click", { bubbles: true, cancelable: true, composed: true, view: g, detail: 1 }));
+  }
+  showPopover() { togglePopover(this, true); }
+  hidePopover() { togglePopover(this, false); }
+  togglePopover(force) { togglePopover(this, typeof force === "object" ? force?.force : force); return !!this[STATE]?.isPopover; }
+  attachInternals() { return new ElementInternals(this); }
+}
+hide(HTMLElement.prototype, everyElement);
+reflect(HTMLElement, "text", "title lang dir accessKey nonce inputMode enterKeyHint autocapitalize");
+reflect(HTMLElement, "flag", "hidden inert autofocus");
+reflect(HTMLElement, "maybe", "popover");
+handlers(HTMLElement.prototype, NODE_EVENTS);
+
+const togglePopover = (el, force) => {
+  if (el.popover === null) throw new DOMException("This element is not a popover", "NotSupportedError");
+  if (!el[STATE]) hide(el, { [STATE]: {} });
+  const isOpen = !!el[STATE].isPopover, wants = force === undefined ? !isOpen : !!force;
+  if (isOpen === wants) return;
+  const [oldState, newState] = isOpen ? ["open", "closed"] : ["closed", "open"];
+  if (!dispatch(el, new ToggleEvent("beforetoggle", { cancelable: wants, oldState, newState }))) return;
+  el[STATE].isPopover = wants;
+  host.set_popover(el[ID], wants);
+  later(() => dispatch(el, new ToggleEvent("toggle", { oldState, newState })));
+};
+class ElementInternals {
+  constructor(el) { hide(this, { [STATE]: el }); this.states = new Set(); }
+  get shadowRoot() { return this[STATE][SHADOW] ?? null; }
+  get form() { return wrap(host.form(this[STATE][ID])); }
+  get labels() { return NO_NODES; }
+  get willValidate() { return false; }
+  get validity() { return makeValidity({}); }
+  get validationMessage() { return ""; }
+  setFormValue() {}
+  setValidity() {}
+  checkValidity() { return true; }
+  reportValidity() { return true; }
+}
+expose({ HTMLElement, DOMStringMap, ElementInternals });
+
+const classes = new Map();
+/** Makes the class for some elements. The names are the elements it is for. */
+const elementKind = (name, tags, parent = HTMLElement) => {
+  const made = { [name]: class extends parent {} }[name];
+  for (const tag of tags.split(" ")) if (tag) classes.set(tag, made);
+  expose({ [name]: made });
+  return made;
+};
+class HTMLUnknownElement extends HTMLElement {}
+class SVGElement extends Element {
+  constructor() { illegal(); }
+  get ownerSVGElement() { return this.parentElement?.closest("svg") ?? null; }
+  get viewportElement() { return this.ownerSVGElement; }
+  // These are objects in SVG. Pages use the plain attribute to get or set the text.
+  get className() { return { baseVal: host.attr(this[ID], "class") ?? "", animVal: host.attr(this[ID], "class") ?? "" }; }
+  set className(value) { setAttr(this, "class", value); }
+  get href() { const value = OWN.getAttribute.call(this, "href") ?? OWN.getAttribute.call(this, "xlink:href") ?? ""; return { baseVal: value, animVal: value }; }
+}
+hide(SVGElement.prototype, everyElement);
+handlers(SVGElement.prototype, NODE_EVENTS);
+class MathMLElement extends Element { constructor() { illegal(); } }
+hide(MathMLElement.prototype, everyElement);
+handlers(MathMLElement.prototype, NODE_EVENTS);
+expose({ HTMLUnknownElement, SVGElement, MathMLElement });
+const svgClasses = new Map();
+class SVGGraphicsElement extends SVGElement {
+  getBBox() { const { x, y, width, height } = OWN.getBoundingClientRect.call(this); return new DOMRect(x, y, width, height); }
+  getCTM() { return new DOMMatrix(); }
+  getScreenCTM() { return new DOMMatrix(); }
+  getTotalLength() { return 0; }
+  getPointAtLength() { return new DOMPoint(); }
+  getComputedTextLength() { return this.textContent.length * 8; }
+  createSVGPoint() { return Object.assign(new DOMPoint(), { matrixTransform() { return this; } }); }
+}
+expose({ SVGGraphicsElement });
+for (const [name, tag] of Object.entries({ SVG: "svg", G: "g", Path: "path", Rect: "rect", Circle: "circle", Ellipse: "ellipse", Line: "line", Polyline: "polyline", Polygon: "polygon", Text: "text", TSpan: "tspan", Use: "use", Image: "image", Defs: "defs", Symbol: "symbol", Mask: "mask", Pattern: "pattern", ClipPath: "clipPath", LinearGradient: "linearGradient", RadialGradient: "radialGradient", Stop: "stop", Title: "title", Desc: "desc", Style: "style", Script: "script", ForeignObject: "foreignObject", Marker: "marker", A: "a", Filter: "filter" })) {
+  const made = { [`SVG${name}Element`]: class extends SVGGraphicsElement {} }[`SVG${name}Element`];
+  svgClasses.set(tag.toLowerCase(), made);
+  expose({ [made.name]: made });
+}
+const elementClass = (name, space) => {
+  if (space === HTML) return classes.get(name) ?? (name.includes("-") ? HTMLElement : HTMLUnknownElement);
+  if (space === SVG) return svgClasses.get(name.toLowerCase()) ?? SVGElement;
+  return space.endsWith("MathML") ? MathMLElement : Element;
+};
+for (const tag of "abbr acronym address article aside b basefont bdi bdo big center cite code dd dfn dt em figcaption figure footer header hgroup i kbd main mark nav nobr noembed noframes noscript plaintext rb rp rt rtc ruby s samp search section small strike strong sub summary sup tt u var wbr".split(" ")) classes.set(tag, HTMLElement);
+elementKind("HTMLHtmlElement", "html");
+elementKind("HTMLHeadElement", "head");
+elementKind("HTMLBodyElement", "body");
+elementKind("HTMLDivElement", "div");
+elementKind("HTMLSpanElement", "span");
+elementKind("HTMLParagraphElement", "p");
+elementKind("HTMLHeadingElement", "h1 h2 h3 h4 h5 h6");
+elementKind("HTMLPreElement", "pre listing xmp");
+elementKind("HTMLBRElement", "br");
+elementKind("HTMLHRElement", "hr");
+elementKind("HTMLDListElement", "dl");
+elementKind("HTMLUListElement", "ul");
+elementKind("HTMLMenuElement", "menu");
+elementKind("HTMLDirectoryElement", "dir");
+reflect(elementKind("HTMLOListElement", "ol"), "number", "start", 1);
+reflect(elementKind("HTMLLIElement", "li"), "number", "value");
+reflect(elementKind("HTMLQuoteElement", "blockquote q"), "url", "cite");
+reflect(elementKind("HTMLModElement", "ins del"), "text", "cite dateTime");
+reflect(elementKind("HTMLTimeElement", "time"), "text", "dateTime");
+reflect(elementKind("HTMLDataElement", "data"), "text", "value");
+reflect(elementKind("HTMLBaseElement", "base"), "text", "target");
+reflect(classes.get("base"), "url", "href");
+reflect(elementKind("HTMLMetaElement", "meta"), "text", "name content httpEquiv=http-equiv media");
+reflect(elementKind("HTMLParamElement", "param"), "text", "name value");
+reflect(elementKind("HTMLMapElement", "map"), "text", "name");
+reflect(elementKind("HTMLSlotElement", "slot"), "text", "name");
+hide(classes.get("slot").prototype, { assignedNodes() { return []; }, assignedElements() { return []; }, assign() {} });
+elementKind("HTMLPictureElement", "picture");
+reflect(elementKind("HTMLSourceElement", "source"), "text", "type srcset sizes media");
+reflect(classes.get("source"), "url", "src");
+hide(elementKind("HTMLTitleElement", "title").prototype, { get text() { return this.textContent; }, set text(value) { this.textContent = value; } });
+hide(elementKind("HTMLTemplateElement", "template").prototype, { get content() { return wrap(host.contents(this[ID])); } });
+reflect(elementKind("HTMLObjectElement", "object"), "text", "type name width height");
+reflect(classes.get("object"), "url", "data");
+reflect(elementKind("HTMLEmbedElement", "embed"), "text", "type width height");
+reflect(classes.get("embed"), "url", "src");
+elementKind("HTMLFontElement", "font");
+elementKind("HTMLMarqueeElement", "marquee");
+elementKind("HTMLFrameSetElement", "frameset");
+
+// === Tables ===
+const HTMLTableElement = elementKind("HTMLTableElement", "table");
+const HTMLTableSectionElement = elementKind("HTMLTableSectionElement", "thead tbody tfoot");
+const HTMLTableRowElement = elementKind("HTMLTableRowElement", "tr");
+const HTMLTableCellElement = elementKind("HTMLTableCellElement", "td th");
+elementKind("HTMLTableCaptionElement", "caption");
+reflect(elementKind("HTMLTableColElement", "col colgroup"), "number", "span", 1);
+reflect(HTMLTableCellElement, "number", "colSpan rowSpan", 1);
+reflect(HTMLTableCellElement, "text", "headers scope abbr");
+const childrenOf = (el, ...names) => [...el.children].filter((child) => names.includes(child[NAME]));
+const rowsOf = (el) => liveList(HTMLCollection.prototype, () => childrenOf(el, "tr"));
+const insertAt = (el, list, name, index = -1) => {
+  if (index < -1 || index > list.length) throw new DOMException("There is no such place", "IndexSizeError");
+  const made = makeElement(name), before = index === -1 ? null : list[index] ?? null;
+  (before?.parentNode ?? el).insertBefore(made, before);
+  return made;
+};
+hide(HTMLTableElement.prototype, {
+  get rows() {
+    return keep(this, "rows", () => liveList(HTMLCollection.prototype, () => {
+      const parts = (...names) => childrenOf(this, ...names).flatMap((part) => (part[NAME] === "tr" ? [part] : childrenOf(part, "tr")));
+      return [...parts("thead"), ...parts("tbody", "tr"), ...parts("tfoot")];
+    }));
+  },
+  get tBodies() { return keep(this, "tBodies", () => liveList(HTMLCollection.prototype, () => childrenOf(this, "tbody"))); },
+  get tHead() { return childrenOf(this, "thead")[0] ?? null; },
+  get tFoot() { return childrenOf(this, "tfoot")[0] ?? null; },
+  get caption() { return childrenOf(this, "caption")[0] ?? null; },
+  createTHead() { return this.tHead ?? insertAt(this, this.children, "thead", 0); },
+  createTFoot() { return this.tFoot ?? insertAt(this, this.children, "tfoot"); },
+  createTBody() { return insertAt(this, this.children, "tbody"); },
+  createCaption() { return this.caption ?? insertAt(this, this.children, "caption", 0); },
+  deleteTHead() { this.tHead?.remove(); }, deleteTFoot() { this.tFoot?.remove(); }, deleteCaption() { this.caption?.remove(); },
+  insertRow(index) { const body = childrenOf(this, "tbody").at(-1); return insertAt(body ?? this, this.rows, "tr", index); },
+  deleteRow(index) { this.rows[index < 0 ? this.rows.length - 1 : index]?.remove(); },
+});
+hide(HTMLTableSectionElement.prototype, {
+  get rows() { return keep(this, "rows", () => rowsOf(this)); },
+  insertRow(index) { return insertAt(this, this.rows, "tr", index); },
+  deleteRow(index) { this.rows[index < 0 ? this.rows.length - 1 : index]?.remove(); },
+});
+hide(HTMLTableRowElement.prototype, {
+  get cells() { return keep(this, "cells", () => liveList(HTMLCollection.prototype, () => childrenOf(this, "td", "th"))); },
+  get rowIndex() { const table = OWN.closest.call(this, "table"); return table ? [...table.rows].indexOf(this) : -1; },
+  get sectionRowIndex() { return childrenOf(this.parentNode, "tr").indexOf(this); },
+  insertCell(index) { return insertAt(this, this.cells, "td", index); },
+  deleteCell(index) { this.cells[index < 0 ? this.cells.length - 1 : index]?.remove(); },
+});
+hide(HTMLTableCellElement.prototype, { get cellIndex() { return childrenOf(this.parentNode, "td", "th").indexOf(this); } });
+
+// === Links ===
+const linkParts = (made) => {
+  URL_PARTS.forEach((part, index) => {
+    if (part === "href") return;
+    Object.defineProperty(made.prototype, part, {
+      configurable: true, enumerable: true,
+      get() { const value = host.attr(this[ID], "href") ?? null; return (value === null ? null : host.parse_url(value, document.baseURI)?.[index]) ?? (part === "protocol" ? ":" : ""); },
+      set(value) { const url = part === "origin" ? null : host.change_url(this.href, part, String(value)); if (url) this.href = url[0]; },
+    });
+  });
+  reflect(made, "url", "href");
+  reflect(made, "text", "target download ping rel referrerPolicy hreflang type");
+  reflect(made, "tokens", "relList=rel");
+  hide(made.prototype, { toString() { return this.href; }, get text() { return this.textContent; }, set text(value) { this.textContent = value; } });
+};
+linkParts(elementKind("HTMLAnchorElement", "a"));
+linkParts(elementKind("HTMLAreaElement", "area"));
+
+// === What pages load ===
+const HTMLLinkElement = elementKind("HTMLLinkElement", "link");
+reflect(HTMLLinkElement, "url", "href");
+reflect(HTMLLinkElement, "text", "rel media type hreflang as integrity referrerPolicy fetchPriority imageSrcset imageSizes");
+reflect(HTMLLinkElement, "maybe", "crossOrigin");
+reflect(HTMLLinkElement, "tokens", "relList=rel sizes blocking");
+const HTMLStyleElement = elementKind("HTMLStyleElement", "style");
+reflect(HTMLStyleElement, "text", "media type");
+for (const made of [HTMLLinkElement, HTMLStyleElement]) {
+  hide(made.prototype, {
+    get sheet() { return (host.rule_count(this[ID]) ?? null) === null ? null : keep(this, "sheet", () => sheetOf(this)); },
+    get disabled() { return host.is_sheet_off(this[ID]); },
+    set disabled(value) { host.set_sheet_off(this[ID], !!value); },
+  });
+}
+const HTMLScriptElement = elementKind("HTMLScriptElement", "script");
+reflect(HTMLScriptElement, "url", "src");
+reflect(HTMLScriptElement, "text", "type charset integrity referrerPolicy fetchPriority");
+reflect(HTMLScriptElement, "flag", "defer noModule");
+reflect(HTMLScriptElement, "maybe", "crossOrigin");
+const NOT_ASYNC = Symbol("not async");
+hide(HTMLScriptElement, { supports(type) { return ["classic", "module", "importmap"].includes(type); } });
+hide(HTMLScriptElement.prototype, {
+  get text() { return this.textContent; }, set text(value) { this.textContent = value; },
+  // Scripts that other scripts add run as soon as they have arrived, unless this is turned off.
+  get async() { return !this[NOT_ASYNC]; },
+  set async(value) { if (!value) hide(this, { [NOT_ASYNC]: true }); else delete this[NOT_ASYNC]; OWN.toggleAttribute.call(this, "async", !!value); },
+});
+const HTMLImageElement = elementKind("HTMLImageElement", "img");
+reflect(HTMLImageElement, "url", "src");
+reflect(HTMLImageElement, "text", "alt srcset sizes useMap loading decoding referrerPolicy fetchPriority name align");
+reflect(HTMLImageElement, "maybe", "crossOrigin");
+reflect(HTMLImageElement, "flag", "isMap");
+const sizeOf = (el, name, index) => {
+  const number = parseInt(host.attr(el[ID], name), 10);
+  return Number.isNaN(number) ? Math.round(host.rect(el[ID])[index + 2] ?? 0) : number;
+};
+const givenSize = { get width() { return sizeOf(this, "width", 0); }, set width(value) { setAttr(this, "width", value); }, get height() { return sizeOf(this, "height", 1); }, set height(value) { setAttr(this, "height", value); } };
+hide(HTMLImageElement.prototype, givenSize);
+hide(HTMLImageElement.prototype, {
+  get complete() { return this[HAS_LOADED] !== false; },
+  get naturalWidth() { return host.image_size(this[ID])?.[0] ?? (this[HAS_LOADED] === true ? 1 : 0); },
+  get naturalHeight() { return host.image_size(this[ID])?.[1] ?? (this[HAS_LOADED] === true ? 1 : 0); },
+  get currentSrc() { return this.src; },
+  get x() { return this.offsetLeft; }, get y() { return this.offsetTop; },
+  decode() { return Promise.resolve(); },
+});
+const HTMLIFrameElement = elementKind("HTMLIFrameElement", "iframe frame");
+reflect(HTMLIFrameElement, "url", "src");
+reflect(HTMLIFrameElement, "text", "srcdoc name width height allow loading referrerPolicy frameBorder scrolling");
+reflect(HTMLIFrameElement, "flag", "allowFullscreen");
+reflect(HTMLIFrameElement, "tokens", "sandbox");
+hide(HTMLIFrameElement.prototype, { get contentWindow() { return null; }, get contentDocument() { return null; } });
+
+/** Parts that are on their way, by address. */
+const awaitedParts = new Map();
+const partDone = (el, isGood) => {
+  el[HAS_LOADED] = true;
+  dispatch(el, new Event(isGood ? "load" : "error"));
+};
+/** Tells an element when what it shows or uses has arrived. */
+const loadPart = (el) => {
+  if (el[HAS_LOADED] !== undefined) return;
+  const name = el[NAME];
+  let url = null;
+  if (name === "link") {
+    const rel = (host.attr(el[ID], "rel") ?? "").toLowerCase(), href = host.attr(el[ID], "href") ?? null;
+    if (href === null) return;
+    if (/\bmodulepreload\b/.test(rel)) host.load_module(address(href));
+    else if (/\bstylesheet\b/.test(rel)) url = address(href);
+    else if (!/\bpreload\b/.test(rel)) return;
+  } else if (name === "img") {
+    const src = host.attr(el[ID], "src") ?? null;
+    if (src === null && !el.hasAttribute("srcset")) return;
+    url = src === null ? null : address(src);
+    if (!host.is_shown(el[ID])) url = null;
+  } else if (name === "style") scopeStyle(el);
+  el[HAS_LOADED] = false;
+  const state = url === null ? 2 : host.part_state(url);
+  if (state >= 2) { later(() => partDone(el, state === 2)); return; }
+  if (!awaitedParts.has(url)) awaitedParts.set(url, new Set());
+  awaitedParts.get(url).add(el);
+  // Some are never asked for, for example because they are for another kind of screen.
+  setTimer(() => { if (host.part_state(url) !== 1) checkParts(url, host.part_state(url) !== 3); }, 500, false, []);
+};
+const checkParts = (url, isGood) => {
+  const all = awaitedParts.get(url);
+  awaitedParts.delete(url);
+  for (const el of all ?? []) partDone(el, isGood);
+};
+const NOTICED = new Set(["src", "href", "srcset", "open"]);
+const attrChanged = (el, name, value) => {
+  if (name === "open") {
+    if (el[NAME] !== "details") return;
+    const [oldState, newState] = value === null ? ["open", "closed"] : ["closed", "open"];
+    later(() => dispatch(el, new ToggleEvent("toggle", { oldState, newState })));
+  } else if (value !== null && (el[NAME] === "img" || el[NAME] === "link")) {
+    el[HAS_LOADED] = undefined;
+    // Pages often load pictures ahead of time, without showing them yet.
+    if (el[NAME] === "img" || host.is_shown(el[ID])) loadPart(el);
+  } else if (el[NAME] === "script" && value !== null && name === "src" && host.is_shown(el[ID])) runScript(el);
+};
+
+// === Pictures, sound and video ===
+const HTMLCanvasElement = elementKind("HTMLCanvasElement", "canvas");
+reflect(HTMLCanvasElement, "number", "width", 300);
+reflect(HTMLCanvasElement, "number", "height", 150);
+/** Lets pages draw without showing it, since most of them only decorate. */
+class CanvasRenderingContext2D { constructor() { illegal(); } }
+const gradient = { addColorStop() {} };
+const drawing = {
+  measureText(text) { return { width: String(text).length * 8, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2, fontBoundingBoxAscent: 8, fontBoundingBoxDescent: 2, actualBoundingBoxLeft: 0, actualBoundingBoxRight: String(text).length * 8 }; },
+  createLinearGradient() { return gradient; }, createRadialGradient() { return gradient; }, createConicGradient() { return gradient; }, createPattern() { return null; },
+  createImageData(width, height) { return new ImageData(width, height); },
+  getImageData(x, y, width, height) { return new ImageData(width, height); },
+  getLineDash() { return []; }, getTransform() { return new DOMMatrix(); }, isPointInPath() { return false; }, isPointInStroke() { return false; },
+  getContextAttributes() { return {}; },
+};
+for (const name of "arc arcTo beginPath bezierCurveTo clearRect clip closePath drawImage ellipse fill fillRect fillText lineTo moveTo putImageData quadraticCurveTo rect reset resetTransform restore rotate roundRect save scale setLineDash setTransform stroke strokeRect strokeText transform translate drawFocusIfNeeded".split(" ")) drawing[name] = () => {};
+hide(CanvasRenderingContext2D.prototype, drawing);
+class ImageData {
+  constructor(first, second, third) {
+    const isMade = typeof first === "number";
+    this.width = isMade ? first : second;
+    this.height = isMade ? second : third ?? first.length / 4 / second;
+    this.data = isMade ? new Uint8ClampedArray(Math.max(0, first * second * 4)) : first;
+    this.colorSpace = "srgb";
+  }
+}
+class Path2D { addPath() {} }
+for (const name of ["arc", "arcTo", "bezierCurveTo", "closePath", "ellipse", "lineTo", "moveTo", "quadraticCurveTo", "rect", "roundRect"]) hide(Path2D.prototype, { [name]() {} });
+expose({ CanvasRenderingContext2D, ImageData, Path2D, CanvasGradient: emptyClass("CanvasGradient"), CanvasPattern: emptyClass("CanvasPattern") });
+hide(HTMLCanvasElement.prototype, {
+  getContext(kind) {
+    if (kind !== "2d") return null;
+    return keep(this, "context", () => Object.assign(Object.create(CanvasRenderingContext2D.prototype), { canvas: this, fillStyle: "#000000", strokeStyle: "#000000", font: "10px sans-serif", globalAlpha: 1, lineWidth: 1, textAlign: "start", textBaseline: "alphabetic", globalCompositeOperation: "source-over" }));
+  },
+  toDataURL() { return "data:,"; },
+  toBlob(callback) { later(() => callback(null)); },
+  captureStream() { throw new DOMException("There is no video", "NotSupportedError"); },
+});
+const HTMLMediaElement = elementKind("HTMLMediaElement", "");
+reflect(HTMLMediaElement, "url", "src");
+reflect(HTMLMediaElement, "text", "preload");
+reflect(HTMLMediaElement, "maybe", "crossOrigin");
+reflect(HTMLMediaElement, "flag", "autoplay controls loop defaultMuted=muted");
+hide(HTMLMediaElement.prototype, {
+  play() { return Promise.reject(new DOMException("There is no sound or video", "NotSupportedError")); },
+  pause() {}, load() {}, canPlayType() { return ""; }, fastSeek() {}, addTextTrack() { return Object.assign(new EventTarget(), { cues: [], addCue() {}, removeCue() {} }); },
+  get paused() { return true; }, get ended() { return false; }, get seeking() { return false; }, get duration() { return NaN; }, get error() { return null; }, get readyState() { return 0; }, get networkState() { return 0; }, get currentSrc() { return ""; },
+  get buffered() { return emptyRanges; }, get seekable() { return emptyRanges; }, get played() { return emptyRanges; }, get textTracks() { return Object.assign(new EventTarget(), { length: 0 }); },
+});
+const emptyRanges = { length: 0, start() { throw new DOMException("There is nothing", "IndexSizeError"); }, end() { throw new DOMException("There is nothing", "IndexSizeError"); } };
+for (const [name, value] of Object.entries({ volume: 1, currentTime: 0, playbackRate: 1, defaultPlaybackRate: 1, muted: false, srcObject: null })) {
+  Object.defineProperty(HTMLMediaElement.prototype, name, { configurable: true, enumerable: true, get() { return this[KEPT]?.[name] ?? value; }, set(changed) { keep(this, name, () => changed); this[KEPT][name] = changed; } });
+}
+const HTMLVideoElement = elementKind("HTMLVideoElement", "video", HTMLMediaElement);
+hide(HTMLVideoElement.prototype, givenSize);
+hide(HTMLVideoElement.prototype, { get videoWidth() { return 0; }, get videoHeight() { return 0; }, requestVideoFrameCallback() { return 0; }, cancelVideoFrameCallback() {} });
+reflect(HTMLVideoElement, "url", "poster");
+reflect(HTMLVideoElement, "flag", "playsInline");
+elementKind("HTMLAudioElement", "audio", HTMLMediaElement);
+reflect(elementKind("HTMLTrackElement", "track"), "text", "kind srclang label");
+
+/** Constructors for elements that existed before `createElement`. */
+const oldConstructor = (name, tag, fill) => {
+  const made = { [name]: function (...args) { const el = makeElement(tag); fill(el, ...args); return el; } }[name];
+  made.prototype = classes.get(tag).prototype;
+  expose({ [name]: made });
+};
+oldConstructor("Image", "img", (el, width, height) => { if (width !== undefined) el.width = width; if (height !== undefined) el.height = height; });
+oldConstructor("Audio", "audio", (el, src) => { if (src !== undefined) el.src = src; });
+
+// === Parts that open and close ===
+reflect(elementKind("HTMLDetailsElement", "details"), "flag", "open");
+reflect(classes.get("details"), "text", "name");
+const HTMLDialogElement = elementKind("HTMLDialogElement", "dialog");
+reflect(HTMLDialogElement, "flag", "open");
+hide(HTMLDialogElement.prototype, {
+  get returnValue() { return this[KEPT]?.returnValue ?? ""; },
+  set returnValue(value) { keep(this, "returnValue", () => ""); this[KEPT].returnValue = String(value); },
+  show() { this.open = true; },
+  showModal() {
+    if (this.open) return;
+    if (!this.isConnected) throw new DOMException("The dialog is not part of the page", "InvalidStateError");
+    this.open = true;
+    this.querySelector("[autofocus]")?.focus();
+  },
+  close(value) {
+    if (!this.open) return;
+    this.open = false;
+    if (value !== undefined) this.returnValue = value;
+    later(() => dispatch(this, new Event("close")));
+  },
+  requestClose(value) { if (dispatch(this, new Event("cancel", { cancelable: true }))) this.close(value); },
+});
+
+// === Forms ===
+/** Gives access to the controls of a form by their names. */
+const namedControls = {
+  get(target, key, self) {
+    if (typeof key !== "string" || key in target) return Reflect.get(target, key, self);
+    const list = controlsOf(target), index = indexOf(key);
+    if (index >= 0) return list[index];
+    const found = list.filter((el) => el.id === key || host.attr(el[ID], "name") === key);
+    return found.length > 1 ? fixedList(RadioNodeList.prototype, found) : found[0];
+  },
+  has(target, key) {
+    return key in target || (typeof key === "string" && controlsOf(target).some((el) => el.id === key || host.attr(el[ID], "name") === key));
+  },
+};
+const controlsOf = (form) => wrapAll(host.controls(form[ID]));
+const HTMLFormElement = elementKind("HTMLFormElement", "form");
+reflect(HTMLFormElement, "text", "name target acceptCharset=accept-charset enctype encoding=enctype autocomplete rel");
+reflect(HTMLFormElement, "flag", "noValidate");
+hide(HTMLFormElement.prototype, {
+  get action() { const value = OWN.getAttribute.call(this, "action"); return value === null || value === "" ? document.URL : address(value); },
+  set action(value) { setAttr(this, "action", value); },
+  get method() { const value = (OWN.getAttribute.call(this, "method") ?? "").toLowerCase(); return ["post", "dialog"].includes(value) ? value : "get"; },
+  set method(value) { setAttr(this, "method", value); },
+  get elements() { return keep(this, "elements", () => liveList(HTMLFormControlsCollection.prototype, () => controlsOf(this))); },
+  get length() { return controlsOf(this).length; },
+  [Symbol.iterator]() { return controlsOf(this)[Symbol.iterator](); },
+  submit() { sendForm(this, null); },
+  requestSubmit(submitter = null) { submitForm(this, submitter); },
+  reset() { if (dispatch(this, new Event("reset", { bubbles: true, cancelable: true }))) host.reset(this[ID]); },
+  checkValidity() { return checkAll(controlsOf(this)).length === 0; },
+  reportValidity() { return complain(checkAll(controlsOf(this))); },
+});
+const submitForm = (form, submitter) => {
+  if (!form.isConnected) return;
+  const isUnchecked = form.noValidate || (submitter && submitter.hasAttribute("formnovalidate"));
+  if (!isUnchecked && !form.reportValidity()) return;
+  if (dispatch(form, new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }))) sendForm(form, submitter);
+};
+const sendForm = (form, submitter) => {
+  const method = submitter?.getAttribute("formmethod") ?? form.method;
+  if (method.toLowerCase() === "dialog") {
+    form.closest("dialog")?.close(submitter?.value);
+    return;
+  }
+  const request = host.submission(document.URL, form[ID], submitter ? submitter[ID] : 0);
+  if (request) host.open(request[0], request[1], request[2], false);
+};
+
+/** What is wrong with a control, as names of the fields of a `ValidityState`. */
+const faultsOf = (el) => {
+  const faults = {};
+  if (el[KEPT]?.customError) faults.customError = el[KEPT].customError;
+  if (host.is_disabled(el[ID]) || el.hasAttribute("readonly")) return faults;
+  const name = el[NAME], type = name === "input" ? el.type : name;
+  if (!["input", "select", "textarea"].includes(name) || ["hidden", "submit", "button", "reset", "image"].includes(type)) return faults;
+  const { value } = el;
+  if (el.hasAttribute("required")) {
+    const isMissing = type === "checkbox" ? !el.checked
+      : type === "radio" ? !el.checked && !groupOf(el).some((other) => other.checked)
+      : value === "";
+    if (isMissing) faults.valueMissing = type === "checkbox" || type === "radio" || type === "select" ? "Please choose this" : "Please fill in this field";
+  }
+  if (value === "" || name === "select") return faults;
+  if (type === "email" && !/^[^\s@]+@[^\s@]+$/.test(value)) faults.typeMismatch = "Please enter an email address";
+  if (type === "url" && !URL.canParse(value)) faults.typeMismatch = "Please enter a web address";
+  if (name === "input" && el.hasAttribute("pattern")) {
+    try {
+      if (!new RegExp(`^(?:${el.getAttribute("pattern")})$`, "v").test(value)) faults.patternMismatch = el.title || "Please use the requested format";
+    } catch {
+      // Browsers ignore patterns that make no sense.
+    }
+  }
+  if (type === "number" || type === "range") {
+    const number = Number(value), limit = (which) => { const text = el.getAttribute(which); return text === null || text === "" ? NaN : Number(text); };
+    if (Number.isNaN(number)) faults.badInput = "Please enter a number";
+    if (number < limit("min")) faults.rangeUnderflow = `This has to be at least ${limit("min")}`;
+    if (number > limit("max")) faults.rangeOverflow = `This can be at most ${limit("max")}`;
+  }
+  const [least, most] = [parseInt(el.getAttribute("minlength"), 10), parseInt(el.getAttribute("maxlength"), 10)];
+  if (el[HAS_TYPED] && value.length < least) faults.tooShort = `Please use at least ${least} characters`;
+  if (el[HAS_TYPED] && value.length > most) faults.tooLong = `Please use at most ${most} characters`;
+  return faults;
+};
+const HAS_TYPED = Symbol("has typed");
+class ValidityState { constructor() { illegal(); } }
+const makeValidity = (faults) => {
+  const state = Object.create(ValidityState.prototype);
+  for (const name of ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"]) state[name] = name in faults;
+  state.valid = Object.keys(faults).length === 0;
+  return state;
+};
+expose({ ValidityState });
+/** The controls that something is wrong with, after telling them. */
+const checkAll = (controls) =>
+  controls.filter((el) => Object.keys(faultsOf(el)).length && dispatch(el, new Event("invalid", { cancelable: true })));
+const complain = (wrong) => {
+  if (!wrong.length) return true;
+  const [first] = wrong, label = first.labels?.[0]?.textContent.trim() || first.getAttribute("aria-label") || first.getAttribute("placeholder") || first.getAttribute("name");
+  host.say(`${label ? label.slice(0, 60) + ": " : ""}${Object.values(faultsOf(first))[0]}`);
+  first.focus();
+  return false;
+};
+/** Members that all controls share. */
+const controlMembers = {
+  get form() { return wrap(host.form(this[ID])); },
+  get labels() {
+    return keep(this, "labels", () => liveList(NodeList.prototype, () => {
+      const named = this.id ? wrapAll(host.find_all(document[ID], `label[for="${CSS.escape(this.id)}"]`) ?? []) : [];
+      const around = OWN.closest.call(this, "label");
+      return around && !named.includes(around) && !around.hasAttribute("for") ? [around, ...named] : named;
+    }));
+  },
+  get willValidate() { return !host.is_disabled(this[ID]) && !OWN.hasAttribute.call(this, "readonly"); },
+  get validity() { return makeValidity(faultsOf(this)); },
+  get validationMessage() { return Object.values(faultsOf(this))[0] ?? ""; },
+  checkValidity() { return checkAll([this]).length === 0; },
+  reportValidity() { return complain(checkAll([this])); },
+  setCustomValidity(message) { keep(this, "customError", () => ""); this[KEPT].customError = String(message); },
+};
+const control = (name, tags) => {
+  const made = elementKind(name, tags);
+  hide(made.prototype, controlMembers);
+  reflect(made, "text", "name");
+  reflect(made, "flag", "disabled");
+  return made;
+};
+/** Members for controls that hold text. */
+const textMembers = {
+  get selectionStart() { return this[KEPT]?.selection?.[0] ?? this.value.length; }, set selectionStart(at) { this.setSelectionRange(at, Math.max(at, this.selectionEnd)); },
+  get selectionEnd() { return this[KEPT]?.selection?.[1] ?? this.value.length; }, set selectionEnd(at) { this.setSelectionRange(Math.min(at, this.selectionStart), at); },
+  get selectionDirection() { return "none"; }, set selectionDirection(_) {},
+  setSelectionRange(start, end) { const { length } = this.value; keep(this, "selection", () => []); this[KEPT].selection = [Math.min(start ?? 0, length), Math.min(end ?? 0, length)]; },
+  select() { this.setSelectionRange(0, this.value.length); },
+  setRangeText(text, start = this.selectionStart, end = this.selectionEnd) {
+    const { value } = this;
+    this.value = value.slice(0, start) + text + value.slice(end);
+    this.setSelectionRange(start + text.length, start + text.length);
+  },
+};
+const INPUT_TYPES = new Set("button checkbox color date datetime-local email file hidden image month number password radio range reset search submit tel text time url week".split(" "));
+const FIXED_VALUES = new Set(["button", "hidden", "image", "reset", "submit", "checkbox", "radio"]);
+const groupOf = (el) => {
+  const name = host.attr(el[ID], "name") ?? null;
+  const all = name === null ? [] : wrapAll(host.find_all(document[ID], `input[type=radio i][name="${CSS.escape(name)}"]`) ?? []);
+  return all.filter((other) => other.form === el.form);
+};
+const HTMLInputElement = control("HTMLInputElement", "input");
+// Libraries look for these on the class itself, and put their own in front of them.
+const accessors = (made, members) => {
+  for (const [name, member] of Object.entries(Object.getOwnPropertyDescriptors(members))) Object.defineProperty(made.prototype, name, { ...member, configurable: true, enumerable: true });
+};
+accessors(HTMLInputElement, {
+  get value() {
+    const { type } = this;
+    if (type === "file") return "";
+    if (FIXED_VALUES.has(type)) return host.attr(this[ID], "value") ?? (type === "checkbox" || type === "radio" ? "on" : "");
+    return host.value(this[ID]);
+  },
+  set value(value) {
+    value = value === null || value === undefined ? "" : String(value);
+    const { type } = this;
+    if (FIXED_VALUES.has(type)) setAttr(this, "value", value);
+    else if (type !== "file") {
+      host.set_value(this[ID], value.replace(/[\r\n]/g, ""));
+      if (this[KEPT]?.selection) this[KEPT].selection = undefined;
+    }
+  },
+  get checked() { return host.is_checked(this[ID]); },
+  set checked(value) { host.set_checked(this[ID], !!value); },
+  get type() { const type = (host.attr(this[ID], "type") ?? "text").toLowerCase(); return INPUT_TYPES.has(type) ? type : "text"; },
+  set type(value) { setAttr(this, "type", value); },
+  get indeterminate() { return this[KEPT]?.indeterminate ?? false; },
+  set indeterminate(value) { keep(this, "indeterminate", () => false); this[KEPT].indeterminate = !!value; },
+  get valueAsNumber() { return this.value === "" ? NaN : /date|time|month|week/.test(this.type) ? Date.parse(this.value) : Number(this.value); },
+  set valueAsNumber(value) { this.value = Number.isNaN(value) ? "" : value; },
+  get valueAsDate() { const time = Date.parse(this.value); return Number.isNaN(time) ? null : new Date(time); },
+  set valueAsDate(value) { this.value = value ? value.toISOString().slice(0, 10) : ""; },
+});
+reflect(HTMLInputElement, "text", "defaultValue=value placeholder accept alt autocomplete pattern min max step dirName formEnctype formMethod formTarget capture");
+reflect(HTMLInputElement, "url", "src formAction");
+reflect(HTMLInputElement, "flag", "defaultChecked=checked readOnly required multiple formNoValidate");
+reflect(HTMLInputElement, "number", "maxLength minLength", -1);
+reflect(HTMLInputElement, "number", "size", 20);
+hide(HTMLInputElement.prototype, textMembers);
+hide(HTMLInputElement.prototype, givenSize);
+class FileList { get length() { return 0; } item() { return null; } *[Symbol.iterator]() {} }
+expose({ FileList });
+const step = (el, count) => {
+  const size = Number(el.step) || 1, least = parseFloat(el.min), most = parseFloat(el.max);
+  let value = (Number(el.value) || 0) + size * count;
+  if (value < least) value = least;
+  if (value > most) value = most;
+  el.value = Number(value.toPrecision(12));
+};
+hide(HTMLInputElement.prototype, {
+  get files() { return this.type === "file" ? keep(this, "files", () => new FileList()) : null; }, set files(_) {},
+  get list() { const id = OWN.getAttribute.call(this, "list"); return id ? document.getElementById(id) : null; },
+  stepUp(count = 1) { step(this, count); }, stepDown(count = 1) { step(this, -count); },
+  showPicker() {},
+});
+const HTMLTextAreaElement = control("HTMLTextAreaElement", "textarea");
+accessors(HTMLTextAreaElement, {
+  get value() { return host.value(this[ID]); },
+  set value(value) {
+    host.set_value(this[ID], value === null || value === undefined ? "" : String(value).replace(/\r\n?/g, "\n"));
+    if (this[KEPT]?.selection) this[KEPT].selection = undefined;
+  },
+});
+hide(HTMLTextAreaElement.prototype, textMembers);
+hide(HTMLTextAreaElement.prototype, { get type() { return "textarea"; }, get textLength() { return this.value.length; }, get defaultValue() { return this.textContent; }, set defaultValue(value) { this.textContent = value; } });
+reflect(HTMLTextAreaElement, "text", "placeholder autocomplete wrap dirName");
+reflect(HTMLTextAreaElement, "flag", "readOnly required");
+reflect(HTMLTextAreaElement, "number", "maxLength minLength", -1);
+reflect(HTMLTextAreaElement, "number", "rows", 2);
+reflect(HTMLTextAreaElement, "number", "cols", 20);
+
+const HTMLSelectElement = control("HTMLSelectElement", "select");
+reflect(HTMLSelectElement, "flag", "multiple required");
+reflect(HTMLSelectElement, "number", "size");
+reflect(HTMLSelectElement, "text", "autocomplete");
+const optionsOf = (select) => wrapAll(host.find_all(select[ID], "option") ?? []);
+const chosenOf = (select) => {
+  const chosen = new Set(host.chosen(select[ID]));
+  return optionsOf(select).filter((option) => chosen.has(option[ID]));
+};
+const choose = (select, options) => host.set_chosen(select[ID], options.map((option) => option[ID]));
+accessors(HTMLSelectElement, {
+  get value() { return isEmptied(this) ? "" : chosenOf(this)[0]?.value ?? ""; },
+  set value(value) {
+    const option = optionsOf(this).find((option) => option.value === String(value));
+    this.selectedIndex = option ? option.index : -1;
+  },
+  get selectedIndex() { return isEmptied(this) ? -1 : optionsOf(this).indexOf(chosenOf(this)[0]); },
+  set selectedIndex(index) {
+    const option = optionsOf(this)[index];
+    keep(this, "isEmpty", () => false);
+    this[KEPT].isEmpty = !option;
+    choose(this, option ? [option] : []);
+  },
+  get length() { return optionsOf(this).length; },
+  set length(length) {
+    const options = optionsOf(this);
+    for (const option of options.slice(length)) option.remove();
+    for (let i = options.length; i < length; i++) OWN.append.call(this, makeElement("option"));
+  },
+});
+/** A script can take away the choice, which users cannot do. */
+const isEmptied = (select) => !!select[KEPT]?.isEmpty;
+hide(HTMLSelectElement.prototype, {
+  get type() { return this.multiple ? "select-multiple" : "select-one"; },
+  get options() {
+    return keep(this, "options", () => {
+      const list = liveList(HTMLOptionsCollection.prototype, () => optionsOf(this));
+      hide(list, { [KEPT]: this });
+      return list;
+    });
+  },
+  get selectedOptions() { return fixedList(HTMLCollection.prototype, isEmptied(this) ? [] : chosenOf(this)); },
+  item(index) { return optionsOf(this)[index] ?? null; },
+  namedItem(name) { return this.options.namedItem(name); },
+  add(option, before = null) {
+    const place = typeof before === "number" ? optionsOf(this)[before] ?? null : before;
+    if (place) place.before(option);
+    else OWN.append.call(this, option);
+  },
+  remove(index) { if (index === undefined) takeOut(this); else optionsOf(this)[index]?.remove(); },
+  [Symbol.iterator]() { return optionsOf(this)[Symbol.iterator](); },
+  showPicker() {},
+});
+const HTMLOptionElement = elementKind("HTMLOptionElement", "option");
+reflect(HTMLOptionElement, "flag", "disabled defaultSelected=selected");
+hide(HTMLOptionElement.prototype, {
+  get value() { return host.attr(this[ID], "value") ?? this.text; }, set value(value) { setAttr(this, "value", value); },
+  get text() { return this.textContent.trim().replace(/\s+/g, " "); }, set text(value) { this.textContent = value; },
+  get label() { return OWN.getAttribute.call(this, "label") || this.text; }, set label(value) { setAttr(this, "label", value); },
+  get index() { const select = OWN.closest.call(this, "select"); return select ? optionsOf(select).indexOf(this) : 0; },
+  get form() { return OWN.closest.call(this, "select")?.form ?? null; },
+  get selected() {
+    const select = OWN.closest.call(this, "select");
+    return select ? !isEmptied(select) && host.chosen(select[ID]).includes(this[ID]) : this[CHOSEN] ?? OWN.hasAttribute.call(this, "selected");
+  },
+  set selected(value) {
+    const select = OWN.closest.call(this, "select");
+    if (!select) {
+      this[CHOSEN] = !!value;
+      OWN.toggleAttribute.call(this, "selected", !!value);
+      return;
+    }
+    const others = chosenOf(select).filter((option) => option !== this);
+    if (select[KEPT]?.isEmpty) select[KEPT].isEmpty = false;
+    if (select.multiple) choose(select, optionsOf(select).filter((option) => others.includes(option) || (option === this && value)));
+    else if (value) choose(select, [this]);
+    else if (!others.length) choose(select, []);
+  },
+});
+oldConstructor("Option", "option", (el, text = "", value, isDefault, isSelected) => {
+  if (text !== "") el.textContent = text;
+  if (value !== undefined) el.value = value;
+  if (isDefault || isSelected) el.setAttribute("selected", "");
+});
+const HTMLOptGroupElement = elementKind("HTMLOptGroupElement", "optgroup");
+reflect(HTMLOptGroupElement, "text", "label");
+reflect(HTMLOptGroupElement, "flag", "disabled");
+hide(elementKind("HTMLDataListElement", "datalist").prototype, { get options() { return keep(this, "options", () => liveList(HTMLCollection.prototype, () => optionsOf(this))); } });
+
+/** Another element that a button is for. Scripts can name one that has no id. */
+const TARGETS = Symbol("targets");
+const targetOf = (el, name) => {
+  const id = el.getAttribute(name), target = el[TARGETS]?.[name];
+  return target && id === "" ? target : id ? document.getElementById(id) : null;
+};
+const setTarget = (el, name, target) => {
+  if (!el[TARGETS]) hide(el, { [TARGETS]: {} });
+  el[TARGETS][name] = target ?? null;
+  if (target) setAttr(el, name, "");
+  else removeAttr(el, name);
+};
+const HTMLButtonElement = control("HTMLButtonElement", "button");
+reflect(HTMLButtonElement, "text", "value formEnctype formMethod formTarget popoverTargetAction command");
+reflect(HTMLButtonElement, "url", "formAction");
+reflect(HTMLButtonElement, "flag", "formNoValidate");
+hide(HTMLButtonElement.prototype, {
+  get type() { const type = (OWN.getAttribute.call(this, "type") ?? "").toLowerCase(); return ["button", "reset"].includes(type) ? type : "submit"; }, set type(value) { setAttr(this, "type", value); },
+  get popoverTargetElement() { return targetOf(this, "popovertarget"); },
+  set popoverTargetElement(el) { setTarget(this, "popovertarget", el); },
+  get commandForElement() { return targetOf(this, "commandfor"); },
+  set commandForElement(el) { setTarget(this, "commandfor", el); },
+});
+const HTMLFieldSetElement = control("HTMLFieldSetElement", "fieldset");
+hide(HTMLFieldSetElement.prototype, { get type() { return "fieldset"; }, get elements() { return keep(this, "elements", () => liveList(HTMLFormControlsCollection.prototype, () => wrapAll(host.find_all(this[ID], "button,fieldset,input,object,output,select,textarea") ?? []))); } });
+const HTMLOutputElement = control("HTMLOutputElement", "output");
+hide(HTMLOutputElement.prototype, { get type() { return "output"; }, get value() { return this.textContent; }, set value(value) { this.textContent = value; }, get defaultValue() { return this.textContent; } });
+reflect(HTMLOutputElement, "tokens", "htmlFor=for");
+const HTMLLabelElement = elementKind("HTMLLabelElement", "label");
+reflect(HTMLLabelElement, "text", "htmlFor=for");
+hide(HTMLLabelElement.prototype, {
+  get control() {
+    const id = OWN.getAttribute.call(this, "for");
+    const el = id === null ? OWN.querySelector.call(this, "button,input:not([type=hidden]),meter,output,progress,select,textarea") : document.getElementById(id);
+    return el && /^(button|input|meter|output|progress|select|textarea)$/.test(el[NAME]) ? el : null;
+  },
+  get form() { return this.control?.form ?? null; },
+});
+hide(elementKind("HTMLLegendElement", "legend").prototype, { get form() { return OWN.closest.call(this, "form"); } });
+const decimals = (made, names, fallback) => {
+  for (const name of names) {
+    Object.defineProperty(made.prototype, name, {
+      configurable: true, enumerable: true,
+      get() { const value = parseFloat(OWN.getAttribute.call(this, name)); return Number.isNaN(value) ? fallback : value; },
+      set(value) { setAttr(this, name, value); },
+    });
+  }
+};
+decimals(elementKind("HTMLProgressElement", "progress"), ["max"], 1);
+decimals(classes.get("progress"), ["value"], 0);
+hide(classes.get("progress").prototype, { get position() { return OWN.hasAttribute.call(this, "value") ? this.value / this.max : -1; } });
+decimals(elementKind("HTMLMeterElement", "meter"), ["value", "min", "low"], 0);
+decimals(classes.get("meter"), ["max", "high", "optimum"], 1);
+
+// === What clicks do ===
+const isBox = (el) => el[NAME] === "input" && (el.type === "checkbox" || el.type === "radio");
+/** Whether clicking an element does something on its own. */
+const isActive = (el) => {
+  if (el[KIND] !== 1) return false;
+  switch (el[NAME]) {
+    case "a": case "area": return el.hasAttribute("href") || el.hasAttribute("xlink:href");
+    case "button": case "input": return !host.is_disabled(el[ID]);
+    case "label": return true;
+    case "summary": return el.parentElement?.[NAME] === "details";
+    default: return false;
+  }
+};
+const beforeClick = (el) => {
+  if (!isBox(el)) return null;
+  const wasChecked = el.checked, others = el.type === "radio" ? groupOf(el).filter((other) => other.checked) : [];
+  // Not through the property, because libraries watch that to tell the user from a script.
+  host.set_checked(el[ID], el.type === "radio" || !wasChecked);
+  el[KEPT] && (el[KEPT].indeterminate = false);
+  return () => {
+    host.set_checked(el[ID], wasChecked);
+    for (const other of others) host.set_checked(other[ID], true);
+  };
+};
+const afterClick = (el, target, event) => {
+  const name = el[NAME];
+  if (isBox(el)) {
+    if (!el.isConnected) return;
+    dispatch(el, new Event("input", { bubbles: true, composed: true }));
+    dispatch(el, new Event("change", { bubbles: true }));
+  } else if (name === "a" || name === "area") {
+    if (el[SPACE] === HTML) go(el.href);
+    else go(address(el.getAttribute("href") ?? el.getAttribute("xlink:href")));
+  } else if (name === "summary") el.parentElement.toggleAttribute("open");
+  else if (name === "label") {
+    const { control } = el;
+    // A click on the control inside a label already did what it should.
+    const inner = target.closest?.("a[href],button,input,select,textarea");
+    if (!control || control.contains(target) || (inner && el.contains(inner))) return;
+    control.click();
+    if (event.isTrusted) control.focus();
+  } else {
+    const other = targetOf(el, "popovertarget");
+    if (other?.popover !== null && other) {
+      const action = el.getAttribute("popovertargetaction");
+      togglePopover(other, action === "show" ? true : action === "hide" ? false : undefined);
+      return;
+    }
+    const commanded = el.hasAttribute("command") ? targetOf(el, "commandfor") : null;
+    if (commanded) {
+      const command = el.getAttribute("command");
+      if (command === "show-modal") commanded.showModal?.();
+      else if (command === "close" || command === "request-close") commanded.close?.();
+      else if (command.endsWith("-popover")) togglePopover(commanded, command[0] === "s" ? true : command[0] === "h" ? false : undefined);
+      else dispatch(commanded, Object.assign(new Event("command"), { command, source: el }));
+      return;
+    }
+    const { form, type } = el;
+    if (!form) return;
+    if (type === "submit" || type === "image") submitForm(form, el);
+    else if (type === "reset") form.reset();
+  }
+};

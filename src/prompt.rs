@@ -44,6 +44,16 @@ impl Prompt {
         &self.text
     }
 
+    /// Replaces the text. The cursor stays at the end if it was there.
+    pub fn set_text(&mut self, text: String) {
+        self.cursor = if self.cursor == self.text.len() {
+            text.len()
+        } else {
+            text.floor_char_boundary(self.cursor)
+        };
+        self.text = text;
+    }
+
     pub fn insert(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let is_allowed = |c: &char| !c.is_control() || (*c == '\n' && self.multiline);

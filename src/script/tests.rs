@@ -1,0 +1,1046 @@
+//! Runs small pages, with a stand-in for Ocelot at the other end.
+
+use std::collections::HashMap;
+use std::os::unix::net::UnixStream;
+use std::thread;
+use std::time::Duration;
+
+use blitz_dom::NodeId;
+
+use super::{STACK, run};
+use crate::paint::Action;
+use crate::wire::{self, Answer, Fetch, Focus, FromPage, Start, ToPage, Typed, View};
+
+const URL: &str = "https://a.test/dir/page?q=1";
+
+/// A page that is running.
+struct Running {
+    page: UnixStream,
+    files: HashMap<String, (String, String)>,
+    view: Option<View>,
+    is_settled: bool,
+    /// How many things that the user did the page has been told of.
+    told: u32,
+    /// What scripts have logged, and what went wrong.
+    log: Vec<String>,
+    /// All other messages.
+    said: Vec<FromPage>,
+    cookies: String,
+}
+
+impl Running {
+    fn start(html: &str) -> Self {
+        Self::with_files(html, &[])
+    }
+
+    /// The files are given by their addresses, with their type and content.
+    fn with_files(html: &str, files: &[(&str, &str, &str)]) -> Self {
+        let (page, there) = UnixStream::pair().unwrap();
+        page.set_read_timeout(Some(Duration::from_secs(12)))
+            .unwrap();
+        let input = there.try_clone().unwrap();
+        thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || run(input, Box::new(there)).unwrap())
+            .unwrap();
+        let files = files.iter().map(|(url, kind, content)| {
+            let file = ((*kind).to_owned(), (*content).to_owned());
+            ((*url).to_owned(), file)
+        });
+        let mut running = Self {
+            page,
+            files: files.collect(),
+            view: None,
+            is_settled: false,
+            told: 0,
+            log: Vec::new(),
+            said: Vec::new(),
+            cookies: String::new(),
+        };
+        running.tell(ToPage::Start(Box::new(Start {
+            url: URL.into(),
+            html: html.into(),
+            referrer: String::new(),
+            cols: 60,
+            rows: 20,
+            local: vec![("kept".into(), "yes".into())],
+            session: Vec::new(),
+            user_agent: "Test".into(),
+            time_zone: "Europe/Berlin".into(),
+            shows_log: true,
+        })));
+        running.settle();
+        running
+    }
+
+    fn tell(&mut self, message: ToPage) {
+        self.told += u32::from(message.is_input());
+        wire::write(&mut self.page, &message).unwrap();
+    }
+
+    fn fetch(&mut self, fetch: &Fetch) {
+        let result = match self.files.get(&fetch.url) {
+            Some((kind, content)) => Ok(Answer {
+                status: 200,
+                url: fetch.url.clone(),
+                headers: vec![("content-type".into(), kind.clone())],
+                body: content.clone().into(),
+            }),
+            None if fetch.url.ends_with("/echo") => Ok(Answer {
+                status: 201,
+                url: fetch.url.clone(),
+                headers: vec![("x-test".into(), "1".into())],
+                body: format!("{} {:?} ", fetch.method, fetch.headers)
+                    .into_bytes()
+                    .into_iter()
+                    .chain(fetch.body.iter().copied())
+                    .collect(),
+            }),
+            None => Err("not found".into()),
+        };
+        self.tell(ToPage::Answer {
+            id: fetch.id,
+            result,
+        });
+    }
+
+    fn next(&mut self) {
+        match wire::read(&mut self.page).unwrap() {
+            FromPage::View(view) => {
+                assert!(view.painting.grid.is_valid());
+                self.view = Some(*view);
+                self.tell(ToPage::Seen);
+            }
+            FromPage::Fetch(fetch) => {
+                self.fetch(&fetch);
+                self.said.push(FromPage::Fetch(fetch));
+            }
+            FromPage::Cookies => {
+                let cookies = self.cookies.clone();
+                self.tell(ToPage::Cookies(cookies));
+            }
+            FromPage::SetCookie(cookie) => self.cookies = cookie,
+            FromPage::Ask {
+                question,
+                suggestion,
+            } => {
+                let reply = suggestion.map(|text| format!("{question}{text}"));
+                self.tell(ToPage::Reply(reply));
+            }
+            // It may not have known everything when it sent this.
+            FromPage::Settled => {
+                let handled = self.view.as_ref().map(|view| view.handled);
+                self.is_settled = handled == Some(self.told);
+            }
+            FromPage::Report(message) => self.log.push(message),
+            other => self.said.push(other),
+        }
+    }
+
+    /// Waits until the page has stopped changing.
+    fn settle(&mut self) {
+        self.is_settled = false;
+        while !self.is_settled {
+            self.next();
+        }
+    }
+
+    /// Waits until the page has done everything that it was told, by telling it to do something
+    /// to an element that does not exist.
+    fn catch_up(&mut self) {
+        self.tell(ToPage::Leave(NodeId::from_u64(u64::MAX)));
+        self.settle();
+    }
+
+    fn view(&self) -> &View {
+        self.view.as_ref().unwrap()
+    }
+
+    fn text(&self) -> String {
+        self.view().painting.grid.to_text()
+    }
+
+    /// The element that a click on the given text goes to.
+    fn find(&self, text: &str) -> NodeId {
+        let painting = &self.view().painting;
+        let grid = &painting.grid;
+        let all = self.text();
+        let row = all.lines().position(|line| line.contains(text));
+        let row = row.unwrap_or_else(|| panic!("no {text:?} in {all}"));
+        let line = all.lines().nth(row).unwrap();
+        let col = line[..line.find(text).unwrap()].chars().count();
+        let mut spots = grid.actions_in(row..row + 1);
+        spots.retain(|spot| spot.col <= col);
+        let action = spots.pop().map(|spot| &painting.actions[spot.id as usize]);
+        match action {
+            Some(Action::Click(node) | Action::Use(node)) => *node,
+            other => panic!("{text:?} does {other:?} in {all}"),
+        }
+    }
+
+    fn click(&mut self, text: &str) {
+        let node = self.find(text);
+        self.tell(ToPage::Click(node));
+        self.settle();
+    }
+
+    fn type_text(&mut self, field: usize, text: &str) {
+        let field = &self.view().painting.fields[field];
+        let (id, mut value) = (field.id, field.text.clone());
+        for key in text.chars() {
+            let before = value.clone();
+            let key = if key == '\n' {
+                "Enter".to_owned()
+            } else {
+                value.push(key);
+                key.to_string()
+            };
+            self.tell(ToPage::Type(Typed {
+                field: id,
+                key,
+                before,
+                text: value.clone(),
+            }));
+        }
+        self.settle();
+    }
+}
+
+/// Runs scripts that log something, and gives what they logged.
+fn logged(html: &str) -> Vec<String> {
+    let running = Running::start(html);
+    let log = running.log.iter();
+    log.map(|line| line.strip_prefix("log: ").unwrap_or(line).to_owned())
+        .collect()
+}
+
+/// Runs a script, and gives what it logged.
+fn js(code: &str) -> String {
+    logged(&format!(
+        "<body><p id=p class='a b'>Hi <b>you</b></p><script>{code}</script>"
+    ))
+    .join("\n")
+}
+
+#[test]
+fn a_script_changes_the_page() {
+    let page = Running::start(
+        "<p id=p>Before</p><noscript>No scripts</noscript>
+        <script>document.getElementById('p').textContent = 'After'; document.title = 'New'</script>",
+    );
+    assert_eq!(page.log, [""; 0]);
+    assert_eq!(page.text().trim(), "After");
+    assert_eq!(page.view().title, "New");
+}
+
+#[test]
+fn elements_can_be_found_and_changed() {
+    let out = js(r#"
+        const p = document.querySelector('#p');
+        console.log(p === document.getElementById('p'), p instanceof HTMLParagraphElement, p.tagName, p.className);
+        console.log(p.classList.contains('b'), p.classList.toggle('c'), p.className, [...p.classList].join());
+        const el = document.createElement('div');
+        el.innerHTML = '<i>1</i><i>2</i>';
+        const live = el.getElementsByTagName('i'), fixed = el.querySelectorAll('i');
+        el.append('text', document.createElement('i'));
+        console.log(live.length, fixed.length, el.childNodes.length, el.children[2] === live[2], el.outerHTML);
+        el.firstChild.before(p);
+        console.log(p.parentNode === el, document.getElementById('p'), p.closest('div') === el, p.matches('.a > b, .a'));
+        document.body.append(el);
+        console.log(p.isConnected, p.innerText, p.nextSibling.textContent, el.contains(p), p.compareDocumentPosition(el));
+        p.dataset.fooBar = 1; p.hidden = true; p.title = 'T';
+        console.log(p.getAttribute('data-foo-bar'), p.dataset.fooBar, Object.keys(p.dataset), p.attributes.length, p.hasAttribute('hidden'));
+        const copy = p.cloneNode(true); copy.removeAttribute('hidden');
+        console.log(copy.isEqualNode(p), copy.textContent, 'fooBar' in copy.dataset, copy.id);
+        try { p.appendChild(el) } catch (e) { console.log(e.name) }
+        try { p.querySelector('::') } catch (e) { console.log(e.name) }
+        const t = document.createElement('template'); t.innerHTML = '<tr><td>x</td></tr>';
+        console.log(t.innerHTML, t.childNodes.length, t.content.firstChild.tagName, t.content.nodeType);
+        const f = document.createDocumentFragment(); f.append('a', 'b'); el.replaceChildren(f);
+        console.log(el.innerHTML, f.childNodes.length, el.firstChild.nodeName);
+    "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "true true P a b",
+            "true true a b c a,b,c",
+            "3 2 4 true <div><i>1</i><i>2</i>text<i></i></div>",
+            "true null true true",
+            "true Hi you 1 true 10",
+            r#"1 1 ["fooBar"] 5 true"#,
+            "false Hi you true p",
+            "HierarchyRequestError",
+            "SyntaxError",
+            "<tr><td>x</td></tr> 0 TR 11",
+            "ab 0 #text",
+        ]
+    );
+}
+
+#[test]
+fn events_go_down_and_up_the_page() {
+    let out = js(r#"
+        const [body, p, b] = [document.body, document.getElementById('p'), document.querySelector('b')];
+        const say = (name) => (e) => console.log(name, e.eventPhase, e.target === b, e.currentTarget !== e.target);
+        window.addEventListener('x', say('window'));
+        body.addEventListener('x', say('body down'), true);
+        p.addEventListener('x', say('p'), { once: true });
+        b.onx = 1;
+        b.addEventListener('x', (e) => { e.preventDefault(); console.log('b', e.cancelable, e.detail) });
+        console.log(b.dispatchEvent(new CustomEvent('x', { bubbles: true, cancelable: true, detail: 5 })));
+        p.addEventListener('x', (e) => e.stopPropagation());
+        b.dispatchEvent(new CustomEvent("x", { bubbles: true }));
+        p.setAttribute('onclick', 'console.log(this.id, event.type); return false');
+        p.addEventListener('click', { handleEvent(e) { console.log(this !== p, e instanceof PointerEvent, e.isTrusted) } });
+        b.click();
+        p.onclick = () => console.log('replaced');
+        b.click();
+        window.onerror = (message, a, b, c, error) => { console.log(message, error.name); return true };
+        b.addEventListener('y', () => { throw new RangeError('oh') });
+        b.addEventListener('y', () => console.log('still here'));
+        b.dispatchEvent(new Event('y'));
+        const stop = new AbortController();
+        b.addEventListener('z', () => console.log('no'), { signal: stop.signal }); stop.abort();
+        b.dispatchEvent(new Event('z'));
+    "#);
+    assert_eq!(
+        out.lines()
+            .filter(|line| !line.starts_with("y listener"))
+            .collect::<Vec<_>>(),
+        [
+            "body down 1 true true",
+            "b true 5",
+            "p 3 true true",
+            "window 3 true true",
+            "false",
+            "body down 1 true true",
+            "b false null",
+            "true true false",
+            "p click",
+            "true true false",
+            "replaced",
+            "Uncaught RangeError: oh RangeError",
+            "still here",
+        ]
+    );
+}
+
+#[test]
+fn things_happen_in_the_order_that_browsers_have() {
+    let out = logged(
+        "<script>
+            console.log('first', document.readyState);
+            setTimeout(() => console.log('timer'));
+            Promise.resolve().then(() => console.log('promise'));
+            new MutationObserver((all) => console.log('changes', all.length, all[0].type, all[0].addedNodes.length))
+                .observe(document.documentElement, { childList: true, subtree: true });
+            document.body.append('x'); document.body.append('y');
+            document.addEventListener('DOMContentLoaded', () => console.log('read', document.readyState));
+            window.onload = () => console.log('loaded', document.readyState);
+            console.log('end');
+        </script>
+        <script defer>console.log('second')</script>
+        <script type=module>console.log('module', this, import.meta.url)</script>
+        <script>console.log('third', document.currentScript.nodeName)</script>",
+    );
+    let place = |line: &str| {
+        let found = out.iter().position(|other| other.starts_with(line));
+        found.unwrap_or_else(|| panic!("no {line:?} in {out:#?}"))
+    };
+    let order = [
+        "first loading",
+        "end",
+        "promise",
+        "changes 2 childList 1",
+        "second",
+        "third SCRIPT",
+        "module undefined https://a.test/dir/page?q=1",
+        "read interactive",
+        "loaded complete",
+    ];
+    let places = order.map(place);
+    assert!(places.is_sorted(), "{out:#?}");
+    assert!(place("timer") < place("loaded"));
+}
+
+#[test]
+fn files_and_modules_are_loaded() {
+    let page = Running::with_files(
+        r#"<script type=importmap>{"imports": {"lib": "/lib.js", "pkg/": "/pkg/"}}</script>
+        <script src=late.js async></script>
+        <script src=missing.js onerror="console.log('failed')"></script>
+        <script src=one.js onload="console.log('one is here')"></script>
+        <script type=module src=main.mjs></script>
+        <link rel=stylesheet href=style.css><p id=p>Hello"#,
+        &[
+            ("https://a.test/dir/one.js", "text/javascript", "var one = 1; let two = 2; console.log('one')"),
+            ("https://a.test/dir/late.js", "text/javascript", "console.log('late')"),
+            (
+                "https://a.test/dir/main.mjs",
+                "text/javascript",
+                "import lib, { name } from 'lib'; import * as deep from 'pkg/deep.js';
+                console.log(lib(), name, deep.default, one + two);
+                import('./more.mjs').then((more) => console.log(more.url, getComputedStyle(document.getElementById('p')).display));
+                import('./none.mjs').catch((error) => console.log('none', error instanceof Error));",
+            ),
+            ("https://a.test/lib.js", "text/javascript", "export default () => 'lib'; export const name = 'N';"),
+            ("https://a.test/pkg/deep.js", "text/javascript", "import { name } from 'lib'; export default name + '!';"),
+            ("https://a.test/dir/more.mjs", "text/javascript", "export const { url } = import.meta;"),
+            ("https://a.test/dir/style.css", "text/css", "p { display: flex }"),
+        ],
+    );
+    let mut log = page.log.clone();
+    log.retain(|line| line.starts_with("log: "));
+    log.sort();
+    assert_eq!(
+        log,
+        [
+            "log: failed",
+            "log: late",
+            "log: lib N N! 3",
+            "log: none true",
+            "log: one",
+            "log: one is here",
+            "log: https://a.test/dir/more.mjs flex",
+        ]
+        .map(String::from)
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn components_live_and_change() {
+    let out = js(r#"
+        class My extends HTMLElement {
+            static observedAttributes = ['color'];
+            #n = 1;
+            constructor() { super(); this.made = true; }
+            connectedCallback() { console.log('in', this.id, this.#n, this.innerHTML); }
+            disconnectedCallback() { console.log('out', this.id); }
+            attributeChangedCallback(name, before, now) { console.log(name, before, now); }
+        }
+        document.body.insertAdjacentHTML('beforeend', '<my-el id=one color=red>x</my-el>');
+        const one = document.getElementById('one');
+        console.log(one.made, one instanceof My);
+        customElements.whenDefined('my-el').then((made) => console.log(made === My));
+        customElements.define('my-el', My);
+        console.log(one.made, one instanceof My, one === document.querySelector('my-el'));
+        const two = document.createElement('my-el'); two.id = 'two'; two.setAttribute('color', 'blue');
+        document.body.append(two); one.remove(); new My().id;
+        class Shady extends HTMLElement {
+            constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<style>:host { color: red } b { display: none }</style><p>Shade <b>hidden</b></p>'; }
+        }
+        customElements.define('shady-el', Shady);
+        const shady = document.createElement('shady-el'); document.body.append(shady);
+        const inner = shady.shadowRoot.querySelector('p');
+        console.log(shady.innerHTML === '', shady.childNodes.length, inner.parentNode === shady.shadowRoot, shady.shadowRoot.host === shady, inner.getRootNode() === shady.shadowRoot);
+        console.log(getComputedStyle(inner.firstElementChild).display, getComputedStyle(document.querySelector('b')).display, getComputedStyle(shady).color);
+        shady.addEventListener('q', (e) => console.log('host heard', e.composedPath().length)); inner.dispatchEvent(new Event('q', { bubbles: true, composed: true }));
+        shady.textContent = 'light'; console.log(shady.shadowRoot.contains(inner), shady.outerHTML);
+        document.body.append(document.querySelector('ocelot-shadow') ?? 'none');
+    "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "undefined false",
+            "color null red",
+            "in one 1 x",
+            "true true true",
+            "color null blue",
+            "in two 1 ",
+            "out one",
+            "true 0 true true true",
+            "none inline rgb(255, 0, 0)",
+            "host heard 7",
+            "true <shady-el>light</shady-el>",
+            "true",
+        ]
+    );
+}
+
+#[test]
+fn forms_can_be_used_by_scripts_and_people() {
+    let html = r#"
+        <form id=f action=/send><input name=a value=1><input type=checkbox name=c><label>Pick <input type=radio name=r value=x></label>
+        <select name=s><option>One<option value=2>Two</select><textarea name=t>long</textarea>
+        <button name=go value=yes>Send</button></form>
+        <script>
+            const f = document.getElementById('f'), a = f.elements.a;
+            console.log(f.elements.length, a.value, f.a === a, a.form === f, f.s.value, f.t.value, f.c.checked);
+            f.s.value = '2'; f.c.checked = true; a.value = 'new';
+            console.log(new URLSearchParams(new FormData(f)).toString(), a.getAttribute('value'), f.s.selectedIndex, f.s.selectedOptions[0].text);
+            for (const type of ['keydown', 'input', 'change', 'focus', 'blur']) a.addEventListener(type, (e) => console.log(type, e.key ?? '', a.value, e.isTrusted));
+            f.addEventListener('change', (e) => console.log('form change', e.target.name));
+            f.addEventListener('submit', (e) => { console.log('submit', e.submitter?.name, a.value); if (a.value !== 'go!') e.preventDefault(); });
+        </script>"#;
+    let mut page = Running::start(html);
+    page.type_text(0, "x");
+    page.click("Pick");
+    page.click("Send");
+    assert_eq!(
+        page.log,
+        [
+            "log: 6 1 true true One long false",
+            "log: a=new&c=on&s=2&t=long 1 1 Two",
+            "log: focus  new true",
+            "log: keydown x new true",
+            "log: input  newx true",
+            "log: change  newx true",
+            "log: form change a",
+            "log: blur  newx true",
+            "log: form change r",
+            "log: submit go newx",
+        ]
+    );
+    page.log.clear();
+    page.said.clear();
+    page.type_text(0, "\n");
+    assert_eq!(
+        page.log[1..],
+        ["log: keydown Enter newx true", "log: submit go newx"]
+    );
+    assert!(page.said.is_empty());
+    let mut page = Running::start(&html.replace("'go!'", "'1y'").replace("'new'", "'1'"));
+    page.type_text(0, "y\n");
+    let Some(FromPage::Open(open)) = page.said.last() else {
+        panic!("{:?}", page.log);
+    };
+    assert_eq!(open.url, "https://a.test/send?a=1y&c=on&s=2&t=long&go=yes");
+    assert_eq!((open.form.is_none(), open.is_replacement), (true, false));
+}
+
+#[test]
+fn pages_can_change_what_is_typed() {
+    let html = r#"<input id=a value=milk><input id=b><input id=c><script>
+        const a = document.getElementById('a'), b = document.getElementById('b');
+        a.addEventListener('keydown', (e) => { if (e.key === 'Enter') { console.log(a.value); a.value = ''; } });
+        document.getElementById('c').addEventListener('blur', (e) => e.target.focus());
+        b.addEventListener('input', () => { b.value = b.value.toUpperCase(); });
+        b.addEventListener('keydown', (e) => { if (e.key === '-') e.preventDefault(); });
+    </script>"#;
+    let mut page = Running::start(html);
+    let field = |page: &Running, index: usize| page.view().painting.fields[index].text.clone();
+    page.type_text(0, "\n");
+    assert_eq!(
+        (field(&page, 0).as_str(), &page.log[..]),
+        ("", &["log: milk".to_owned()][..])
+    );
+    // The user typed all of this before seeing that the field was emptied.
+    page.type_text(0, "tea\ncake\npie");
+    assert_eq!(field(&page, 0), "pie");
+    assert_eq!(page.log[1..], ["log: tea", "log: cake"]);
+    page.type_text(1, "a-b");
+    assert_eq!(field(&page, 1), "AB");
+    let id = page.view().painting.fields[1].id;
+    for (before, text) in [("AB", "A"), ("A", ""), ("", "x")] {
+        page.tell(ToPage::Type(Typed {
+            field: id,
+            key: String::new(),
+            before: before.into(),
+            text: text.into(),
+        }));
+    }
+    page.settle();
+    assert_eq!(field(&page, 1), "X");
+    // A page cannot keep the user from leaving a field.
+    let id = page.view().painting.fields[2].id;
+    page.type_text(2, "s");
+    assert_eq!(page.view().focus, Focus::Field(id));
+    page.tell(ToPage::Leave(id));
+    page.settle();
+    assert_eq!(page.view().focus, Focus::Nothing);
+}
+
+#[test]
+fn servers_can_be_asked_for_data() {
+    let page = Running::with_files(
+        r#"<script>
+        (async () => {
+            const answer = await fetch('data.json');
+            console.log(answer.ok, answer.status, answer.url, answer.headers.get('Content-Type'), (await answer.json()).n);
+            const echo = await fetch('/echo', { method: 'post', body: new URLSearchParams({ q: 'a b' }), headers: { 'X-One': 1 } });
+            console.log(echo.status, echo.headers.get('x-test'), await echo.text());
+            const form = new FormData(); form.append('f', new File(['data'], 'n.txt', { type: 'text/plain' }));
+            const sent = await (await fetch('/echo', { method: 'POST', body: form })).text();
+            console.log(/multipart\/form-data; boundary=/.test(sent), sent.includes('filename="n.txt"\r\nContent-Type: text/plain\r\n\r\ndata\r\n'));
+            await fetch('/none').catch((error) => console.log(error.name));
+            const stop = new AbortController(); setTimeout(() => stop.abort());
+            await fetch('/echo', { signal: AbortSignal.abort() }).catch((error) => console.log(error.name));
+            const xhr = new XMLHttpRequest(); const states = [];
+            xhr.onreadystatechange = () => states.push(xhr.readyState);
+            xhr.onload = () => console.log(states.join(), xhr.status, xhr.response.n, xhr.getResponseHeader('content-type'));
+            xhr.open('GET', 'data.json'); xhr.responseType = 'json'; xhr.send();
+            const now = new XMLHttpRequest(); now.open('GET', 'data.json', false); now.send(); console.log(now.responseText);
+            const reader = (await fetch('data.json')).body.getReader();
+            console.log(new TextDecoder().decode((await reader.read()).value), (await reader.read()).done);
+            console.log(await (await fetch('data:text/plain;base64,aGk=')).text(), await (await fetch(URL.createObjectURL(new Blob(['blob'])))).text());
+            const piped = new Blob(['ab']).stream().pipeThrough(new TextDecoderStream()).pipeThrough(new TransformStream({ transform(text, out) { out.enqueue(text.toUpperCase()) } }));
+            for await (const part of piped) console.log(part);
+            navigator.sendBeacon('/beacon', 'bye');
+        })();
+        </script>"#,
+        &[(
+            "https://a.test/dir/data.json",
+            "application/json",
+            r#"{"n": 7}"#,
+        )],
+    );
+    assert_eq!(
+        page.log,
+        [
+            "log: true 200 https://a.test/dir/data.json application/json 7",
+            r#"log: 201 1 POST [("content-type", "application/x-www-form-urlencoded;charset=UTF-8"), ("x-one", "1")] q=a+b"#,
+            "log: true true",
+            "log: TypeError",
+            "log: AbortError",
+            r#"log: {"n": 7}"#,
+            "log: 1,2,3,4 200 7 application/json",
+            r#"log: {"n": 7} true"#,
+            "log: hi blob",
+            "log: AB",
+        ]
+    );
+    let last = page
+        .said
+        .iter()
+        .rfind(|said| matches!(said, FromPage::Fetch(_)));
+    let Some(FromPage::Fetch(beacon)) = last else {
+        panic!()
+    };
+    assert_eq!(
+        (beacon.url.as_str(), &beacon.body[..]),
+        ("https://a.test/beacon", &b"bye"[..])
+    );
+}
+
+#[test]
+fn the_address_can_change_without_loading() {
+    let mut page = Running::start(
+        "<a href='#part'>Jump</a> <a href=/other>Away</a><p id=part>
+        <script>
+            console.log(location.href, location.pathname, location.search, history.length, document.URL === location + '');
+            history.pushState({ n: 1 }, '', '?two'); console.log(location.search, history.state.n);
+            history.replaceState({ n: 2 }, '', 'three');
+            onpopstate = (e) => console.log('pop', location.pathname, JSON.stringify(e.state));
+            onhashchange = (e) => console.log('hash', e.oldURL, e.newURL);
+            try { history.pushState(null, '', 'https://b.test/') } catch (e) { console.log(e.name) }
+        </script>",
+    );
+    let entries = |page: &Running| {
+        let said = page.said.iter().filter_map(|said| match said {
+            FromPage::Entry {
+                entry,
+                url,
+                is_replacement,
+            } => Some((*entry, url.clone(), *is_replacement)),
+            FromPage::Open(open) => Some((99, open.url.clone(), open.is_replacement)),
+            _ => None,
+        });
+        said.collect::<Vec<_>>()
+    };
+    let entry = |entry, url: &str, is_replacement| (entry, url.to_owned(), is_replacement);
+    assert_eq!(
+        entries(&page),
+        [
+            entry(1, "https://a.test/dir/page?two", false),
+            entry(1, "https://a.test/dir/three", true)
+        ]
+    );
+    page.said.clear();
+    page.click("Jump");
+    page.click("Away");
+    assert_eq!(
+        entries(&page),
+        [
+            entry(2, "https://a.test/dir/three#part", false),
+            entry(99, "https://a.test/other", false)
+        ]
+    );
+    page.tell(ToPage::Visit {
+        entry: 1,
+        url: "https://a.test/dir/three".into(),
+    });
+    page.tell(ToPage::Visit {
+        entry: 0,
+        url: URL.into(),
+    });
+    page.catch_up();
+    assert_eq!(
+        page.log,
+        [
+            "log: https://a.test/dir/page?q=1 /dir/page ?q=1 1 true",
+            "log: ?two 1",
+            "log: SecurityError",
+            "log: pop /dir/three null",
+            "log: hash https://a.test/dir/three https://a.test/dir/three#part",
+            r#"log: pop /dir/three {"n":2}"#,
+            "log: hash https://a.test/dir/three#part https://a.test/dir/three",
+            "log: pop /dir/page null",
+        ]
+    );
+}
+
+#[test]
+fn things_can_be_stored() {
+    let page = Running::start(
+        "<script>
+            console.log(localStorage.getItem('kept'), localStorage.kept, localStorage.length, sessionStorage.getItem('kept'));
+            localStorage.setItem('a', 1); localStorage.b = 'x'; delete localStorage.kept;
+            console.log(Object.keys(localStorage), 'a' in localStorage, localStorage.key(0));
+            try { localStorage.big = 'x'.repeat(6 << 20) } catch (e) { console.log(e.name) }
+            sessionStorage.clear(); sessionStorage.s = 'y';
+            document.cookie = 'one=1'; console.log(document.cookie);
+            console.log(confirm('Sure?'), prompt('Name?', 'Bo')); alert('Hi');
+        </script>",
+    );
+    assert_eq!(
+        page.log,
+        [
+            "log: yes yes 1 null",
+            r#"log: ["a","b"] true a"#,
+            "log: QuotaExceededError",
+            "log: one=1",
+            "log: false Name?Bo",
+        ]
+    );
+    let stored = page.said.iter().filter_map(|said| match said {
+        FromPage::Store(store) => Some((
+            store.is_lasting,
+            store.key.as_deref(),
+            store.value.as_deref(),
+        )),
+        FromPage::Say(text) => Some((false, Some("say"), Some(text))),
+        _ => None,
+    });
+    assert_eq!(
+        stored.collect::<Vec<_>>(),
+        [
+            (true, Some("a"), Some("1")),
+            (true, Some("b"), Some("x")),
+            (true, Some("kept"), None),
+            (false, Some("s"), Some("y")),
+            (false, Some("say"), Some("Hi")),
+        ]
+    );
+}
+
+#[test]
+fn styles_and_places_can_be_read_and_changed() {
+    let out = js(r#"
+        const p = document.getElementById('p');
+        p.style.marginTop = '32px'; p.style.setProperty('--x', 'y'); p.style.color = 'nonsense';
+        console.log(p.getAttribute('style'), p.style.marginTop, p.style.getPropertyValue('--x'), p.style.length, p.style.color === '');
+        const seen = getComputedStyle(p);
+        console.log(seen.marginTop, seen.getPropertyValue('margin-top'), seen.display, seen.color, 'grid' in p.style);
+        p.style.cssText = 'display: none'; console.log(seen.display, p.offsetHeight, p.offsetParent, p.getClientRects().length);
+        p.style.display = '';
+        const { width, height } = p.getBoundingClientRect(); console.log(width > 300, height, p.offsetHeight, p.clientHeight, p.scrollHeight);
+        const style = document.createElement('style'); document.head.append(style);
+        style.sheet.insertRule('#p { height: 48px }', style.sheet.cssRules.length);
+        console.log(p.offsetHeight, style.sheet.cssRules.length, style.sheet.cssRules[0].selectorText, document.styleSheets.length);
+        style.sheet.deleteRule(0); console.log(p.offsetHeight);
+        const made = new CSSStyleSheet(); made.replaceSync('#p { height: 64px }'); document.adoptedStyleSheets = [made]; console.log(p.offsetHeight);
+        document.adoptedStyleSheets = []; console.log(p.offsetHeight);
+        console.log(innerWidth, innerHeight, matchMedia('(min-width: 400px)').matches, matchMedia('(min-width: 4000px)').matches, matchMedia('print').matches);
+        console.log(CSS.supports('display', 'grid'), CSS.supports('display: nope'), CSS.escape('1a b'));
+        console.log(document.elementFromPoint(20, p.getBoundingClientRect().top + 8) === p.closest('p'));
+    "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "margin-top: 32px; --x: y; 32px y 2 true",
+            "32px 32px block rgb(0, 0, 0) true",
+            "none 0 null 0",
+            "true 16 16 16 16",
+            "48 1 #p 1",
+            "16",
+            "64",
+            "16",
+            "480 320 true false false",
+            r"true false \31 a\ b",
+            "true",
+        ]
+    );
+}
+
+#[test]
+fn scripts_learn_what_is_on_screen() {
+    let mut page = Running::start(
+        "<p id=a>Top</p><div style='height: 3000px'></div><p id=b>Bottom</p>
+        <script>
+            const seen = new IntersectionObserver((all) => all.forEach((e) => console.log(e.target.id, e.isIntersecting, scrollY)));
+            seen.observe(a); seen.observe(b);
+            new ResizeObserver(([e]) => console.log('size', e.contentRect.height)).observe(a);
+            requestAnimationFrame((time) => { console.log(typeof time); a.style.height = '48px'; });
+            addEventListener('scroll', () => console.log('scroll', scrollY));
+        </script>",
+    );
+    page.log.sort();
+    assert_eq!(
+        page.log,
+        [
+            "log: a true 0",
+            "log: b false 0",
+            "log: number",
+            "log: size 48"
+        ]
+    );
+    page.log.clear();
+    page.tell(ToPage::Scroll(170));
+    page.tell(ToPage::Resize { cols: 50, rows: 20 });
+    page.catch_up();
+    page.log.sort();
+    assert_eq!(
+        page.log,
+        [
+            "log: a false 2720",
+            "log: b true 2720",
+            "log: scroll 2720",
+            "log: size 48"
+        ]
+    );
+}
+
+#[test]
+fn numbers_and_dates_look_american() {
+    let out = js(r#"
+        const day = new Date(Date.UTC(2026, 11, 5, 15, 4, 9)), utc = { timeZone: 'UTC' };
+        console.log((1234567.891).toLocaleString(), (0.256).toLocaleString('en', { style: 'percent' }), (5).toLocaleString('en', { style: 'currency', currency: 'USD' }));
+        const small = new Intl.NumberFormat('en', { notation: 'compact' }); console.log([999, 1234, 15600, 2.5e6].map(small.format).join(' '));
+        console.log(day.toLocaleDateString('en', utc), day.toLocaleTimeString('en', utc), day.toLocaleString('en', utc));
+        console.log(new Intl.DateTimeFormat('en', { ...utc, dateStyle: 'medium', timeStyle: 'short' }).format(day), day.toLocaleDateString('en', { ...utc, weekday: 'long', month: 'long', day: 'numeric' }));
+        const ago = new Intl.RelativeTimeFormat('en', { numeric: 'auto' }); console.log(ago.format(-1, 'day'), ago.format(3, 'hours'), ago.format(-2, 'week'));
+        console.log(new Intl.PluralRules('en', { type: 'ordinal' }).select(22), new Intl.ListFormat('en').format(['a', 'b', 'c']), Intl.DateTimeFormat().resolvedOptions().timeZone);
+        console.log(['b', 'a10', 'é', 'a9', 'B', 'e'].sort(new Intl.Collator('en', { numeric: true }).compare).join(' '));
+        console.log(Date.parse('2026-12-05 15:04:09Z') === day.getTime(), new Date('Dec 5, 2026 15:04:09 UTC').getTime() === day.getTime(), new Date('nonsense').getTime(), new Date(2020, 1).getMonth(), day instanceof Date);
+        console.log(new Date('Sat, 05 Dec 2026 15:04:09 GMT').toISOString(), [...new Intl.Segmenter().segment('né👍🏽')].length);
+    "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "1,234,567.891 26% $5.00",
+            "999 1.2K 16K 2.5M",
+            "12/5/2026 3:04:09 PM 12/5/2026, 3:04:09 PM",
+            "Dec 5, 2026, 3:04 PM Saturday, December 5",
+            "yesterday in 3 hours 2 weeks ago",
+            "two a, b, and c Europe/Berlin",
+            "a9 a10 b B e é",
+            "true true NaN 1 true",
+            "2026-12-05T15:04:09.000Z 3",
+        ]
+    );
+}
+
+#[test]
+fn common_tools_are_there() {
+    let out = js(r#"
+        const url = new URL('../x?a=1&b=2#h', 'https://user@b.test:81/dir/sub/'); url.searchParams.append('c', 'é &'); url.port = '';
+        console.log(url.href, url.origin, url.hash, [...url.searchParams.keys()].join());
+        const copy = structuredClone({ a: [1, new Date(5)], m: new Map([[1, { x: 1 }]]) }); console.log(copy.a[1].getTime(), copy.m.get(1).x);
+        try { structuredClone(() => 1) } catch (e) { console.log(e.name) }
+        console.log(new TextDecoder().decode(new TextEncoder().encode('aé👍')), btoa('hi'), atob('aGk='));
+        const channel = new MessageChannel(); channel.port1.onmessage = (e) => console.log('port', e.data.n); channel.port2.postMessage({ n: 3 });
+        addEventListener('message', (e) => console.log('message', e.data, e.origin)); postMessage('self', '*');
+        crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')).then((hash) => console.log([...new Uint8Array(hash)].slice(0, 4).join()));
+        console.log(/^[\da-f-]{36}$/.test(crypto.randomUUID()), crypto.getRandomValues(new Uint32Array(4)).length, navigator.userAgent, window === globalThis, self === top);
+        const range = document.createRange(); range.selectNodeContents(document.getElementById('p')); console.log(range.toString());
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let texts = []; while (walker.nextNode()) texts.push(walker.currentNode.data.trim()); console.log(texts.slice(0, 2).join('|'));
+        const other = new DOMParser().parseFromString('<title>T</title><p>Other</p>', 'text/html'); console.log(other.title, other.body.innerHTML, other.querySelector('p').isConnected, other.head.children.length);
+        console.log(new DOMParser().parseFromString('<svg viewBox="0 0 1 1"><path d="M0"/></svg>', 'image/svg+xml').documentElement.getAttribute('viewBox'));
+        Promise.reject(new Error('lost')); addEventListener('unhandledrejection', (e) => { console.log('lost', e.reason.message); });
+        console.log(typeof window.onload, document.defaultView === window, document instanceof HTMLDocument, window instanceof Window, document.body.ownerDocument === document);
+    "#);
+    let mut lines: Vec<_> = out.lines().collect();
+    lines.retain(|line| !line.starts_with("promise: "));
+    assert_eq!(
+        lines,
+        [
+            "https://user@b.test/dir/x?a=1&b=2&c=%C3%A9+%26#h https://b.test #h a,b,c",
+            "5 1",
+            "DataCloneError",
+            "aé👍 aGk= hi",
+            "true 4 Test true true",
+            "Hi you",
+            "Hi|you",
+            "T <p>Other</p> true 1",
+            "0 0 1 1",
+            "object true true true true",
+            "186,120,22,191",
+            "port 3",
+            "message self https://a.test",
+            "lost lost",
+        ]
+    );
+}
+
+#[test]
+fn a_click_does_what_the_script_says() {
+    let mut page = Running::start(
+        "<div id=d style='cursor: pointer'><span>Card</span></div><button id=b>Count 0</button>
+        <ul id=l><li>One<li>Two</ul><details><summary>More</summary>Inside</details><button id=t popovertarget=pop>Menu</button><div id=pop popover>Popped</div>
+        <script>
+            let n = 0;
+            b.addEventListener('click', async () => { await null; b.textContent = `Count ${++n}`; });
+            document.body.addEventListener('click', (e) => console.log(e.target.id || e.target.tagName, e.isTrusted));
+        </script>",
+    );
+    page.click("Count 0");
+    page.click("Count 1");
+    assert!(page.text().contains("Count 2"), "{}", page.text());
+    page.click("Card");
+    page.click("More");
+    assert!(page.text().contains("Inside"));
+    assert!(!page.text().contains("Popped"));
+    page.click("Menu");
+    assert!(page.text().contains("Popped"));
+    assert_eq!(
+        page.log,
+        [
+            "log: b true",
+            "log: b true",
+            "log: d true",
+            "log: SUMMARY true",
+            "log: t true"
+        ]
+    );
+}
+
+#[test]
+fn a_script_that_never_ends_is_stopped() {
+    let page =
+        Running::start("<p>Text<script>for (;;);</script><script>console.log('next')</script>");
+    assert!(
+        page.log
+            .iter()
+            .any(|line| line.contains("ran for too long")),
+        "{:?}",
+        page.log
+    );
+    assert!(page.log.contains(&"log: next".into()));
+    assert!(page.text().contains("Text"));
+}
+
+#[test]
+fn nodes_that_nobody_needs_are_dropped() {
+    let page = Running::start(
+        "<div id=d></div><script>
+            const kept = document.createElement('p'); kept.mark = 1; const inner = document.createElement('i'); inner.mark = 2; kept.append(inner);
+            const holder = { inner }; let n = 0;
+            const template = document.createElement('template'); template.innerHTML = '<b>t</b>'; const { content } = template;
+            const fill = () => {
+                for (let i = 0; i < 3000; i++) { const el = document.createElement('p'); el.innerHTML = '<b>x</b>'; d.append(el); el.onclick = () => el; }
+                d.innerHTML = '';
+                if (++n < 6) setTimeout(fill, 10); else setTimeout(() => {
+                    console.log(holder.inner.parentNode.mark, holder.inner.mark, content.firstChild.textContent);
+                    d.append(kept, content); console.log(d.innerHTML);
+                });
+            };
+            fill();
+        </script>",
+    );
+    assert_eq!(page.log, ["log: 1 2 t", "log: <p><i></i></p><b>t</b>"]);
+}
+
+#[test]
+fn databases_work_until_the_page_is_closed() {
+    let out = js(r#"
+        const wait = (request) => new Promise((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
+        const over = (tx) => new Promise((resolve) => { tx.oncomplete = () => resolve('complete'); tx.onabort = () => resolve('abort'); });
+        (async () => {
+            const opening = indexedDB.open('d', 2);
+            opening.onupgradeneeded = (e) => {
+                console.log('upgrade', e.oldVersion, e.newVersion, opening instanceof IDBOpenDBRequest);
+                const store = opening.result.createObjectStore('people', { keyPath: 'id', autoIncrement: true });
+                store.createIndex('name', 'name', { unique: true }); store.createIndex('tags', 'tags', { multiEntry: true });
+                opening.result.createObjectStore('plain');
+            };
+            const db = await wait(opening);
+            console.log(db.version, [...db.objectStoreNames].join(), db instanceof IDBDatabase);
+            let tx = db.transaction(['people', 'plain'], 'readwrite'), people = tx.objectStore('people');
+            const ids = await Promise.all([{ name: 'Bo', tags: ['x', 'y'] }, { name: 'Al', tags: ['y'] }, { name: 'Cy', id: 9 }].map((p) => wait(people.add(p))));
+            tx.objectStore('plain').put({ n: 1 }, [1, 'a']); tx.objectStore('plain').put('two', new Date(5));
+            console.log(ids.join(), await over(tx));
+            tx = db.transaction('people'); people = tx.objectStore('people');
+            console.log((await wait(people.get(1))).name, (await wait(people.index('name').getAll())).map((p) => p.name).join(), (await wait(people.index('tags').getAllKeys('y'))).join(), await wait(people.count(IDBKeyRange.lowerBound(1, true))));
+            const seen = []; const cursor = people.index('name').openCursor(null, 'prev');
+            await new Promise((resolve) => { cursor.onsuccess = () => { const c = cursor.result; if (!c) return resolve(); seen.push(c.key + c.primaryKey); c.continue(); }; }); console.log(seen.join());
+            console.log((await wait(db.transaction('plain').objectStore('plain').getAllKeys())).map((k) => k.constructor.name).join());
+            tx = db.transaction('people', 'readwrite'); const again = tx.objectStore('people').add({ name: 'Al' });
+            tx.onerror = (e) => console.log('heard', e.target === again); console.log(await over(tx), tx.error.name);
+            tx = db.transaction('people', 'readwrite'); tx.objectStore('people').delete(1); tx.objectStore('people').put({ id: 2, name: 'Al2' }); const end = over(tx); await wait(tx.objectStore('people').count()); tx.abort();
+            console.log(await end, await wait(db.transaction('people').objectStore('people').count()));
+            try { db.transaction('people').objectStore('people').put({}) } catch (e) { console.log(e.name) }
+            try { db.transaction('none') } catch (e) { console.log(e.name) }
+            db.onversionchange = () => { console.log('close'); db.close(); };
+            const next = indexedDB.open('d', 3); next.onupgradeneeded = () => next.transaction.objectStore('people').deleteIndex('tags');
+            console.log((await wait(next)).version, await wait(indexedDB.open('d', 1)).catch((e) => e.name), indexedDB.cmp([1], [1, 2]));
+            next.result.close(); await wait(indexedDB.deleteDatabase('d')); console.log((await indexedDB.databases()).length);
+        })().catch((e) => console.log('failed', e.message, e.stack));
+    "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "upgrade 0 2 true",
+            "2 people,plain true",
+            "1,2,9 complete",
+            "Bo Al,Bo,Cy 1,2 2",
+            "Cy9,Bo1,Al2",
+            "Date,Array",
+            "heard true",
+            "abort ConstraintError",
+            "abort 3",
+            "ReadOnlyError",
+            "NotFoundError",
+            "close",
+            "3 VersionError -1",
+            "0",
+        ]
+    );
+}
+
+#[test]
+fn components_keep_their_inside_to_themselves() {
+    let out = js(r#"
+        const host = document.createElement('div'); host.id = 'host'; document.body.append(host);
+        const root = host.attachShadow({ mode: 'open' }); root.innerHTML = '<b class=in id=in>in</b><i id=p>other</i>';
+        const all = (list) => [...list].map((e) => e.id || e.localName).join();
+        console.log(all(document.querySelectorAll('b')), all(root.querySelectorAll('*')), document.querySelector('.in'), document.getElementById('in'), root.getElementById('in').id);
+        console.log(document.getElementById('p').localName, all(host.querySelectorAll('*')), root.querySelector('b').closest('div'), all(document.querySelectorAll(':not(p, b, script, html, head, body, style)')));
+        console.log(document.getElementsByTagName('i').length, host.shadowRoot.contains(root.firstChild), document.contains(root.firstChild));
+        const button = document.createElement('button'); button.popoverTargetElement = host; console.log(button.popoverTargetElement === host, button.getAttribute('popovertarget') === '');
+    "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "b in,p null null in",
+            "p  null host",
+            "0 true false",
+            "true true",
+        ]
+    );
+}
+
+#[test]
+fn components_show_their_own_content_only_where_they_want_it() {
+    let page = Running::start(
+        r#"<p>[<time-ago>Oct 3 <b>old</b></time-ago>] [<a-card>Text</a-card>] [<not-yet>Wait</not-yet>] [<no-script>Fine</no-script>]</p>
+        <script>
+            const define = (name, html) => customElements.define(name, class extends HTMLElement {
+                connectedCallback() { this.attachShadow({ mode: 'open' }).innerHTML = html; }
+            });
+            define('time-ago', '<style>i { color: red }</style><i>2 months ago</i>');
+            define('a-card', '<b>Card: </b><slot></slot>');
+            define('not-yet', '<style>i { color: red }</style>');
+            console.log(document.querySelector('time-ago').textContent, document.querySelector('time-ago').attributes.length);
+        </script>"#,
+    );
+    let text = page.text();
+    let line = text.lines().find(|line| line.contains("months")).unwrap();
+    assert!(line.contains("[2 months ago]"), "{line}");
+    assert!(line.contains("Text") && line.contains("Card:"), "{line}");
+    assert!(text.contains("[Wait]") && text.contains("[Fine]"), "{text}");
+    assert_eq!(page.log, ["log: Oct 3 old 0"]);
+}

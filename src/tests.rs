@@ -6,7 +6,6 @@ use blitz_traits::net::Request;
 use url::Url;
 
 use crate::grid::Grid;
-use crate::net::Jar;
 use crate::page::{self, Page};
 use crate::paint::Action;
 
@@ -190,7 +189,7 @@ fn link_spots(page: &Page) -> Vec<(String, usize, usize)> {
         .iter()
         .map(|spot| match &page.painting.actions[spot.id as usize] {
             Action::Open(href) => (href.clone(), spot.col, spot.row),
-            Action::Use(_) => panic!("not a link"),
+            _ => panic!("not a link"),
         })
         .collect()
 }
@@ -269,6 +268,16 @@ fn red_and_blue() -> String {
     )
 }
 
+/// Shows a page without scripts, and with all of its images.
+fn manner(cols: usize) -> page::Manner {
+    page::Manner {
+        cols,
+        rows: 40,
+        patience: page::RESOURCE_TIMEOUT,
+        scripts: page::Allow::None,
+    }
+}
+
 fn load(html: &str, cols: usize) -> Page {
     let name = format!(
         "ocelot-test-{}-{:?}.html",
@@ -283,12 +292,7 @@ fn load(html: &str, cols: usize) -> Page {
     .unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let url = Url::from_file_path(&path).unwrap();
-    let page = runtime.block_on(page::Loader::new(Jar::default()).unwrap().load(
-        Request::get(url),
-        cols,
-        40,
-        page::RESOURCE_TIMEOUT,
-    ));
+    let page = runtime.block_on(page::Loader::forgetful().load(Request::get(url), manner(cols)));
     std::fs::remove_file(path).unwrap();
     page.unwrap()
 }
@@ -457,37 +461,64 @@ fn icons_that_add_nothing_have_no_name() {
 }
 
 /// Answers every request to a path with the same response. Gives the server's address.
-fn serve(answers: &'static [(&str, &str)]) -> Url {
+pub fn serve(answers: &'static [(&str, &str)]) -> Url {
     serve_and_tell(answers).0
 }
 
 /// Like [`serve`], and also tells what was asked for.
 fn serve_and_tell(answers: &'static [(&str, &str)]) -> (Url, Receiver<String>) {
-    use std::io::{Read, Write};
+    serve_with(|request| {
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        let answer = answers.iter().find(|(served, _)| *served == path);
+        let answer = answer.map_or("404 Not Found\r\n\r\nno such file", |(_, answer)| answer);
+        answer.to_owned()
+    })
+}
+
+/// Starts a server that turns requests into answers. Gives its address, and tells what was asked
+/// for.
+pub fn serve_with(answer: impl Fn(&str) -> String + Send + 'static) -> (Url, Receiver<String>) {
+    use std::io::Write;
     let (sender, requests) = std::sync::mpsc::channel();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut request = [0; 4096];
-            let length = stream.read(&mut request).unwrap_or(0);
-            let request = String::from_utf8_lossy(&request[..length]).into_owned();
-            let path = request.split(' ').nth(1).unwrap_or_default();
-            let answer = answers.iter().find(|(served, _)| *served == path);
-            let answer = answer.map_or("404 Not Found\r\n\r\nno such file", |(_, answer)| answer);
-            let _ = write!(stream, "HTTP/1.1 {answer}");
+            let request = read_request(&mut stream);
+            let answer = answer(&request);
+            // Whoever gets the answer can rely on the request being known by then.
             let _ = sender.send(request);
+            let _ = write!(stream, "HTTP/1.1 {answer}");
         }
     });
     (Url::parse(&address).unwrap(), requests)
+}
+
+fn read_request(from: &mut impl std::io::Read) -> String {
+    let mut request = Vec::new();
+    loop {
+        let mut part = [0; 4096];
+        let length = from.read(&mut part).unwrap_or(0);
+        request.extend(&part[..length]);
+        let text = String::from_utf8_lossy(&request);
+        let is_complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+            let head = head.to_ascii_lowercase();
+            let mut lines = head.lines();
+            let expected = lines.find_map(|line| line.strip_prefix("content-length: "));
+            body.len() >= expected.map_or(0, |length| length.parse().unwrap())
+        });
+        if is_complete || length == 0 {
+            return text.into_owned();
+        }
+    }
 }
 
 #[test]
 fn servers_are_told_that_a_page_is_wanted() {
     let (server, requests) = serve_and_tell(&[("/", "200 OK\r\n\r\n<p>fine<img src=/a.png>")]);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let loader = page::Loader::new(Jar::default()).unwrap();
-    let load = loader.load(Request::get(server), 40, 40, page::RESOURCE_TIMEOUT);
+    let loader = page::Loader::forgetful();
+    let load = loader.load(Request::get(server), manner(40));
     runtime.block_on(load).unwrap();
     let accept = |request: String| {
         let mut lines = request.lines().map(str::to_ascii_lowercase);
@@ -511,9 +542,9 @@ fn pages_that_explain_a_problem_are_shown() {
     ]);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let load = |path: &str| {
-        let loader = page::Loader::new(Jar::default()).unwrap();
+        let loader = page::Loader::forgetful();
         let request = Request::get(server.join(path).unwrap());
-        runtime.block_on(loader.load(request, 40, 40, page::RESOURCE_TIMEOUT))
+        runtime.block_on(loader.load(request, manner(40)))
     };
     let page = load("/login").unwrap();
     assert!(page.painting.grid.to_text().contains("Wrong password"));
@@ -525,10 +556,61 @@ fn pages_that_explain_a_problem_are_shown() {
 }
 
 #[test]
+fn only_pages_are_shown_as_pages() {
+    let server = serve(&[
+        (
+            "/page",
+            "200 OK\r\nContent-Type: Text/HTML; charset=utf-8\r\n\r\nfine <b>page</b>",
+        ),
+        (
+            "/text",
+            "200 OK\r\nContent-Type: text/plain\r\n\r\n<!doctype html><p>page",
+        ),
+        (
+            "/data",
+            "200 OK\r\nContent-Type: application/json\r\n\r\n{\"a\": \"<p>\"}",
+        ),
+        (
+            "/feed",
+            "200 OK\r\nContent-Type: text/xml\r\n\r\n<?xml?><rss><p>x</p></rss>",
+        ),
+        ("/bare", "200 OK\r\n\r\n \n<Script>x</script>page"),
+        ("/note", "200 OK\r\n\r\n<prose> about <p>"),
+        (
+            "/image",
+            "200 OK\r\nContent-Type: image/png\r\n\r\n\x7fPNG\0\0",
+        ),
+    ]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let load = |path: &str| {
+        let loader = page::Loader::forgetful();
+        let request = Request::get(server.join(path).unwrap());
+        let page = runtime.block_on(loader.load(request, manner(40)))?;
+        Ok::<_, String>(page.painting.grid.to_text().trim().to_owned())
+    };
+    let shown =
+        ["/page", "/text", "/data", "/feed", "/bare", "/note"].map(|path| load(path).unwrap());
+    let expected = [
+        "fine page",
+        "<!doctype html><p>page",
+        "{\"a\": \"<p>\"}",
+        "<?xml?><rss><p>x</p></rss>",
+        "page",
+        "<prose> about <p>",
+    ];
+    assert_eq!(shown, expected);
+    assert!(
+        load("/image")
+            .unwrap_err()
+            .ends_with("/image is not a page of text")
+    );
+}
+
+#[test]
 fn problems_are_not_mistaken_for_files() {
     let server = serve(&[]);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let loader = page::Loader::new(Jar::default()).unwrap();
+    let loader = page::Loader::forgetful();
     let error = runtime.block_on(loader.load_file(server)).unwrap_err();
     assert!(error.contains("404 Not Found"), "{error}");
 }

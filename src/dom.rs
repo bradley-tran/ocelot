@@ -33,3 +33,32 @@ pub fn plain_text(node: &Node) -> String {
     let text = node.text_content();
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
+/// Sends element ids to and from the process of a page.
+pub mod id {
+    use blitz_dom::NodeId;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(id: &NodeId, to: S) -> Result<S::Ok, S::Error> {
+        id.as_u64().serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<NodeId, D::Error> {
+        u64::deserialize(from).map(NodeId::from_u64)
+    }
+}
+
+/// Like [`id`], for lists.
+pub mod ids {
+    use blitz_dom::NodeId;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(ids: &[NodeId], to: S) -> Result<S::Ok, S::Error> {
+        to.collect_seq(ids.iter().map(|id| id.as_u64()))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<NodeId>, D::Error> {
+        let ids = Vec::<u64>::deserialize(from)?;
+        Ok(ids.into_iter().map(NodeId::from_u64).collect())
+    }
+}

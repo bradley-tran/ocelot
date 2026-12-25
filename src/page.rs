@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,11 +19,15 @@ use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
 use crate::cell_font::{self, CELL_H, CELL_W};
-use crate::dom::plain_text;
-use crate::fixes;
+use crate::dom::{attr, inside, plain_text, tag};
+use crate::files;
+use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
-use crate::net::{Client, Jar, Response};
-use crate::paint::{self, Area, Painting};
+use crate::live::{self, Live, Scripts};
+use crate::net::{Client, Jar, Response, lock};
+use crate::paint::{self, Area, Field, Painting, Start};
+use crate::storage::{Sites, Storage};
+use crate::wire::{FromPage, ToPage, View};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Asks for a page to read. Some servers answer "not found" to anything that does not say this,
@@ -31,6 +36,9 @@ const ACCEPT_PAGE: HeaderValue =
     HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
 /// Stylesheets and images that take longer than this are left out.
 pub const RESOURCE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many pages can send the user on before one shows something.
+const MAX_FORWARDS: usize = 10;
 
 /// Gives all text the size of a terminal cell. `!important` in a browser stylesheet beats anything
 /// the page says. The root element keeps its own font size, because pages use it to scale `rem`.
@@ -85,6 +93,17 @@ input[type="checkbox"], input[type="radio"] {
     height: 16px;
     margin: 0;
 }
+/* This is so long to win against the rule of Blitz that hides them. */
+[popover][ocelot-open][ocelot-open][ocelot-open] {
+    display: block;
+}
+/* What components show instead of their own content is in an element beside it. */
+:root [ocelot-replaced] {
+    font-size: 0 !important;
+}
+:root [ocelot-replaced] > :not(ocelot-shadow) {
+    display: none !important;
+}
 "#;
 
 /// A loaded page, laid out and drawn for one terminal width.
@@ -94,6 +113,17 @@ pub struct Page {
     /// What the server said if this page explains why it could not do what was asked.
     pub problem: Option<String>,
     pub painting: Painting,
+    source: Source,
+}
+
+enum Source {
+    /// Only changes when the user enters something.
+    Still(Box<Still>),
+    /// Runs scripts, which change it at any time.
+    Live(Box<Live>),
+}
+
+struct Still {
     entered: Entered,
     doc: BaseDocument,
     counts: Arc<Counts>,
@@ -106,138 +136,231 @@ impl Page {
         let title = doc.find_title_node().map(plain_text).unwrap_or_default();
         let entered = Entered::default();
         let painting = guarded(|| {
-            fixes::apply(&mut doc);
-            paint::paint(&doc, &entered, cols)
+            Fixes::default().apply(&mut doc);
+            paint::paint(&doc, &entered, None, cols)
         })?;
         Ok(Self {
             url,
             title,
             problem: None,
             painting,
-            entered,
-            doc,
-            counts: Arc::default(),
-            used: 0,
+            source: Source::Still(Box::new(Still {
+                entered,
+                doc,
+                counts: Arc::default(),
+                used: 0,
+            })),
         })
+    }
+
+    /// A page that runs scripts. It is empty until it sends a view.
+    pub fn live(url: Url, live: Live, cols: usize) -> Self {
+        Self {
+            url,
+            title: String::new(),
+            problem: None,
+            painting: Painting::empty(cols),
+            source: Source::Live(Box::new(live)),
+        }
+    }
+
+    fn still(&self) -> Option<&Still> {
+        match &self.source {
+            Source::Still(still) => Some(still),
+            Source::Live(_) => None,
+        }
+    }
+
+    pub fn as_live(&mut self) -> Option<&mut Live> {
+        match &mut self.source {
+            Source::Still(_) => None,
+            Source::Live(live) => Some(live),
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self.source, Source::Live(_))
+    }
+
+    /// Whether this page has scripts that do not run, and almost nothing else.
+    pub fn needs_scripts(&self) -> bool {
+        /// A page with fewer letters than this has nothing to read.
+        const LITTLE: usize = 250;
+        self.still().is_some_and(|still| {
+            let mut all = inside(&still.doc, still.doc.root_node().id);
+            all.any(|node| tag(node) == "script" && attr(node, "src").is_some())
+                && self
+                    .painting
+                    .grid
+                    .to_text()
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .count()
+                    < LITTLE
+        })
+    }
+
+    /// Shows what a page with scripts looks like now. Takes the row at the top of the screen, and
+    /// gives the row that should be there afterwards.
+    pub fn show(&mut self, view: View, top: usize) -> usize {
+        // At its start, a page stays there even if something is added above.
+        let row = view.scroll.unwrap_or_else(|| match top {
+            0 => 0,
+            _ => self.follow_row(top, &view.painting),
+        });
+        (self.title, self.painting) = (view.title, view.painting);
+        if let Some(live) = self.as_live() {
+            live.tell(ToPage::Seen);
+        }
+        row
     }
 
     /// Lays the page out again, for another terminal size or with resources that have arrived.
     /// Takes the row at the top of the screen, and gives the row where the same content is now.
+    /// Pages with scripts do this themselves when they get to it.
     pub fn refit(&mut self, cols: usize, rows: usize, top: usize) -> Result<usize, String> {
-        let used = self.counts.finished();
-        let doc = &mut self.doc;
+        let still = match &mut self.source {
+            Source::Still(still) => still,
+            Source::Live(live) => {
+                live.resize(cols, rows);
+                return Ok(top);
+            }
+        };
+        let used = still.counts.finished();
+        let doc = &mut still.doc;
         let painting = guarded(|| {
             doc.set_viewport(viewport(cols, rows));
             fixes::refit(doc);
-            paint::paint(doc, &self.entered, cols)
+            paint::paint(doc, &still.entered, None, cols)
         })?;
+        still.used = used;
         let new_top = self.follow_row(top, &painting);
-        (self.painting, self.used) = (painting, used);
+        self.painting = painting;
         Ok(new_top)
     }
 
     /// Draws the page again without changing its layout, to show what the user has entered.
     fn repaint(&mut self) -> Result<(), String> {
         let cols = self.painting.grid.cols;
-        self.painting = guarded(|| paint::paint(&self.doc, &self.entered, cols))?;
+        if let Source::Still(still) = &self.source {
+            self.painting = guarded(|| paint::paint(&still.doc, &still.entered, None, cols))?;
+        }
         Ok(())
     }
 
+    /// What an element of the page is to the user. In a page with scripts, only text fields and
+    /// menus that can be used are anything, because the page itself decides what the others do.
     pub fn control(&self, id: NodeId) -> Option<Control> {
-        Control::of(self.doc.get_node(id)?)
+        match &self.source {
+            Source::Still(still) => Control::of(still.doc.get_node(id)?),
+            Source::Live(_) => {
+                let field = self.field(id).filter(|field| field.is_usable)?;
+                Some(field.control)
+            }
+        }
+    }
+
+    fn field(&self, id: NodeId) -> Option<&Field> {
+        self.painting.fields.iter().find(|field| field.id == id)
     }
 
     /// Where a text field or menu shows its value, if it can be seen.
     pub fn field_area(&self, id: NodeId) -> Option<&Area> {
-        let mut fields = self.painting.fields.iter();
-        fields.find(|(field, _)| *field == id).map(|(_, area)| area)
+        self.field(id).map(|field| &field.area)
     }
 
     /// The text fields that the user can type in, with the row where they start.
     pub fn text_fields(&self) -> Vec<(NodeId, usize)> {
-        let is_usable = |id| {
-            matches!(self.control(id), Some(Control::Text { .. }))
-                && self
-                    .doc
-                    .get_node(id)
-                    .is_some_and(|node| forms::target(&self.doc, node).is_some())
-        };
         let fields = self.painting.fields.iter();
         fields
-            .filter(|(id, _)| is_usable(*id))
-            .map(|(id, area)| (*id, area.rows.start))
+            .filter(|field| field.is_usable && matches!(field.control, Control::Text { .. }))
+            .map(|field| (field.id, field.area.rows.start))
             .collect()
     }
 
     pub fn text(&self, field: NodeId) -> String {
-        let node = self.doc.get_node(field);
-        node.map(|node| self.entered.text(node)).unwrap_or_default()
+        self.field(field)
+            .map_or(String::new(), |field| field.text.clone())
     }
 
+    /// Stores what the user has typed in a field and is done with.
     pub fn set_text(&mut self, field: NodeId, text: String) -> Result<(), String> {
-        if text == self.text(field) {
-            return Ok(());
+        match &mut self.source {
+            // It has learned about every key already.
+            Source::Live(live) => live.tell(ToPage::Leave(field)),
+            Source::Still(still) if self.painting.text_of(field) != Some(&text) => {
+                still.entered.set_text(field, text);
+                self.repaint()?;
+            }
+            Source::Still(_) => {}
         }
-        self.entered.set_text(field, text);
-        self.repaint()
+        Ok(())
     }
 
     /// What a menu lets the user choose.
     pub fn choices(&self, select: NodeId) -> Vec<Choice> {
-        let choices = self
-            .doc
-            .get_node(select)
-            .map(|node| forms::choices(&self.doc, node));
-        let mut choices = choices.unwrap_or_default();
-        choices.retain(|choice| forms::is_choosable(&self.doc, choice.id));
-        choices
+        self.field(select)
+            .map_or(Vec::new(), |field| field.choices.clone())
     }
 
     pub fn chosen(&self, select: NodeId) -> Vec<NodeId> {
-        let node = self.doc.get_node(select);
-        node.map(|node| self.entered.chosen(&self.doc, node))
-            .unwrap_or_default()
+        self.field(select)
+            .map_or(Vec::new(), |field| field.chosen.clone())
     }
 
     pub fn takes_several(&self, select: NodeId) -> bool {
-        self.doc.get_node(select).is_some_and(forms::takes_several)
+        self.field(select).is_some_and(|field| field.takes_several)
     }
 
     pub fn choose(&mut self, select: NodeId, option: NodeId) -> Result<(), String> {
-        if let Some(node) = self.doc.get_node(select) {
-            self.entered.choose(&self.doc, node, option);
+        match &mut self.source {
+            Source::Live(live) => live.tell(ToPage::Choose { select, option }),
+            Source::Still(still) => {
+                if let Some(node) = still.doc.get_node(select) {
+                    still.entered.choose(&still.doc, node, option);
+                }
+                self.repaint()?;
+            }
         }
-        self.repaint()
+        Ok(())
     }
 
     /// Operates a control that has only one use. The page needs a [`Page::refit`] afterwards,
     /// because this can show or hide other parts of it.
     pub fn toggle(&mut self, control: NodeId) {
-        forms::toggle(&mut self.doc, control);
+        if let Source::Still(still) = &mut self.source {
+            forms::toggle(&mut still.doc, control);
+        }
     }
 
     /// Undoes everything the user entered in the form that a button belongs to. The page needs a
     /// [`Page::refit`] afterwards.
     pub fn reset(&mut self, button: NodeId) {
-        let node = self.doc.get_node(button);
-        if let Some(form) = node.and_then(|node| forms::owner(&self.doc, node)) {
-            self.entered.reset(&mut self.doc, form);
+        if let Source::Still(still) = &mut self.source {
+            let node = still.doc.get_node(button);
+            if let Some(form) = node.and_then(|node| forms::owner(&still.doc, node)) {
+                still.entered.reset(&mut still.doc, form);
+            }
         }
     }
 
     /// The request that sends the form a control belongs to.
     pub fn submit(&self, control: NodeId) -> Result<Request, String> {
-        self.entered.request(&self.doc, &self.url, control)
+        match &self.source {
+            Source::Still(still) => still.entered.send(&still.doc, &self.url, control),
+            Source::Live(_) => Err("This page sends its forms itself".into()),
+        }
     }
 
     /// Finds the row in a new painting that shows what is in the given row now.
     fn follow_row(&self, row: usize, new: &Painting) -> usize {
-        let new_rows: HashMap<NodeId, usize> = new.rows.iter().copied().collect();
+        let new_rows = new.rows.iter().map(|start| (start.node, start.row));
+        let new_rows: HashMap<NodeId, usize> = new_rows.collect();
         let moved = self
             .painting
             .rows
             .iter()
-            .filter_map(|(node, old)| Some((*old, *new_rows.get(node)?)));
+            .filter_map(|Start { node, row }| Some((*row, *new_rows.get(node)?)));
         // The last element that starts at this row or above it.
         let (old, new_row) = moved
             .clone()
@@ -260,12 +383,13 @@ impl Page {
 
     /// Whether resources are still on their way.
     pub fn is_waiting(&self) -> bool {
-        self.counts.pending() > 0
+        self.still().is_some_and(|still| still.counts.pending() > 0)
     }
 
     /// Whether resources have arrived that the page does not show yet.
     pub fn is_stale(&self) -> bool {
-        self.counts.finished() > self.used
+        self.still()
+            .is_some_and(|still| still.counts.finished() > still.used)
     }
 
     /// The full address of an image on this page.
@@ -295,17 +419,66 @@ pub fn resolve(page: &Url, href: &str) -> Result<Url, String> {
     }
 }
 
-/// Loads pages. Clones share connections and cookies.
+/// Loads pages. Clones share connections, cookies and everything else.
 #[derive(Clone)]
 pub struct Loader {
     client: Arc<Client>,
+    pub scripts: Arc<Scripts>,
+}
+
+/// Which pages may run scripts.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Allow {
+    /// The ones that the user has chosen.
+    Chosen,
+    None,
+    All,
+}
+
+/// How to show a page.
+#[derive(Clone, Copy)]
+pub struct Manner {
+    pub cols: usize,
+    pub rows: usize,
+    /// How long images may hold up the page. The ones that take longer only show after a
+    /// [`Page::refit`].
+    pub patience: Duration,
+    pub scripts: Allow,
+}
+
+/// A page as the server has sent it.
+struct Html {
+    url: Url,
+    text: String,
+    problem: Option<String>,
+    is_local: bool,
 }
 
 impl Loader {
-    pub fn new(jar: Jar) -> Result<Self, String> {
+    /// Uses the user's own cookies and everything else that Ocelot remembers.
+    pub fn open(shows_log: bool) -> Result<Self, String> {
+        let dir = files::data_dir().ok();
+        let file = |name: &str| Some(dir.as_ref()?.join(name));
+        let storage = file("storage").map_or_else(Storage::default, Storage::open);
+        let sites = Sites::open(file("script-sites"));
+        Self::new(Jar::open_default(), storage, sites, shows_log)
+    }
+
+    pub fn new(jar: Jar, storage: Storage, sites: Sites, shows_log: bool) -> Result<Self, String> {
+        let client = Arc::new(Client::new(jar)?);
+        let mut scripts = Scripts::new(client.clone(), storage, sites)?;
+        scripts.shows_log = shows_log;
         Ok(Self {
-            client: Arc::new(Client::new(jar)?),
+            client,
+            scripts: Arc::new(scripts),
         })
+    }
+
+    /// Remembers nothing, and leaves the user's own files alone.
+    #[cfg(test)]
+    pub fn forgetful() -> Self {
+        let sites = Sites::open(None);
+        Self::new(Jar::default(), Storage::default(), sites, false).unwrap()
     }
 
     async fn fetch(&self, request: Request) -> Result<Response, String> {
@@ -332,46 +505,116 @@ impl Loader {
         self.client.cookie_problem()
     }
 
-    /// Loads a page. Images may hold it up for `patience`, and only show after a
-    /// [`Page::refit`] if they take longer.
-    pub async fn load(
-        self,
-        mut request: Request,
-        cols: usize,
-        rows: usize,
-        patience: Duration,
-    ) -> Result<Page, String> {
+    /// Loads a page.
+    pub async fn load(self, mut request: Request, manner: Manner) -> Result<Page, String> {
+        for _ in 0..MAX_FORWARDS {
+            let html = self.load_html(request).await?;
+            let is_on = match manner.scripts {
+                Allow::Chosen => lock(&self.scripts.sites).contains(&html.url),
+                Allow::None => false,
+                Allow::All => true,
+            };
+            if !is_on {
+                return self.show(html, manner).await;
+            }
+            match self.run(html, manner).await? {
+                Started::Page(page) => return Ok(page),
+                Started::Forward(next) => request = next,
+            }
+        }
+        Err("The pages keep sending each other on".into())
+    }
+
+    async fn load_html(&self, mut request: Request) -> Result<Html, String> {
         let url = request.url.clone();
         request.headers.insert(ACCEPT, ACCEPT_PAGE);
         let Response {
             url: mut final_url,
             body,
+            kind,
             problem,
+            is_local,
         } = self.fetch(request).await?;
         // A server that reports a problem usually sends a page that explains it.
         let problem = problem.map(|status| format!("The server answered {status}"));
-        let html = to_html(&body).filter(|_| !(problem.is_some() && is_blank(&body)));
+        let html = to_html(&body, &kind).filter(|_| !(problem.is_some() && is_blank(&body)));
         let html = html.ok_or_else(|| match &problem {
             Some(problem) => format!("Could not load {url}. {problem}"),
             None => format!("{url} is not a page of text"),
         })?;
-
         if final_url.fragment().is_none() {
             final_url.set_fragment(url.fragment());
         }
+        Ok(Html {
+            url: final_url,
+            text: html.into_owned(),
+            problem,
+            is_local,
+        })
+    }
 
+    /// Starts a page with scripts, and waits until there is something to see.
+    async fn run(&self, html: Html, manner: Manner) -> Result<Started, String> {
+        let source = live::Source {
+            url: html.url.clone(),
+            html: html.text.clone(),
+            is_local: html.is_local,
+            cols: manner.cols,
+            rows: manner.rows,
+        };
+        let mut live = Live::start(self.scripts.clone(), source)?;
+        let mut early = Vec::new();
+        loop {
+            match poll_fn(|cx| live.poll_message(cx)).await {
+                // Many pages do nothing but send the user to another one.
+                Some(FromPage::Open(open)) => {
+                    return Ok(Started::Forward(live::request(&html.url, open)?));
+                }
+                Some(message) => {
+                    // It waits for the user to answer a question.
+                    let is_ready = matches!(message, FromPage::View(_) | FromPage::Ask { .. });
+                    early.push(message);
+                    if is_ready {
+                        break;
+                    }
+                }
+                None => {
+                    let mut page = self.show(html, manner).await?;
+                    page.problem = Some("The scripts of this page have crashed".into());
+                    return Ok(Started::Page(page));
+                }
+            }
+        }
+        // The page's address can have changed already, so everything has to be done in order.
+        live.keep(early);
+        let mut page = Page::live(html.url, live, manner.cols);
+        page.problem = html.problem;
+        Ok(Started::Page(page))
+    }
+
+    /// Lays out a page that does not run scripts.
+    async fn show(&self, html: Html, manner: Manner) -> Result<Page, String> {
+        let Manner {
+            cols,
+            rows,
+            patience,
+            ..
+        } = manner;
+        let Html {
+            url, text, problem, ..
+        } = html;
         let counts = Arc::new(Counts::default());
         let resources = Resources {
-            client: self.client,
+            client: self.client.clone(),
             counts: counts.clone(),
-            allow_files: final_url.scheme() == "file",
+            allow_files: url.scheme() == "file",
         };
         let mut doc = guarded(|| {
             parse(
-                &html,
+                &text,
                 cols,
                 rows,
-                Some(final_url.to_string()),
+                Some(url.to_string()),
                 Some(Arc::new(resources)),
             )
         })?;
@@ -394,12 +637,21 @@ impl Loader {
             let (started, used) = (counts.started(), counts.finished());
             guarded(|| doc.resolve_at_time_origin())?;
             if counts.started() == started || out_of_time {
-                let mut page = Page::new(final_url, doc, cols)?;
-                (page.counts, page.used, page.problem) = (counts, used, problem);
+                let mut page = Page::new(url, doc, cols)?;
+                page.problem = problem;
+                if let Source::Still(still) = &mut page.source {
+                    (still.counts, still.used) = (counts, used);
+                }
                 return Ok(page);
             }
         }
     }
+}
+
+enum Started {
+    Page(Page),
+    /// The page has sent the user to another one before it showed anything.
+    Forward(Request),
 }
 
 /// Fetches what one page asks for, and keeps count so that the page knows when it is complete.
@@ -477,18 +729,30 @@ fn is_blank(bytes: &[u8]) -> bool {
 }
 
 /// The page's HTML. Plain text is wrapped to keep its lines, and other files give nothing.
-fn to_html(bytes: &[u8]) -> Option<Cow<'_, str>> {
-    const TAGS: [&str; 10] = [
+fn to_html<'a>(bytes: &'a [u8], kind: &str) -> Option<Cow<'a, str>> {
+    /// How pages start when nobody says that they are one.
+    const STARTS: [&str; 21] = [
         "<!doctype",
+        "<!--",
+        "<?xml",
         "<html",
         "<head",
         "<body",
         "<title",
         "<meta",
+        "<link",
+        "<style",
+        "<script",
+        "<iframe",
         "<div",
-        "<p",
-        "<h1",
         "<table",
+        "<font",
+        "<h1",
+        "<br",
+        "<center",
+        "<p",
+        "<a",
+        "<b",
     ];
     let start = &bytes[..bytes.len().min(4096)];
     if start.contains(&0) {
@@ -496,14 +760,27 @@ fn to_html(bytes: &[u8]) -> Option<Cow<'_, str>> {
     }
     let text = String::from_utf8_lossy(bytes);
     let start = String::from_utf8_lossy(start).to_ascii_lowercase();
-    if TAGS.iter().any(|tag| start.contains(tag)) {
+    let start = start.trim_start_matches('\u{feff}').trim_start();
+    // The server has to be believed when it says that this is only text. Someone else may have
+    // written it, and the scripts of a page can do whatever the user can do on its site.
+    let is_page = match kind {
+        "text/html" | "application/xhtml+xml" => true,
+        "text/xml" | "application/xml" => start.contains("<html"),
+        "" => STARTS.iter().any(|tag| {
+            let rest = start.strip_prefix(tag);
+            let is_whole = |rest: &str| !rest.starts_with(|c: char| c.is_ascii_alphanumeric());
+            rest.is_some_and(|rest| tag.starts_with("<!") || is_whole(rest))
+        }),
+        _ => false,
+    };
+    if is_page {
         return Some(text);
     }
     let escaped = text.replace('&', "&amp;").replace('<', "&lt;");
     Some(format!("<!doctype html><pre style='white-space:pre-wrap'>\n{escaped}</pre>").into())
 }
 
-fn viewport(cols: usize, rows: usize) -> Viewport {
+pub fn viewport(cols: usize, rows: usize) -> Viewport {
     let (width, height) = (cols as f64 * CELL_W, rows as f64 * CELL_H);
     Viewport::new(width as u32, height as u32, 1.0, ColorScheme::Light)
 }

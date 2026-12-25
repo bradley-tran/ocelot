@@ -4,13 +4,14 @@ use std::collections::HashMap;
 
 use blitz_dom::{BaseDocument, Node, NodeId};
 use blitz_traits::net::{Body, Method, Request};
+use serde::{Deserialize, Serialize};
 use stylo_dom::ElementState;
 use url::{Url, form_urlencoded};
 
 use crate::dom::{around, attr, inside, plain_text, tag};
 use crate::page::resolve;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Control {
     Text {
         multiline: bool,
@@ -82,13 +83,27 @@ pub fn owner(doc: &BaseDocument, control: &Node) -> Option<NodeId> {
         .map(|form| form.id)
 }
 
+/// Everything that belongs to a form, in page order.
+pub fn controls(doc: &BaseDocument, form: NodeId) -> Vec<NodeId> {
+    inside(doc, doc.root_node().id)
+        .filter(|node| {
+            matches!(
+                tag(node),
+                "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"
+            )
+        })
+        .filter(|node| attr(node, "type") != Some("image") && owner(doc, node) == Some(form))
+        .map(|node| node.id)
+        .collect()
+}
+
 /// The part of the page that this heading opens and closes.
 fn details(doc: &BaseDocument, summary: &Node) -> Option<NodeId> {
     let parent = doc.get_node(summary.parent?)?;
     (tag(parent) == "details").then_some(parent.id)
 }
 
-fn is_disabled(doc: &BaseDocument, control: &Node) -> bool {
+pub fn is_disabled(doc: &BaseDocument, control: &Node) -> bool {
     if attr(control, "disabled").is_some() {
         return true;
     }
@@ -140,6 +155,18 @@ pub fn toggle(doc: &mut BaseDocument, id: NodeId) {
     check(doc, changes);
 }
 
+/// Checks or clears a box. Picking a radio button clears the others of its group.
+pub fn set_checked(doc: &mut BaseDocument, id: NodeId, checked: bool) {
+    let is_radio = doc
+        .get_node(id)
+        .is_some_and(|node| Control::of(node) == Some(Control::Radio));
+    if is_radio && checked {
+        toggle(doc, id);
+    } else {
+        check(doc, vec![(id, checked)]);
+    }
+}
+
 fn check(doc: &mut BaseDocument, changes: Vec<(NodeId, bool)>) {
     for (id, checked) in changes {
         doc.snapshot_node_and(id, ElementState::CHECKED, |node| {
@@ -152,8 +179,9 @@ fn check(doc: &mut BaseDocument, changes: Vec<(NodeId, bool)>) {
 }
 
 /// One line of a menu.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Choice {
+    #[serde(with = "crate::dom::id")]
     pub id: NodeId,
     pub label: String,
 }
@@ -216,12 +244,22 @@ impl Entered {
         self.texts.insert(field, text);
     }
 
+    /// A field's text, unless it is still the original one.
+    pub fn changed_text(&self, field: &Node) -> Option<String> {
+        self.texts.get(&field.id).cloned()
+    }
+
     /// The options that are chosen in a menu.
     pub fn chosen(&self, doc: &BaseDocument, select: &Node) -> Vec<NodeId> {
-        if let Some(chosen) = self.chosen.get(&select.id) {
-            return chosen.clone();
-        }
         let options = choices(doc, select);
+        if let Some(chosen) = self.chosen.get(&select.id) {
+            // Scripts can take away options.
+            let is_there = |id: &&NodeId| options.iter().any(|option| option.id == **id);
+            let chosen: Vec<_> = chosen.iter().filter(is_there).copied().collect();
+            if !chosen.is_empty() || takes_several(select) {
+                return chosen;
+            }
+        }
         let is_selected = |option: &&Choice| {
             doc.get_node(option.id)
                 .is_some_and(|node| attr(node, "selected").is_some())
@@ -237,6 +275,16 @@ impl Entered {
                 .find(|id| is_choosable(doc, *id))
         };
         selected.last().or_else(first).into_iter().collect()
+    }
+
+    pub fn set_chosen(&mut self, select: NodeId, options: Vec<NodeId>) {
+        self.chosen.insert(select, options);
+    }
+
+    /// Forgets the controls that no longer exist.
+    pub fn forget(&mut self, doc: &BaseDocument) {
+        self.texts.retain(|id, _| doc.get_node(*id).is_some());
+        self.chosen.retain(|id, _| doc.get_node(*id).is_some());
     }
 
     /// Chooses an option, or takes it back if the menu allows several and has it already.
@@ -269,23 +317,33 @@ impl Entered {
 
     /// What to ask the server for when the user sends a form, either with one of its buttons or by
     /// pressing Enter in one of its fields.
+    pub fn send(&self, doc: &BaseDocument, page: &Url, control: NodeId) -> Result<Request, String> {
+        let form = doc
+            .get_node(control)
+            .and_then(|control| owner(doc, control))
+            .ok_or("This field is not part of a form, so it cannot be sent")?;
+        let is_button =
+            |node: &&Node| Control::of(node) == Some(Control::Submit) && !is_disabled(doc, node);
+        let button = doc.get_node(control).filter(is_button);
+        let button = button.map(|button| button.id);
+        self.request(
+            doc,
+            page,
+            form,
+            button.or_else(|| default_button(doc, form)),
+        )
+    }
+
+    /// What to ask the server for to send a form with the given button, or without one.
     pub fn request(
         &self,
         doc: &BaseDocument,
         page: &Url,
-        control: NodeId,
+        form: NodeId,
+        button: Option<NodeId>,
     ) -> Result<Request, String> {
-        let form = doc
-            .get_node(control)
-            .and_then(|control| doc.get_node(owner(doc, control)?))
-            .ok_or("This field is not part of a form, so it cannot be sent")?;
-        let is_button = |node: &&Node| {
-            Control::of(node) == Some(Control::Submit)
-                && owner(doc, node) == Some(form.id)
-                && !is_disabled(doc, node)
-        };
-        let button = doc.get_node(control).filter(is_button);
-        let button = button.or_else(|| inside(doc, doc.root_node().id).find(is_button));
+        let form = doc.get_node(form).ok_or("This form no longer exists")?;
+        let button = button.and_then(|button| doc.get_node(button));
         // A button can override how its form is sent.
         let setting = |on_button: &str, on_form: &str| {
             button
@@ -316,22 +374,7 @@ impl Entered {
                 url_encoded(&pairs),
             )
         };
-        let mut request = Request::get(url);
-        request.method = Method::POST;
-        request.content_type = Some(content_type);
-        request.body = Body::Bytes(body.into());
-        // Servers check where a form came from, to refuse the ones that other sites sent.
-        let origin = page.origin();
-        let headers = [
-            ("origin", Some(origin.ascii_serialization())),
-            ("referer", referer(page, &request.url)),
-        ];
-        for (name, value) in headers {
-            if let Some(value) = value.and_then(|value| value.parse().ok()) {
-                request.headers.insert(name, value);
-            }
-        }
-        Ok(request)
+        Ok(post(page, url, content_type, body))
     }
 
     fn pairs(&self, doc: &BaseDocument, form: NodeId, button: Option<NodeId>) -> Vec<Pair> {
@@ -401,6 +444,18 @@ impl Entered {
     }
 }
 
+/// The button that Enter presses in the fields of a form.
+pub fn default_button(doc: &BaseDocument, form: NodeId) -> Option<NodeId> {
+    let is_button = |node: &&Node| {
+        Control::of(node) == Some(Control::Submit)
+            && owner(doc, node) == Some(form)
+            && !is_disabled(doc, node)
+    };
+    inside(doc, doc.root_node().id)
+        .find(is_button)
+        .map(|button| button.id)
+}
+
 /// Forms end lines the way HTTP does.
 fn with_crlf(text: &str) -> String {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -443,9 +498,29 @@ fn multipart(pairs: &[Pair]) -> (String, String) {
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
+/// A request that sends a form.
+pub fn post(page: &Url, url: Url, content_type: String, body: String) -> Request {
+    let mut request = Request::get(url);
+    request.method = Method::POST;
+    request.content_type = Some(content_type);
+    request.body = Body::Bytes(body.into());
+    // Servers check where a form came from, to refuse the ones that other sites sent.
+    let origin = page.origin();
+    let headers = [
+        ("origin", Some(origin.ascii_serialization())),
+        ("referer", referer(page, &request.url)),
+    ];
+    for (name, value) in headers {
+        if let Some(value) = value.and_then(|value| value.parse().ok()) {
+            request.headers.insert(name, value);
+        }
+    }
+    request
+}
+
 /// The address that a page tells a server the user came from. Other sites only learn the page's
 /// site, and connections that anyone can read learn nothing about an encrypted page.
-fn referer(page: &Url, target: &Url) -> Option<String> {
+pub fn referer(page: &Url, target: &Url) -> Option<String> {
     if !matches!(page.scheme(), "http" | "https")
         || (page.scheme() == "https" && target.scheme() != "https")
     {

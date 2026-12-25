@@ -1,0 +1,362 @@
+// The parts that everything else is built with.
+//
+// All files in this folder are one function, which gets `host`: what the page's process can do for
+// scripts. Nothing here is visible to the page unless it is exposed.
+
+const g = globalThis;
+
+/** Adds members that do not show up when a script lists what an object has. */
+const hide = (target, members) => {
+  for (const key of Reflect.ownKeys(members)) {
+    const member = Object.getOwnPropertyDescriptor(members, key);
+    Object.defineProperty(target, key, { ...member, enumerable: false, configurable: true });
+  }
+  return target;
+};
+
+/** Makes things available to the page. */
+const expose = (members) => {
+  for (const [name, value] of Object.entries(members)) {
+    Object.defineProperty(g, name, { value, writable: true, configurable: true, enumerable: false });
+    if (typeof value === "function" && value.prototype && !Object.hasOwn(value.prototype, Symbol.toStringTag)) {
+      hide(value.prototype, { [Symbol.toStringTag]: name });
+    }
+  }
+};
+
+/**
+ * What nodes can do, by name. Pages replace these functions with ones that call the old ones, so if
+ * one of ours called another through the node, that could go on forever.
+ */
+const OWN = {};
+
+const illegal = () => {
+  throw new TypeError("Illegal constructor");
+};
+
+/** An interface that pages only look for, or that has nothing to offer here. */
+const emptyClass = (name) => ({ [name]: class { constructor() { illegal(); } } })[name];
+
+const describe = (error) => {
+  if (!(error instanceof Error) && !(error instanceof DOMException)) return `${typeof error}: ${String(error)}`;
+  const place = String(error.stack ?? "").split("\n").slice(0, 3).map((line) => line.trim()).join(" < ");
+  return `${error.name}: ${error.message}${place ? ` (${place})` : ""}`;
+};
+
+const report = (what, error) => {
+  try {
+    host.report(`${what}: ${describe(error)}`.slice(0, 2000));
+  } catch {
+    host.report(what);
+  }
+};
+
+// === Timers ===
+const timers = new Map();
+let lastTimer = 0;
+let timerDepth = 0;
+
+const setTimer = (callback, delay, repeats, args) => {
+  const depth = timerDepth + 1;
+  delay = Math.max(Number(delay) || 0, depth > 5 || repeats ? 4 : 0);
+  const id = ++lastTimer;
+  timers.set(id, { callback, delay, repeats, args, depth, time: host.now() + delay });
+  return id;
+};
+
+/** Does something as soon as the scripts that are running now are done. */
+const later = (callback) => {
+  timers.set(++lastTimer, { callback, delay: 0, repeats: false, args: [], depth: 0, time: host.now() });
+};
+
+const nextTimer = () => {
+  let next = null;
+  for (const [id, timer] of timers) if (!next || timer.time < next.time) next = { id, time: timer.time };
+  return next;
+};
+
+const runTimer = () => {
+  const next = nextTimer();
+  if (!next || next.time > host.now()) return;
+  const timer = timers.get(next.id);
+  if (timer.repeats) {
+    timers.delete(next.id);
+    timer.time = host.now() + timer.delay;
+    timers.set(next.id, timer);
+  } else timers.delete(next.id);
+  timerDepth = timer.depth;
+  try {
+    if (typeof timer.callback === "function") timer.callback.apply(g, timer.args);
+    else host.run(String(timer.callback), "timer");
+  } catch (error) {
+    reportError(error, "timer");
+  } finally {
+    timerDepth = 0;
+  }
+};
+
+expose({
+  setTimeout: function setTimeout(callback, delay, ...args) { return setTimer(callback, delay, false, args); },
+  setInterval: function setInterval(callback, delay, ...args) { return setTimer(callback, delay, true, args); },
+  clearTimeout: function clearTimeout(id) { timers.delete(Number(id)); },
+  clearInterval: function clearInterval(id) { timers.delete(Number(id)); },
+});
+
+// === Text and bytes ===
+const bytesOf = (data) =>
+  data instanceof ArrayBuffer ? new Uint8Array(data)
+  : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+  : new Uint8Array(0);
+
+class TextEncoder {
+  get encoding() { return "utf-8"; }
+  encode(text = "") { return host.encode(String(text)); }
+  encodeInto(text, target) {
+    let read = 0, written = 0;
+    for (const letter of String(text)) {
+      const bytes = host.encode(letter);
+      if (written + bytes.length > target.length) break;
+      target.set(bytes, written);
+      written += bytes.length;
+      read += letter.length;
+    }
+    return { read, written };
+  }
+}
+
+class TextDecoder {
+  #kind;
+  #rest = new Uint8Array(0);
+  constructor(label = "utf-8", options = {}) {
+    const name = String(label).trim().toLowerCase();
+    this.#kind = /^utf-?8$|^unicode-1-1-utf-8$/.test(name) ? "utf-8"
+      : /^utf-?16(le)?$/.test(name) ? "utf-16le"
+      : /^(iso-?8859-1|latin-?1|ascii|us-ascii|windows-1252|cp1252|l1)$/.test(name) ? "windows-1252" : null;
+    if (!this.#kind) throw new RangeError(`The encoding ${label} is not supported`);
+    this.fatal = !!options.fatal;
+    this.ignoreBOM = !!options.ignoreBOM;
+  }
+  get encoding() { return this.#kind; }
+  decode(data, options) {
+    let bytes = data === undefined ? new Uint8Array(0) : bytesOf(data);
+    if (this.#rest.length) {
+      const all = new Uint8Array(this.#rest.length + bytes.length);
+      all.set(this.#rest);
+      all.set(bytes, this.#rest.length);
+      bytes = all;
+    }
+    let end = bytes.length;
+    if (options?.stream) {
+      if (this.#kind === "utf-16le") end -= end % 2;
+      // A letter can be cut in half where one part of the data ends.
+      else if (this.#kind === "utf-8") {
+        for (let back = 1; back <= Math.min(3, bytes.length); back++) {
+          const byte = bytes[bytes.length - back];
+          if (byte < 0x80) break;
+          if (byte >= 0xc0) {
+            if (back < (byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : 2)) end -= back;
+            break;
+          }
+        }
+      }
+    }
+    this.#rest = bytes.slice(end);
+    bytes = bytes.subarray(0, end);
+    if (this.#kind === "utf-16le") {
+      let text = "";
+      for (let i = 0; i + 1 < bytes.length; i += 2) text += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
+      return text;
+    }
+    const text = host.decode(bytes, this.#kind === "utf-8" ? (this.fatal ? "strict" : "") : "latin1");
+    if (text === undefined || text === null) throw new TypeError("The data is not valid UTF-8");
+    return !this.ignoreBOM && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  }
+}
+expose({ TextEncoder, TextDecoder });
+const decodeText = (bytes) => host.decode(bytes, "");
+
+// === Addresses ===
+const URL_PARTS = ["href", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash", "origin"];
+
+const decodeForm = (text) => {
+  text = text.replace(/\+/g, " ");
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    const bytes = [];
+    const source = host.encode(text);
+    for (let i = 0; i < source.length; i++) {
+      const hex = source[i] === 37 ? parseInt(String.fromCharCode(source[i + 1], source[i + 2]), 16) : NaN;
+      if (Number.isNaN(hex)) bytes.push(source[i]);
+      else { bytes.push(hex); i += 2; }
+    }
+    return decodeText(Uint8Array.from(bytes));
+  }
+};
+const encodeForm = (text) =>
+  encodeURIComponent(String(text).toWellFormed()).replace(/%20/g, "+").replace(/[!'()~]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+
+class URLSearchParams {
+  #list = [];
+  #changed = () => {};
+  constructor(init = "") {
+    if (typeof init === "object" && init !== null && !(init instanceof String)) {
+      if (typeof init[Symbol.iterator] === "function") {
+        for (const [name, value] of init) this.#list.push([String(name), String(value)]);
+      } else for (const name of Object.keys(init)) this.#list.push([name, String(init[name])]);
+    } else this.#read(String(init));
+  }
+  #read(text) {
+    const parts = text.replace(/^\?/, "").split("&").filter(Boolean);
+    this.#list = parts.map((part) => {
+      const at = part.indexOf("=");
+      return at < 0 ? [decodeForm(part), ""] : [decodeForm(part.slice(0, at)), decodeForm(part.slice(at + 1))];
+    });
+  }
+  /** Keeps the parameters and the address they belong to the same. */
+  static attach(url, change) {
+    const params = new URLSearchParams(url.search);
+    params.#changed = () => change(params.toString());
+    return { params, update: () => params.#read(url.search) };
+  }
+  get size() { return this.#list.length; }
+  append(name, value) { this.#list.push([String(name), String(value)]); this.#changed(); }
+  delete(name, value) {
+    this.#list = this.#list.filter((pair) => pair[0] !== String(name) || (value !== undefined && pair[1] !== String(value)));
+    this.#changed();
+  }
+  get(name) { return this.#list.find((pair) => pair[0] === String(name))?.[1] ?? null; }
+  getAll(name) { return this.#list.filter((pair) => pair[0] === String(name)).map((pair) => pair[1]); }
+  has(name, value) { return this.#list.some((pair) => pair[0] === String(name) && (value === undefined || pair[1] === String(value))); }
+  set(name, value) {
+    const first = this.#list.find((pair) => pair[0] === String(name));
+    if (!first) return this.append(name, value);
+    first[1] = String(value);
+    this.#list = this.#list.filter((pair) => pair === first || pair[0] !== String(name));
+    this.#changed();
+  }
+  sort() { this.#list.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this.#changed(); }
+  forEach(callback, self) { for (const [name, value] of this) callback.call(self, value, name, this); }
+  *entries() { for (const pair of this.#list) yield [...pair]; }
+  *keys() { for (const pair of this.#list) yield pair[0]; }
+  *values() { for (const pair of this.#list) yield pair[1]; }
+  [Symbol.iterator]() { return this.entries(); }
+  toString() { return this.#list.map(([name, value]) => `${encodeForm(name)}=${encodeForm(value)}`).join("&"); }
+}
+
+const blobs = new Map();
+
+class URL {
+  #parts;
+  #query = null;
+  constructor(url, base) {
+    this.#parts = host.parse_url(String(url), base === undefined ? "" : String(base));
+    if (!this.#parts) throw new TypeError(`Invalid URL: ${url}`);
+  }
+  static canParse(url, base) { return !!host.parse_url(String(url), base === undefined ? "" : String(base)); }
+  static parse(url, base) { return URL.canParse(url, base) ? new URL(url, base) : null; }
+  static createObjectURL(blob) {
+    const url = `blob:${g.origin}/${crypto.randomUUID()}`;
+    blobs.set(url, blob);
+    return url;
+  }
+  static revokeObjectURL(url) { blobs.delete(String(url)); }
+  static {
+    URL_PARTS.forEach((part, index) => {
+      Object.defineProperty(URL.prototype, part, {
+        enumerable: true,
+        configurable: true,
+        get() { return this.#parts[index]; },
+        set: part === "origin" ? undefined : function (value) {
+          const parts = host.change_url(this.#parts[0], part, String(value));
+          if (part === "href" && !host.parse_url(String(value), "")) throw new TypeError(`Invalid URL: ${value}`);
+          this.#parts = parts;
+          this.#query?.update();
+        },
+      });
+    });
+  }
+  get searchParams() {
+    this.#query ??= URLSearchParams.attach(this, (query) => { this.#parts = host.change_url(this.#parts[0], "search", query); });
+    return this.#query.params;
+  }
+  toString() { return this.#parts[0]; }
+  toJSON() { return this.#parts[0]; }
+}
+expose({ URL, URLSearchParams });
+
+// === Copies ===
+const cannotCopy = (value) => new DOMException(`${typeof value === "function" ? "A function" : Object.prototype.toString.call(value)} could not be cloned`, "DataCloneError");
+
+const copyValue = (value, known = new Map()) => {
+  if (typeof value === "function" || typeof value === "symbol") throw cannotCopy(value);
+  if (typeof value !== "object" || value === null) return value;
+  if (known.has(value)) return known.get(value);
+  const keep = (copy) => { known.set(value, copy); return copy; };
+  if (value instanceof Date) return keep(new Date(value.getTime()));
+  if (value instanceof RegExp) return keep(new RegExp(value.source, value.flags));
+  if (value instanceof ArrayBuffer) return keep(value.slice(0));
+  if (ArrayBuffer.isView(value)) {
+    const buffer = copyValue(value.buffer, known);
+    return keep(value instanceof DataView ? new DataView(buffer, value.byteOffset, value.byteLength) : new value.constructor(buffer, value.byteOffset, value.length));
+  }
+  if (value instanceof Boolean || value instanceof Number || value instanceof String) return keep(Object(value.valueOf()));
+  if (value instanceof Map) {
+    const copy = keep(new Map());
+    for (const [key, item] of value) copy.set(copyValue(key, known), copyValue(item, known));
+    return copy;
+  }
+  if (value instanceof Set) {
+    const copy = keep(new Set());
+    for (const item of value) copy.add(copyValue(item, known));
+    return copy;
+  }
+  if (value instanceof Error) {
+    const made = keep(new ({ EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }[value.name] ?? Error)(value.message));
+    if ("cause" in value) hide(made, { cause: copyValue(value.cause, known) });
+    return made;
+  }
+  if (g.Blob && value instanceof g.Blob) return keep(value);
+  if (value instanceof EventTarget || value instanceof Promise || value instanceof WeakMap || value instanceof WeakSet || value instanceof Event) throw cannotCopy(value);
+  const copy = keep(Array.isArray(value) ? new Array(value.length) : {});
+  for (const key of Object.keys(value)) copy[key] = copyValue(value[key], known);
+  return copy;
+};
+expose({ structuredClone: function structuredClone(value) { return copyValue(value); } });
+
+// === Patterns ===
+/** The same pattern, but it does not look further than the start of the text. */
+const ANCHORED = Symbol("anchored");
+/** Whether everything that a pattern can match begins at the start of the text. */
+const isAnchored = ({ source, flags }) => {
+  if (source[0] !== "^" || /[gmy]/.test(flags)) return false;
+  let depth = 0, isInSet = false;
+  for (let i = 1; i < source.length; i++) {
+    const c = source[i];
+    if (c === "\\") i++;
+    else if (isInSet) isInSet = c !== "]";
+    else if (c === "[") isInSet = true;
+    else if (c === "(") depth++;
+    else if (c === ")") depth--;
+    else if (c === "|" && depth === 0) return false;
+  }
+  return true;
+};
+const { exec } = RegExp.prototype;
+hide(RegExp.prototype, {
+  /**
+   * The engine looks for a match everywhere in the text, even if there can only be one at the start.
+   * Programs that take a long text apart from the front would take forever because of that.
+   */
+  exec(text) {
+    if (typeof text !== "string" || text.length < 500) return exec.call(this, text);
+    let twin = this[ANCHORED];
+    if (twin === undefined) {
+      twin = isAnchored(this) ? new RegExp(this.source, `${this.flags}y`) : null;
+      if (Object.isExtensible(this)) hide(this, { [ANCHORED]: twin });
+    }
+    if (!twin) return exec.call(this, text);
+    twin.lastIndex = 0;
+    return exec.call(twin, text);
+  },
+});

@@ -1,0 +1,1198 @@
+//! The page as its scripts see it: every way in which they can look at it or change it.
+//!
+//! These are small steps that work on element ids. The rules of the web's own interfaces, such as
+//! events and custom elements, are written in JavaScript on top of them, in the `web` folder.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use blitz_dom::node::{Attribute, ImageData};
+use blitz_dom::{
+    BaseDocument, BoundingRect, CopyStyleGetters, DocumentConfig, DocumentMutator,
+    HtmlParserProvider, LocalName, Node, NodeData, NodeId, QualName, ns, parse_media_query,
+};
+use blitz_html::{HtmlDocument, HtmlProvider};
+use rquickjs::{Array, Ctx, FromJs, Function, IntoJs, Object, Result, Value};
+use style::computed_values::visibility::T as Visibility;
+use style::computed_values::white_space_collapse::T as WhiteSpace;
+use style::values::specified::box_::DisplayOutside;
+use style::values::specified::ui::CursorKind;
+use url::Url;
+
+use crate::dom::{around, attr, inside, tag};
+use crate::fixes::Fixes;
+use crate::forms::{self, Control, Entered};
+use crate::page::{guarded, viewport};
+use crate::paint::{self, Painting};
+
+use super::engine::Shared;
+
+/// Names of elements that stand for other kinds of nodes, which Blitz does not have. No real
+/// element can have a name like this.
+pub const FRAGMENT: &str = "#document-fragment";
+const DOCUMENT: &str = "#document";
+/// Holds what a component shows in place of its own content. Blitz has no such shadow trees.
+const SHADOW: &str = "ocelot-shadow";
+/// Attributes that start like this are Ocelot's own, so scripts do not see them.
+const OWN: &str = "ocelot-";
+/// Marks popovers that are open, which Blitz has no notion of. The styles in `page.rs` use it.
+const OPEN_POPOVER: &str = "ocelot-open";
+/// Marks a component that shows nothing of its own content.
+const REPLACED: &str = "ocelot-replaced";
+
+/// Reads the HTML that scripts put into the page.
+struct Reader;
+
+impl HtmlParserProvider for Reader {
+    fn parse_inner_html<'m, 'doc>(
+        &self,
+        mutator: &'m mut DocumentMutator<'doc>,
+        element: NodeId,
+        html: &str,
+    ) {
+        HtmlProvider.parse_inner_html(mutator, element, html);
+    }
+
+    /// Pages inside the page are not shown, so there is no use in loading their images.
+    fn parse_document(&self, _: &str, config: DocumentConfig) -> Box<dyn blitz_dom::Document> {
+        Box::new(HtmlDocument::from_markup("", config))
+    }
+}
+
+pub struct Document {
+    pub doc: BaseDocument,
+    pub entered: Entered,
+    fixes: Fixes,
+    /// Nodes that scripts must not come across. See [`SHADOW`].
+    hidden: HashSet<NodeId>,
+    /// Boxes that were checked or cleared before they became part of the page.
+    checks: HashMap<NodeId, bool>,
+    /// Elements whose scripts wait for clicks.
+    listening: HashSet<NodeId>,
+    /// Nodes outside the page that scripts have made or taken out, with everything in them.
+    loose: HashSet<NodeId>,
+    /// How many of these there were after the last cleaning up.
+    in_use: usize,
+    /// Whether the last layout may be out of date.
+    is_stale: bool,
+    /// Whether the user may be looking at something that is out of date.
+    pub has_changed: bool,
+    /// Which part of the page is on screen, in pixels.
+    pub scroll: f64,
+    /// Whether a script has moved the page to another part.
+    pub has_scrolled: bool,
+}
+
+impl Document {
+    pub fn new(mut doc: BaseDocument) -> Self {
+        // Scripts often measure something after each change, which is only bearable if that does
+        // not lay out the whole page again.
+        doc.set_incremental_layout(true);
+        doc.set_html_parser_provider(Arc::new(Reader));
+        Self {
+            doc,
+            entered: Entered::default(),
+            fixes: Fixes::default(),
+            hidden: HashSet::new(),
+            checks: HashMap::new(),
+            listening: HashSet::new(),
+            loose: HashSet::new(),
+            in_use: 0,
+            is_stale: true,
+            has_changed: true,
+            scroll: 0.0,
+            has_scrolled: false,
+        }
+    }
+
+    pub fn touch(&mut self) {
+        (self.is_stale, self.has_changed) = (true, true);
+    }
+
+    /// Whether the page has the styles that it cannot be shown without.
+    pub fn has_styles(&self) -> bool {
+        !self.doc.has_pending_critical_resources()
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.doc.set_viewport(viewport(cols, rows));
+        self.touch();
+    }
+
+    /// Makes styles and positions match what scripts have changed.
+    fn lay_out(&mut self) {
+        if self.is_stale {
+            self.mark_replaced();
+            if guarded(|| self.doc.resolve_at_frame_time()).is_err() {
+                // Updating only what has changed is new in Blitz, and has more bugs than the rest.
+                self.doc.set_incremental_layout(false);
+                self.doc.resolve_at_frame_time();
+            }
+            // It does nothing while stylesheets are missing.
+            self.is_stale = self.doc.has_pending_critical_resources();
+        }
+    }
+
+    /// Finds the components that have no slot for their own content, which is only there for
+    /// browsers that do not know components.
+    fn mark_replaced(&mut self) {
+        let mut changes = Vec::new();
+        for shadow in self.hidden.iter().filter_map(|id| self.doc.get_node(*id)) {
+            let Some(host) = shadow.parent.and_then(|id| self.doc.get_node(id)) else {
+                continue;
+            };
+            let children = shadow.children.iter();
+            let mut children = children.filter_map(|id| self.doc.get_node(*id));
+            let is_replaced = tag(shadow) == SHADOW
+                && children.any(|node| !matches!(tag(node), "style" | "link"))
+                && !inside(&self.doc, shadow.id).any(|node| tag(node) == "slot");
+            if is_replaced != attr(host, REPLACED).is_some() {
+                changes.push((Id(host.id), is_replaced));
+            }
+        }
+        for (host, is_replaced) in changes {
+            if is_replaced {
+                self.set_attr(host, REPLACED, "");
+            } else {
+                self.remove_attr(host, REPLACED);
+            }
+        }
+    }
+
+    /// Draws the page. The drawing also has the corrections that pages without scripts get.
+    pub fn paint(&mut self, cols: usize) -> std::result::Result<Painting, String> {
+        let page = self;
+        guarded(move || {
+            page.lay_out();
+            page.fixes.apply(&mut page.doc);
+            page.is_stale = false;
+            page.has_changed = false;
+            let mut clickable = HashSet::new();
+            if let Some(root) = page.doc.try_root_element() {
+                page.find_clickable(root, false, &mut clickable);
+            }
+            let is_clickable = |node: &Node| clickable.contains(&node.id);
+            paint::paint(&page.doc, &page.entered, Some(&is_clickable), cols)
+        })
+    }
+
+    /// Collects the elements that do something when they are picked because of the page's scripts.
+    /// Gives how many things inside the given one can be picked.
+    fn find_clickable(&self, node: &Node, in_hand: bool, found: &mut HashSet<NodeId>) -> usize {
+        /// A list or a whole app often has one listener for everything in it. Picking the list
+        /// itself does nothing then.
+        const FEW: usize = 3;
+        let cursor = node.primary_styles();
+        let has_hand = cursor
+            .is_some_and(|style| style.get_inherited_ui().cursor.keyword == CursorKind::Pointer);
+        let children = node.children.iter().filter_map(|id| self.doc.get_node(*id));
+        let mut inner = 0;
+        for child in children.filter(|child| child.is_element()) {
+            inner += self.find_clickable(child, has_hand, found);
+        }
+        let is_wanted = is_scripted_control(node)
+            || (inner <= FEW && self.listening.contains(&node.id) && can_listen(node))
+            // The hand is inherited, so what the page means is the outermost element that has it.
+            || (inner == 0 && has_hand && !in_hand && can_listen(node));
+        if is_wanted {
+            found.insert(node.id);
+        }
+        let is_control = Control::of(node).is_some() || tag(node) == "a";
+        inner + usize::from(is_wanted || is_control)
+    }
+
+    fn is_seen(&self, node: NodeId) -> bool {
+        !self.fixes.is_added(node) && !self.hidden.contains(&node)
+    }
+
+    fn node(&self, id: Id) -> Option<&Node> {
+        self.doc.get_node(id.0)
+    }
+
+    /// The shadow tree that a node is in, if it is in one.
+    fn shadow_of(&self, node: NodeId) -> Option<NodeId> {
+        if self.hidden.is_empty() {
+            return None;
+        }
+        let mut around = around(&self.doc, node);
+        around.find(|node| tag(node) == SHADOW).map(|node| node.id)
+    }
+
+    /// Whether a search from the first node may come across the second one. What is inside a shadow
+    /// tree is only found from there.
+    fn may_find(&self, from: NodeId, found: NodeId) -> bool {
+        let is_shadow = self
+            .doc
+            .get_node(from)
+            .is_some_and(|node| tag(node) == SHADOW);
+        let tree = if is_shadow {
+            Some(from)
+        } else {
+            self.shadow_of(from)
+        };
+        self.is_seen(found) && self.shadow_of(found) == tree
+    }
+
+    fn find_all(&mut self, from: Id, selector: &str) -> Option<Vec<NodeId>> {
+        let mut found = self.select(from, selector, |doc, id, selector| {
+            Some(doc.query_selector_all_in(id, selector).ok()?.to_vec())
+        })?;
+        found.retain(|node| self.may_find(from.0, *node));
+        Some(found)
+    }
+
+    fn is_shown(&self, id: NodeId) -> bool {
+        let node = self.doc.get_node(id);
+        node.is_some_and(|node| node.flags.is_in_document())
+    }
+
+    /// Whether an element takes part in the layout.
+    fn has_box(&self, id: NodeId) -> bool {
+        let is_laid_out = |node: &Node| {
+            let display = node.primary_styles().map(|style| style.clone_display());
+            display.is_some_and(|display| !display.is_none())
+        };
+        self.is_shown(id)
+            && self.doc.get_node(id).is_some_and(is_laid_out)
+            && around(&self.doc, id)
+                .filter(|node| node.is_element())
+                .all(is_laid_out)
+    }
+
+    fn children(&self, id: Id) -> impl Iterator<Item = NodeId> + '_ {
+        let children = self.node(id).map_or(&[][..], |node| &node.children[..]);
+        children.iter().copied().filter(|id| self.is_seen(*id))
+    }
+
+    fn beside(&self, id: Id, step: isize) -> Option<NodeId> {
+        let siblings = &self.doc.get_node(self.node(id)?.parent?)?.children;
+        let mut at = siblings.iter().position(|sibling| *sibling == id.0)?;
+        loop {
+            at = at.checked_add_signed(step)?;
+            let sibling = *siblings.get(at)?;
+            if self.is_seen(sibling) {
+                return Some(sibling);
+            }
+        }
+    }
+
+    fn create_element(&mut self, name: &str, space: &str) -> NodeId {
+        let space = match space {
+            "" | "http://www.w3.org/1999/xhtml" => ns!(html),
+            other => other.into(),
+        };
+        let name = QualName::new(None, space, LocalName::from(name));
+        let new = self.doc.mutate().create_element(name, Vec::new());
+        self.loosen(new)
+    }
+
+    /// Remembers that a node is not part of the page.
+    fn loosen(&mut self, id: NodeId) -> NodeId {
+        self.loose.insert(id);
+        id
+    }
+
+    /// Whether there are enough nodes outside the page to look for ones that nobody needs.
+    pub fn needs_sweep(&self) -> bool {
+        self.loose.len() > self.in_use * 2 + 5_000
+    }
+
+    fn insert(&mut self, parent: Id, nodes: Vec<NodeId>, before: Id) {
+        if self.node(parent).is_none() || nodes.iter().any(|id| self.doc.get_node(*id).is_none()) {
+            return;
+        }
+        let shows = self.is_shown(parent.0) || nodes.iter().any(|id| self.is_shown(*id));
+        let anchor = self.node(before).filter(|n| n.parent == Some(parent.0));
+        let anchor = anchor.map(|node| node.id);
+        let mut mutator = self.doc.mutate();
+        match anchor {
+            Some(anchor) => mutator.insert_nodes_before(anchor, &nodes),
+            None => mutator.append_children(parent.0, &nodes),
+        }
+        drop(mutator);
+        for node in &nodes {
+            self.loose.remove(node);
+        }
+        if shows {
+            self.touch();
+            // Blitz reads the state of new boxes from their attributes.
+            let checks = std::mem::take(&mut self.checks);
+            for (id, checked) in checks {
+                if self.is_shown(id) {
+                    forms::set_checked(&mut self.doc, id, checked);
+                } else if self.doc.get_node(id).is_some() {
+                    self.checks.insert(id, checked);
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, id: NodeId) {
+        if self.is_shown(id) {
+            self.touch();
+        }
+        if self.doc.get_node(id).is_some() {
+            self.doc.mutate().remove_node(id);
+            self.loosen(id);
+        }
+    }
+
+    /// Takes everything out of an element. Scripts may still have a use for it.
+    fn clear(&mut self, id: Id) {
+        let children = self.children(id).collect::<Vec<_>>();
+        for child in children {
+            self.remove(child);
+        }
+    }
+
+    fn set_text(&mut self, id: Id, text: &str) {
+        let Some(node) = self.node(id) else { return };
+        if matches!(node.data, NodeData::Text(_) | NodeData::Comment { .. }) {
+            self.doc.mutate().set_node_text(id.0, text);
+        } else {
+            self.clear(id);
+            if !text.is_empty() {
+                let text = self.doc.create_text_node(text);
+                self.doc.mutate().append_children(id.0, &[text]);
+            }
+        }
+        if self.is_shown(id.0) {
+            self.touch();
+        }
+    }
+
+    fn set_html(&mut self, id: Id, html: &str) {
+        self.clear(id);
+        let Some(node) = self.node(id) else { return };
+        // What a component shows stays when its content is replaced.
+        let shadow = node.children.iter().find(|id| self.hidden.contains(id));
+        let shadow = shadow.copied();
+        let mut mutator = self.doc.mutate();
+        if let Some(shadow) = shadow {
+            mutator.remove_node(shadow);
+        }
+        mutator.set_inner_html(id.0, html);
+        if let Some(shadow) = shadow {
+            mutator.append_children(id.0, &[shadow]);
+        }
+        // What is inside a template is kept apart from the page.
+        if mutator
+            .element_name(id.0)
+            .is_some_and(|n| &*n.local == "template")
+        {
+            let contents = mutator.template_contents(id.0);
+            let old = mutator.child_ids(contents);
+            for child in &old {
+                mutator.remove_node(*child);
+            }
+            let new = mutator.child_ids(id.0);
+            mutator.append_children(contents, &new);
+            drop(mutator);
+            self.loose.extend(old);
+        } else {
+            drop(mutator);
+        }
+        if self.is_shown(id.0) {
+            self.touch();
+        }
+    }
+
+    fn copy(&mut self, id: NodeId, is_deep: bool) -> Option<NodeId> {
+        let node = self.doc.get_node(id)?;
+        let children = node.children.clone();
+        let (new, contents) = match &node.data {
+            NodeData::Text(text) => {
+                let text = text.content.clone();
+                (self.doc.create_text_node(&text), None)
+            }
+            NodeData::Comment { contents } => {
+                let contents = contents.clone();
+                (self.doc.mutate().create_comment_node(&contents), None)
+            }
+            NodeData::Element(element) => {
+                let (name, attrs) = (element.name.clone(), element.attrs().to_vec());
+                let contents = element.template_contents;
+                (self.doc.mutate().create_element(name, attrs), contents)
+            }
+            _ => return None,
+        };
+        if let Some(node) = self.doc.get_node(id)
+            && let Some(text) = self.entered.changed_text(node)
+        {
+            self.entered.set_text(new, text);
+        }
+        if is_deep {
+            let copy_all = |page: &mut Self, children: Vec<NodeId>, into: NodeId| {
+                let copies = children.into_iter().filter(|id| page.is_seen(*id));
+                let copies: Vec<_> = copies.collect();
+                let copies = copies.into_iter().filter_map(|id| page.copy(id, true));
+                let copies: Vec<_> = copies.collect();
+                page.doc.mutate().append_children(into, &copies);
+            };
+            copy_all(self, children.to_vec(), new);
+            if let Some(contents) = contents {
+                let children = self.doc.get_node(contents)?.children.to_vec();
+                let into = self.doc.mutate().template_contents(new);
+                copy_all(self, children, into);
+            }
+        }
+        Some(new)
+    }
+
+    fn set_attr(&mut self, id: Id, name: &str, value: &str) {
+        let Some(node) = self.node(id) else { return };
+        let is_box = tag(node) == "input" && name == "checked";
+        let name = find_attr(node, name).map_or_else(|| attr_name(name), |old| old.name.clone());
+        self.doc.mutate().set_attribute(id.0, name, value);
+        if is_box {
+            forms::set_checked(&mut self.doc, id.0, true);
+        }
+        if self.is_shown(id.0) {
+            self.touch();
+        }
+    }
+
+    fn remove_attr(&mut self, id: Id, name: &str) {
+        let Some(old) = self.node(id).and_then(|node| find_attr(node, name)) else {
+            return;
+        };
+        let name = old.name.clone();
+        self.doc.mutate().clear_attribute(id.0, name);
+        if self.is_shown(id.0) {
+            self.touch();
+        }
+    }
+
+    /// Runs a query from an element. Gives nothing if the selector is not valid.
+    fn select<T>(
+        &mut self,
+        id: Id,
+        selector: &str,
+        query: impl Fn(&BaseDocument, NodeId, &str) -> Option<T>,
+    ) -> Option<T> {
+        self.node(id)?;
+        if !selector.contains(":scope") {
+            return query(&self.doc, id.0, selector);
+        }
+        // Blitz takes `:scope` for the whole page, so mark the element that is meant instead.
+        const MARK: &str = "ocelot-scope";
+        let mark = |doc: &mut BaseDocument, is_on: bool| {
+            let element = doc.get_node_mut(id.0).and_then(Node::element_data_mut);
+            if let Some(element) = element {
+                element.attrs.retain(|attr| &*attr.name.local != MARK);
+                if is_on {
+                    element.attrs.push(Attribute {
+                        name: attr_name(MARK),
+                        value: String::new(),
+                    });
+                }
+            }
+        };
+        mark(&mut self.doc, true);
+        let found = query(
+            &self.doc,
+            id.0,
+            &selector.replace(":scope", &format!("[{MARK}]")),
+        );
+        mark(&mut self.doc, false);
+        found
+    }
+
+    /// The text of a node, or the page's code for it, without what scripts must not see.
+    fn write_text(&self, id: NodeId, out: &mut String) {
+        let Some(node) = self.doc.get_node(id).filter(|_| self.is_seen(id)) else {
+            return;
+        };
+        match &node.data {
+            NodeData::Text(text) => out.push_str(&text.content),
+            NodeData::Comment { .. } => {}
+            _ => {
+                for child in &node.children {
+                    self.write_text(*child, out);
+                }
+            }
+        }
+    }
+
+    fn write_children(&self, node: &Node, out: &mut String) {
+        let contents = node.element_data().and_then(|data| data.template_contents);
+        let contents = contents.and_then(|id| self.doc.get_node(id));
+        for child in &contents.unwrap_or(node).children {
+            self.write_html(*child, out);
+        }
+    }
+
+    fn write_html(&self, id: NodeId, out: &mut String) {
+        const EMPTY: [&str; 14] = [
+            "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
+            "track", "wbr", "param",
+        ];
+        let Some(node) = self.doc.get_node(id).filter(|_| self.is_seen(id)) else {
+            return;
+        };
+        match &node.data {
+            NodeData::Text(text) => {
+                let parent = node.parent.and_then(|id| self.doc.get_node(id));
+                let is_code = |node| {
+                    matches!(
+                        tag(node),
+                        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes"
+                    )
+                };
+                if parent.is_some_and(is_code) {
+                    out.push_str(&text.content);
+                } else {
+                    escape(&text.content, false, out);
+                }
+            }
+            NodeData::Comment { contents } => {
+                out.push_str("<!--");
+                out.push_str(contents);
+                out.push_str("-->");
+            }
+            NodeData::Element(element) if !element.name.local.starts_with('#') => {
+                out.push('<');
+                out.push_str(&element.name.local);
+                let attrs = element.attrs().iter();
+                for attr in attrs.filter(|attr| !attr.name.local.starts_with(OWN)) {
+                    out.push(' ');
+                    out.push_str(&full_name(&attr.name));
+                    out.push_str("=\"");
+                    escape(&attr.value, true, out);
+                    out.push('"');
+                }
+                out.push('>');
+                if !EMPTY.contains(&&*element.name.local) {
+                    self.write_children(node, out);
+                    out.push_str("</");
+                    out.push_str(&element.name.local);
+                    out.push('>');
+                }
+            }
+            _ => self.write_children(node, out),
+        }
+    }
+
+    /// The text of an element as the user sees it.
+    fn write_seen(&self, id: NodeId, out: &mut Seen) {
+        let Some(node) = self.doc.get_node(id).filter(|_| self.is_seen(id)) else {
+            return;
+        };
+        if let NodeData::Text(text) = &node.data {
+            let style = node.parent.and_then(|id| self.doc.get_node(id));
+            let style = style.and_then(Node::primary_styles);
+            if style
+                .as_ref()
+                .is_some_and(|style| style.get_inherited_box().visibility == Visibility::Visible)
+            {
+                let collapse = style.map(|style| style.clone_white_space_collapse());
+                out.add(&text.content, collapse == Some(WhiteSpace::Collapse));
+            }
+            return;
+        }
+        if tag(node) == "br" {
+            out.text.push('\n');
+            return;
+        }
+        let Some(display) = node.primary_styles().map(|style| style.clone_display()) else {
+            return;
+        };
+        let is_block = display.outside() == DisplayOutside::Block;
+        let breaks = usize::from(is_block) + usize::from(tag(node) == "p");
+        out.lines = out.lines.max(breaks);
+        for child in &node.children {
+            self.write_seen(*child, out);
+        }
+        out.lines = out.lines.max(breaks);
+    }
+
+    fn inner_text(&mut self, id: Id) -> String {
+        self.lay_out();
+        let is_seen = |node: &Node| node.primary_styles().is_some();
+        if !self.is_shown(id.0) || !self.node(id).is_some_and(is_seen) {
+            let mut out = String::new();
+            self.write_text(id.0, &mut out);
+            return out;
+        }
+        let mut out = Seen::default();
+        self.write_seen(id.0, &mut out);
+        out.text.trim_end_matches(' ').to_owned()
+    }
+
+    fn rect_list(&mut self, id: Id, of: impl Fn(&BaseDocument) -> Vec<BoundingRect>) -> Vec<f64> {
+        self.lay_out();
+        if !self.has_box(id.0) {
+            return Vec::new();
+        }
+        let rects = of(&self.doc).into_iter();
+        rects
+            .flat_map(|rect| [rect.x, rect.y - self.scroll, rect.width, rect.height])
+            .collect()
+    }
+
+    /// The size of the inside of an element, and of everything in it.
+    fn inner_sizes(&mut self, id: Id) -> Vec<f64> {
+        self.lay_out();
+        let Some(node) = self.node(id) else {
+            return vec![0.0; 6];
+        };
+        let layout = node.final_layout();
+        let (border, size) = (layout.border, layout.size);
+        let mut width = f64::from(size.width - border.left - border.right);
+        let mut height = f64::from(size.height - border.top - border.bottom);
+        let all = node.scrollable_overflow();
+        let whole = (all.x1.max(width), all.y1.max(height));
+        if self
+            .doc
+            .try_root_element()
+            .is_some_and(|root| root.id == id.0)
+        {
+            let (wide, high) = self.doc.viewport().window_size;
+            (width, height) = (wide.into(), high.into());
+        }
+        vec![
+            width,
+            height,
+            whole.0,
+            whole.1,
+            border.left.into(),
+            border.top.into(),
+        ]
+    }
+
+    fn style(&self, id: Id) -> &str {
+        self.node(id)
+            .and_then(|node| attr(node, "style"))
+            .unwrap_or_default()
+    }
+
+    /// Whether a node, or one inside it, is one of the given ones.
+    fn holds(&self, id: NodeId, wanted: &HashSet<NodeId>) -> bool {
+        let mut left = vec![id];
+        while let Some(id) = left.pop() {
+            if wanted.contains(&id) {
+                return true;
+            }
+            if let Some(node) = self.doc.get_node(id) {
+                left.extend(&node.children);
+                left.extend(node.element_data().and_then(|data| data.template_contents));
+            }
+        }
+        false
+    }
+
+    /// Drops everything outside the page, except for what these nodes belong to.
+    fn forget_all_but(&mut self, used: &HashSet<NodeId>) {
+        for id in std::mem::take(&mut self.loose) {
+            let is_loose = |node: &Node| node.parent.is_none() && !node.flags.is_in_document();
+            if !self.doc.get_node(id).is_some_and(is_loose) {
+                continue;
+            }
+            if self.holds(id, used) {
+                self.loose.insert(id);
+            } else {
+                self.doc.mutate().remove_and_drop_node(id);
+            }
+        }
+        self.in_use = self.loose.len();
+        let doc = &self.doc;
+        self.listening.retain(|id| doc.get_node(*id).is_some());
+        self.checks.retain(|id, _| doc.get_node(*id).is_some());
+        self.hidden.retain(|id| doc.get_node(*id).is_some());
+        self.entered.forget(doc);
+    }
+}
+
+/// Text that is being put together the way it looks on the page.
+#[derive(Default)]
+struct Seen {
+    text: String,
+    /// How many line breaks have to come before the next text.
+    lines: usize,
+}
+
+impl Seen {
+    fn add(&mut self, text: &str, collapse: bool) {
+        let is_start = self.text.is_empty() || self.lines > 0 || self.text.ends_with(['\n', ' ']);
+        let collapsed = collapse.then(|| {
+            let mut words = text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            if text.starts_with(|c: char| c.is_ascii_whitespace()) && !is_start {
+                words.insert(0, ' ');
+            }
+            if text.ends_with(|c: char| c.is_ascii_whitespace())
+                && !words.is_empty()
+                && !words.ends_with(' ')
+            {
+                words.push(' ');
+            }
+            words
+        });
+        let text = collapsed.as_deref().unwrap_or(text);
+        if text.is_empty() {
+            return;
+        }
+        if self.lines > 0 && !self.text.is_empty() {
+            self.text.truncate(self.text.trim_end_matches(' ').len());
+            self.text.extend(std::iter::repeat_n('\n', self.lines));
+        }
+        self.lines = 0;
+        self.text.push_str(text);
+    }
+}
+
+/// Whether an element can be picked at all because of its own scripts.
+fn can_listen(node: &Node) -> bool {
+    !matches!(tag(node), "html" | "body")
+        && attr(node, "disabled").is_none()
+        && attr(node, "aria-disabled") != Some("true")
+}
+
+/// Whether this is a control that only a script can give a meaning to.
+fn is_scripted_control(node: &Node) -> bool {
+    const ROLES: [&str; 10] = [
+        "button",
+        "checkbox",
+        "link",
+        "menuitem",
+        "menuitemcheckbox",
+        "menuitemradio",
+        "option",
+        "radio",
+        "switch",
+        "tab",
+    ];
+    let is_control = match tag(node) {
+        "button" => true,
+        "input" => attr(node, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("button")),
+        "a" => attr(node, "role").is_some() || attr(node, "tabindex").is_some(),
+        _ => attr(node, "role").is_some_and(|role| ROLES.contains(&role)),
+    };
+    can_listen(node) && (is_control || attr(node, "onclick").is_some())
+}
+
+fn escape(text: &str, in_attribute: bool, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if in_attribute => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// The name of an attribute as pages write it.
+fn full_name(name: &QualName) -> String {
+    let prefix = match &*name.ns {
+        "http://www.w3.org/1999/xlink" => "xlink:",
+        "http://www.w3.org/XML/1998/namespace" => "xml:",
+        "http://www.w3.org/2000/xmlns/" if &*name.local != "xmlns" => "xmlns:",
+        _ => "",
+    };
+    format!("{prefix}{}", name.local)
+}
+
+fn attr_name(name: &str) -> QualName {
+    match name.split_once(':') {
+        Some(("xlink", local)) => QualName::new(None, ns!(xlink), LocalName::from(local)),
+        Some(("xml", local)) => QualName::new(None, ns!(xml), LocalName::from(local)),
+        _ => QualName::new(None, ns!(), LocalName::from(name)),
+    }
+}
+
+fn find_attr<'a>(node: &'a Node, name: &str) -> Option<&'a Attribute> {
+    let has_prefix = name.contains(':');
+    node.attrs()?
+        .iter()
+        .find(|attr| *attr.name.local == *name || (has_prefix && full_name(&attr.name) == name))
+}
+
+/// The number of a node, or 0 for none.
+#[derive(Clone, Copy)]
+struct Id(NodeId);
+
+impl<'js> FromJs<'js> for Id {
+    fn from_js(_: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        let number = value.as_number().unwrap_or(0.0);
+        Ok(Self(NodeId::from_u64(number as u64)))
+    }
+}
+
+impl<'js> IntoJs<'js> for Id {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        // Ids only outgrow what a number can hold after one slot was used two million times.
+        Ok(Value::new_number(ctx.clone(), self.0.as_u64() as f64))
+    }
+}
+
+impl From<Option<NodeId>> for Id {
+    fn from(id: Option<NodeId>) -> Self {
+        Self(id.unwrap_or_default())
+    }
+}
+
+struct Ids(Vec<NodeId>);
+
+impl<'js> FromJs<'js> for Ids {
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        let array = Array::from_js(ctx, value)?;
+        let ids = array.iter::<Id>().map(|id| id.map(|id| id.0));
+        Ok(Self(ids.collect::<Result<_>>()?))
+    }
+}
+
+impl<'js> IntoJs<'js> for Ids {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        let array = Array::new(ctx.clone())?;
+        for (index, id) in self.0.into_iter().enumerate() {
+            array.set(index, Id(id))?;
+        }
+        array.into_js(ctx)
+    }
+}
+
+/// Text from a script. Scripts can cut emoji in half, which Rust's text cannot hold.
+pub struct Text(pub String);
+
+impl<'js> FromJs<'js> for Text {
+    fn from_js(_: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        let text = value.as_string().map(|text| text.to_string_lossy());
+        Ok(Self(text.transpose()?.unwrap_or_default()))
+    }
+}
+
+/// Defines functions that scripts' interfaces are built from.
+macro_rules! steps {
+    ($ctx:ident, $host:ident, $page:ident;
+     $($name:ident = |$it:ident $(, $arg:ident: $kind:ty)*| $body:expr;)*) => {
+        $({
+            let page = $page.clone();
+            let step = move |$($arg: $kind),*| {
+                let mut page = page.page.borrow_mut();
+                let $it = &mut *page;
+                $body
+            };
+            $host.set(stringify!($name), Function::new($ctx.clone(), step)?)?;
+        })*
+    };
+}
+
+pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Shared>) -> Result<()> {
+    steps! { ctx, host, page;
+        root = |it| Id(it.doc.root_node().id);
+        kind = |it, id: Id| match it.node(id).map(|node| &node.data) {
+            Some(NodeData::Document(_)) => 9,
+            Some(NodeData::Text(_)) => 3,
+            Some(NodeData::Comment { .. }) => 8,
+            Some(NodeData::Element(element)) => match &*element.name.local {
+                FRAGMENT | SHADOW => 11,
+                DOCUMENT => 9,
+                _ => 1,
+            },
+            _ => 0,
+        };
+        name = |it, id: Id| it.node(id).map_or("", tag).to_owned();
+        space = |it, id: Id| {
+            let element = it.node(id).and_then(Node::element_data);
+            element.map_or(String::new(), |element| element.name.ns.to_string())
+        };
+        parent = |it, id: Id| Id::from(it.node(id).and_then(|node| node.parent));
+        first = |it, id: Id| { let first = it.children(id).next(); Id::from(first) };
+        last = |it, id: Id| { let last = it.children(id).last(); Id::from(last) };
+        next = |it, id: Id| Id::from(it.beside(id, 1));
+        previous = |it, id: Id| Id::from(it.beside(id, -1));
+        children = |it, id: Id| { let all = it.children(id).collect(); Ids(all) };
+        elements = |it, id: Id| {
+            let is_element = |id: &NodeId| it.doc.get_node(*id).is_some_and(Node::is_element);
+            let all = it.children(id).filter(is_element).collect();
+            Ids(all)
+        };
+        // The outermost node around this one.
+        top = |it, id: Id| Id(around(&it.doc, id.0).last().map_or(id.0, |node| node.id));
+        contains = |it, id: Id, other: Id| {
+            // What is around a shadow tree does not contain it, as far as scripts can see.
+            let mut around = around(&it.doc, other.0);
+            id.0 == other.0
+                || around
+                    .find(|node| node.id == id.0 || tag(node) == SHADOW)
+                    .is_some_and(|node| node.id == id.0)
+        };
+        // The same, but with shadow trees.
+        surrounds = |it, id: Id, other: Id| {
+            id.0 == other.0 || around(&it.doc, other.0).any(|node| node.id == id.0)
+        };
+        is_shown = |it, id: Id| it.is_shown(id.0);
+        // What needs attention when it becomes part of the page.
+        special = |it, id: Id| {
+            let is_special = |node: &&Node| {
+                matches!(tag(node), "script" | "link" | "img" | "iframe" | "style")
+                    || tag(node).contains('-')
+            };
+            Ids(inside(&it.doc, id.0).filter(is_special).map(|node| node.id).collect())
+        };
+
+        create = |it, name: Text, space: Text| Id(it.create_element(&name.0, &space.0));
+        create_text = |it, text: Text| {
+            let new = it.doc.create_text_node(&text.0);
+            Id(it.loosen(new))
+        };
+        create_comment = |it, text: Text| {
+            let new = it.doc.mutate().create_comment_node(&text.0);
+            Id(it.loosen(new))
+        };
+        create_shadow = |it, host: Id| {
+            let shadow = it.create_element(SHADOW, "");
+            it.set_attr(Id(shadow), "style", "display:contents");
+            it.insert(host, vec![shadow], Id::from(None));
+            it.hidden.insert(shadow);
+            Id(shadow)
+        };
+        insert = |it, parent: Id, nodes: Ids, before: Id| it.insert(parent, nodes.0, before);
+        remove = |it, id: Id| it.remove(id.0);
+        copy = |it, id: Id, is_deep: bool| {
+            let new = it.copy(id.0, is_deep);
+            Id::from(new.map(|new| it.loosen(new)))
+        };
+        // Takes a node out of what scripts can come across.
+        hide = |it, id: Id| {
+            it.hidden.insert(id.0);
+        };
+        contents = |it, id: Id| {
+            it.node(id)?;
+            Some(Id(it.doc.mutate().template_contents(id.0)))
+        };
+        forget = |it, used: Ids| it.forget_all_but(&used.0.into_iter().collect());
+
+        text = |it, id: Id| {
+            let mut text = String::new();
+            if let Some(NodeData::Comment { contents }) = it.node(id).map(|node| &node.data) {
+                text.push_str(contents);
+            } else {
+                it.write_text(id.0, &mut text);
+            }
+            text
+        };
+        set_text = |it, id: Id, text: Text| it.set_text(id, &text.0);
+        html = |it, id: Id, is_outer: bool| {
+            let mut html = String::new();
+            match it.node(id) {
+                Some(node) if !is_outer => it.write_children(node, &mut html),
+                _ => it.write_html(id.0, &mut html),
+            }
+            html
+        };
+        set_html = |it, id: Id, html: Text| it.set_html(id, &html.0);
+        inner_text = |it, id: Id| it.inner_text(id);
+
+        attr = |it, id: Id, name: Text| {
+            let found = it.node(id).and_then(|node| find_attr(node, &name.0));
+            found.map(|attr| attr.value.clone())
+        };
+        attrs = |it, id: Id| {
+            let attrs = it.node(id).and_then(Node::attrs).unwrap_or_default().iter();
+            let names = attrs.map(|attr| full_name(&attr.name));
+            names.filter(|name| !name.starts_with(OWN)).collect::<Vec<_>>()
+        };
+        set_attr = |it, id: Id, name: Text, value: Text| it.set_attr(id, &name.0, &value.0);
+        remove_attr = |it, id: Id, name: Text| it.remove_attr(id, &name.0);
+
+        by_id = |it, id: Text| {
+            let root = it.doc.root_node().id;
+            let found = it.doc.get_element_by_id(&id.0);
+            if found.is_none_or(|found| it.may_find(root, found)) {
+                return Id::from(found);
+            }
+            // The first one is inside a component, which the page must not know.
+            let mut all = inside(&it.doc, root);
+            let is_wanted = |node: &&Node| {
+                attr(node, "id") == Some(&*id.0) && it.may_find(root, node.id)
+            };
+            Id::from(all.find(is_wanted).map(|node| node.id))
+        };
+        find = |it, id: Id, selector: Text| {
+            let first = it.select(id, &selector.0, |doc, id, selector| {
+                doc.query_selector_in(id, selector).ok()
+            })?;
+            match first {
+                Some(first) if !it.may_find(id.0, first) => {
+                    let all = it.find_all(id, &selector.0)?;
+                    Some(Id::from(all.first().copied()))
+                }
+                first => Some(Id::from(first)),
+            }
+        };
+        find_all = |it, id: Id, selector: Text| it.find_all(id, &selector.0).map(Ids);
+        matches = |it, id: Id, selector: Text| it.select(id, &selector.0, |doc, id, selector| {
+            doc.matches_selector(id, selector).ok()
+        });
+        closest = |it, id: Id, selector: Text| {
+            let found = it.select(id, &selector.0, |doc, id, selector| {
+                doc.closest(id, selector).ok()
+            })?;
+            Some(Id::from(found.filter(|found| it.may_find(id.0, *found))))
+        };
+
+        style_text = |it, id: Id| it.doc.style_attr_serialize(it.style(id));
+        style = |it, id: Id, name: Text| it.doc.style_attr_get_property(it.style(id), &name.0);
+        set_style = |it, id: Id, name: Text, value: Text, is_important: bool| {
+            let style = it.style(id);
+            let new = it.doc.style_attr_set_property(style, &name.0, &value.0, is_important);
+            if let Some(new) = new.filter(|new| new != style) {
+                it.set_attr(id, "style", &new);
+            }
+        };
+        computed = |it, id: Id, part: Text, name: Text| {
+            it.lay_out();
+            let node = it.node(id)?;
+            let node = match part.0.trim_start_matches(':') {
+                "" => Some(id.0),
+                "before" => node.before(),
+                "after" => node.after(),
+                _ => None,
+            };
+            Some(it.doc.resolved_style_value(node?, &name.0))
+        };
+        style_names = |_it| blitz_dom::resolved_style_property_names()
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        set_popover = |it, id: Id, is_open: bool| {
+            if is_open {
+                it.set_attr(id, OPEN_POPOVER, "");
+            } else {
+                it.remove_attr(id, OPEN_POPOVER);
+            }
+        };
+        media = |it, query: Text| parse_media_query(&query.0).matches(&mut it.doc);
+        supports = |it, condition: Text| it.doc.css_supports_condition(&condition.0);
+        rule_count = |it, sheet: Id| it.doc.stylesheet_rule_count(sheet.0, &[]);
+        rule = |it, sheet: Id, index: usize| {
+            let rule = it.doc.stylesheet_rule_info(sheet.0, &[index])?;
+            Some(vec![rule.interface.to_owned(), rule.css_text.to_string()])
+        };
+        insert_rule = |it, sheet: Id, rule: Text, index: usize| {
+            it.touch();
+            it.doc.stylesheet_insert_rule(sheet.0, &[], &rule.0, index).is_ok()
+        };
+        delete_rule = |it, sheet: Id, index: usize| {
+            it.touch();
+            it.doc.stylesheet_delete_rule(sheet.0, &[], index).is_ok()
+        };
+
+        is_sheet_off = |it, sheet: Id| it.doc.stylesheet_disabled(sheet.0);
+        set_sheet_off = |it, sheet: Id, is_off: bool| {
+            it.touch();
+            it.doc.set_stylesheet_disabled(sheet.0, is_off);
+        };
+        has_styles = |it| it.has_styles();
+
+        rect = |it, id: Id| it.rect_list(id, |doc| {
+            doc.get_client_bounding_rect(id.0).into_iter().collect()
+        });
+        rects = |it, id: Id| it.rect_list(id, |doc| doc.node_client_rects(id.0));
+        offset = |it, id: Id| {
+            it.lay_out();
+            let rect = it.doc.offset_rect(id.0).filter(|_| it.has_box(id.0));
+            rect.map(|rect| vec![rect.x, rect.y, rect.width, rect.height])
+        };
+        offset_parent = |it, id: Id| {
+            it.lay_out();
+            Id::from(it.node(id).and_then(|node| node.offset_parent()).map(|node| node.id))
+        };
+        inner_sizes = |it, id: Id| it.inner_sizes(id);
+        at_point = |it, x: f64, y: f64| {
+            it.lay_out();
+            Id::from(it.doc.element_from_point(x as f32, (y + it.scroll) as f32))
+        };
+        window = |it| {
+            let (width, height) = it.doc.viewport().window_size;
+            vec![f64::from(width), f64::from(height), it.scroll]
+        };
+        scroll_to = |it, y: f64| {
+            it.lay_out();
+            let height = it.doc.try_root_element().map_or(0.0, |root| {
+                root.scrollable_overflow().y1.max(root.final_layout().size.height.into())
+            });
+            let end = height - f64::from(it.doc.viewport().window_size.1);
+            let y = y.min(end).max(0.0);
+            it.has_scrolled |= y != it.scroll;
+            it.scroll = y;
+        };
+        image_size = |it, id: Id| {
+            let image = it.node(id).and_then(Node::element_data)?.image_data()?;
+            match image {
+                ImageData::Raster(image) => Some(vec![f64::from(image.width), image.height.into()]),
+                ImageData::Svg(image) => {
+                    let (width, height) = image.intrinsic_size();
+                    Some(vec![width.into(), height.into()])
+                }
+                ImageData::None => None,
+            }
+        };
+
+        value = |it, id: Id| it.node(id).map_or(String::new(), |node| it.entered.text(node));
+        set_value = |it, id: Id, text: Text| {
+            it.entered.set_text(id.0, text.0);
+            it.has_changed = true;
+        };
+        is_checked = |it, id: Id| match it.checks.get(&id.0) {
+            Some(checked) => *checked,
+            None if it.is_shown(id.0) => it.node(id).is_some_and(forms::is_checked),
+            None => it.node(id).is_some_and(|node| attr(node, "checked").is_some()),
+        };
+        set_checked = |it, id: Id, checked: bool| {
+            if !it.is_shown(id.0) {
+                it.checks.insert(id.0, checked);
+            }
+            if it.node(id).is_some() {
+                forms::set_checked(&mut it.doc, id.0, checked);
+                it.touch();
+            }
+        };
+        chosen = |it, id: Id| {
+            Ids(it.node(id).map_or(Vec::new(), |node| it.entered.chosen(&it.doc, node)))
+        };
+        set_chosen = |it, id: Id, options: Ids| {
+            it.entered.set_chosen(id.0, options.0);
+            it.touch();
+        };
+        is_disabled = |it, id: Id| {
+            it.node(id).is_some_and(|node| forms::is_disabled(&it.doc, node))
+        };
+        form = |it, id: Id| Id::from(it.node(id).and_then(|node| forms::owner(&it.doc, node)));
+        controls = |it, form: Id| Ids(forms::controls(&it.doc, form.0));
+        default_button = |it, form: Id| Id::from(forms::default_button(&it.doc, form.0));
+        reset = |it, form: Id| {
+            it.entered.reset(&mut it.doc, form.0);
+            it.touch();
+        };
+        // The address that sends a form, and the content type and body if it is posted.
+        submission = |it, page: Text, form: Id, button: Id| {
+            let page = Url::parse(&page.0).ok()?;
+            let button = Some(button.0).filter(|id| it.doc.get_node(*id).is_some());
+            let request = it.entered.request(&it.doc, &page, form.0, button).ok()?;
+            let body = match request.body {
+                blitz_traits::net::Body::Bytes(body) => String::from_utf8_lossy(&body).into_owned(),
+                _ => String::new(),
+            };
+            Some(vec![
+                request.url.to_string(),
+                request.content_type.unwrap_or_default(),
+                body,
+            ])
+        };
+        listen = |it, id: Id| {
+            it.listening.insert(id.0);
+        };
+    }
+    Ok(())
+}
+
+/// The field that the page wants the user to type in, if it is one.
+pub fn text_field(page: &Document, id: u64) -> Option<NodeId> {
+    let node = page.doc.get_node(NodeId::from_u64(id))?;
+    matches!(Control::of(node), Some(Control::Text { .. })).then_some(node.id)
+}

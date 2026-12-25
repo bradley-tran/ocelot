@@ -1,0 +1,273 @@
+//! What Ocelot and the process that runs a page's scripts say to each other.
+
+use std::io::{self, Read, Write};
+
+use blitz_dom::NodeId;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::paint::Painting;
+
+/// No message is larger than this. A page that asks for more is broken or up to no good.
+pub const MAX_LENGTH: usize = 128 << 20;
+
+/// What a page is told.
+#[derive(Serialize, Deserialize)]
+pub enum ToPage {
+    /// Always the first message.
+    Start(Box<Start>),
+    /// What came of a [`Fetch`].
+    Answer {
+        id: u32,
+        result: Result<Answer, String>,
+    },
+    /// The cookies that the page asked for with [`FromPage::Cookies`].
+    Cookies(String),
+    /// The answer to a [`FromPage::Ask`]. Nothing if the user said no.
+    Reply(Option<String>),
+    Resize {
+        cols: usize,
+        rows: usize,
+    },
+    /// Whether the user can see the page. It stands still while they cannot.
+    Shown(bool),
+    /// The last [`View`] was used, so the page may send another one.
+    Seen,
+    /// The user has scrolled, so that this row is the first one on screen.
+    Scroll(usize),
+    Click(#[serde(with = "crate::dom::id")] NodeId),
+    Type(Typed),
+    /// The user has finished typing in a field.
+    Leave(#[serde(with = "crate::dom::id")] NodeId),
+    Choose {
+        #[serde(with = "crate::dom::id")]
+        select: NodeId,
+        #[serde(with = "crate::dom::id")]
+        option: NodeId,
+    },
+    /// The user went back or forward to an address that the page itself added to the history.
+    Visit {
+        entry: u32,
+        url: String,
+    },
+}
+
+impl ToPage {
+    /// Whether this is something that the user did with an element of the page.
+    pub fn is_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Click(_) | Self::Type(_) | Self::Leave(_) | Self::Choose { .. }
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Start {
+    pub url: String,
+    pub html: String,
+    pub referrer: String,
+    pub cols: usize,
+    pub rows: usize,
+    pub local: Vec<(String, String)>,
+    pub session: Vec<(String, String)>,
+    pub user_agent: String,
+    /// The name of the user's time zone, such as `Europe/Berlin`. Empty if it has none.
+    pub time_zone: String,
+    /// Whether to send a [`FromPage::Report`] for everything that scripts log.
+    pub shows_log: bool,
+}
+
+/// A key that the user pressed in a text field.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Typed {
+    #[serde(with = "crate::dom::id")]
+    pub field: NodeId,
+    /// The key's name as scripts know it, such as `a` or `Enter`. Nothing for pasted text.
+    pub key: String,
+    /// What the user saw in the field before that. By now, the page may have changed it.
+    pub before: String,
+    /// What the user sees in the field now.
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Answer {
+    pub status: u16,
+    /// Where the answer came from after any redirects.
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    #[serde(with = "bytes")]
+    pub body: Vec<u8>,
+}
+
+/// What a page tells.
+#[derive(Serialize, Deserialize)]
+pub enum FromPage {
+    View(Box<View>),
+    /// The page has finished loading or reacting to the user, and has stopped changing for now.
+    Settled,
+    Fetch(Fetch),
+    /// The page no longer needs what it asked for.
+    Cancel(u32),
+    /// Asks for the cookies that scripts may read.
+    Cookies,
+    SetCookie(String),
+    Store(Store),
+    /// Goes to another page.
+    Open(Open),
+    /// Changes the address of the page without loading anything.
+    Entry {
+        /// Identifies the entry in [`ToPage::Visit`].
+        entry: u32,
+        url: String,
+        /// Whether this changes the current entry in the history instead of adding one.
+        is_replacement: bool,
+    },
+    /// Goes this many pages forward in the history, or back.
+    Go(i32),
+    /// Shows a message to the user.
+    Say(String),
+    /// Asks the user something, and waits for the answer.
+    Ask {
+        question: String,
+        /// What to suggest as the answer. Nothing if it can only be yes or no.
+        suggestion: Option<String>,
+    },
+    /// Something went wrong in a script. Only people who write pages want to know.
+    Report(String),
+}
+
+/// What the page looks like now.
+#[derive(Serialize, Deserialize)]
+pub struct View {
+    pub title: String,
+    pub painting: Painting,
+    pub focus: Focus,
+    /// The row that the page wants to have at the top of the screen.
+    pub scroll: Option<usize>,
+    /// How many things that the user did the page has handled so far. They are the messages for
+    /// which [`ToPage::is_input`] says yes.
+    pub handled: u32,
+}
+
+/// Which text field the page wants the user to type in.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Focus {
+    /// Whichever it was before.
+    Same,
+    Nothing,
+    Field(#[serde(with = "crate::dom::id")] NodeId),
+}
+
+/// Something that a page wants from a server. Ocelot decides whether the page may have it.
+#[derive(Serialize, Deserialize)]
+pub struct Fetch {
+    pub id: u32,
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    #[serde(with = "bytes")]
+    pub body: Vec<u8>,
+    pub purpose: Purpose,
+    pub credentials: Credentials,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Purpose {
+    /// To show it or run it, which pages may do with the files of other sites.
+    Part,
+    /// To read it, which other sites have to allow.
+    Data,
+    /// To tell a server something without learning the answer.
+    Notice,
+}
+
+/// When to send the user's cookies along.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Credentials {
+    Never,
+    SameOrigin,
+    Always,
+}
+
+/// A change to what a page has stored.
+#[derive(Serialize, Deserialize)]
+pub struct Store {
+    /// Whether it is kept when Ocelot quits.
+    pub is_lasting: bool,
+    /// Nothing means everything the site has stored.
+    pub key: Option<String>,
+    /// Nothing removes it.
+    pub value: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Open {
+    pub url: String,
+    /// The content type and body of a form that is sent with POST.
+    pub form: Option<(String, String)>,
+    /// Whether the new page takes the place of this one in the history.
+    pub is_replacement: bool,
+}
+
+/// Bytes as one piece, because sending them one by one is slow.
+mod bytes {
+    use serde::de::{Deserializer, Visitor};
+    use serde::ser::Serializer;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+        impl Visitor<'_> for Bytes {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("bytes")
+            }
+            fn visit_bytes<E>(self, bytes: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(bytes.to_vec())
+            }
+        }
+        from.deserialize_bytes(Bytes)
+    }
+}
+
+/// A message as it is sent: its length and then its content.
+pub fn encode(message: &impl Serialize) -> Vec<u8> {
+    // Nothing in these messages can fail to be written to memory.
+    let mut bytes = postcard::to_extend(message, vec![0; 4]).unwrap_or_default();
+    let length = u32::try_from(bytes.len().saturating_sub(4)).unwrap_or(u32::MAX);
+    if let Some(start) = bytes.first_chunk_mut() {
+        *start = length.to_le_bytes();
+    }
+    bytes
+}
+
+pub fn decode<T: DeserializeOwned>(content: &[u8]) -> io::Result<T> {
+    postcard::from_bytes(content).map_err(io::Error::other)
+}
+
+/// The length of the content that follows.
+pub fn length(start: [u8; 4]) -> io::Result<usize> {
+    let length = u32::from_le_bytes(start) as usize;
+    if length > MAX_LENGTH {
+        return Err(io::Error::other("the message is too long"));
+    }
+    Ok(length)
+}
+
+pub fn write(to: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
+    to.write_all(&encode(message))?;
+    to.flush()
+}
+
+pub fn read<T: DeserializeOwned>(from: &mut impl Read) -> io::Result<T> {
+    let mut start = [0; 4];
+    from.read_exact(&mut start)?;
+    let mut content = vec![0; length(start)?];
+    from.read_exact(&mut content)?;
+    decode(&content)
+}

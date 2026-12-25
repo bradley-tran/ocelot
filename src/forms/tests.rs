@@ -17,7 +17,7 @@ fn controls(page: &Page) -> Vec<NodeId> {
     spots
         .filter_map(|spot| match page.painting.actions[spot.id as usize] {
             Action::Use(control) => Some(control),
-            Action::Open(_) => None,
+            _ => None,
         })
         .collect()
 }
@@ -122,6 +122,21 @@ fn labels_stand_in_for_hidden_boxes() {
     page.toggle(menu);
     page.refit(60, 40, 0).unwrap();
     assert_eq!(text(&page), "Menu");
+}
+
+#[test]
+fn invisible_boxes_show_where_nothing_else_is() {
+    let mut page = open(
+        "<style>input { opacity: 0; position: absolute; left: 0; width: 40px; height: 16px; margin: 0 }\
+         p { position: relative; margin: 0; padding-left: 40px }</style>\
+         <p><input type=checkbox>milk<p><input type=radio checked>tea\
+         <p><input type=checkbox style='width:1px'>none<p style='padding:0'><input type=checkbox>covered",
+    );
+    assert_eq!(text(&page), "□    milk\n●    tea\n     none\ncovered");
+    assert_eq!(controls(&page).len(), 2);
+    page.toggle(controls(&page)[0]);
+    page.refit(60, 40, 0).unwrap();
+    assert!(text(&page).starts_with("■    milk"));
 }
 
 #[test]

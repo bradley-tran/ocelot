@@ -4,11 +4,14 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use crate::cell_font::{char_width, is_layout_control, is_private_use};
+use crate::screen::width;
 
 pub type Rgb = [u8; 3];
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Style {
     pub fg: Rgb,
     pub bg: Rgb,
@@ -18,7 +21,7 @@ pub struct Style {
     pub strike: bool,
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 struct Cell {
     /// The character and any combining marks. Empty for the right half of a wide character.
     text: String,
@@ -38,6 +41,7 @@ impl Cell {
 /// Identifies an action or image by its position in the page's list of them.
 pub type Id = u32;
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Grid {
     pub cols: usize,
     blank: Cell,
@@ -68,6 +72,29 @@ impl Grid {
             blank,
             collisions: 0,
         }
+    }
+
+    /// Whether a grid from the process of a page can be shown. That process runs the page's scripts,
+    /// so it could be made to send terminal commands as text, or rows that do not fit.
+    pub fn is_valid(&self) -> bool {
+        let fits = |cell: &Cell| {
+            let is_text = |c: char| !c.is_control() && !is_layout_control(c);
+            width(&cell.text) <= 2 && cell.text.chars().all(is_text)
+        };
+        let is_row = |row: &Vec<Cell>| {
+            row.len() == self.cols
+                && row.iter().all(fits)
+                && row.iter().map(|cell| width(&cell.text)).sum::<usize>() == self.cols
+        };
+        // No terminal is wider than this, and rows below the page are filled with this many cells.
+        let is_real = self.cols <= usize::from(u16::MAX);
+        is_real && fits(&self.blank) && self.rows.iter().all(is_row)
+    }
+
+    /// Puts any text in a cell, as only the process of a page that has been taken over would.
+    #[cfg(test)]
+    pub fn smuggle(&mut self, text: &str) {
+        self.rows[0][0].text = text.into();
     }
 
     pub fn height(&self) -> usize {

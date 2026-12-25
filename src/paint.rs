@@ -10,6 +10,7 @@ use blitz_dom::node::{ImageData, ListItemLayoutPosition, Marker, TextBrush};
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::{Point, Rect, Size, Vec2};
 use parley::{GlyphRun, Layout, PositionedLayoutItem};
+use serde::{Deserialize, Serialize};
 use style::color::{AbsoluteColor, ColorSpace};
 use style::computed_values::{
     object_fit::T as ObjectFit, position::T as Position, visibility::T as Visibility,
@@ -20,7 +21,7 @@ use style::values::specified::box_::DisplayOutside;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
 use crate::dom::{attr, tag};
-use crate::forms::{self, Control, Entered};
+use crate::forms::{self, Choice, Control, Entered};
 use crate::grid::{Grid, Id, Rgb, Style, blend};
 use crate::icons;
 use crate::picture::{Picture, Placement};
@@ -37,40 +38,110 @@ const SMALLEST_ICON: f64 = 4.0;
 /// Stops a broken layout from asking for an enormous grid.
 const MAX_ROWS: f64 = 50_000.0;
 
+#[derive(Serialize, Deserialize)]
 pub struct Painting {
     pub grid: Grid,
     /// What the cells of the grid do. They refer to these by position.
     pub actions: Vec<Action>,
     /// Image addresses as the page wrote them, which cells refer to in the same way.
     pub images: Vec<String>,
-    /// The cells where text fields and menus show their value, in page order.
-    pub fields: Vec<(NodeId, Area)>,
+    /// The text fields and menus that can be seen, in page order.
+    pub fields: Vec<Field>,
     /// The row where each element with an `id` starts.
     pub anchors: HashMap<String, usize>,
     /// The row where every element starts, in the order they were drawn.
-    pub rows: Vec<(NodeId, usize)>,
+    pub rows: Vec<Start>,
 }
 
+impl Painting {
+    /// What a page looks like that has not drawn anything.
+    pub fn empty(cols: usize) -> Self {
+        Self {
+            grid: Grid::new(cols, 0, WHITE),
+            actions: Vec::new(),
+            images: Vec::new(),
+            fields: Vec::new(),
+            anchors: HashMap::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn text_of(&self, field: NodeId) -> Option<&String> {
+        let field = self.fields.iter().find(|other| other.id == field);
+        field.map(|field| &field.text)
+    }
+
+    /// Whether what the process of a page has drawn can be shown. See [`Grid::is_valid`].
+    pub fn is_valid(&self) -> bool {
+        let height = self.grid.height();
+        let fits = |range: &Range<usize>, end| range.start <= range.end && range.end <= end;
+        self.grid.is_valid()
+            && self.rows.iter().all(|start| start.row <= height)
+            && self.anchors.values().all(|row| *row <= height)
+            && self.fields.iter().all(|field| {
+                fits(&field.area.cols, self.grid.cols) && fits(&field.area.rows, height)
+            })
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Start {
+    #[serde(with = "crate::dom::id")]
+    pub node: NodeId,
+    pub row: usize,
+}
+
+/// A text field or menu.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Field {
+    #[serde(with = "crate::dom::id")]
+    pub id: NodeId,
+    /// The cells where it shows its value.
+    pub area: Area,
+    pub control: Control,
+    /// Whether the user can change its value.
+    pub is_usable: bool,
+    /// What a text field holds.
+    pub text: String,
+    /// What a menu lets the user choose.
+    pub choices: Vec<Choice>,
+    #[serde(with = "crate::dom::ids")]
+    pub chosen: Vec<NodeId>,
+    pub takes_several: bool,
+}
+
+/// Tells whether a page's scripts do something when an element is picked. Pages without scripts
+/// have nothing that can tell.
+pub type Clickable<'a> = Option<&'a dyn Fn(&Node) -> bool>;
+
 /// What happens when the user picks something on the page.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Action {
     /// Follow a link, to an address as the page wrote it.
     Open(String),
     /// Use a form control.
-    Use(NodeId),
+    Use(#[serde(with = "crate::dom::id")] NodeId),
+    /// Let the page's scripts decide what a click does.
+    Click(#[serde(with = "crate::dom::id")] NodeId),
 }
 
 /// A part of the grid that is at least one cell large.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Area {
     pub cols: Range<usize>,
     pub rows: Range<usize>,
 }
 
-pub fn paint(doc: &BaseDocument, entered: &Entered, cols: usize) -> Painting {
+pub fn paint(
+    doc: &BaseDocument,
+    entered: &Entered,
+    clickable: Clickable<'_>,
+    cols: usize,
+) -> Painting {
     let mut painter = Painter {
         doc,
         entered,
+        clickable,
         grid: Grid::new(cols, 0, WHITE),
         markers: Vec::new(),
         actions: Vec::new(),
@@ -78,6 +149,7 @@ pub fn paint(doc: &BaseDocument, entered: &Entered, cols: usize) -> Painting {
         images: Vec::new(),
         fields: Vec::new(),
         boxes: Vec::new(),
+        replaced: Vec::new(),
         shown: HashSet::new(),
         anchors: HashMap::new(),
         anchored: HashSet::new(),
@@ -89,6 +161,7 @@ pub fn paint(doc: &BaseDocument, entered: &Entered, cols: usize) -> Painting {
         let rows = (height / CELL_H).ceil().clamp(0.0, MAX_ROWS) as usize;
         painter.grid = Grid::new(cols, rows, canvas_color(doc, root));
         painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, f64::MAX));
+        painter.replaced_boxes();
         painter.name_icons();
     }
     Painting {
@@ -119,6 +192,7 @@ fn canvas_color(doc: &BaseDocument, root: &Node) -> Rgb {
 struct Painter<'a> {
     doc: &'a BaseDocument,
     entered: &'a Entered,
+    clickable: Clickable<'a>,
     grid: Grid,
     /// List markers waiting for the first line of text in their item, which sets their row.
     markers: Vec<ListMarker>,
@@ -126,15 +200,17 @@ struct Painter<'a> {
     /// The number given to each link and control.
     action_nodes: HashMap<NodeId, Id>,
     images: Vec<String>,
-    fields: Vec<(NodeId, Area)>,
+    fields: Vec<Field>,
     /// The part of each link and button that can be seen. One can have several.
     boxes: Vec<(NodeId, Rect)>,
+    /// Invisible check boxes and radio buttons, with the part of the page where they may show.
+    replaced: Vec<(NodeId, Rect, Rect)>,
     /// Links and buttons that show something.
     shown: HashSet<NodeId>,
     anchors: HashMap<String, usize>,
     /// Elements whose row has been recorded.
     anchored: HashSet<NodeId>,
-    rows: Vec<(NodeId, usize)>,
+    rows: Vec<Start>,
 }
 
 struct ListMarker {
@@ -154,8 +230,10 @@ impl<'a> Painter<'a> {
             return;
         };
         let hidden_input = tag(node) == "input" && attr(node, "type") == Some("hidden");
+        let is_box = matches!(Control::of(node), Some(Control::Check | Control::Radio));
+        let is_transparent = style.get_effects().opacity == 0.0;
         if style.clone_display().outside() == DisplayOutside::None
-            || style.get_effects().opacity == 0.0
+            || (is_transparent && !is_box)
             || hidden_input
         {
             return;
@@ -175,6 +253,12 @@ impl<'a> Painter<'a> {
         }
 
         let visible = style.get_inherited_box().visibility == Visibility::Visible;
+        if is_transparent {
+            if visible && size.width >= SMALLEST_ICON && size.height >= SMALLEST_ICON {
+                self.replaced.push((node.id, border_box, clip));
+            }
+            return;
+        }
         // A masked background is an icon cut out of a solid color, which would show as a block.
         let masks = &style.get_svg().mask_image.0;
         let is_masked = masks.iter().any(|mask| !matches!(mask, Image::None));
@@ -293,29 +377,11 @@ impl<'a> Painter<'a> {
         }
 
         let mut rows = middle..middle + 1;
-        if control == Some(Control::Check) || control == Some(Control::Radio) {
-            let mark = match (control, forms::is_checked(node)) {
-                (Some(Control::Check), true) => "■",
-                (Some(Control::Check), false) => "□",
-                (_, true) => "●",
-                (_, false) => "○",
-            };
-            let start = cell_col(border_box.x0);
-            let cols = start..cell_col(border_box.x1).max(start + 1);
-            let Some(area) = self.visible_cells(cols, rows.clone(), clip) else {
+        if matches!(control, Some(Control::Check | Control::Radio)) {
+            let Some(area) = self.box_cells(border_box, clip) else {
                 return;
             };
-            // Pages do not expect their text color to apply to these, so it may be unreadable.
-            let col = area.cols.start as i64;
-            let is_dark = self
-                .grid
-                .background(col, middle)
-                .map(u32::from)
-                .iter()
-                .sum::<u32>()
-                < 384;
-            style.fg = if is_dark { WHITE } else { [0; 3] };
-            self.label(mark, col, middle, clip, style);
+            self.mark(node, &area, clip, style);
         } else if is_field {
             if let Some(Control::Text {
                 multiline: true, ..
@@ -337,7 +403,7 @@ impl<'a> Painter<'a> {
                 let line = fit(&line, area.cols.len());
                 self.label(&line, area.cols.start as i64, row as i64, clip, style);
             }
-            self.fields.push((node.id, area));
+            self.fields.extend(self.field(node, control, area));
         }
         if let Some(action) = action {
             let cols = cell_col(border_box.x0)..cell_col(border_box.x1);
@@ -349,6 +415,83 @@ impl<'a> Painter<'a> {
                 self.grid.set_action(cols, rows, action);
             }
         }
+    }
+
+    /// The cells of a check box or radio button, which are all in one row.
+    fn box_cells(&self, border_box: Rect, clip: Rect) -> Option<Area> {
+        let row = cell_row(border_box.center().y - CELL_H / 2.0);
+        let start = cell_col(border_box.x0);
+        let cols = start..cell_col(border_box.x1).max(start + 1);
+        self.visible_cells(cols, row..row + 1, clip)
+    }
+
+    /// Draws a check box or radio button.
+    fn mark(&mut self, node: &Node, area: &Area, clip: Rect, mut style: Style) {
+        let is_radio = Control::of(node) == Some(Control::Radio);
+        let mark = match (is_radio, forms::is_checked(node)) {
+            (false, true) => "■",
+            (false, false) => "□",
+            (true, true) => "●",
+            (true, false) => "○",
+        };
+        // Pages do not expect their text color to apply to these, so it may be unreadable.
+        let (col, row) = (area.cols.start as i64, area.rows.start as i64);
+        let background = self.grid.background(col, row).map(u32::from);
+        let is_dark = background.iter().sum::<u32>() < 384;
+        style.fg = if is_dark { WHITE } else { [0; 3] };
+        self.label(mark, col, row, clip, style);
+    }
+
+    /// Draws the check boxes that pages make invisible because they show a picture of their own
+    /// instead, unless something else is there.
+    fn replaced_boxes(&mut self) {
+        for (id, border_box, clip) in std::mem::take(&mut self.replaced) {
+            let node = self.doc.get_node(id);
+            let Some((node, area)) = node.zip(self.box_cells(border_box, clip)) else {
+                continue;
+            };
+            let Some(style) = node.primary_styles().map(|style| self.text_style(&style)) else {
+                continue;
+            };
+            // A mark that touches the text beside it would be hard to tell from it.
+            let start = area.cols.start;
+            let around = start.saturating_sub(1)..(start + 2).min(self.grid.cols);
+            if !self.grid.is_blank(around, area.rows.clone()) {
+                continue;
+            }
+            self.mark(node, &area, clip, style);
+            if let Some(action) = self.own_action(node) {
+                let (col, row) = (start as i64, area.rows.start as i64);
+                self.grid.set_action(col..col + 1, row..row + 1, action);
+            }
+        }
+    }
+
+    fn field(&self, node: &Node, control: Option<Control>, area: Area) -> Option<Field> {
+        let is_menu = control == Some(Control::Select);
+        let mut choices = Vec::new();
+        if is_menu {
+            choices = forms::choices(self.doc, node);
+            choices.retain(|choice| forms::is_choosable(self.doc, choice.id));
+        }
+        Some(Field {
+            id: node.id,
+            area,
+            control: control?,
+            is_usable: forms::target(self.doc, node).is_some(),
+            text: if is_menu {
+                String::new()
+            } else {
+                self.entered.text(node)
+            },
+            choices,
+            chosen: if is_menu {
+                self.entered.chosen(self.doc, node)
+            } else {
+                Vec::new()
+            },
+            takes_several: forms::takes_several(node),
+        })
     }
 
     /// The lines of text to show in a field or menu. A hint about what to enter is made fainter.
@@ -502,7 +645,9 @@ impl<'a> Painter<'a> {
         let Some(computed) = node.primary_styles() else {
             return;
         };
-        if computed.get_inherited_box().visibility != Visibility::Visible {
+        if computed.get_inherited_box().visibility != Visibility::Visible
+            || computed.get_font().font_size.computed_size().px() == 0.0
+        {
             return;
         }
 
@@ -648,7 +793,7 @@ impl<'a> Painter<'a> {
         let mut current = Some(node);
         let row = usize::try_from(row).unwrap_or(0);
         while let Some(node) = current.filter(|node| self.anchored.insert(node.id)) {
-            self.rows.push((node.id, row));
+            self.rows.push(Start { node: node.id, row });
             for name in [attr(node, "id"), attr(node, "name")].into_iter().flatten() {
                 self.anchors.entry(name.to_owned()).or_insert(row);
             }
@@ -668,7 +813,11 @@ impl<'a> Painter<'a> {
         let mut current = self.doc.get_node(node.id);
         while let Some(node) = current {
             let is_link = tag(node) == "a" && attr(node, "href").is_some();
-            if is_link || forms::target(self.doc, node).is_some() {
+            let is_clickable = || {
+                self.clickable
+                    .is_some_and(|is_clickable| is_clickable(node))
+            };
+            if is_link || forms::target(self.doc, node).is_some() || is_clickable() {
                 return Some(node);
             }
             current = node.parent.and_then(|id| self.doc.get_node(id));
@@ -742,8 +891,8 @@ impl<'a> Painter<'a> {
                 return false;
             };
             let overlaps = |a: &Range<usize>, b: &Range<usize>| a.start < b.end && b.start < a.end;
-            let is_field = self.fields.iter().any(|(_, field)| {
-                overlaps(&field.cols, &area.cols) && overlaps(&field.rows, &area.rows)
+            let is_field = self.fields.iter().any(|field| {
+                overlaps(&field.area.cols, &area.cols) && overlaps(&field.area.rows, &area.rows)
             });
             !is_field && self.grid.is_blank(area.cols, area.rows)
         };
@@ -776,12 +925,20 @@ impl<'a> Painter<'a> {
 
     fn own_action(&mut self, node: &Node) -> Option<Id> {
         let href = attr(node, "href").filter(|_| tag(node) == "a");
-        let (id, action) = match href {
-            Some(href) => (node.id, Action::Open(href.to_owned())),
-            None => {
-                let control = forms::target(self.doc, node)?;
-                (control, Action::Use(control))
+        let control = forms::target(self.doc, node);
+        let (id, action) = match (href, control) {
+            _ if let Some(is_clickable) = self.clickable => {
+                let kind = control.and_then(|control| Control::of(self.doc.get_node(control)?));
+                let is_field = matches!(kind, Some(Control::Text { .. } | Control::Select));
+                if href.is_none() && control.is_none() && !is_clickable(node) {
+                    return None;
+                }
+                let action = if is_field { Action::Use } else { Action::Click };
+                (node.id, action(node.id))
             }
+            (Some(href), _) => (node.id, Action::Open(href.to_owned())),
+            (None, Some(control)) => (control, Action::Use(control)),
+            (None, None) => return None,
         };
         Some(*self.action_nodes.entry(id).or_insert_with(|| {
             self.actions.push(action);

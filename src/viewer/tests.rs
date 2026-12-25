@@ -9,7 +9,7 @@ fn page(url: &str, html: &str, cols: usize) -> Page {
 
 /// A browser of 80x10 cells that shows a 50-row page with two links.
 fn viewer() -> Viewer {
-    let mut viewer = Viewer::new(80, 10, Loader::new(Jar::default()).unwrap());
+    let mut viewer = Viewer::new(80, 10, Loader::forgetful());
     show(&mut viewer, "https://a.test/one", &long_page());
     viewer
 }
@@ -249,7 +249,7 @@ const FORM: &str = "<title>Form</title><style>*{margin:0}</style><form action=/s
     <select name=s><option>Red<option>Green<option>Blue</select><br><button>Go</button></form>";
 
 fn form(html: &str) -> Viewer {
-    let mut viewer = Viewer::new(80, 10, Loader::new(Jar::default()).unwrap());
+    let mut viewer = Viewer::new(80, 10, Loader::forgetful());
     show(&mut viewer, "https://a.test/form", html);
     viewer
 }

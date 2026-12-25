@@ -5,6 +5,7 @@ edition = "2024"
 description = "A terminal-based web browser"
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 # Blitz is in beta and changes its API between releases, so these are pinned exactly.
 blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["complex-scripts", "floats", "svg"] }
 blitz-html = { version = "=0.3.0-beta.8", default-features = false }
@@ -12,19 +13,40 @@ blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
 cookie_store = "0.22"
 crossterm = "0.29"
 data-url = "0.3"
+getrandom = "0.4"
 # Blitz decodes images with this crate too, but leaves every format turned off.
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 kurbo = "0.13"
 parley = { version = "0.14", default-features = false, features = ["std"] }
-reqwest = { version = "0.13", default-features = false, features = ["cookies", "http2", "rustls"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+psl = "2"
+reqwest = { version = "0.13", default-features = false, features = ["brotli", "cookies", "gzip", "http2", "rustls"] }
 resvg = { version = "0.51", default-features = false }
+rquickjs = { version = "0.15", default-features = false, features = ["std", "loader"] }
+serde = { version = "1", features = ["derive"] }
 stylo = "0.26"
 stylo_dom = "0.26"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 unicode-width = "0.2"
 url = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+libc = "0.2.192"
+seccompiler = "0.5.0"
 
 # Layout is far too slow without optimisation; debug info for dependencies only costs disk space.
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+# Blitz and its layout library check themselves in ways that only fail in builds for development.
+[profile.dev.package.blitz-dom]
+opt-level = 2
+debug = false
+debug-assertions = false
+
+[profile.dev.package.taffy]
+opt-level = 2
+debug = false
+debug-assertions = false

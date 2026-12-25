@@ -296,11 +296,10 @@ impl<'a> Painter<'a> {
             }
         }
 
-        let is_root = self
-            .doc
-            .try_root_element()
-            .is_some_and(|root| root.id == node.id);
-        let clip = if is_root {
+        // The whole page scrolls instead of its root and body, which are often only one screen high.
+        let root = self.doc.try_root_element().map(|root| root.id);
+        let is_page = Some(node.id) == root || (tag(node) == "body" && node.parent == root);
+        let clip = if is_page {
             clip
         } else {
             clip_overflow(&style, border_box, clip)

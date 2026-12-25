@@ -116,6 +116,21 @@ fn boxes_below_floats_do_not_cover_text() {
 }
 
 #[test]
+fn pages_do_not_end_after_one_screen() {
+    for style in [
+        "body { overflow-y: scroll }",
+        "body { overflow: hidden } div { position: relative; z-index: 0 }",
+        "html { overflow-x: hidden } body { overflow: auto }",
+    ] {
+        let html = format!(
+            "<style>html, body {{ height: 100% }} {style}</style><div>{}<p>last</div>",
+            "<p>word".repeat(50)
+        );
+        assert_eq!(lines(&html, 20).last().unwrap(), "last", "{style}");
+    }
+}
+
+#[test]
 fn hidden_text_is_not_drawn() {
     let html = "<p>seen<span style='display:none'>gone</span></p>\
         <p style='visibility:hidden'>gone <b style='visibility:visible'>kept</b></p>\

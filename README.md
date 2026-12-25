@@ -201,8 +201,15 @@ this to search documentation or to check code while you type, for example. Worke
 process of their page, up to 64 at once with up to 512 MB each. They may take as long as they like, but
 they stand still while you look at another page.
 
+Programs in WebAssembly work too, such as the databases, compilers and code checkers that some sites
+run in the page. [wasmi](https://github.com/wasmi-labs/wasmi) carries them out step by step in the
+locked-in process of the page, without ever turning them into machine code. That is safer, but slower
+than in other browsers: small programs take 2 to 7 times as long, large ones up to 15 times. A page can
+use up to 1 GB for them. Programs that need threads, shared memory or WebAssembly's own exceptions do
+not start.
+
 Databases (IndexedDB) stay when you close a page, so sites can keep a login or a draft there. If you
 have the same site open in several windows, they take turns when they change something. Pages that you
 open from your own disk only have their databases until they are closed.
 
-What scripts cannot use yet includes canvas, video and WebAssembly.
+What scripts cannot use yet includes canvas and video.

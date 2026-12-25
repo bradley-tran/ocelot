@@ -8,6 +8,8 @@ const g = globalThis;
 
 /** What nodes have. Workers have none, but the files that they share with pages look for them. */
 const ID = Symbol("id"), KIND = Symbol("kind"), NAME = Symbol("name"), SHADOW_HOST = Symbol("shadow host"), KEPT = Symbol("kept");
+/** What objects have that cannot be copied. */
+const STAYS = Symbol("stays");
 const isNode = (value) => typeof value === "object" && value !== null && value[ID] !== undefined;
 
 // Memory that threads share. Browsers only offer it to the few sites that keep all others out, and
@@ -264,7 +266,7 @@ expose({ URL, URLSearchParams });
 
 // === Copies ===
 const cannotCopy = (value) => new DOMException(`${typeof value === "function" ? "A function" : Object.prototype.toString.call(value)} could not be cloned`, "DataCloneError");
-const cannotLeave = (value) => value instanceof EventTarget || value instanceof Promise || value instanceof WeakMap || value instanceof WeakSet || value instanceof Event;
+const cannotLeave = (value) => value instanceof EventTarget || value instanceof Promise || value instanceof WeakMap || value instanceof WeakSet || value instanceof Event || value[STAYS] === true;
 /** Scripts can replace these. */
 const { getPrototypeOf, keys: keysOf } = Object;
 const isPlain = (value) => { const proto = getPrototypeOf(value); return proto === Object.prototype || proto === null; };

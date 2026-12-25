@@ -18,6 +18,7 @@ use crate::wire::{
 };
 
 mod packing;
+mod programs;
 mod workers;
 
 const URL: &str = "https://a.test/dir/page?q=1";

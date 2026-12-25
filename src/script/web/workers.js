@@ -6,7 +6,7 @@
 const movedOf = (options) => {
   if (options === undefined || options === null) return [];
   const moved = [...(typeof options[Symbol.iterator] === "function" ? options : options.transfer ?? [])];
-  const canMove = (item) => (item instanceof ArrayBuffer ? !item.detached : item instanceof MessagePort && !item[STATE].hasLeft);
+  const canMove = (item) => (item instanceof ArrayBuffer ? !item.detached && !host.is_lent(item) : item instanceof MessagePort && !item[STATE].hasLeft);
   if (new Set(moved).size < moved.length || !moved.every(canMove)) throw new DOMException("The message cannot take this along", "DataCloneError");
   return moved;
 };

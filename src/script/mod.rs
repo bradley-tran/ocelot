@@ -6,6 +6,7 @@ mod document;
 mod engine;
 mod news;
 mod packing;
+mod programs;
 mod stage;
 mod stream;
 #[cfg(test)]

@@ -322,7 +322,7 @@ const endSweep = () => {
 };
 
 return {
-  start, stopped, answered, arriving, sending, hear, heed, part: checkParts, modules: checkModules, rejected, failed: (error) => reportError(error, "microtask"), frame, isWatching,
+  start, stopped, answered, arriving, sending, hear, heed, part: checkParts, modules: checkModules, rejected, problem: makeProblem, failed: (error) => reportError(error, "microtask"), frame, isWatching,
   next_timer: () => nextTimer()?.time ?? -1, run_timer: runTimer,
   click, type, leave, pick, attach, visit, showPage, resized, scrolled, startSweep, endSweep,
 };

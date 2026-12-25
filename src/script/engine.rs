@@ -24,6 +24,7 @@ use super::crew::{Crew, Job, News, PAGE, Parcel, Status, Word, lock};
 use super::document::Text;
 use super::news::answer_values;
 use super::packing::Packing;
+use super::programs::{self, Programs};
 use super::stream::Stream;
 use crate::charset::{self, Charset};
 use crate::net::{decode_data, for_layout};
@@ -212,6 +213,7 @@ pub struct Shared {
     arriving: RefCell<HashMap<u32, Arriving>>,
     /// Functions that the thread calls, by name.
     web: RefCell<Option<Persistent<Object<'static>>>>,
+    pub programs: Programs,
     pub start: Instant,
 }
 
@@ -262,6 +264,7 @@ impl Shared {
             lines: RefCell::default(),
             arriving: RefCell::default(),
             web: RefCell::new(None),
+            programs: Programs::default(),
             start: Instant::now(),
         }
     }
@@ -270,6 +273,17 @@ impl Shared {
     fn give_time(&self) {
         let deadline = self.patience.map(|patience| Instant::now() + patience);
         self.deadline.set(deadline);
+    }
+
+    /// Whether what is running now has to stop. Workers rest in here while the page is hidden.
+    pub fn has_to_stop(&self) -> bool {
+        self.outbox.rest_if_hidden();
+        let deadline = self.deadline.get();
+        let is_late = deadline.is_some_and(|deadline| Instant::now() > deadline);
+        if is_late {
+            self.was_stopped.set(true);
+        }
+        is_late || self.outbox.is_over()
     }
 
     pub fn report(&self, message: String) {
@@ -297,7 +311,7 @@ impl Shared {
     }
 
     /// One of the functions that the web's interfaces have for the thread.
-    fn web_function<'js>(&self, ctx: &Ctx<'js>, name: &str) -> Option<Function<'js>> {
+    pub fn web_function<'js>(&self, ctx: &Ctx<'js>, name: &str) -> Option<Function<'js>> {
         let web = self.web.borrow().clone()?.restore(ctx).ok()?;
         web.get(name).ok()
     }
@@ -661,17 +675,7 @@ impl Engine {
         runtime.set_max_stack_size(limits.stack);
         runtime.set_loader(Modules(shared.clone()), Modules(shared.clone()));
         let watched = shared.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || {
-            watched.outbox.rest_if_hidden();
-            let is_late = watched
-                .deadline
-                .get()
-                .is_some_and(|deadline| Instant::now() > deadline);
-            if is_late {
-                watched.was_stopped.set(true);
-            }
-            is_late || watched.outbox.is_over()
-        })));
+        runtime.set_interrupt_handler(Some(Box::new(move || watched.has_to_stop())));
         let watched = shared.clone();
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
             move |ctx, promise, reason, is_handled| {
@@ -773,7 +777,7 @@ fn eval<'js, T: FromJs<'js>>(ctx: &Ctx<'js>, code: &str, name: &str) -> Result<T
     ctx.eval_with_options(code, options)
 }
 
-fn throw(ctx: &Ctx, message: &str) -> Error {
+pub fn throw(ctx: &Ctx, message: &str) -> Error {
     Exception::throw_type(ctx, message)
 }
 
@@ -1119,6 +1123,7 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
     )?;
     set("decoder", Function::new(ctx.clone(), decoder)?)?;
     set("packing", Function::new(ctx.clone(), packing)?)?;
+    programs::define(ctx, host, shared)?;
     set(
         "random",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, count: usize| {

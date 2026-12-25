@@ -87,6 +87,6 @@ const start = async () => {
 const stopped = () => { isReporting = false; timerDepth = 0; };
 
 return {
-  start, stopped, answered, arriving, sending, hear, heed, modules: checkModules, rejected, failed: (error) => reportError(error, "microtask"),
+  start, stopped, answered, arriving, sending, hear, heed, modules: checkModules, rejected, problem: makeProblem, failed: (error) => reportError(error, "microtask"),
   next_timer: () => nextTimer()?.time ?? -1, run_timer: runTimer,
 };

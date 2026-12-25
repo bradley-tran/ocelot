@@ -38,6 +38,10 @@ const SMALLEST_ICON: f64 = 4.0;
 /// Keeps places in the middle of two cells, which are common, from going either way because of tiny
 /// errors in calculations. In pixels.
 const NUDGE: f64 = 0.01;
+/// The largest text that counts as a label on a picture, in cells.
+const LARGEST_LABEL: (f64, f64) = (30.0, 3.0);
+/// How far a label can move to get out of the way of other text, in cells.
+const LABEL_REACH: (i64, i64) = (10, 2);
 /// Stops a broken layout from asking for an enormous grid.
 const MAX_ROWS: f64 = 50_000.0;
 
@@ -157,6 +161,7 @@ pub fn paint(
         anchors: HashMap::new(),
         anchored: HashSet::new(),
         rows: Vec::new(),
+        is_label: false,
         piece: Piece::default(),
         pieces: 0,
     };
@@ -216,6 +221,8 @@ struct Painter<'a> {
     /// Elements whose row has been recorded.
     anchored: HashSet<NodeId>,
     rows: Vec<Start>,
+    /// Whether what is being drawn is a short text that the page has placed freely.
+    is_label: bool,
     /// What the text that is being drawn belongs to.
     piece: Piece,
     /// How many pieces of text there are.
@@ -353,7 +360,10 @@ impl<'a> Painter<'a> {
         if node.flags.is_inline_root()
             && let Some(text) = &element.inline_layout_data
         {
-            let start = content + Vec2::new(0.0, text.block_offset.into());
+            let mut start = content + Vec2::new(0.0, text.block_offset.into());
+            if self.is_label {
+                start += self.shift_of_label(&text.layout, &text.text, start, clip);
+            }
             self.text(&text.layout, &text.text, start, node.id, clip);
         }
         self.children(node, scrolled, clip);
@@ -601,7 +611,88 @@ impl<'a> Painter<'a> {
                 Vec2::new(location.x.into(), location.y.into()) - Vec2::new(scroll.x, scroll.y);
             outer = between.containing_block();
         }
+        let around = self.is_label;
+        self.is_label = self.is_label(node);
         self.element(node, origin, clip);
+        self.is_label = around;
+    }
+
+    /// Whether an element is a short text that the page has placed freely, or part of one.
+    fn is_label(&self, node: &Node) -> bool {
+        let Some(style) = node.primary_styles() else {
+            return false;
+        };
+        let is_placed = style.get_box().position.is_absolutely_positioned();
+        let is_only_text = node.flags.is_inline_root()
+            || node
+                .layout_children
+                .borrow()
+                .as_ref()
+                .is_some_and(|children| children.len() == 1);
+        let size = node.unrounded_layout().size;
+        let (width, height) = (f64::from(size.width), f64::from(size.height));
+        let is_small = width <= LARGEST_LABEL.0 * CELL_W && height <= LARGEST_LABEL.1 * CELL_H;
+        // What has a background can be told apart from the text beside it, and must not leave it.
+        let is_bare = background_color(&style)[3] == 0.0;
+        (is_placed || self.is_label) && is_only_text && is_small && is_bare
+    }
+
+    /// How far to move a label so that it does not cover other text. Letters are wider here than in
+    /// the small print that pages expect, so the labels on maps and drawings often do not fit.
+    fn shift_of_label(
+        &self,
+        layout: &Layout<TextBrush>,
+        text: &str,
+        origin: Point,
+        clip: Rect,
+    ) -> Vec2 {
+        let mut letters = Vec::new();
+        let everywhere = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
+        each_run(layout, text, |_, run, clusters| {
+            let (x, top) = start_of(run, origin);
+            for (col, c) in columns(clusters, x, top, everywhere) {
+                if !c.is_whitespace() && char_width(c) > 0 {
+                    letters.push((col..col + char_width(c) as i64, cell_row(top)));
+                }
+            }
+        });
+        let (left, right) = (cell_col(clip.x0), cell_col(clip.x1));
+        let (top, bottom) = (cell_row(clip.y0), cell_row(clip.y1));
+        let (right, bottom) = (
+            right.min(self.grid.cols as i64),
+            bottom.min(self.grid.height() as i64),
+        );
+        let (left, top) = (left.max(0), top.max(0));
+        let is_inside = |(cols, rows): (i64, i64)| {
+            letters.iter().all(|(letter, row)| {
+                letter.start + cols >= left
+                    && letter.end + cols <= right
+                    && (top..bottom).contains(&(row + rows))
+            })
+        };
+        // `gap` is how many cells have to be free beside each letter.
+        let is_free = |(cols, rows): (i64, i64), gap: i64| {
+            letters.iter().all(|(letter, row)| {
+                let mut around = letter.start + cols - gap..letter.end + cols + gap;
+                around.all(|col| !self.grid.has_text(col, row + rows))
+            })
+        };
+        // What cannot be seen completely may be hidden on purpose.
+        if !is_inside((0, 0)) || is_free((0, 0), 1) {
+            return Vec2::ZERO;
+        }
+        let (across, down) = LABEL_REACH;
+        let mut shifts: Vec<_> = (-down..=down)
+            .flat_map(|rows| (-across..=across).map(move |cols| (cols, rows)))
+            .collect();
+        // A row is as high as two cells are wide. What a label belongs to is often on its left.
+        shifts.sort_by_key(|(cols, rows)| (cols * cols + 4 * rows * rows, *rows != 0, *cols < 0));
+        let nearest = |gap| {
+            let mut shifts = shifts.iter();
+            shifts.find(|shift| is_inside(**shift) && is_free(**shift, gap))
+        };
+        let (cols, rows) = nearest(1).or_else(|| nearest(0)).copied().unwrap_or((0, 0));
+        Vec2::new(cols as f64 * CELL_W, rows as f64 * CELL_H)
     }
 
     fn text(
@@ -613,42 +704,16 @@ impl<'a> Painter<'a> {
         clip: Rect,
     ) {
         self.start_piece();
-        let mut is_in_word = false;
-        for line in layout.lines() {
-            self.piece.goes_on = is_in_word;
-            let shown = text.get(line.text_range()).unwrap_or_default();
-            is_in_word = !shown.ends_with(char::is_whitespace);
-            // Text shaped together is split into one glyph run per style. Each of them only knows
-            // the whole shaped run, so count how much of it the previous ones covered.
-            let (mut shaped_run, mut covered) = (None, 0);
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(run) = item else {
-                    continue;
-                };
-                if shaped_run.replace(run.run().index()) != Some(run.run().index()) {
-                    covered = 0;
-                }
-                let clusters: Vec<_> = run
-                    .run()
-                    .visual_clusters()
-                    .skip(covered)
-                    .take_while(|cluster| cluster.style_index() == run.style_index())
-                    .map(|cluster| (cluster.text_range(), f64::from(cluster.advance())))
-                    .collect();
-                covered += clusters.len();
-                let clusters = clusters
-                    .into_iter()
-                    .map(|(range, advance)| (text.get(range).unwrap_or_default(), advance));
-                self.run(&run, clusters, origin, inline_root, clip);
-            }
-        }
+        each_run(layout, text, |goes_on, run, clusters| {
+            self.piece.goes_on = goes_on;
+            self.run(run, clusters, origin, inline_root, clip);
+        });
     }
 
-    /// `clusters` holds the text and width of each user-visible character in the run.
-    fn run<'t>(
+    fn run(
         &mut self,
         run: &GlyphRun<'_, TextBrush>,
-        clusters: impl Iterator<Item = (&'t str, f64)>,
+        clusters: Vec<Cluster<'_>>,
         origin: Point,
         inline_root: NodeId,
         clip: Rect,
@@ -666,8 +731,7 @@ impl<'a> Painter<'a> {
             return;
         }
 
-        let left = origin.x + f64::from(run.offset());
-        let top = origin.y + f64::from(run.baseline()) - BASELINE;
+        let (left, top) = start_of(run, origin);
         let row = cell_row(top);
         self.draw_markers(0, row);
 
@@ -684,22 +748,14 @@ impl<'a> Painter<'a> {
         style.underline = decoration.contains(TextDecorationLine::UNDERLINE);
         style.strike = decoration.contains(TextDecorationLine::LINE_THROUGH);
 
-        let mut x = left;
-        for (text, advance) in clusters {
-            if contains(clip, x + advance / 2.0, top + CELL_H / 2.0) {
-                let mut col = cell_col(x);
-                for c in text.chars() {
-                    if let Some(actor) = actor
-                        && char_width(c) > 0
-                        && !c.is_whitespace()
-                    {
-                        self.shown.insert(actor.id);
-                    }
-                    self.write(col, row, c, style, action);
-                    col += char_width(c) as i64;
-                }
+        for (col, c) in columns(clusters, left, top, clip) {
+            if let Some(actor) = actor
+                && char_width(c) > 0
+                && !c.is_whitespace()
+            {
+                self.shown.insert(actor.id);
             }
-            x += advance;
+            self.write(col, row, c, style, action);
         }
     }
 
@@ -1072,6 +1128,77 @@ fn largest_source(node: &Node) -> Option<String> {
         }
     }
     best.1
+}
+
+/// The text and width of a character as the user sees it, which can consist of several.
+type Cluster<'t> = (&'t str, f64);
+
+/// Visits the parts of a text that have the same style, with whether their line starts in the middle
+/// of a word.
+fn each_run<'t>(
+    layout: &Layout<TextBrush>,
+    text: &'t str,
+    mut visit: impl FnMut(bool, &GlyphRun<'_, TextBrush>, Vec<Cluster<'t>>),
+) {
+    let mut is_in_word = false;
+    for line in layout.lines() {
+        let goes_on = is_in_word;
+        let shown = text.get(line.text_range()).unwrap_or_default();
+        is_in_word = !shown.ends_with(char::is_whitespace);
+        // Text shaped together is split into one glyph run per style. Each of them only knows
+        // the whole shaped run, so count how much of it the previous ones covered.
+        let (mut shaped_run, mut covered) = (None, 0);
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(run) = item else {
+                continue;
+            };
+            if shaped_run.replace(run.run().index()) != Some(run.run().index()) {
+                covered = 0;
+            }
+            let clusters: Vec<_> = run
+                .run()
+                .visual_clusters()
+                .skip(covered)
+                .take_while(|cluster| cluster.style_index() == run.style_index())
+                .map(|cluster| {
+                    let shown = text.get(cluster.text_range()).unwrap_or_default();
+                    (shown, f64::from(cluster.advance()))
+                })
+                .collect();
+            covered += clusters.len();
+            visit(goes_on, &run, clusters);
+        }
+    }
+}
+
+/// Where the cells of a part of a text start, if the text itself starts at `origin`.
+fn start_of(run: &GlyphRun<'_, TextBrush>, origin: Point) -> (f64, f64) {
+    (
+        origin.x + f64::from(run.offset()),
+        origin.y + f64::from(run.baseline()) - BASELINE,
+    )
+}
+
+/// The characters that can be seen of a part of a text, with their columns.
+fn columns(
+    clusters: Vec<Cluster<'_>>,
+    left: f64,
+    top: f64,
+    clip: Rect,
+) -> impl Iterator<Item = (i64, char)> {
+    let mut end = left;
+    let clusters = clusters.into_iter().filter_map(move |(text, advance)| {
+        let x = end;
+        end += advance;
+        contains(clip, x + advance / 2.0, top + CELL_H / 2.0).then(|| (cell_col(x), text))
+    });
+    clusters.flat_map(|(mut end, text)| {
+        text.chars().map(move |c| {
+            let col = end;
+            end += char_width(c) as i64;
+            (col, c)
+        })
+    })
 }
 
 fn cell_col(x: f64) -> i64 {

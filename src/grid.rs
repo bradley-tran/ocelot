@@ -154,6 +154,11 @@ impl Grid {
         }
     }
 
+    pub fn has_text(&self, col: i64, row: i64) -> bool {
+        self.index(col, row)
+            .is_some_and(|(col, row)| self.rows[row][col].is_text())
+    }
+
     /// Whether an area has nothing to see except its background.
     pub fn is_blank(&self, cols: Range<usize>, rows: Range<usize>) -> bool {
         self.rows[rows]

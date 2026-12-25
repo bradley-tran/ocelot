@@ -19,6 +19,8 @@ const BLOCKS: usize = BLOCK_COLS * BLOCK_ROWS;
 const MAX_SAMPLES: usize = 8;
 /// Largest width or height at which a vector image is drawn before it is reduced to blocks.
 const MAX_SVG_SIZE: f64 = 2048.0;
+/// Parts of a picture that are less opaque than this cannot be seen.
+const LEAST_ALPHA: f32 = 0.02;
 
 pub struct Picture<'a> {
     pub width: usize,
@@ -96,8 +98,7 @@ impl<'a> Picture<'a> {
                 if !visible(col, row) {
                     continue;
                 }
-                let background = grid.background(col, row).map(f32::from);
-                let blocks = std::array::from_fn(|block| {
+                let blocks: [_; BLOCKS] = std::array::from_fn(|block| {
                     let x = (col - place.cols.start) as usize * BLOCK_COLS + block % BLOCK_COLS;
                     let y = (row - place.rows.start) as usize * BLOCK_ROWS + block / BLOCK_COLS;
                     let start = Point::new(
@@ -105,7 +106,14 @@ impl<'a> Picture<'a> {
                         place.source.y0 + y as f64 * block_height,
                     );
                     let end = Point::new(start.x + block_width, start.y + block_height);
-                    let [r, g, b, alpha] = self.average(Rect::from_points(start, end));
+                    self.average(Rect::from_points(start, end))
+                });
+                // Pages put clear pictures over text to make a link of it.
+                if blocks.iter().all(|[.., alpha]| *alpha < LEAST_ALPHA) {
+                    continue;
+                }
+                let background = grid.background(col, row).map(f32::from);
+                let blocks = blocks.map(|[r, g, b, alpha]| {
                     let mix = |over: f32, under: f32| over + under * (1.0 - alpha);
                     [
                         mix(r, background[0]),

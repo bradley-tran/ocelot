@@ -310,6 +310,53 @@ fn drawing_over_text_is_counted() {
     assert_eq!(render("<p>aaa</p><p>bb</p>", 9).collisions, 0);
 }
 
+/// What is seen of labels in a box of 20 by 3 cells. Each has a place in pixels and a text.
+fn labels(style: &str, labels: &[(i32, i32, &str)]) -> Vec<String> {
+    let labels: String = labels
+        .iter()
+        .map(|(x, y, text)| format!("<b style='left:{x}px;top:{y}px'>{text}</b>"))
+        .collect();
+    let style =
+        format!("div {{ position: relative; height: 48px }} b {{ position: absolute; {style} }}");
+    let text = render(&format!("<style>{style}</style><div>{labels}</div>"), 20).to_text();
+    text.lines().map(String::from).collect()
+}
+
+#[test]
+fn labels_make_room_for_each_other() {
+    let two = |x, y| labels("", &[(16, 16, "Paris"), (x, y, "Berlin")]);
+    assert_eq!(two(80, 16), ["", "  Paris   Berlin", ""]);
+    // To the side if that is near enough, or else to another row.
+    assert_eq!(two(48, 16), ["", "  Paris Berlin", ""]);
+    assert_eq!(two(24, 16), ["   Berlin", "  Paris", ""]);
+    // The nearest row is not free here.
+    let three = [(16, 16, "Paris"), (0, 0, "Amsterdam"), (24, 16, "Berlin")];
+    assert_eq!(labels("", &three), ["Amsterdam", "  Paris", "   Berlin"]);
+    // Labels stay on the page.
+    let last = [(120, 32, "Rome"), (112, 32, "Milan")];
+    assert_eq!(
+        labels("", &last),
+        ["", "              Milan", "               Rome"]
+    );
+}
+
+#[test]
+fn only_labels_make_room() {
+    // The text of a box has to stay in it.
+    let boxes = [(0, 16, "one"), (24, 16, "two")];
+    assert_eq!(labels("background: red", &boxes), ["", "onetwo", ""]);
+    // Pages hide text by placing it far away.
+    let hidden = [(0, 0, "seen"), (-800, 0, "gone"), (-16, 0, "half")];
+    assert_eq!(labels("", &hidden)[0], "lfen");
+    // Long texts are not labels.
+    let long = "<p>first</p><p style='position: absolute; top: 0'>";
+    let html = format!(
+        "<style>p {{ margin: 0 }}</style>{long}{}",
+        "word ".repeat(8)
+    );
+    assert!(render(&html, 20).collisions > 0);
+}
+
 /// The target of each link on a page, with the column and row of its first cell.
 fn link_spots(page: &Page) -> Vec<(String, usize, usize)> {
     let spots = page
@@ -451,6 +498,19 @@ fn images_are_drawn_in_place() {
     assert_eq!(backgrounds(&page.painting.grid, 3), expected);
     assert_eq!(page.painting.grid.height(), 4);
     assert_eq!(page.painting.grid.images_in(0..4).len(), 1);
+}
+
+#[test]
+fn clear_parts_of_images_do_not_hide_text() {
+    let svg = "%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='32'%3E\
+        %3Crect width='40' height='32' fill='red'/%3E%3C/svg%3E";
+    let html = format!(
+        "<div>hidden seen</div><a href=x><img src=\"data:image/svg+xml,{svg}\"
+        style='position:absolute;top:0;left:0'></a>"
+    );
+    let page = load(&html, 12);
+    assert_eq!(page.painting.grid.to_text().trim_end(), "     n seen");
+    assert_eq!(link_spots(&page), [("x".into(), 0, 0)]);
 }
 
 #[test]

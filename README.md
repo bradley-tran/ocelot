@@ -102,6 +102,9 @@ with the terminal's grid.
 
 Icons that a page draws with CSS are replaced by their name, where there is room for it, or by `◆`.
 
+Letters are wider here than in the small print that maps and drawings use for their labels. A label
+that would cover other text moves to the nearest free place.
+
 Pages space things in pixels, which rarely add up to whole rows of a terminal. The leftovers would
 show as empty rows in the middle of a list, so vertical spacing is rounded to whole rows before the
 layout. This needs a changed copy of a small part of Blitz, which is in

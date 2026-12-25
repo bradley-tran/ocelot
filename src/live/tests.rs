@@ -37,6 +37,7 @@ impl Hostage {
                 is_local: false,
                 reuse: Reuse::Allowed,
             }),
+            sockets: Sockets::new(to.clone()),
             to,
             requests: Mutex::default(),
             runtime: runtime.handle().clone(),

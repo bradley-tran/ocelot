@@ -27,6 +27,7 @@ mod sandbox;
 mod screen;
 mod script;
 mod settings;
+mod sockets;
 mod storage;
 #[cfg(test)]
 mod tests;

@@ -982,9 +982,26 @@ pub struct Text(pub String);
 
 impl<'js> FromJs<'js> for Text {
     fn from_js(_: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let text = value.as_string().map(|text| text.to_string_lossy());
-        Ok(Self(text.transpose()?.unwrap_or_default()))
+        let Some(text) = value.into_string() else {
+            return Ok(Self(String::new()));
+        };
+        let text = text.to_cstring()?;
+        Ok(Self(without_halves(text.as_bytes())))
     }
+}
+
+/// Puts a replacement character in the place of each half of a letter. Both take three bytes.
+fn without_halves(text: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(text) {
+        return text.to_owned();
+    }
+    let mut text = text.to_vec();
+    for at in 0..text.len().saturating_sub(2) {
+        if text[at] == 0xed && text[at + 1] >= 0xa0 {
+            text[at..at + 3].copy_from_slice("\u{fffd}".as_bytes());
+        }
+    }
+    String::from_utf8_lossy(&text).into_owned()
 }
 
 /// Files as lists of their name, type, time and content.

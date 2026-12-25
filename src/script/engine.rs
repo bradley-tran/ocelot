@@ -26,8 +26,8 @@ use crate::charset::{self, Charset};
 use crate::net::{decode_data, for_layout};
 use crate::page::guarded;
 use crate::wire::{
-    self, Answer, Credentials, Fetch, FromPage, Kind, MAX_SENT, Purpose, Reuse, Start, Store,
-    ToPage,
+    self, Answer, Connect, Credentials, Fetch, FromPage, Goodbye, Kind, MAX_SENT, MOST_UNSENT,
+    Purpose, Reuse, SocketMessage, SocketNews, Start, Store, ToPage,
 };
 
 /// The web's interfaces, which are one program in several files.
@@ -101,8 +101,12 @@ impl Outbox {
         }
     }
 
+    fn next_id(&self) -> u32 {
+        self.last.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     fn fetch(&self, waiting: Waiting, mut fetch: Fetch) -> u32 {
-        fetch.id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+        fetch.id = self.next_id();
         let id = fetch.id;
         lock(&self.waiting).insert(id, waiting);
         self.send(&FromPage::Fetch(fetch));
@@ -723,6 +727,17 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
                 it.outbox.send(&FromPage::Cancel(id));
             }
         };
+        connect = |it, url: Text, protocols: Vec<Text>| {
+            let id = it.outbox.next_id();
+            let protocols = protocols.into_iter().map(|protocol| protocol.0).collect();
+            it.outbox.send(&FromPage::Connect(Connect { id, url: url.0, protocols }));
+            id
+        };
+        // Tells the server why, or ends the connection at once if there is nothing to tell.
+        hang_up = |it, id: u32, goodbye: bool, code: Option<u16>, reason: Text| {
+            let goodbye = goodbye.then_some(Goodbye { code, reason: reason.0 });
+            it.outbox.send(&FromPage::HangUp { id, goodbye });
+        };
         map_import = |it, name: Text, target: Text| {
             it.imports.borrow_mut().push((name.0, target.0));
         };
@@ -761,6 +776,28 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
             let wanted = wanted(&ctx, args.0)?;
             Ok::<_, Error>(it.outbox.fetch(Waiting::Script, wanted))
         })?,
+    )?;
+    let it = shared.clone();
+    // Sends a text or bytes through a connection, where this much is waiting already. Gives its
+    // size, or nothing if that is too much.
+    set(
+        "transmit",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, id: u32, data: Value<'js>, unsent: f64| {
+                let message = if data.is_string() {
+                    SocketMessage::Text(Text::from_js(&ctx, data)?.0)
+                } else {
+                    SocketMessage::Bytes(bytes_of(&TypedArray::from_js(&ctx, data)?))
+                };
+                let size = message.len();
+                if size as f64 + unsent > MOST_UNSENT as f64 {
+                    return Ok(None);
+                }
+                it.outbox.send(&FromPage::Transmit { id, message });
+                Ok::<_, Error>(Some(size as f64))
+            },
+        )?,
     )?;
     let it = shared.clone();
     // Holds up everything until the answer is there.
@@ -1042,6 +1079,28 @@ fn url_parts(url: &Url) -> Vec<String> {
     ]
     .map(str::to_owned)
     .into()
+}
+
+/// What the web's interfaces are told about a connection that stays open.
+pub fn socket_values<'js>(ctx: &Ctx<'js>, id: u32, news: SocketNews) -> Result<Vec<Value<'js>>> {
+    let text = |text: &str| text.into_js(ctx);
+    let mut values = vec![id.into_js(ctx)?];
+    values.extend(match news {
+        SocketNews::Open(protocol) => [text("open")?, text(&protocol)?].to_vec(),
+        SocketNews::Message(SocketMessage::Text(message)) => {
+            [text("message")?, text(&message)?].to_vec()
+        }
+        SocketNews::Message(SocketMessage::Bytes(bytes)) => {
+            let bytes = ArrayBuffer::new(ctx.clone(), bytes)?.into_js(ctx)?;
+            [text("message")?, bytes].to_vec()
+        }
+        SocketNews::Sent(bytes) => [text("sent")?, (bytes as f64).into_js(ctx)?].to_vec(),
+        SocketNews::Closed(Goodbye { code, reason }) => {
+            [text("closed")?, code.into_js(ctx)?, text(&reason)?].to_vec()
+        }
+        SocketNews::Lost(problem) => [text("lost")?, text(&problem)?].to_vec(),
+    });
+    Ok(values)
 }
 
 /// What an answer looks like to the web's interfaces: an error, or its status, address, headers

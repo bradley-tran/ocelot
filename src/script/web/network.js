@@ -266,9 +266,10 @@ class Headers {
   *values() { for (const [, value] of this.entries()) yield value; }
   [Symbol.iterator]() { return this.entries(); }
 }
+const TOKEN = /^[!#$%&'*+\-.^_`|~\w]+$/;
 const headerName = (name) => {
   name = String(name).toLowerCase();
-  if (!/^[!#$%&'*+\-.^_`|~\w]+$/.test(name)) throw new TypeError(`"${name}" is not a valid name for a header`);
+  if (!TOKEN.test(name)) throw new TypeError(`"${name}" is not a valid name for a header`);
   return name;
 };
 const headerValue = (value) => {
@@ -605,29 +606,107 @@ handlers(XMLHttpRequest.prototype, ["readystatechange"]);
 ["UNSENT", "OPENED", "HEADERS_RECEIVED", "LOADING", "DONE"].forEach((name, value) => { hide(XMLHttpRequest, { [name]: value }); hide(XMLHttpRequest.prototype, { [name]: value }); });
 expose({ XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload });
 
-// === Connections that stay open, which there are none of ===
-const closedSocket = (name, closed) => {
-  const made = {
-    [name]: class extends EventTarget {
-      constructor(url) {
-        super();
-        const full = host.parse_url(String(url), document.baseURI)?.[0];
-        if (!full) throw new DOMException(`Invalid URL: ${url}`, "SyntaxError");
-        Object.assign(this, { url: full, readyState: 0, bufferedAmount: 0, extensions: "", protocol: "", binaryType: "blob", withCredentials: false });
-        setTimer(() => {
-          if (this.readyState === closed) return;
-          this.readyState = closed;
-          dispatch(this, new Event("error"));
-          if (name === "WebSocket") dispatch(this, new CloseEvent("close", { code: 1006 }));
-        }, 50, false, []);
-      }
-      send() { if (this.readyState === 0) throw new DOMException("There is no connection yet", "InvalidStateError"); }
-      close() { this.readyState = closed; }
-    },
-  }[name];
-  handlers(made.prototype, ["open", "message", "error", "close"]);
-  for (const target of [made, made.prototype]) hide(target, name === "WebSocket" ? { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 } : { CONNECTING: 0, OPEN: 1, CLOSED: 2 });
-  expose({ [name]: made });
+// === Connections that stay open ===
+const SOCKET = Symbol("socket");
+/** The connections that can still have news, by their number. */
+const sockets = new Map();
+class WebSocket extends EventTarget {
+  constructor(url, protocols = []) {
+    super();
+    if (arguments.length === 0) throw new TypeError("A WebSocket needs an address");
+    const full = host.parse_url(String(url), document.baseURI)?.[0].replace(/^http/, "ws");
+    if (!full || !/^wss?:/.test(full) || full.includes("#")) throw new DOMException(`Invalid URL for a WebSocket: ${url}`, "SyntaxError");
+    protocols = typeof protocols === "object" && protocols?.[Symbol.iterator] ? [...protocols].map(String) : [String(protocols)];
+    if (new Set(protocols).size < protocols.length || !protocols.every((protocol) => TOKEN.test(protocol))) throw new DOMException(`Invalid protocols for a WebSocket: ${protocols}`, "SyntaxError");
+    const id = host.connect(full, protocols);
+    hide(this, { [SOCKET]: { id, url: full, state: 0, unsent: 0, protocol: "", type: "blob" } });
+    sockets.set(id, this);
+  }
+  get url() { return this[SOCKET].url; }
+  get readyState() { return this[SOCKET].state; }
+  get bufferedAmount() { return this[SOCKET].unsent; }
+  get extensions() { return ""; }
+  get protocol() { return this[SOCKET].protocol; }
+  get binaryType() { return this[SOCKET].type; }
+  set binaryType(type) { if (type === "blob" || type === "arraybuffer") this[SOCKET].type = type; }
+  send(data) {
+    if (arguments.length === 0) throw new TypeError("There is nothing to send");
+    const socket = this[SOCKET];
+    if (socket.state === 0) throw new DOMException("There is no connection yet", "InvalidStateError");
+    data = data instanceof Blob ? data[BYTES] : data instanceof ArrayBuffer || ArrayBuffer.isView(data) ? bytesOf(data) : String(data);
+    if (socket.state > 1) { socket.unsent += typeof data === "string" ? host.encode(data).length : data.length; return; }
+    const size = host.transmit(socket.id, data, socket.unsent);
+    if (size === undefined || size === null) giveUp(this, "too much is waiting to be sent");
+    else socket.unsent += size;
+  }
+  close(code, reason) {
+    if (code !== undefined) {
+      code = Math.round(Math.min(Math.max(Number(code) || 0, 0), 65535));
+      if (code !== 1000 && (code < 3000 || code > 4999)) throw new DOMException(`${code} is not a code that pages can use`, "InvalidAccessError");
+    }
+    reason = reason === undefined ? "" : String(reason);
+    if (host.encode(reason).length > 123) throw new DOMException("The reason is too long", "SyntaxError");
+    const socket = this[SOCKET];
+    if (socket.state > 1) return;
+    if (socket.state === 0) return giveUp(this, "the page has closed it before there was a connection");
+    socket.state = 2;
+    host.hang_up(socket.id, true, code ?? (reason ? 1000 : null), reason);
+  }
+}
+handlers(WebSocket.prototype, ["open", "message", "error", "close"]);
+for (const target of [WebSocket, WebSocket.prototype]) hide(target, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+/** Ends a connection at once. The page only hears of that after what it is doing now. */
+const giveUp = (it, problem) => {
+  it[SOCKET].state = 2;
+  host.hang_up(it[SOCKET].id, false, null, "");
+  later(() => hear(it[SOCKET].id, "lost", problem));
 };
-closedSocket("WebSocket", 3);
-closedSocket("EventSource", 2);
+/** Called with what has happened to a connection. */
+const hear = (id, what, ...news) => {
+  const it = sockets.get(id);
+  if (!it) return;
+  const socket = it[SOCKET];
+  if (what === "sent") { socket.unsent -= news[0]; return; }
+  if (what === "open") {
+    if (socket.state !== 0) return;
+    Object.assign(socket, { state: 1, protocol: news[0] });
+    dispatch(it, new Event("open"));
+    return;
+  }
+  if (what === "message") {
+    if (socket.state !== 1) return;
+    const data = typeof news[0] !== "string" && socket.type === "blob" ? new Blob([news[0]]) : news[0];
+    dispatch(it, new MessageEvent("message", { data, origin: new URL(socket.url).origin }));
+    return;
+  }
+  sockets.delete(id);
+  socket.state = 3;
+  if (what === "closed") {
+    const [code, reason] = news;
+    dispatch(it, new CloseEvent("close", { code: code ?? 1005, reason, wasClean: true }));
+    return;
+  }
+  host.report(`WebSocket ${socket.url.slice(0, 200)}: ${news[0]}`);
+  dispatch(it, new Event("error"));
+  dispatch(it, new CloseEvent("close", { code: 1006 }));
+};
+expose({ WebSocket });
+
+/** The older kind, on which only servers can say something. These always fail for now. */
+class EventSource extends EventTarget {
+  constructor(url) {
+    super();
+    const full = host.parse_url(String(url), document.baseURI)?.[0];
+    if (!full) throw new DOMException(`Invalid URL: ${url}`, "SyntaxError");
+    Object.assign(this, { url: full, readyState: 0, withCredentials: false });
+    setTimer(() => {
+      if (this.readyState === 2) return;
+      this.readyState = 2;
+      dispatch(this, new Event("error"));
+    }, 50, false, []);
+  }
+  close() { this.readyState = 2; }
+}
+handlers(EventSource.prototype, ["open", "message", "error"]);
+for (const target of [EventSource, EventSource.prototype]) hide(target, { CONNECTING: 0, OPEN: 1, CLOSED: 2 });
+expose({ EventSource });

@@ -6,6 +6,7 @@ mod engine;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,9 +21,11 @@ use url::Url;
 use crate::cell_font::CELL_H;
 use crate::dom::plain_text;
 use crate::page;
-use crate::wire::{self, Focus, FromPage, ToPage, View};
+use crate::wire::{self, Focus, FromPage, MOST_UNHEARD, SocketNews, ToPage, View};
 use document::{Document, Files, text_field};
-use engine::{Delivered, Engine, Inbox, Outbox, Progress, Resources, Shared, answer_values};
+use engine::{
+    Delivered, Engine, Inbox, Outbox, Progress, Resources, Shared, answer_values, socket_values,
+};
 
 /// Scripts and layout both call themselves for each level of a page. Memory that they do not use
 /// costs nothing.
@@ -91,6 +94,7 @@ pub fn run(
         was_settled: false,
         has_view: false,
         handled: 0,
+        heard: HashMap::new(),
         last_view: Instant::now(),
         view_pause: VIEW_PAUSE,
         last_frame: Instant::now(),
@@ -113,6 +117,8 @@ struct Running {
     has_view: bool,
     /// How many things that the user did have been handled.
     handled: u32,
+    /// How many bytes of messages have been handled for each connection since Ocelot was last told.
+    heard: HashMap<u32, usize>,
     last_view: Instant,
     /// How long to wait between views, so that drawing leaves time for scripts.
     view_pause: Duration,
@@ -139,7 +145,11 @@ impl Running {
             match self.shared.inbox.next(patience) {
                 Ok(message) => {
                     self.handle(message);
-                    while let Ok(message) = self.shared.inbox.next(Duration::ZERO) {
+                    // Some servers talk without a break, and the user wants to see what they say.
+                    let start = Instant::now();
+                    while start.elapsed() < VIEW_PAUSE
+                        && let Ok(message) = self.shared.inbox.next(Duration::ZERO)
+                    {
                         self.handle(message);
                     }
                 }
@@ -218,6 +228,10 @@ impl Running {
                 }
                 return;
             }
+            ToPage::Socket { id, news } => {
+                self.hear(id, news);
+                return;
+            }
             ToPage::Sent { id, bytes } => {
                 self.engine.call::<_, ()>("sending", |ctx| {
                     Ok(vec![id.into_js(ctx)?, (bytes as f64).into_js(ctx)?])
@@ -281,6 +295,29 @@ impl Running {
         }
         self.is_urgent = true;
         self.was_settled = false;
+    }
+
+    /// Tells scripts what has happened to a connection, and the server's side that there is room for
+    /// more once they have dealt with it.
+    fn hear(&mut self, id: u32, news: SocketNews) {
+        let weight = match &news {
+            SocketNews::Message(message) => message.weight(),
+            _ => 0,
+        };
+        let is_over = matches!(news, SocketNews::Closed(_) | SocketNews::Lost(_));
+        self.engine
+            .call::<_, ()>("hear", |ctx| socket_values(ctx, id, news));
+        if is_over {
+            self.heard.remove(&id);
+        } else if weight > 0 {
+            let heard = self.heard.entry(id).or_default();
+            *heard += weight;
+            // There is no need to do this for each small message.
+            if *heard >= MOST_UNHEARD / 4 {
+                let bytes = std::mem::take(heard);
+                self.shared.outbox.send(&FromPage::Heard { id, bytes });
+            }
+        }
     }
 
     /// Does what is due.

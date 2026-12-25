@@ -13,6 +13,11 @@ use crate::paint::Painting;
 pub const MAX_LENGTH: usize = 128 << 20;
 /// How much a page can send at once. This leaves room for everything else in the message.
 pub const MAX_SENT: usize = 120 << 20;
+/// How many bytes a page can have waiting for a server that it is connected to. A connection that
+/// needs more than this is given up.
+pub const MOST_UNSENT: usize = 64 << 20;
+/// How many bytes of a server's messages a page can be behind with. Then the server has to wait.
+pub const MOST_UNHEARD: usize = 512 << 10;
 
 /// What a page is told.
 #[derive(Serialize, Deserialize)]
@@ -28,6 +33,11 @@ pub enum ToPage {
     Answer {
         id: u32,
         result: Result<Answer, String>,
+    },
+    /// What has happened to a connection that the page has asked for with [`FromPage::Connect`].
+    Socket {
+        id: u32,
+        news: SocketNews,
     },
     /// The cookies that the page asked for with [`FromPage::Cookies`].
     Cookies(String),
@@ -160,6 +170,23 @@ pub enum FromPage {
     Fetch(Fetch),
     /// The page no longer needs what it asked for.
     Cancel(u32),
+    /// Opens a connection to a server that stays open.
+    Connect(Connect),
+    /// Sends a message through such a connection.
+    Transmit {
+        id: u32,
+        message: SocketMessage,
+    },
+    /// The page has dealt with this many bytes of messages from a server.
+    Heard {
+        id: u32,
+        bytes: usize,
+    },
+    HangUp {
+        id: u32,
+        /// What to tell the server. Nothing ends the connection without waiting for anything.
+        goodbye: Option<Goodbye>,
+    },
     /// Asks for the cookies that scripts may read.
     Cookies,
     SetCookie(String),
@@ -229,6 +256,56 @@ pub struct Fetch {
     pub reuse: Reuse,
 }
 
+/// A connection that a page wants to have. Scripts know it as a `WebSocket`.
+#[derive(Serialize, Deserialize)]
+pub struct Connect {
+    pub id: u32,
+    /// An address that starts with `ws:` or `wss:`.
+    pub url: String,
+    /// The kinds of messages that the page knows. The server chooses one of them.
+    pub protocols: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum SocketMessage {
+    Text(String),
+    Bytes(#[serde(with = "bytes")] Vec<u8>),
+}
+
+impl SocketMessage {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Bytes(bytes) => bytes.len(),
+        }
+    }
+
+    /// How much room to count for it. Even an empty one takes some.
+    pub fn weight(&self) -> usize {
+        self.len() + 64
+    }
+}
+
+/// Why one side ends a connection.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct Goodbye {
+    pub code: Option<u16>,
+    pub reason: String,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum SocketNews {
+    /// The connection is there, and the server has chosen this protocol. Empty for none.
+    Open(String),
+    Message(SocketMessage),
+    /// This many more bytes of the page's messages are on their way.
+    Sent(usize),
+    /// The server has ended the connection, or agreed to end it. This is always the last news.
+    Closed(Goodbye),
+    /// The connection could not be opened or was lost. This is always the last news too.
+    Lost(String),
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Purpose {
     /// To show it or run it, which pages may do with the files of other sites.
@@ -247,6 +324,8 @@ pub enum Kind {
     Image,
     Data,
     Notice,
+    /// A connection that stays open.
+    Socket,
 }
 
 /// Whether an answer from before will do. The later ones are stricter.

@@ -10,7 +10,8 @@ use blitz_dom::NodeId;
 use super::{STACK, run};
 use crate::paint::Action;
 use crate::wire::{
-    self, Answer, Fetch, FileWish, Focus, FromPage, Start, ToPage, Typed, Upload, View,
+    self, Answer, Connect, Fetch, FileWish, Focus, FromPage, Goodbye, MOST_UNHEARD, SocketMessage,
+    SocketNews, Start, ToPage, Typed, Upload, View,
 };
 
 const URL: &str = "https://a.test/dir/page?q=1";
@@ -1388,5 +1389,186 @@ fn ads_stay_hidden_whatever_scripts_do() {
     assert!(
         text.contains("More old") && !text.contains("Text"),
         "{text}"
+    );
+}
+
+/// What a page has wanted from its connections since the last time.
+fn wanted(page: &mut Running) -> Vec<String> {
+    page.catch_up();
+    let said = std::mem::take(&mut page.said);
+    let said = said.into_iter().map(|message| match message {
+        FromPage::Connect(Connect { id, url, protocols }) => {
+            format!("{id} connect {url} {}", protocols.join(","))
+        }
+        FromPage::Transmit { id, message } => format!("{id} send {message:?}"),
+        FromPage::HangUp { id, goodbye } => format!("{id} end {goodbye:?}"),
+        FromPage::Heard { id, bytes } => format!("{id} heard {bytes}"),
+        _ => "something else".into(),
+    });
+    said.collect()
+}
+
+#[test]
+fn scripts_talk_to_servers_that_stay() {
+    let mut page = Running::start(
+        "<script>const say = (...all) => console.log(...all);
+        const ws = new WebSocket('/live?a', ['x', 'y']); ws.binaryType = 'arraybuffer';
+        try { ws.send('early') } catch (e) { say(e.name) }
+        ws.onopen = () => { say('open', ws.readyState, ws.protocol, ws.url);
+            ws.send('h\u{e9}\\ud800'); ws.send(new Uint8Array([1, 2, 3]).subarray(1)); ws.send(new Blob(['b'])); ws.send(5);
+            say(ws.bufferedAmount) };
+        ws.addEventListener('message', (e) => say(typeof e.data === 'string' ? e.data : new Uint8Array(e.data).join(), e.origin, ws.bufferedAmount));
+        ws.onclose = (e) => say('close', e.code, e.reason, e.wasClean, ws.readyState);
+        ws.onerror = () => say('error');
+        const end = () => { ws.close(3001, 'bye'); say(ws.readyState); ws.close(); ws.send('late'); say(ws.bufferedAmount) }</script>",
+    );
+    assert_eq!(wanted(&mut page), ["1 connect wss://a.test/live?a x,y"]);
+    let tell = |page: &mut Running, news| page.tell(ToPage::Socket { id: 1, news });
+    tell(&mut page, SocketNews::Open("y".into()));
+    assert_eq!(
+        wanted(&mut page),
+        [
+            "1 send Text(\"h\u{e9}\u{fffd}\")",
+            "1 send Bytes([2, 3])",
+            "1 send Bytes([98])",
+            "1 send Text(\"5\")",
+        ]
+    );
+    tell(&mut page, SocketNews::Sent(6));
+    tell(
+        &mut page,
+        SocketNews::Message(SocketMessage::Text("one".into())),
+    );
+    tell(
+        &mut page,
+        SocketNews::Message(SocketMessage::Bytes(vec![7, 8])),
+    );
+    let goodbye = Goodbye {
+        code: None,
+        reason: String::new(),
+    };
+    tell(&mut page, SocketNews::Closed(goodbye));
+    // Nothing comes after that.
+    tell(
+        &mut page,
+        SocketNews::Message(SocketMessage::Text("two".into())),
+    );
+    assert_eq!(wanted(&mut page), [""; 0]);
+    let log = page.log.iter().map(|line| line.trim_start_matches("log: "));
+    assert_eq!(
+        log.collect::<Vec<_>>(),
+        [
+            "InvalidStateError",
+            "open 1 y wss://a.test/live?a",
+            "10",
+            "one wss://a.test 4",
+            "7,8 wss://a.test 4",
+            "close 1005  true 3",
+        ]
+    );
+}
+
+#[test]
+fn scripts_can_end_their_connections() {
+    let mut page = Running::start(
+        "<button id=b>End</button><script>const all = {};
+        for (const name of ['open', 'waiting', 'lost', 'full']) {
+            const ws = all[name] = new WebSocket('ws://b.test/' + name);
+            for (const type of ['open', 'message', 'error', 'close']) ws.addEventListener(type, (e) => console.log(name, type, e.code ?? '', ws.readyState));
+        }
+        b.onclick = () => { for (const ws of Object.values(all)) if (ws !== all.lost) ws.close(3001, 'bye'); console.log(all.open.readyState, all.waiting.readyState) };
+        all.full.onopen = () => { const much = new Uint8Array(40 << 20); all.full.send(much); all.full.send(much); console.log('full', all.full.readyState, all.full.bufferedAmount >> 20) };
+        </script>",
+    );
+    assert_eq!(wanted(&mut page).len(), 4);
+    let tell = |page: &mut Running, id, news| page.tell(ToPage::Socket { id, news });
+    tell(&mut page, 1, SocketNews::Open(String::new()));
+    tell(&mut page, 3, SocketNews::Lost("no reason".into()));
+    tell(&mut page, 4, SocketNews::Open(String::new()));
+    let said = wanted(&mut page);
+    let said: Vec<_> = said
+        .iter()
+        .map(|line| &line[..line.len().min(20)])
+        .collect();
+    assert_eq!(said, ["4 send Bytes([0, 0, ", "4 end None"]);
+    page.click("End");
+    let end = r#"Some(Goodbye { code: Some(3001), reason: "bye" })"#;
+    assert_eq!(
+        wanted(&mut page),
+        [format!("1 end {end}"), "2 end None".into()]
+    );
+    // It is too late for these.
+    tell(
+        &mut page,
+        1,
+        SocketNews::Message(SocketMessage::Text("x".into())),
+    );
+    tell(&mut page, 2, SocketNews::Open(String::new()));
+    let goodbye = Goodbye {
+        code: Some(3001),
+        reason: "bye".into(),
+    };
+    tell(&mut page, 1, SocketNews::Closed(goodbye));
+    wanted(&mut page);
+    let log = page.log.iter().map(|line| line.trim_start_matches("log: "));
+    let log: Vec<_> = log.filter(|line| !line.starts_with("WebSocket")).collect();
+    assert_eq!(
+        log,
+        [
+            "open open  1",
+            "lost error  3",
+            "lost close 1006 3",
+            "full open  1",
+            "full 2 40",
+            "full error  3",
+            "full close 1006 3",
+            "2 2",
+            "waiting error  3",
+            "waiting close 1006 3",
+            "open close 3001 3",
+        ]
+    );
+}
+
+#[test]
+fn servers_do_not_get_ahead_of_scripts() {
+    let mut page = Running::start(
+        "<p id=p></p><script>let n = 0; const ws = new WebSocket('/'); ws.onmessage = () => { p.textContent = `${++n} came` }</script>",
+    );
+    wanted(&mut page);
+    let tell = |page: &mut Running, news| page.tell(ToPage::Socket { id: 1, news });
+    tell(&mut page, SocketNews::Open(String::new()));
+    let part = SocketMessage::Text("x".repeat(MOST_UNHEARD / 8));
+    for _ in 0..5 {
+        tell(&mut page, SocketNews::Message(part.clone()));
+    }
+    // It says so from time to time, and never more than it has got.
+    let two = 2 * part.weight();
+    assert_eq!(
+        wanted(&mut page),
+        [format!("1 heard {two}"), format!("1 heard {two}")]
+    );
+    assert!(page.text().contains("5 came"));
+}
+
+#[test]
+fn wrong_connections_are_refused() {
+    let out = js(r#"
+        const wrong = (...all) => { try { new WebSocket(...all); return 'fine' } catch (e) { return e.name } };
+        console.log(wrong(), wrong('ftp://a.test/'), wrong('ws://'), wrong('ws://a.test/#x'), wrong('/', ['a', 'a']), wrong('/', 'a b'), wrong('/', ''), wrong('/', ['']));
+        console.log(wrong('live'), wrong('http://a.test/'), wrong('/', []), wrong('/', 'soap'), wrong('/', undefined));
+        const ws = new WebSocket('/');
+        const close = (...all) => { try { ws.close(...all); return ws.readyState } catch (e) { return e.name } };
+        console.log(close(999), close(1001), close(2999), close(5000), close(3000, 'é'.repeat(62)), close(3000, 'é'.repeat(61)), close(1));
+        console.log(WebSocket.OPEN, ws.CLOSED, WebSocket.length, String(ws), Object.keys(ws).length, 'onmessage' in WebSocket.prototype, ws.binaryType);
+    "#);
+    assert_eq!(
+        out.lines().take(4).collect::<Vec<_>>(),
+        [
+            "TypeError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError",
+            "fine fine fine fine fine",
+            "InvalidAccessError InvalidAccessError InvalidAccessError InvalidAccessError SyntaxError 2 InvalidAccessError",
+            "1 3 1 [object WebSocket] 0 true blob",
+        ]
     );
 }

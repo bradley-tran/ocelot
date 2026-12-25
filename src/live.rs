@@ -28,6 +28,7 @@ use crate::page::{Markup, resolve};
 use crate::policy::{Asker, Gate};
 use crate::sandbox;
 use crate::script;
+use crate::sockets::Sockets;
 use crate::storage::{Sites, Storage};
 use crate::uploads::Sent;
 use crate::wire::{self, Answer, Fetch, FromPage, Open, Purpose, Reuse, Start, ToPage};
@@ -81,6 +82,7 @@ struct Office {
     asker: Mutex<Asker>,
     to: mpsc::Sender<ToPage>,
     requests: Mutex<HashMap<u32, AbortHandle>>,
+    sockets: Arc<Sockets>,
     runtime: Handle,
 }
 
@@ -145,6 +147,7 @@ impl Live {
         let office = Arc::new(Office {
             scripts,
             asker: Mutex::new(asker),
+            sockets: Sockets::new(to.clone()),
             to,
             requests: Mutex::default(),
             runtime: Handle::current(),
@@ -160,7 +163,11 @@ impl Live {
             }
         });
         let reader = office.clone();
-        thread::spawn(move || reader.listen(ours, &sender));
+        thread::spawn(move || {
+            reader.listen(ours, &sender);
+            // There may be nobody left who could talk to the servers.
+            reader.sockets.set_shown(false);
+        });
         Ok(Self {
             process,
             office,
@@ -224,6 +231,7 @@ impl Live {
         if self.is_shown != is_shown {
             self.is_shown = is_shown;
             self.tell(ToPage::Shown(is_shown));
+            self.office.sockets.set_shown(is_shown);
         }
     }
 
@@ -270,6 +278,7 @@ impl Drop for Live {
         for (_, request) in lock(&self.office.requests).drain() {
             request.abort();
         }
+        self.office.sockets.set_shown(false);
         // This only fails if it has ended by itself.
         let _ = self.process.kill();
         let _ = self.process.wait();
@@ -294,6 +303,14 @@ impl Office {
                         request.abort();
                     }
                 }
+                FromPage::Connect(wish) => {
+                    let gate = self.scripts.gate.clone();
+                    let asker = lock(&self.asker).clone();
+                    self.sockets.connect(gate, asker, wish, &self.runtime);
+                }
+                FromPage::Transmit { id, message } => self.sockets.transmit(id, message),
+                FromPage::Heard { id, bytes } => self.sockets.heard(id, bytes),
+                FromPage::HangUp { id, goodbye } => self.sockets.hang_up(id, goodbye),
                 FromPage::Cookies => self.tell(ToPage::Cookies(jar.for_scripts(&page))),
                 FromPage::SetCookie(cookie) => jar.set_for_script(&page, &cookie),
                 FromPage::Store(store) => self.scripts.storage.change(&page, store),

@@ -138,6 +138,7 @@ impl Blocker {
             Kind::Data => &["xhr"],
             // Lists mean both by this.
             Kind::Notice => &["ping", "xhr"],
+            Kind::Socket => &["websocket"],
         };
         kinds.iter().any(|kind| {
             let request = Request::new(url.as_str(), page.as_str(), kind, "GET");

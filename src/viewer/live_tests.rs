@@ -4,6 +4,7 @@ use tokio::runtime::Runtime;
 use tokio::time::timeout;
 
 use super::*;
+use crate::sockets;
 use crate::tests::{read_request, serve, serve_with, stored};
 
 struct Session {
@@ -783,4 +784,30 @@ fn quitting_does_not_cut_off_an_upload_unasked() {
     session.until_shown("got true of 15000000");
     session.until_shown("sent");
     assert_eq!(quit(&mut session, KeyCode::Char('q').into()), Flow::Quit);
+}
+
+#[test]
+fn servers_can_tell_pages_something() {
+    let (server, asked) = sockets::tests::serve(
+        "<p><a href=/other>Away</a><p id=p><script>let n = 0;
+        const connect = () => { const ws = new WebSocket('/hello'); n++;
+            ws.onmessage = (e) => { if (e.data === 'hello') ws.send('thanks'); else p.textContent = `${e.data} ${n}` };
+            ws.onclose = () => { p.textContent = 'lost'; setTimeout(connect, 50) } };
+        connect()</script>",
+    );
+    let mut session = Session::open(&server);
+    session.until_shown("thanks 1");
+    let asked = || asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(asked().starts_with("GET /hello "));
+    // The server does not have to talk to a page that nobody looks at.
+    session.pick("Away");
+    session.until_shown("another page");
+    assert_eq!(asked(), "closed 1001");
+    session.press("H");
+    session.until_shown("thanks 2");
+    assert!(asked().starts_with("GET /hello "));
+    // It does not have to talk to one that has crashed either.
+    let page = session.viewer.page().unwrap();
+    page.borrow_mut().as_live().unwrap().crash();
+    assert_eq!(asked(), "closed 1001");
 }

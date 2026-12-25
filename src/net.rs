@@ -55,6 +55,9 @@ pub struct Client {
     usual: Connections,
     /// These leave compressed files as they are. They are rarely needed.
     raw: OnceLock<Connections>,
+    /// These only speak the older language of servers, in which a request can turn into a
+    /// connection that stays open.
+    lasting: OnceLock<Connections>,
     jar: Jar,
     hosts: Mutex<HashMap<String, Host>>,
     pub uploads: Arc<Uploads>,
@@ -165,6 +168,7 @@ impl Client {
         Ok(Self {
             usual: Connections::new(http)?,
             raw: OnceLock::new(),
+            lasting: OnceLock::new(),
             jar,
             hosts: Mutex::default(),
             uploads: Arc::default(),
@@ -202,13 +206,7 @@ impl Client {
                 Ok(found(body, kind))
             }
             _ if packed => {
-                let raw = match self.raw.get() {
-                    Some(raw) => raw,
-                    None => {
-                        let raw = Connections::new(|| http().no_gzip().no_brotli())?;
-                        self.raw.get_or_init(|| raw)
-                    }
-                };
+                let raw = Connections::first(&self.raw, || http().no_gzip().no_brotli())?;
                 self.open_http(raw, request).await
             }
             _ => self.open_http(&self.usual, request).await,
@@ -299,6 +297,19 @@ impl Client {
         self.send_with(&self.usual, request, may_be_local).await
     }
 
+    /// The same for a request that asks for a connection which stays open.
+    pub async fn send_lasting(
+        &self,
+        request: reqwest::Request,
+        may_be_local: bool,
+    ) -> Result<reqwest::Response, String> {
+        // A connection from before may be about to close, and this request is not sent again.
+        let http = || http().http1_only().pool_max_idle_per_host(0);
+        let connections = Connections::first(&self.lasting, http)?;
+        let response = self.send_with(connections, request, may_be_local).await;
+        response.map_err(|error| cause(&error))
+    }
+
     async fn send_with(
         &self,
         connections: &Connections,
@@ -373,6 +384,18 @@ impl Connections {
             internet: build(http().dns_resolver(Arc::new(Internet)))?,
             everywhere: build(http())?,
         })
+    }
+
+    /// The ones that are kept in a place, which are made when they are needed for the first time.
+    fn first(
+        place: &OnceLock<Self>,
+        http: impl Fn() -> reqwest::ClientBuilder,
+    ) -> Result<&Self, String> {
+        if let Some(connections) = place.get() {
+            return Ok(connections);
+        }
+        let connections = Self::new(http)?;
+        Ok(place.get_or_init(|| connections))
     }
 }
 

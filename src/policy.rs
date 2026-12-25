@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::cookie::CookieStore as _;
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Method, Response, StatusCode};
+use reqwest::{Method, Response, StatusCode, Upgraded};
 use tokio::time::timeout;
 use url::Url;
 
@@ -22,9 +22,10 @@ use crate::net::{
     redirect_target, sending_time,
 };
 use crate::reach::is_local;
+use crate::sockets::Handshake;
 use crate::storage::site_name;
 use crate::uploads::Sent;
-use crate::wire::{Answer, Credentials, Fetch, Kind, Purpose, Reuse};
+use crate::wire::{Answer, Connect, Credentials, Fetch, Kind, Purpose, Reuse};
 
 /// How long a server may take to send the next part of an answer.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -34,6 +35,8 @@ const SCRIPT_PATIENCE: Duration = Duration::from_secs(30);
 const DATA_PATIENCE: Duration = Duration::from_secs(100);
 /// How long it may take to get an image or stylesheet, which a page can do without.
 const PART_LIMIT: Duration = Duration::from_secs(20);
+/// How long it may take to open a connection that stays open.
+const SOCKET_LIMIT: Duration = Duration::from_secs(30);
 /// How long at most to remember that a server allows certain requests.
 const MAX_MEMORY: Duration = Duration::from_secs(2 * 60 * 60);
 
@@ -169,7 +172,7 @@ impl Gate {
     ) -> Result<Answer, String> {
         let limit = match fetch.kind {
             Kind::Image | Kind::Style => PART_LIMIT,
-            Kind::Script | Kind::Data | Kind::Notice => Duration::MAX,
+            Kind::Script | Kind::Data | Kind::Notice | Kind::Socket => Duration::MAX,
         };
         let what = format!("{} {:.150}", fetch.method, fetch.url);
         let start = Instant::now();
@@ -189,6 +192,84 @@ impl Gate {
             }
         }
         result
+    }
+
+    /// Opens a connection that stays open, if the page may have it. Also gives the protocol that
+    /// the server has chosen, or an empty text.
+    pub async fn connect(
+        &self,
+        asker: &Asker,
+        wish: &Connect,
+    ) -> Result<(Upgraded, String), String> {
+        let start = Instant::now();
+        let result = timeout(SOCKET_LIMIT, self.shake_hands(asker, wish)).await;
+        let result = result.unwrap_or_else(|_| Err("the server took too long".into()));
+        if self.shows_log {
+            let time = start.elapsed().as_millis();
+            let how = result.as_ref().map_or_else(String::as_str, |_| "connected");
+            eprintln!("net: {time} ms, {how}, {:.150}", wish.url);
+        }
+        result
+    }
+
+    async fn shake_hands(
+        &self,
+        asker: &Asker,
+        wish: &Connect,
+    ) -> Result<(Upgraded, String), String> {
+        let mut url = Url::parse(&wish.url).map_err(|error| error.to_string())?;
+        let scheme = match url.scheme() {
+            "ws" => "http",
+            "wss" => "https",
+            other => return Err(format!("connections cannot use {other}: addresses")),
+        };
+        // This cannot fail between these.
+        let _ = url.set_scheme(scheme);
+        let trip = Trip::new(
+            asker,
+            Fetch {
+                id: wish.id,
+                is_watched: false,
+                method: "GET".into(),
+                url: url.into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                purpose: Purpose::Data,
+                kind: Kind::Socket,
+                credentials: Credentials::Always,
+                reuse: Reuse::Never,
+            },
+        )?;
+        trip.check_address()?;
+        // Lists know these connections by the start of their address.
+        let mut address = trip.url.clone();
+        let is_safe = address.scheme() == "https";
+        let _ = address.set_scheme(if is_safe { "wss" } else { "ws" });
+        if self.blocker.blocks(&asker.page, &address, trip.kind).await {
+            return Err("blocked as an ad or tracker".into());
+        }
+
+        let mut request = reqwest::Request::new(Method::GET, trip.url.clone());
+        let headers = request.headers_mut();
+        let handshake = Handshake::new(&wish.protocols)?;
+        handshake.ask(headers)?;
+        // There is no other permission than this: the server has to look at who asks.
+        let origin = HeaderValue::from_str(&trip.origin).map_err(|error| error.to_string())?;
+        headers.insert(header::ORIGIN, origin);
+        let with_cookies = trip.takes_cookies();
+        if with_cookies && let Some(cookies) = self.client.jar().cookies(&trip.url) {
+            headers.insert(header::COOKIE, cookies);
+        }
+        let permit = self.client.permit(&trip.url).await;
+        let response = self.client.send_lasting(request, asker.is_local).await?;
+        drop(permit);
+        if with_cookies {
+            let mut cookies = response.headers().get_all(header::SET_COOKIE).iter();
+            self.client.jar().set_cookies(&mut cookies, &trip.url);
+        }
+        let protocol = handshake.check(response.status(), response.headers())?;
+        let connection = response.upgrade().await.map_err(|error| cause(&error))?;
+        Ok((connection, protocol))
     }
 
     async fn follow(&self, trip: &mut Trip<'_>) -> Result<Answer, String> {
@@ -673,7 +754,7 @@ impl<'a> Trip<'a> {
         let limit = match self.kind {
             Kind::Image | Kind::Style | Kind::Notice => PATIENCE,
             Kind::Script => SCRIPT_PATIENCE,
-            Kind::Data => DATA_PATIENCE,
+            Kind::Data | Kind::Socket => DATA_PATIENCE,
         };
         // Before an answer can come, everything has to be sent.
         match timeout(limit + sending_time(self.body.len()), work).await {
@@ -698,7 +779,7 @@ fn demanded_reuse(headers: &HeaderMap) -> Reuse {
 }
 
 /// The parts of a header that is a list.
-fn words(headers: &HeaderMap, name: &HeaderName) -> Vec<String> {
+pub fn words(headers: &HeaderMap, name: &HeaderName) -> Vec<String> {
     let values = headers.get_all(name).iter();
     let values = values.filter_map(|value| value.to_str().ok());
     let words = values.flat_map(|value| value.split(','));

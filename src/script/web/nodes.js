@@ -726,15 +726,17 @@ class Element extends Node {
   get scrollHeight() { return Math.round(host.inner_sizes(this[ID])[3]); }
   get clientLeft() { return host.inner_sizes(this[ID])[4]; }
   get clientTop() { return host.inner_sizes(this[ID])[5]; }
-  // Only the page as a whole can scroll here, since everything in it is laid out.
-  get scrollTop() { return this === document.scrollingElement ? g.scrollY : this[KEPT]?.scrollTop ?? 0; }
-  set scrollTop(value) { if (this === document.scrollingElement) g.scrollTo(0, value); else keepScroll(this, "scrollTop", value); }
-  get scrollLeft() { return this[KEPT]?.scrollLeft ?? 0; }
-  set scrollLeft(value) { keepScroll(this, "scrollLeft", value); }
-  scrollTo(...args) { const { top } = scrollPlace(args); if (top !== undefined) this.scrollTop = top; }
-  scroll(...args) { OWN.scrollTo.call(this, ...args); }
-  scrollBy(...args) { const { top } = scrollPlace(args); if (top) this.scrollTop += top; }
-  scrollIntoView() { scrollToElement(this); }
+  get scrollTop() { return this === document.scrollingElement ? g.scrollY : host.box_scroll(this[ID])[1]; }
+  set scrollTop(value) { scrollBox(this, { top: value }); }
+  get scrollLeft() { return host.box_scroll(this[ID])[0]; }
+  set scrollLeft(value) { scrollBox(this, { left: value }); }
+  scrollTo(...args) { scrollBox(this, scrollPlace(args)); }
+  scroll(...args) { scrollBox(this, scrollPlace(args)); }
+  scrollBy(...args) {
+    const { left, top } = scrollPlace(args);
+    scrollBox(this, { left: this.scrollLeft + (Number(left) || 0), top: this.scrollTop + (Number(top) || 0) });
+  }
+  scrollIntoView(place = {}) { showElement(this, place === false ? "end" : place?.block); }
   checkVisibility() { return this.isConnected && host.rects(this[ID]).length > 0; }
   setPointerCapture() {}
   releasePointerCapture() {}
@@ -748,7 +750,6 @@ class Element extends Node {
 hide(Element.prototype, beside);
 hide(Element.prototype, within);
 hide(Element.prototype, search);
-const keepScroll = (el, name, value) => { keep(el, name, () => 0); el[KEPT][name] = Math.max(0, Number(value) || 0); };
 for (const name of ["role", "ariaAtomic", "ariaBusy", "ariaChecked", "ariaCurrent", "ariaDescription", "ariaDisabled", "ariaExpanded", "ariaHasPopup", "ariaHidden", "ariaInvalid", "ariaLabel", "ariaLevel", "ariaLive", "ariaModal", "ariaMultiSelectable", "ariaOrientation", "ariaPlaceholder", "ariaPosInSet", "ariaPressed", "ariaReadOnly", "ariaRequired", "ariaRoleDescription", "ariaSelected", "ariaSetSize", "ariaSort", "ariaValueMax", "ariaValueMin", "ariaValueNow", "ariaValueText"]) {
   const attribute = name === "role" ? name : "aria-" + name.slice(4).toLowerCase();
   Object.defineProperty(Element.prototype, name, {

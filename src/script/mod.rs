@@ -7,6 +7,7 @@ mod engine;
 mod news;
 mod packing;
 mod programs;
+mod scroll;
 mod stage;
 mod stream;
 #[cfg(test)]
@@ -23,7 +24,6 @@ use std::time::{Duration, Instant};
 use rquickjs::{Ctx, IntoJs, Result as JsResult, Value};
 use url::Url;
 
-use crate::cell_font::CELL_H;
 use crate::dom::plain_text;
 use crate::page;
 use crate::wire::{self, Focus, FromPage, ToPage, View};
@@ -191,7 +191,7 @@ impl Running {
         }
         if self.is_seen && self.stage.page.borrow().has_changed {
             let pause = if self.has_view {
-                self.view_pause.saturating_sub(self.last_view.elapsed())
+                self.view_pause().saturating_sub(self.last_view.elapsed())
             } else {
                 Duration::from_millis(10)
             };
@@ -250,8 +250,13 @@ impl Running {
                 self.call("resized");
             }
             ToPage::Scroll(row) => {
-                self.stage.page.borrow_mut().scroll = row as f64 * CELL_H;
-                self.call("scrolled");
+                let moved = self.stage.page.borrow_mut().follow(row);
+                if let Some((areas, has_page)) = moved {
+                    self.engine.call::<_, ()>("scrolled", |ctx| {
+                        let areas: Vec<_> = areas.iter().map(|id| id.as_u64() as f64).collect();
+                        Ok(vec![areas.into_js(ctx)?, has_page.into_js(ctx)?])
+                    });
+                }
                 return;
             }
             ToPage::Click(node) => {
@@ -332,6 +337,15 @@ impl Running {
         self.show()
     }
 
+    /// How long to wait after the last view.
+    fn view_pause(&self) -> Duration {
+        if self.stage.page.borrow().needs_styles() {
+            START_PATIENCE
+        } else {
+            self.view_pause
+        }
+    }
+
     /// Whether enough of the page is there to show it for the first time.
     fn is_ready(&self) -> bool {
         self.stage.page.borrow().has_styles()
@@ -362,7 +376,8 @@ impl Running {
         }
         self.was_settled = false;
         let is_due = if self.has_view {
-            self.is_urgent || self.last_view.elapsed() >= self.view_pause
+            let is_urgent = self.is_urgent && !self.stage.page.borrow().needs_styles();
+            is_urgent || self.last_view.elapsed() >= self.view_pause()
         } else {
             self.is_ready()
         };
@@ -371,17 +386,16 @@ impl Running {
         }
         let start = Instant::now();
         let mut page = self.stage.page.borrow_mut();
-        let painting = page.paint(self.cols)?;
+        let (painting, scroll) = page.paint(self.cols)?;
         let title = page.doc.find_title_node().map(plain_text);
         let focus = self.stage.focus.take();
-        let scroll = std::mem::take(&mut page.has_scrolled).then_some(page.scroll);
         let view = View {
             title: title.unwrap_or_default(),
             painting,
             focus: focus.map_or(Focus::Same, |id| {
                 text_field(&page, id).map_or(Focus::Nothing, Focus::Field)
             }),
-            scroll: scroll.map(|scroll| (scroll / CELL_H).round() as usize),
+            scroll,
             handled: self.handled,
         };
         drop(page);

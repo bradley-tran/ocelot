@@ -171,6 +171,13 @@ Blitz leaves out the captions of tables, and whatever is in a table but not in a
 their pictures that way, so the part of Blitz that keeps the page is a changed copy as well, in
 [vendor/blitz-dom](vendor/blitz-dom).
 
+Many sites have areas that scroll by themselves, such as a list of chapters beside the text, a box with
+code, or everything between a header and a footer. Here only the page as a whole scrolls. Such an area is
+as long as all that is in it, and what comes after it moves down. Some stay as they are, so that you only
+see their start: those that would cover other text, such as an open menu, and lists of more than 10,000
+rows. Scripts still measure what other browsers show, and they notice when you get to the end of an area,
+so lists that load more as you go on work.
+
 Images are drawn with block characters, six blocks to a cell, so they work in terminals without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws
 those itself as Alacritty and Kitty do.

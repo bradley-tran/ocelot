@@ -235,7 +235,7 @@ const scrollToHash = () => {
   let name = here.hash.slice(1);
   try { name = decodeURIComponent(name); } catch { /* Then it is taken as it is. */ }
   const target = name && (document.getElementById(name) ?? document.querySelector(`a[name="${CSS.escape(name)}"]`));
-  if (target) scrollToElement(target);
+  if (target) showElement(target);
   else if (name === "" || name === "top") g.scrollTo(0, 0);
 };
 const go = (url, isReplacement = false) => {
@@ -393,7 +393,7 @@ class IntersectionObserver {
   }
   observe(target) {
     if (!isNode(target) || target[KIND] !== 1) throw new TypeError("This is not an element");
-    if (!this[STATE].targets.has(target)) this[STATE].targets.set(target, { level: null });
+    if (!this[STATE].targets.has(target)) this[STATE].targets.set(target, { level: null, isReached: false, place: null });
     viewObservers.add(this);
     host.want_frame();
   }
@@ -417,8 +417,13 @@ const checkViews = () => {
       const isIntersecting = isShown && left <= right && top <= bottom, area = rect.width * rect.height;
       const ratio = !isIntersecting ? 0 : area ? ((right - left) * (bottom - top)) / area : 1;
       const level = isIntersecting ? observer.thresholds.filter((limit) => ratio >= limit).length : -1;
-      if (level === seen.level) continue;
-      seen.level = level;
+      // The end of a list that has only got a little longer is still close. The list has to learn when
+      // the user really gets there, or it would not load any more.
+      const isReached = isIntersecting && top <= bounds.bottom - early && bottom >= bounds.top + early;
+      const isMoved = isReached && !seen.isReached && target.offsetTop !== seen.place;
+      seen.isReached = isReached;
+      if (level === seen.level && !isMoved) continue;
+      Object.assign(seen, { level, place: isIntersecting ? target.offsetTop : null });
       records.push(Object.assign(Object.create(IntersectionObserverEntry.prototype), {
         target, time: host.now(), isIntersecting: isIntersecting && level > 0, isVisible: false, intersectionRatio: Math.min(1, ratio), boundingClientRect: rect,
         intersectionRect: isIntersecting ? new DOMRect(left, top, right - left, bottom - top) : new DOMRect(), rootBounds: new DOMRect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top),
@@ -463,13 +468,41 @@ expose({
 const scrollTo = (y) => {
   const before = g.scrollY;
   host.scroll_to(Math.max(0, Number(y) || 0));
-  if (g.scrollY !== before) later(scrolled);
+  if (g.scrollY !== before) later(() => tellScrolled([], true));
 };
-const scrolled = () => {
-  for (const type of ["scroll", "scrollend"]) dispatch(document, new Event(type, { bubbles: true }));
+/** Scrolls an element. The whole page scrolls with its outermost one. */
+const scrollBox = (el, { left, top }) => {
+  if (el === document.scrollingElement) { if (top !== undefined) scrollTo(top); return; }
+  const id = el[ID], [oldLeft, oldTop] = host.box_scroll(id);
+  const place = (value, old) => (value === undefined ? old : Number(value) || 0);
+  if (host.scroll_box(id, place(left, oldLeft), place(top, oldTop))) later(() => tellScrolled([el], false));
+};
+/** Tells the page which of its elements have scrolled, and whether the page itself has. */
+const tellScrolled = (elements, hasPage) => {
+  for (const type of ["scroll", "scrollend"]) {
+    for (const el of elements) dispatch(el, new Event(type));
+    if (hasPage) dispatch(document, new Event(type, { bubbles: true }));
+  }
   host.want_frame();
 };
-const scrollToElement = (el) => { if (host.rects(el[ID]).length) scrollTo(g.scrollY + el.getBoundingClientRect().top); };
+/** The same after the user has scrolled. */
+const scrolled = (ids, hasPage) => tellScrolled(ids.map(wrap), hasPage);
+/** Scrolls everything around an element that can, so that the element is at a place on screen. */
+const showElement = (el, place = "start") => {
+  const distance = (top, height) => {
+    const rect = el.getBoundingClientRect(), above = rect.top - top, below = rect.bottom - top - height;
+    if (place === "end") return below;
+    if (place === "center") return (above + below) / 2;
+    if (place !== "nearest") return above;
+    return above >= 0 && below <= 0 ? 0 : Math.abs(above) < Math.abs(below) ? above : below;
+  };
+  if (!host.rects(el[ID]).length) return;
+  for (let id = host.scroller(el[ID]); id; id = host.scroller(id)) {
+    const box = wrap(id), top = box.getBoundingClientRect().top + box.clientTop;
+    scrollBox(box, { top: box.scrollTop + distance(top, box.clientHeight) });
+  }
+  scrollTo(g.scrollY + distance(0, g.innerHeight));
+};
 
 // === What only pages ask the browser ===
 const none = async () => { throw new DOMException("This is not allowed", "NotAllowedError"); };

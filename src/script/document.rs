@@ -11,8 +11,8 @@ use std::sync::Arc;
 use blitz_dom::node::{Attribute, ImageData};
 use blitz_dom::{
     BaseDocument, BoundingRect, CopyStyleGetters, DocumentConfig, DocumentMutator,
-    HtmlParserProvider, LocalName, Node, NodeData, NodeId, QualName, RestyleHint, ns,
-    parse_media_query,
+    HtmlParserProvider, LocalName, Node, NodeData, NodeId, QualName, RestyleHint, ScrollBehavior,
+    ns, parse_media_query,
 };
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::net::Request;
@@ -24,15 +24,18 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside, Float, Overf
 use style::values::specified::ui::CursorKind;
 use url::Url;
 
+use crate::cell_font::CELL_H;
 use crate::charset::Charset;
 use crate::dom::{around, attr, inside, tag};
 use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
-use crate::page::{guarded, viewport};
+use crate::page::{guarded, lay_out, viewport};
 use crate::paint::{self, Painting};
+use crate::unfold::Unfolded;
 use crate::wire::{FileWish, Upload};
 
 use super::engine::bytes_of;
+use super::scroll::Areas;
 use super::stage::Stage;
 
 /// A number for each part of a page with floating boxes, which changes when something moves that can
@@ -163,10 +166,14 @@ pub struct Document {
     height: Option<f64>,
     /// Whether the user may be looking at something that is out of date.
     pub has_changed: bool,
+    /// Which row of the last drawing is at the top of the screen.
+    row: usize,
     /// Which part of the page is on screen, in pixels.
-    pub scroll: f64,
+    scroll: f64,
     /// Whether a script has moved the page to another part.
-    pub has_scrolled: bool,
+    has_scrolled: bool,
+    /// The areas that are open in the last drawing.
+    areas: Areas,
 }
 
 impl Document {
@@ -189,8 +196,10 @@ impl Document {
             float_places: Vec::new(),
             height: None,
             has_changed: true,
+            row: 0,
             scroll: 0.0,
             has_scrolled: false,
+            areas: Areas::default(),
         }
     }
 
@@ -208,11 +217,18 @@ impl Document {
 
     pub fn touch(&mut self) {
         (self.is_stale, self.has_changed) = (true, true);
+        self.height = None;
     }
 
     /// Whether the page has the styles that it cannot be shown without.
     pub fn has_styles(&self) -> bool {
         !self.doc.has_pending_critical_resources()
+    }
+
+    /// Whether drawing the page now would close the areas that are open. Nothing can be laid out
+    /// while a stylesheet is on its way.
+    pub fn needs_styles(&self) -> bool {
+        !self.areas.list.is_empty() && !self.has_styles()
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -223,13 +239,8 @@ impl Document {
     /// Makes styles and positions match what scripts have changed.
     fn lay_out(&mut self) {
         if self.is_stale {
-            self.height = None;
             self.mark_replaced();
-            if guarded(|| self.doc.resolve_at_frame_time()).is_err() {
-                // Updating only what has changed is new in Blitz, and has more bugs than the rest.
-                self.doc.set_incremental_layout(false);
-                self.doc.resolve_at_frame_time();
-            }
+            lay_out(&mut self.doc);
             // It does nothing while stylesheets are missing.
             self.is_stale = self.doc.has_pending_critical_resources();
         }
@@ -293,8 +304,9 @@ impl Document {
         }
     }
 
-    /// Draws the page. The drawing also has the corrections that pages without scripts get.
-    pub fn paint(&mut self, cols: usize) -> std::result::Result<Painting, String> {
+    /// Draws the page. The drawing also has the corrections that pages without scripts get. Tells
+    /// which row scripts want at the top of the screen, if they have scrolled.
+    pub fn paint(&mut self, cols: usize) -> std::result::Result<(Painting, Option<usize>), String> {
         let page = self;
         guarded(move || {
             page.restyle();
@@ -303,13 +315,59 @@ impl Document {
             page.wrap_beside_floats();
             page.is_stale = false;
             page.has_changed = false;
+            let mut unfolded = Unfolded::new(&mut page.doc);
             let mut clickable = HashSet::new();
             if let Some(root) = page.doc.try_root_element() {
                 page.find_clickable(root, false, &mut clickable);
             }
             let is_clickable = |node: &Node| clickable.contains(&node.id);
-            paint::paint(&page.doc, &page.entered, Some(&is_clickable), cols)
+            let painting = paint::paint(&page.doc, &page.entered, Some(&is_clickable), cols);
+            unfolded.undo(&mut page.doc);
+            let row = page.find_row(unfolded, painting.grid.height());
+            (painting, row)
         })
+    }
+
+    /// Which row of a new drawing scripts want at the top of the screen, if they have scrolled.
+    fn find_row(&mut self, unfolded: Unfolded, rows: usize) -> Option<usize> {
+        let window = f64::from(self.doc.viewport().window_size.1);
+        let height = (unfolded.height / CELL_H).ceil() * CELL_H;
+        let areas = Areas {
+            list: unfolded.areas,
+            grown: (rows as f64 * CELL_H - height).max(0.0),
+            last: unfolded.height - window,
+        };
+        let last = std::mem::replace(&mut self.areas, areas);
+        let has_scrolled = std::mem::take(&mut self.has_scrolled);
+        let top = self.row as f64 * CELL_H;
+        let wanted = self.areas.find_moved(&last, top, self.scroll);
+        let wanted = wanted.or_else(|| has_scrolled.then(|| self.areas.find(self.scroll)));
+        let row = wanted.map(|wanted| (wanted / CELL_H).round() as usize)?;
+        self.row = row;
+        Some(row)
+    }
+
+    /// Scrolls to a row of the last drawing, as the user has done. Gives the areas that have scrolled
+    /// with it, and whether the page has.
+    pub fn follow(&mut self, row: usize) -> Option<(Vec<NodeId>, bool)> {
+        if std::mem::replace(&mut self.row, row) == row {
+            // The user has gone where scripts wanted, which they know.
+            return None;
+        }
+        self.lay_out();
+        let before = self.scroll;
+        self.scroll = self.areas.follow(row as f64 * CELL_H);
+        let mut moved = Vec::new();
+        for area in &self.areas.list {
+            let offset =
+                |doc: &BaseDocument| doc.get_node(area.id).map(|node| *node.scroll_offset());
+            let before = offset(&self.doc);
+            area.restore(&mut self.doc);
+            if offset(&self.doc) != before {
+                moved.push(area.id);
+            }
+        }
+        Some((moved, self.scroll != before))
     }
 
     /// Collects the elements that do something when they are picked because of the page's scripts.
@@ -760,10 +818,62 @@ impl Document {
         if !self.has_box(id.0) {
             return Vec::new();
         }
+        // Blitz also moves the box that scrolls, not only what is in it.
+        let own = self.doc.get_node(id.0);
+        let own = own.filter(|_| self.doc.inline_fragment_rects(id.0).is_none());
+        let own = own.map_or(Vec2::ZERO, |node| {
+            let scroll = node.scroll_offset();
+            Vec2::new(scroll.x, scroll.y)
+        });
         let rects = of(&self.doc).into_iter();
         rects
-            .flat_map(|rect| [rect.x, rect.y - self.scroll, rect.width, rect.height])
+            .flat_map(|rect| {
+                let top = rect.y + own.y - self.scroll;
+                [rect.x + own.x, top, rect.width, rect.height]
+            })
             .collect()
+    }
+
+    /// Whether an element scrolls together with the whole page.
+    fn is_page(&self, node: &Node) -> bool {
+        let root = self.doc.try_root_element().map(|root| root.id);
+        Some(node.id) == root || (tag(node) == "body" && node.parent == root)
+    }
+
+    /// How far an element has scrolled.
+    fn box_scroll(&mut self, id: Id) -> Vec<f64> {
+        self.lay_out();
+        let node = self.node(id).filter(|node| !self.is_page(node));
+        node.map_or(vec![0.0; 2], |node| {
+            let scroll = node.scroll_offset();
+            vec![scroll.x, scroll.y]
+        })
+    }
+
+    /// Scrolls an element. Tells whether that has moved anything.
+    fn scroll_box(&mut self, id: Id, x: f64, y: f64) -> bool {
+        self.lay_out();
+        let Some(node) = self.node(id).filter(|node| !self.is_page(node)) else {
+            return false;
+        };
+        let before = *node.scroll_offset();
+        self.doc.scroll_to(id.0, x, y, ScrollBehavior::Instant);
+        let has_moved = self
+            .node(id)
+            .is_some_and(|node| *node.scroll_offset() != before);
+        self.has_changed |= has_moved;
+        has_moved
+    }
+
+    /// The closest element around another one that scrolls by itself.
+    fn scroller(&mut self, id: Id) -> Option<NodeId> {
+        self.lay_out();
+        let outer = |node: &Node| self.doc.get_node(node.containing_block()?);
+        let mut node = outer(self.node(id)?)?;
+        while !node.is_scroll_container() || node.is_anonymous() || self.is_page(node) {
+            node = outer(node)?;
+        }
+        Some(node.id)
     }
 
     /// The size of the inside of an element, and of everything in it.
@@ -1299,6 +1409,9 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             let (width, height) = it.doc.viewport().window_size;
             vec![f64::from(width), f64::from(height), it.scroll]
         };
+        box_scroll = |it, id: Id| it.box_scroll(id);
+        scroll_box = |it, id: Id, x: f64, y: f64| it.scroll_box(id, x, y);
+        scroller = |it, id: Id| Id::from(it.scroller(id));
         scroll_to = |it, y: f64| {
             let end = it.height() - f64::from(it.doc.viewport().window_size.1);
             let y = y.min(end).max(0.0);

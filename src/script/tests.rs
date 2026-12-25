@@ -19,6 +19,7 @@ use crate::wire::{
 
 mod packing;
 mod programs;
+mod scroll;
 mod workers;
 
 const URL: &str = "https://a.test/dir/page?q=1";
@@ -114,6 +115,10 @@ impl Running {
     }
 
     fn fetch(&mut self, fetch: &Fetch) {
+        if fetch.url.contains("/held") {
+            // The test itself answers this.
+            return;
+        }
         if fetch.is_watched {
             let bytes = fetch.body.len() as u64 / 2;
             self.tell(ToPage::Sent {

@@ -1,0 +1,104 @@
+//! What is on screen, as the scripts of a page see it.
+//!
+//! Scripts measure a page as other browsers show it, where some areas scroll by themselves. The user
+//! scrolls through a drawing in which these are open, see `unfold.rs`. This translates one into the
+//! other, so that scripts learn how far the user has got in an area, and can move the user there.
+//!
+//! While the user goes down the drawing, the page scrolls until such an area is at the top of the
+//! screen. Then the area scrolls to its end, and then the page goes on.
+
+use crate::cell_font::CELL_H;
+use crate::unfold::Area;
+
+/// The open areas of the last drawing. All positions are in pixels.
+#[derive(Default)]
+pub struct Areas {
+    pub list: Vec<Area>,
+    /// How much longer the drawing is than the page.
+    pub grown: f64,
+    /// How far the page can scroll.
+    pub last: f64,
+}
+
+impl Areas {
+    /// Scrolls the areas to where they are when `top` is the first of the drawing on screen. Tells
+    /// where the page is then.
+    pub fn follow(&mut self, top: f64) -> f64 {
+        let (page, scrolls) = self.at(top);
+        for (area, scroll) in self.list.iter_mut().zip(scrolls) {
+            area.scroll = scroll;
+        }
+        page
+    }
+
+    /// Where the page and the areas are when the drawing is at `top`.
+    fn at(&self, top: f64) -> (f64, Vec<f64>) {
+        let mut scrolls = Vec::new();
+        if self.list.is_empty() {
+            return (top, scrolls);
+        }
+        let reached = self.flow().filter(|area| area.now <= top);
+        let start = reached.map(|area| area.before).reduce(f64::max);
+        let grown = self.grown_before(|area| area.now > top);
+        let page = start.map_or(top, |start| start.max(top - grown));
+        let page = page.min(self.last).max(0.0);
+        for (index, area) in self.list.iter().enumerate() {
+            let scroll = (top - area.now + self.on_screen(index, page, &scrolls)).max(0.0);
+            // The end of the drawing is not always the end of a row.
+            let is_end = scroll > 0.0 && scroll > area.hidden - CELL_H;
+            scrolls.push(if is_end { area.hidden } else { scroll });
+        }
+        (page, scrolls)
+    }
+
+    /// Which part of the drawing scripts want on screen that have moved the page to `page`.
+    pub fn find(&self, page: f64) -> f64 {
+        if self.flow().any(|area| area.before < page) {
+            page + self.grown_before(|area| area.before >= page)
+        } else {
+            page
+        }
+    }
+
+    /// Which part of the drawing scripts want on screen, if they have scrolled one of the areas that
+    /// the page is about. This knows what these were like in the last drawing, and which part of that
+    /// was on screen.
+    pub fn find_moved(&self, last: &Self, top: f64, page: f64) -> Option<f64> {
+        let (_, expected) = self.at(top);
+        let has_moved = |(index, area): (usize, &Area)| {
+            let before = last.list.iter().find(|other| other.id == area.id);
+            let distance = match before {
+                Some(before) => area.offset() - before.offset(),
+                // New areas show their start, even if the user was far down in the old ones.
+                None => area.scroll - expected[index],
+            };
+            area.is_main && distance.abs() >= 1.0
+        };
+        let index = self.list.iter().enumerate().position(has_moved)?;
+        let scrolls: Vec<_> = self.list.iter().map(|area| area.scroll).collect();
+        let area = &self.list[index];
+        Some((area.now + area.scroll - self.on_screen(index, page, &scrolls)).max(0.0))
+    }
+
+    /// The areas that make the page longer, because they are not in others or fixed to the window.
+    fn flow(&self) -> impl Iterator<Item = &Area> {
+        let areas = self.list.iter();
+        areas.filter(|area| area.outer.is_none() && !area.is_stuck)
+    }
+
+    /// How much the drawing has grown up to the first of the areas that are still to come.
+    fn grown_before(&self, is_to_come: impl Fn(&Area) -> bool) -> f64 {
+        let to_come = self.flow().filter(|area| is_to_come(area));
+        to_come.fold(self.grown, |grown, area| grown.min(area.now - area.before))
+    }
+
+    /// Where the window has an area, with the page at `page` and the areas before it at `scrolls`.
+    fn on_screen(&self, index: usize, page: f64, scrolls: &[f64]) -> f64 {
+        let area = &self.list[index];
+        match area.outer {
+            Some(outer) => self.on_screen(outer, page, scrolls) - scrolls[outer] + area.before,
+            None if area.is_stuck => area.before,
+            None => area.before - page,
+        }
+    }
+}

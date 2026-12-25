@@ -191,55 +191,98 @@ pub fn height(doc: &BaseDocument) -> f64 {
     let height = root.scrollable_overflow().y1.max(height);
     // What a box cuts off does not make the page longer. But if the page has moved something in there in
     // front of others, it is drawn all the same, because it may be all that there is to read.
-    let width = doc.viewport().window_size.0.into();
-    let everything = Rect::new(0.0, 0.0, width, f64::MAX);
-    height.max(end_of_content(doc, root, Point::ZERO, everything))
-}
-
-/// Where the last thing ends that the user can read or use in an element. This goes through the page
-/// like [`Painter::element`] does.
-fn end_of_content(doc: &BaseDocument, node: &Node, origin: Point, clip: Rect) -> f64 {
-    let Some((element, style)) = node.element_data().zip(node.primary_styles()) else {
-        return 0.0;
-    };
-    let border_box = border_box(node, origin);
-    if style.clone_display().outside() == DisplayOutside::None
-        || style.get_effects().opacity == 0.0
-        || is_clipped_away(&style, border_box.size())
-    {
-        return 0.0;
-    }
-    let inside = clip_inside(doc, node, &style, border_box, clip);
-    let mut end = 0.0_f64;
-    if style.get_inherited_box().visibility == Visibility::Visible {
-        let layout = node.unrounded_layout();
-        let text = element.inline_layout_data.as_ref();
-        let text = text.filter(|text| node.flags.is_inline_root() && !text.text.trim().is_empty());
-        let text = text.map(|text| {
-            let top = border_box.y0 + f64::from(layout.border.top + layout.padding.top);
-            let bottom = top + f64::from(text.block_offset + text.layout.height());
-            Rect::new(border_box.x0, top, border_box.x1, bottom).intersect(inside)
-        });
-        let is_thing = element.image_data().is_some() || Control::of(node).is_some();
-        let thing = is_thing.then(|| border_box.intersect(clip));
-        for seen in [text, thing].into_iter().flatten() {
-            if seen.width() >= SMALLEST_ICON && seen.height() >= SMALLEST_ICON {
-                end = end.max(seen.y1);
-            }
-        }
-    }
-    let origin = origin_inside(node, border_box);
-    each_child(node, |id| {
-        if let Some(child) = doc.get_node(id) {
-            let origin = origin_of_child(doc, child, node, origin);
-            end = end.max(end_of_content(doc, child, origin, inside));
+    let mut end = height;
+    look(doc, &mut |_, sight| {
+        if let Sight::Thing(place) = sight {
+            end = end.max(place.y1);
         }
     });
     end
 }
 
+/// Something that comes up while looking through a page.
+pub enum Sight {
+    /// An element that takes part in the drawing, with the part of the page where it can be seen.
+    Box { place: Rect, clip: Rect },
+    /// A text or something to use, as far as it can be seen.
+    Thing(Rect),
+}
+
+/// Goes through what the user can see of a page, like [`Painter::element`] does.
+pub fn look(doc: &BaseDocument, see: &mut impl FnMut(&Node, Sight)) {
+    if let Some(root) = doc.try_root_element() {
+        let width = doc.viewport().window_size.0.into();
+        let everything = Rect::new(0.0, 0.0, width, f64::MAX);
+        look_at(doc, root, Point::ZERO, everything, see);
+    }
+}
+
+fn look_at(
+    doc: &BaseDocument,
+    node: &Node,
+    origin: Point,
+    clip: Rect,
+    see: &mut impl FnMut(&Node, Sight),
+) {
+    let Some((element, style)) = node.element_data().zip(node.primary_styles()) else {
+        return;
+    };
+    let place = border_box(node, origin);
+    if style.clone_display().outside() == DisplayOutside::None
+        || style.get_effects().opacity == 0.0
+        || is_clipped_away(&style, place.size())
+    {
+        return;
+    }
+    let inside = clip_inside(doc, node, &style, place, clip);
+    if style.get_inherited_box().visibility == Visibility::Visible {
+        see(node, Sight::Box { place, clip });
+        let text = text_place(node).map(|text| (text + place.origin().to_vec2()).intersect(inside));
+        let is_thing = element.image_data().is_some() || Control::of(node).is_some();
+        let thing = is_thing.then(|| place.intersect(clip));
+        for seen in [text, thing].into_iter().flatten() {
+            if seen.width() >= SMALLEST_ICON && seen.height() >= SMALLEST_ICON {
+                see(node, Sight::Thing(seen));
+            }
+        }
+    }
+    let origin = origin_inside(node, place);
+    each_child(node, |id| {
+        if let Some(child) = doc.get_node(id) {
+            let origin = origin_of_child(doc, child, node, origin);
+            look_at(doc, child, origin, inside, see);
+        }
+    });
+}
+
+/// Where the lines of an element's own text are, measured from the corner of its box.
+pub fn text_place(node: &Node) -> Option<Rect> {
+    let text = node.element_data()?.inline_layout_data.as_ref()?;
+    if !node.flags.is_inline_root() || text.text.trim().is_empty() {
+        return None;
+    }
+    let layout = node.unrounded_layout();
+    let inset = layout.border + layout.padding;
+    let origin = Vec2::new(inset.left.into(), (inset.top + text.block_offset).into());
+    let lines = text.layout.lines().filter_map(|line| {
+        let metrics = line.metrics();
+        // Preformatted text often ends with an empty line, for which boxes have no room.
+        (metrics.advance > metrics.hanging_advance).then(|| {
+            Rect::new(
+                metrics.offset.into(),
+                metrics.block_min_coord.into(),
+                (metrics.offset + metrics.advance).into(),
+                metrics.block_max_coord.into(),
+            )
+        })
+    });
+    lines
+        .reduce(|all, line| all.union(line))
+        .map(|all| all + origin)
+}
+
 /// Where an element is, if the box that contains it starts at `origin`.
-fn border_box(node: &Node, origin: Point) -> Rect {
+pub fn border_box(node: &Node, origin: Point) -> Rect {
     // The final layout has whole pixels, but only for boxes. Text would sometimes end up in another
     // row than its background, which then covers what is there.
     let layout = node.unrounded_layout();

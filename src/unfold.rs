@@ -1,0 +1,524 @@
+//! Opens the areas of a page that scroll, so that everything in them can be read.
+//!
+//! In a terminal only the page as a whole scrolls. An area with more in it than it has room for gets
+//! as tall as all of that, and everything that it is in grows along. Whatever comes after it moves
+//! down. This only changes how a page is drawn: its scripts measure what other browsers show, see
+//! `script/scroll.rs`.
+
+use std::collections::{HashMap, HashSet};
+
+use blitz_dom::{
+    BaseDocument, CopyStyleGetters, Node, NodeId, QualName, RestyleHint, ScrollBehavior, ns,
+};
+use kurbo::{Point, Rect, Vec2};
+use style::computed_values::box_sizing::T as BoxSizing;
+use style::computed_values::flex_direction::T as FlexDirection;
+use style::computed_values::position::T as Position;
+use style::properties::PropertyDeclarationBlock;
+use style::servo_arc::Arc;
+use style::shared_lock::Locked;
+use style::values::specified::box_::{DisplayInside, Overflow};
+
+use crate::cell_font::{CELL_H, CELL_W};
+use crate::dom::{around, inside, tag};
+use crate::forms::Control;
+use crate::page::lay_out;
+use crate::paint::{self, Sight, border_box, look, text_place};
+
+/// Marks everything that is taller than the page wants it. The styles in `page.rs` use it.
+const FULL: &str = "ocelot-full";
+/// Opening an area can show others in it.
+const MAX_ROUNDS: usize = 4;
+/// How many boxes that are placed freely can be in each other.
+const MAX_DEPTH: usize = 6;
+/// Areas can have room for a huge list of which only a part is there. These stay as they are.
+const LONGEST: f64 = 10_000.0 * CELL_H;
+
+#[derive(Default)]
+pub struct Unfolded {
+    /// What has changed, with all that is needed to change it back.
+    opened: HashMap<NodeId, Opened>,
+    /// The areas that are open now. Those that are in others come after them.
+    pub areas: Vec<Area>,
+    /// How long the page was before, in pixels.
+    pub height: f64,
+    /// Boxes that the page has placed freely, with an area that is in them.
+    placed: Vec<(NodeId, NodeId)>,
+    /// Boxes that do not grow by themselves with one that is placed freely in them, which comes first.
+    around: Vec<(NodeId, NodeId)>,
+}
+
+/// An area that is open. All of its numbers are pixels.
+pub struct Area {
+    pub id: NodeId,
+    /// Which one of the areas it is in.
+    pub outer: Option<usize>,
+    /// Where it was on the page, or in all that is in the area around it.
+    pub before: f64,
+    /// Where it is now.
+    pub now: f64,
+    /// How much of what is in it could not be seen without scrolling.
+    pub hidden: f64,
+    /// How much of that was above what could be seen.
+    pub scroll: f64,
+    /// Whether it starts with its end and scrolls up from there, like many chats.
+    pub is_reversed: bool,
+    /// Whether it takes up most of the window, so that it is what the page is about.
+    pub is_main: bool,
+    /// Whether it stays where it is when the page scrolls.
+    pub is_stuck: bool,
+}
+
+/// An element that can grow.
+struct Opened {
+    /// Where it was before.
+    place: Rect,
+    style: Option<Arc<Locked<PropertyDeclarationBlock>>>,
+    /// Its least height, as styles count it.
+    least: f64,
+    /// Where a box starts that is placed freely.
+    top: Option<f64>,
+    /// Whether it is one of the things below each other in a flexible box.
+    is_item: bool,
+    /// Whether it is a grid whose rows can be as tall as they need to be.
+    has_rows: bool,
+}
+
+impl Unfolded {
+    /// Opens the areas of a page that has been laid out, and lays it out again.
+    pub fn new(doc: &mut BaseDocument) -> Self {
+        let mut refused = HashSet::new();
+        loop {
+            let mut this = Self::default();
+            this.open_all(doc, &refused);
+            let covering = this.covering(doc);
+            if covering.is_empty() {
+                return this;
+            }
+            refused.extend(covering);
+            this.undo(doc);
+        }
+    }
+
+    /// Changes everything back, lays the page out again and scrolls its areas to where they were.
+    pub fn undo(&mut self, doc: &mut BaseDocument) {
+        if self.opened.is_empty() {
+            return;
+        }
+        self.fold(doc);
+        lay_out(doc);
+        for area in &self.areas {
+            area.restore(doc);
+        }
+    }
+
+    /// Changes everything back. The page has to be laid out again afterwards.
+    pub fn fold(&mut self, doc: &mut BaseDocument) {
+        for (id, opened) in std::mem::take(&mut self.opened) {
+            if doc.get_node(id).is_none() {
+                continue;
+            }
+            doc.mutate().clear_attribute(id, name());
+            if let Some(node) = doc.get_node_mut(id)
+                && let Some(element) = node.element_data_mut()
+            {
+                element.style_attribute = opened.style;
+                node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+            }
+        }
+    }
+
+    fn open_all(&mut self, doc: &mut BaseDocument, refused: &HashSet<NodeId>) {
+        for _ in 0..MAX_ROUNDS {
+            let mut areas = find(doc);
+            areas.retain(|id| !refused.contains(id) && !self.areas.iter().any(|it| it.id == *id));
+            if areas.is_empty() {
+                break;
+            }
+            if self.areas.is_empty() {
+                self.height = paint::height(doc);
+            }
+            for area in areas {
+                let found = self.describe(doc, area);
+                self.areas.extend(found);
+                self.open(doc, area);
+            }
+            lay_out(doc);
+            for _ in 0..MAX_DEPTH {
+                if !self.stretch(doc) {
+                    break;
+                }
+                lay_out(doc);
+            }
+        }
+        for area in &mut self.areas {
+            area.now = doc
+                .get_node(area.id)
+                .map_or(area.before, |node| place(doc, node).y0);
+        }
+    }
+
+    fn describe(&self, doc: &mut BaseDocument, id: NodeId) -> Option<Area> {
+        let node = doc.get_node(id)?;
+        let place = place(doc, node);
+        let mut outer = None;
+        let mut is_stuck = false;
+        let mut next = Some(node);
+        while let Some(node) = next.filter(|_| outer.is_none()) {
+            let position = node.primary_styles().map(|style| style.clone_position());
+            is_stuck |= matches!(position, Some(Position::Fixed | Position::Sticky));
+            next = node.containing_block().and_then(|id| doc.get_node(id));
+            outer = next.and_then(|node| self.areas.iter().position(|area| area.id == node.id));
+        }
+        let start = outer
+            .and_then(|outer| doc.get_node(self.areas[outer].id))
+            .map_or(0.0, |outer| self::place(doc, outer).y0);
+        let window = doc.viewport().window_size;
+        let hidden = f64::from(node.final_layout().scroll_height());
+        let is_reversed = is_reversed(node);
+        let scroll = node.scroll_offset().y + if is_reversed { hidden } else { 0.0 };
+        if let Some(node) = doc.get_node_mut(id) {
+            node.scroll_offset_mut().y = 0.0;
+        }
+        Some(Area {
+            id,
+            outer,
+            before: place.y0 - start,
+            now: place.y0,
+            hidden,
+            scroll,
+            is_reversed,
+            is_main: place.width() >= f64::from(window.0) / 2.0
+                && place.height() >= f64::from(window.1) / 2.0,
+            is_stuck,
+        })
+    }
+
+    /// Lets an area grow, and everything that it is in.
+    fn open(&mut self, doc: &mut BaseDocument, area: NodeId) {
+        let root = doc.try_root_element().map(|root| root.id);
+        let mut next = Some(area);
+        while let Some(node) = next.and_then(|id| doc.get_node(id)) {
+            let id = node.id;
+            next = node.containing_block();
+            let Some(style) = node
+                .primary_styles()
+                .filter(|_| node.is_element() && !node.is_anonymous())
+            else {
+                continue;
+            };
+            let place = place(doc, node);
+            let mut top = None;
+            let around = next.and_then(|id| doc.get_node(id));
+            if node.is_out_of_flow() {
+                self.placed.push((id, area));
+                let layout = node.unrounded_layout();
+                let border = around.map_or(0.0, |around| around.unrounded_layout().border.top);
+                top = Some(f64::from(layout.location.y - layout.margin.top - border));
+                // What sticks out of the box around it, such as a menu, has never made that larger.
+                let is_inside = style.clone_position() != Position::Fixed;
+                let container = around.filter(|around| {
+                    let end = self::place(doc, around).y1;
+                    is_inside && Some(around.id) != root && place.y1 <= end + CELL_H / 2.0
+                });
+                next = container.map(|container| container.id);
+                self.around.extend(next.map(|around| (id, around)));
+            }
+            let is_item = top.is_none() && around.is_some_and(stands_in_column);
+            let least = height_in_style(node, place.height());
+            drop(style);
+            if self.opened.contains_key(&id) {
+                // Everything around it is open too.
+                break;
+            }
+            let style = node
+                .element_data()
+                .and_then(|it| it.style_attribute.clone());
+            let opened = Opened {
+                place,
+                style,
+                least,
+                top,
+                is_item,
+                has_rows: false,
+            };
+            opened.mark(doc, id);
+            self.opened.insert(id, opened);
+        }
+    }
+
+    /// Corrects what has not grown by itself. Tells whether there was anything.
+    fn stretch(&mut self, doc: &mut BaseDocument) -> bool {
+        let mut changed = HashSet::new();
+        let height = |doc: &BaseDocument, id| {
+            doc.get_node(id)
+                .map_or(0.0, |node| f64::from(node.unrounded_layout().size.height))
+        };
+        for (inner, outer) in &self.around {
+            let Some(before) = self.opened.get(inner).map(|it| it.place.height()) else {
+                continue;
+            };
+            let more = height(doc, *inner) - before;
+            let now = height(doc, *outer);
+            if let Some(opened) = self.opened.get_mut(outer)
+                && let wanted = opened.place.height() + more
+                && now < wanted - 0.5
+                && let Some(node) = doc.get_node(*outer)
+            {
+                opened.least = height_in_style(node, wanted);
+                changed.insert(*outer);
+            }
+        }
+        for area in &self.areas {
+            let Some(node) = doc.get_node(area.id).filter(|node| is_too_small(node)) else {
+                continue;
+            };
+            let is_grid = |node: &&Node| {
+                let style = node.primary_styles();
+                style.is_some_and(|style| style.clone_display().inside() == DisplayInside::Grid)
+            };
+            if let Some(grid) = around(doc, node.id).find(is_grid)
+                && let Some(opened) = self.opened.get_mut(&grid.id)
+                && !opened.has_rows
+            {
+                opened.has_rows = true;
+                changed.insert(grid.id);
+            } else if let Some(opened) = self.opened.get_mut(&area.id) {
+                // Something in it sticks out of a box that has a height of its own.
+                opened.least = height_in_style(node, length(node));
+                changed.insert(area.id);
+            }
+        }
+        for id in &changed {
+            if let Some(opened) = self.opened.get(id) {
+                opened.mark(doc, *id);
+            }
+        }
+        !changed.is_empty()
+    }
+
+    /// The areas in boxes that would hide something now that they have grown. Boxes with a place of
+    /// their own do not move anything out of the way.
+    fn covering(&self, doc: &BaseDocument) -> HashSet<NodeId> {
+        let window = doc.viewport().window_size;
+        let window = (f64::from(window.0), f64::from(window.1));
+        let grown = self.placed.iter().filter_map(|(id, area)| {
+            let before = self.opened.get(id)?.place;
+            // This is all that there is to see at first, whatever is behind it.
+            let is_everything =
+                before.width() >= window.0 * 0.9 && before.height() >= window.1 * 0.9;
+            let mut place = place(doc, doc.get_node(*id)?);
+            place.y0 += before.height();
+            (!is_everything && place.height() > CELL_H / 2.0).then_some((*id, *area, place))
+        });
+        let grown: Vec<_> = grown.collect();
+        let mut covering = HashSet::new();
+        if grown.is_empty() {
+            return covering;
+        }
+        look(doc, &mut |node, sight| {
+            let Sight::Thing(thing) = sight else { return };
+            for (id, area, place) in &grown {
+                let both = thing.intersect(*place);
+                if both.width() >= CELL_W / 2.0
+                    && both.height() >= CELL_H / 2.0
+                    && !covering.contains(area)
+                    && node.id != *id
+                    && !around(doc, node.id).any(|around| around.id == *id)
+                {
+                    covering.insert(*area);
+                }
+            }
+        });
+        covering
+    }
+}
+
+impl Area {
+    /// Where the area has to be scrolled to, the way that scripts count it.
+    pub fn offset(&self) -> f64 {
+        self.scroll - if self.is_reversed { self.hidden } else { 0.0 }
+    }
+
+    /// Scrolls the area to where it was.
+    pub fn restore(&self, doc: &mut BaseDocument) {
+        if let Some(node) = doc.get_node(self.id) {
+            let left = node.scroll_offset().x;
+            doc.scroll_to(self.id, left, self.offset(), ScrollBehavior::Instant);
+        }
+    }
+}
+
+impl Opened {
+    fn mark(&self, doc: &mut BaseDocument, id: NodeId) {
+        let mut kinds = String::from("yes");
+        if self.is_item {
+            kinds.push_str(" item");
+        }
+        if self.has_rows {
+            kinds.push_str(" rows");
+        }
+        if let Some(top) = self.top {
+            kinds.push_str(" placed");
+            doc.set_style_property(id, "--ocelot-top", &format!("{top}px"));
+        }
+        doc.set_style_property(id, "--ocelot-least", &format!("{}px", self.least));
+        doc.mutate().set_attribute(id, name(), &kinds);
+    }
+}
+
+fn name() -> QualName {
+    QualName::new(None, ns!(), FULL.into())
+}
+
+/// The areas that scroll and have something to read that cannot be seen without that.
+fn find(doc: &BaseDocument) -> Vec<NodeId> {
+    let mut areas = Vec::new();
+    let root = doc.try_root_element().map(|root| root.id);
+    look(doc, &mut |node, sight| {
+        let Sight::Box { place, clip } = sight else {
+            return;
+        };
+        let is_page = Some(node.id) == root || (tag(node) == "body" && node.parent == root);
+        let seen = place.intersect(clip);
+        if !is_page
+            && !node.is_anonymous()
+            && scrolls(node)
+            && Control::of(node).is_none()
+            && seen.width() >= 2.0 * CELL_W
+            && seen.height() >= CELL_H / 2.0
+            && is_too_small(node)
+            && length(node) <= LONGEST
+            && has_more(doc, node)
+        {
+            areas.push(node.id);
+        }
+    });
+    areas
+}
+
+/// Whether an element has things below each other that share its height.
+fn stands_in_column(outer: &Node) -> bool {
+    outer.primary_styles().is_some_and(|style| {
+        let direction = style.get_position().flex_direction;
+        style.clone_display().inside() == DisplayInside::Flex
+            && matches!(
+                direction,
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            )
+    })
+}
+
+fn scrolls(node: &Node) -> bool {
+    node.primary_styles().is_some_and(|style| {
+        matches!(
+            style.get_box().overflow_y,
+            Overflow::Auto | Overflow::Scroll
+        )
+    })
+}
+
+fn is_too_small(node: &Node) -> bool {
+    length(node) >= f64::from(node.final_layout().size.height) + CELL_H / 2.0
+}
+
+/// How tall an element is with all that is in it.
+fn length(node: &Node) -> f64 {
+    let all = node.scrollable_overflow();
+    // This does not know about the element's own text.
+    let text = text_place(node).map_or(0.0, |text| text.y1);
+    let above = if is_reversed(node) { -all.y0 } else { 0.0 };
+    all.y1.max(text) + above.max(0.0)
+}
+
+/// Whether an area starts with its end and scrolls up from there, like many chats.
+fn is_reversed(area: &Node) -> bool {
+    let overflow = area.final_layout().scrollable_overflow_rect;
+    overflow.is_reversed().y
+}
+
+/// Whether something that can be read is only there after scrolling an area.
+fn has_more(doc: &BaseDocument, area: &Node) -> bool {
+    let size = area.unrounded_layout().size;
+    let start = if is_reversed(area) { f64::MIN } else { 0.0 };
+    let end = f64::from(size.height) + CELL_H / 4.0;
+    let room = Rect::new(0.0, start, size.width.into(), f64::MAX);
+    inside(doc, area.id).any(|node| {
+        let Some(style) = node.primary_styles() else {
+            return false;
+        };
+        let size = node.unrounded_layout().size;
+        let is_thing = node
+            .element_data()
+            .is_some_and(|it| it.image_data().is_some())
+            || Control::of(node).is_some();
+        let thing = is_thing.then(|| Rect::new(0.0, 0.0, size.width.into(), size.height.into()));
+        let is_visible =
+            style.get_inherited_box().visibility == style::computed_values::visibility::T::Visible;
+        text_place(node)
+            .or(thing)
+            .filter(|_| is_visible && node.id != area.id)
+            .and_then(|thing| place_in(doc, node, thing, area))
+            .is_some_and(|seen| {
+                let seen = seen.intersect(room);
+                let is_out = seen.y1 > end || seen.y0 < CELL_H / -4.0;
+                seen.width() >= CELL_W / 2.0 && seen.height() >= CELL_H / 2.0 && is_out
+            })
+            || (node.id == area.id && text_place(node).is_some_and(|text| text.y1 > end))
+    })
+}
+
+/// Where a part of an element is in the box of another one around it, as far as it can be seen.
+/// Nothing if it is see-through or not placed in there.
+fn place_in(doc: &BaseDocument, node: &Node, part: Rect, outer: &Node) -> Option<Rect> {
+    let (mut part, mut node) = (part, node);
+    loop {
+        let style = node.primary_styles();
+        if style.is_some_and(|style| style.get_effects().opacity == 0.0) {
+            return None;
+        }
+        part = part + border_box(node, Point::ZERO).origin().to_vec2();
+        node = doc.get_node(node.containing_block()?)?;
+        let scroll = scroll_of(node);
+        part = part - scroll;
+        if node.id == outer.id {
+            // Its own scrolling does not matter here.
+            return Some(part + scroll);
+        }
+        let style = node.primary_styles();
+        if style.is_some_and(|style| !matches!(style.get_box().overflow_y, Overflow::Visible)) {
+            part.y0 = part.y0.max(0.0);
+            part.y1 = part.y1.min(node.unrounded_layout().size.height.into());
+        }
+    }
+}
+
+fn scroll_of(node: &Node) -> Vec2 {
+    let scroll = node.scroll_offset();
+    Vec2::new(scroll.x, scroll.y)
+}
+
+/// Where an element is on the page.
+fn place(doc: &BaseDocument, node: &Node) -> Rect {
+    let mut place = border_box(node, Point::ZERO);
+    let mut outer = node.containing_block();
+    while let Some(node) = outer.and_then(|id| doc.get_node(id)) {
+        let scroll = scroll_of(node);
+        place = place + border_box(node, Point::ZERO).origin().to_vec2() - scroll;
+        outer = node.containing_block();
+    }
+    place
+}
+
+/// The height that styles have to ask for to make a box this tall.
+fn height_in_style(node: &Node, height: f64) -> f64 {
+    let is_whole = node
+        .primary_styles()
+        .is_some_and(|style| style.clone_box_sizing() == BoxSizing::BorderBox);
+    if is_whole {
+        return height;
+    }
+    let layout = node.unrounded_layout();
+    let inset = layout.border + layout.padding;
+    (height - f64::from(inset.top + inset.bottom)).max(0.0)
+}

@@ -39,6 +39,7 @@ use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock,
 use crate::paint::{self, Area, Field, Painting, Start};
 use crate::policy::{Asker, Gate};
 use crate::storage::{Sites, Storage};
+use crate::unfold::Unfolded;
 use crate::uploads::Uploads;
 use crate::wire::{FileWish, FromPage, Kind, Reuse, ToPage, Upload, View};
 
@@ -147,6 +148,26 @@ input[type="checkbox"], input[type="radio"] {
     word-break: break-all !important;
     line-break: anywhere !important;
 }
+/* Areas that scroll are as tall as all that is in them, and what is around them grows along. See
+   `unfold.rs`. */
+[ocelot-full] {
+    height: auto !important;
+    max-height: none !important;
+    min-height: var(--ocelot-least) !important;
+    contain: none !important;
+}
+[ocelot-full~="item"] {
+    flex-basis: auto !important;
+    flex-shrink: 0 !important;
+}
+[ocelot-full~="placed"] {
+    top: var(--ocelot-top) !important;
+    bottom: auto !important;
+}
+[ocelot-full~="rows"] {
+    grid-template-rows: none !important;
+    grid-auto-rows: auto !important;
+}
 "#;
 
 /// A loaded page, laid out and drawn for one terminal width.
@@ -182,6 +203,7 @@ enum Source {
 struct Still {
     entered: Entered,
     doc: BaseDocument,
+    unfolded: Unfolded,
     counts: Arc<Counts>,
     /// How many resources had arrived when the page was last laid out.
     used: usize,
@@ -191,8 +213,10 @@ impl Page {
     pub fn new(url: Url, mut doc: BaseDocument, cols: usize) -> Result<Self, String> {
         let title = doc.find_title_node().map(plain_text).unwrap_or_default();
         let entered = Entered::default();
+        let mut unfolded = Unfolded::default();
         let painting = guarded(|| {
             Fixes::default().apply(&mut doc);
+            unfolded = Unfolded::new(&mut doc);
             paint::paint(&doc, &entered, None, cols)
         })?;
         Ok(Self {
@@ -206,6 +230,7 @@ impl Page {
             source: Source::Still(Box::new(Still {
                 entered,
                 doc,
+                unfolded,
                 counts: Arc::default(),
                 used: 0,
             })),
@@ -292,8 +317,10 @@ impl Page {
         let used = still.counts.finished();
         let doc = &mut still.doc;
         let painting = guarded(|| {
+            still.unfolded.fold(doc);
             doc.set_viewport(viewport(cols, rows));
             fixes::refit(doc);
+            still.unfolded = Unfolded::new(doc);
             paint::paint(doc, &still.entered, None, cols)
         })?;
         still.used = used;
@@ -1007,6 +1034,15 @@ impl NetProvider for Resources {
             }
             drop(in_flight);
         });
+    }
+}
+
+/// Makes the layout of a page match its elements and styles.
+pub fn lay_out(doc: &mut BaseDocument) {
+    if guarded(|| doc.resolve_at_frame_time()).is_err() {
+        // Updating only what has changed is new in Blitz, and has more bugs than the rest.
+        doc.set_incremental_layout(false);
+        doc.resolve_at_frame_time();
     }
 }
 

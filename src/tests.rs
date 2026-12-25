@@ -1,5 +1,6 @@
 //! Lays out small pages and checks the cells they produce.
 
+use std::iter;
 use std::sync::mpsc::Receiver;
 
 use blitz_traits::net::Request;
@@ -11,6 +12,7 @@ use crate::grid::Grid;
 use crate::page::{self, Page};
 use crate::paint::Action;
 use crate::storage::Sites;
+use crate::unfold::Unfolded;
 
 fn open(html: &str, cols: usize) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
@@ -180,13 +182,177 @@ fn pages_are_long_enough_for_all_that_is_drawn() {
         "z-index:1;opacity:0",
         "z-index:1;visibility:hidden",
         "z-index:1;left:-9999px",
-        "",
     ] {
         let page = open(&html("overflow:auto", inner), 20);
         assert!(page.painting.is_valid());
         let height = page.painting.grid.height();
         assert!(height <= 40, "{inner}: {height}");
     }
+}
+
+/// Rows of text in a page without margins, with `html` and `body` as tall as the window.
+fn app(css: &str, body: &str) -> String {
+    format!(
+        "<style>html, body {{ height: 100%; margin: 0 }} p {{ margin: 0; height: 16px }}
+        .full {{ position: absolute; top: 0; bottom: 0 }} {css}</style>{body}"
+    )
+}
+
+fn rows(name: &str, count: usize) -> String {
+    let rows = (1..=count).map(|row| format!("<p>{name} {row}</p>"));
+    rows.collect()
+}
+
+#[test]
+fn areas_that_scroll_are_open() {
+    // Pages are 40 rows tall in tests.
+    let (words, short) = (rows("row", 60), rows("nav", 50));
+    let column = "body { display: flex; flex-direction: column } #a { overflow: auto; ";
+    let area = format!("<p>head</p><div id=a>{words}</div><p>foot</p>");
+    for (css, body) in [
+        // The usual ways to give an area what is left of the window.
+        (format!("{column} flex: 1; min-height: 0 }}"), area.clone()),
+        (format!("{column} flex: 1 1 0; height: 0 }}"), area.clone()),
+        (
+            "#a { overflow-y: scroll; height: calc(100vh - 32px) }".into(),
+            area.clone(),
+        ),
+        (
+            "#a { overflow: hidden auto; max-height: 160px }".into(),
+            area.clone(),
+        ),
+        (
+            "body { display: grid; grid-template-rows: 16px 1fr 16px; overflow: hidden }
+            #a { overflow: auto; min-height: 0 }"
+                .into(),
+            area.clone(),
+        ),
+        // Areas in others, and in boxes that have a height of their own.
+        (
+            "#a { overflow: auto; height: 320px } #b { overflow: auto; height: 640px }".into(),
+            format!("<p>head</p><div id=a><div id=b>{words}</div></div><p>foot</p>"),
+        ),
+        (
+            "#a { overflow: auto; height: 320px } #b { max-height: 160px }".into(),
+            format!("<p>head</p><div id=a><div id=b>{words}</div></div><p>foot</p>"),
+        ),
+        // Boxes that the page has placed freely.
+        (
+            "#a { position: relative; height: 320px } .full { overflow: auto }".into(),
+            format!("<p>head</p><div id=a><div class=full>{words}</div></div><p>foot</p>"),
+        ),
+        // The end comes first in the page.
+        (
+            "#a { overflow: auto; height: 320px; display: flex; flex-direction: column-reverse }
+            #b { flex-shrink: 0 }"
+                .into(),
+            format!("<p>head</p><div id=a><div id=b>{words}</div></div><p>foot</p>"),
+        ),
+    ] {
+        let page = lines(&app(&css, &body), 20);
+        let expected = (1..=60).map(|row| format!("row {row}"));
+        let expected = iter::once("head".into())
+            .chain(expected)
+            .chain(iter::once("foot".into()));
+        assert_eq!(page, expected.collect::<Vec<_>>(), "{css}");
+    }
+
+    // Beside each other, the longest one decides.
+    let css = "body { display: flex } div { overflow: auto; width: 50% }";
+    let page = lines(
+        &app(css, &format!("<div>{short}</div><div>{words}</div>")),
+        20,
+    );
+    assert_eq!(page.len(), 60);
+    assert_eq!(
+        (page[49].as_str(), page[59].as_str()),
+        ("nav 50    row 50", "          row 60")
+    );
+    // This one grows as far as the text beside it needs no room.
+    let css = "body { height: auto } nav { position: sticky; top: 0; float: left; width: 80px; height: 100vh; overflow: auto } main { margin-left: 80px }";
+    let page = lines(
+        &app(css, &format!("<nav>{short}</nav><main>{words}</main>")),
+        20,
+    );
+    assert_eq!(page.len(), 60);
+    assert_eq!(
+        (page[49].as_str(), page[59].as_str()),
+        ("nav 50    row 50", "          row 60")
+    );
+}
+
+#[test]
+fn areas_stay_as_they_are_if_opening_them_would_not_help() {
+    let words = rows("row", 60);
+    let short = rows("item", 20);
+    // A menu over the text would hide more of it.
+    let css = "body { position: relative } \
+        .full { width: 80px; height: 160px; bottom: auto; overflow: auto; background: white }";
+    let page = lines(
+        &app(css, &format!("{words}<div class=full>{short}</div>")),
+        20,
+    );
+    assert_eq!(page[9..11], ["item 10", "row 11"]);
+    assert_eq!(page.len(), 60);
+    // Code often ends with an empty line, for which there is no room.
+    let html = app("", "<pre style='overflow: auto'>one\ntwo\n\n</pre>");
+    let mut page = page::parse(&html.into(), 20, 40, None, None, "");
+    page.resolve_at_time_origin();
+    assert!(Unfolded::new(&mut page).areas.is_empty());
+    for (css, body, expected) in [
+        // Nobody could read what is in there.
+        (
+            "div { overflow: auto; height: 160px } p { opacity: 0 }",
+            format!("<div>{words}</div>"),
+            40,
+        ),
+        (
+            "div { overflow: auto; height: 160px } p { visibility: hidden }",
+            format!("<div>{words}</div>"),
+            40,
+        ),
+        (
+            "div { overflow: auto; height: 160px } p { position: relative; left: -999px }",
+            format!("<div>{words}</div>"),
+            40,
+        ),
+        // Pages use this for what they do not want to show.
+        (
+            "div { overflow: hidden; height: 160px }",
+            format!("<div>{words}</div>"),
+            40,
+        ),
+        // Lists with room for a million entries, of which only the first ones are there.
+        (
+            "div { overflow: auto; height: 160px } i { display: block; height: 16000000px }",
+            format!("<div>{words}<i></i></div>"),
+            40,
+        ),
+    ] {
+        let page = open(&app(css, &body), 20);
+        assert_eq!(page.painting.grid.height(), expected, "{css}");
+    }
+}
+
+#[test]
+fn open_areas_follow_the_size_of_the_terminal() {
+    let text = "word ".repeat(200);
+    let html = app(
+        "div { overflow: auto; height: 160px }",
+        &format!("<div>{text}</div><p>end</p>"),
+    );
+    let mut page = open(&html, 50);
+    let height = |page: &Page| {
+        let text = page.painting.grid.to_text();
+        text.lines().position(|line| line == "end")
+    };
+    assert_eq!(height(&page), Some(20));
+    page.refit(25, 40, 0).unwrap();
+    assert_eq!(height(&page), Some(40));
+    page.refit(100, 40, 0).unwrap();
+    assert_eq!(height(&page), Some(10));
+    page.refit(50, 40, 0).unwrap();
+    assert_eq!(height(&page), Some(20));
 }
 
 #[test]

@@ -1,10 +1,110 @@
 //! Turns what a person types into an address, and an address into something a person can read.
 
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use url::{Position, Url};
 
 use crate::cell_font::{char_width, is_mark};
+use crate::files::full_path;
+
+/// What a person wants who has typed something.
+#[derive(PartialEq, Debug)]
+pub enum Wish {
+    Address(Url),
+    /// To search the web for these words.
+    Search(String),
+}
+
+/// Finds out what a person wants. Nothing that could be a secret, such as a password or the path
+/// of a file, is taken for words that someone else gets to see.
+pub fn understand(text: &str) -> Result<Wish, String> {
+    let text = text.trim();
+    if let Some(words) = text.strip_prefix('?') {
+        return match words.trim() {
+            "" => Err("No words given".into()),
+            words => Ok(Wish::Search(words.to_owned())),
+        };
+    }
+    let path = full_path(text);
+    if path.is_file()
+        && let Some(path) = path.to_str()
+    {
+        return parse(path).map(Wish::Address);
+    }
+    if ["/", "./", "../", "~/"]
+        .iter()
+        .any(|start| text.starts_with(start))
+    {
+        return Err(format!("There is no file named {text}"));
+    }
+    // These are whole addresses without slashes.
+    const OTHERS: [&str; 5] = ["about", "data", "javascript", "mailto", "tel"];
+    if !text.contains(char::is_whitespace)
+        && let Some((scheme, _)) = text.split_once(':')
+        && OTHERS.contains(&scheme.to_lowercase().as_str())
+    {
+        return Err(format!("Cannot open {scheme}: addresses"));
+    }
+    if text.is_empty() || is_address(text) {
+        return parse(text).map(Wish::Address);
+    }
+    Ok(Wish::Search(text.to_owned()))
+}
+
+/// Whether a text looks more like an address than like words.
+fn is_address(text: &str) -> bool {
+    /// Endings that are only used in people's own networks.
+    const LOCAL: [&str; 7] = [
+        "home",
+        "internal",
+        "lan",
+        "local",
+        "localdomain",
+        "localhost",
+        "test",
+    ];
+    let is_scheme = |text: &str| {
+        let is_part = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+        !text.is_empty() && text.chars().all(is_part)
+    };
+    if let Some((scheme, _)) = text.split_once("://") {
+        return is_scheme(scheme);
+    }
+    let (site, path) = text.split_at(text.find(['/', '?', '#']).unwrap_or(text.len()));
+    if site.contains(char::is_whitespace) {
+        return false;
+    }
+    let host = match site.rsplit_once('@') {
+        // This has a password, and not only the name of someone who gets mail.
+        Some((user, _)) if user.contains(':') => return true,
+        Some(_) => return false,
+        None => site,
+    };
+    if host.starts_with('[') {
+        return true;
+    }
+    let (host, has_port) = match host.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().is_ok()),
+        None => (host, false),
+    };
+    if host.contains(':') {
+        return false;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host).to_lowercase();
+    let Some((name, ending)) = host.rsplit_once('.') else {
+        let has_letters = host.contains(char::is_alphabetic);
+        return host == "localhost" || (has_letters && (has_port || path == "/"));
+    };
+    let is_known = || {
+        let url = Url::parse(&format!("https://{host}")).ok()?;
+        let ending = psl::suffix(url.host_str()?.as_bytes())?;
+        Some(ending.is_known())
+    };
+    host.parse::<Ipv4Addr>().is_ok()
+        || (!name.split('.').any(str::is_empty)
+            && (LOCAL.contains(&ending) || is_known() == Some(true)))
+}
 
 /// Accepts a full URL, a local file, or an address without `https://`.
 pub fn parse(text: &str) -> Result<Url, String> {
@@ -118,6 +218,82 @@ mod tests {
 
     fn shown(url: &str) -> String {
         readable(&Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn words_are_not_addresses() {
+        for (text, expected) in [
+            ("example.com", "https://example.com/"),
+            (" Example.com/a b ", "https://example.com/a%20b"),
+            ("news.bbc.co.uk?x=1#y", "https://news.bbc.co.uk/?x=1#y"),
+            ("example.com:8080", "https://example.com:8080/"),
+            ("hànội.vn", "https://hànội.vn/"),
+            ("localhost:3000/x", "http://localhost:3000/x"),
+            ("127.0.0.1", "http://127.0.0.1/"),
+            ("192.168.1.1/admin", "https://192.168.1.1/admin"),
+            ("[::1]:80", "http://[::1]/"),
+            // Computers in people's own networks.
+            ("nas/", "https://nas/"),
+            ("nas:8080", "https://nas:8080/"),
+            ("printer.lan", "https://printer.lan/"),
+            ("http://nas/a b", "http://nas/a%20b"),
+            // Passwords must not get to a search engine.
+            ("me:secret@files", "https://me:secret@files/"),
+        ] {
+            let url = Url::parse(expected).unwrap();
+            assert_eq!(understand(text), Ok(Wish::Address(url)), "{text}");
+        }
+        for text in [
+            "margay",
+            "margay cat",
+            "node.js",
+            "3.14",
+            "v1.2.3",
+            "and/or",
+            "std::vector",
+            "c++",
+            "16:9",
+            "what?",
+            "...",
+            ".net",
+            "me@example.com",
+            "is example.com down",
+            "how does http://example.com work",
+            "about: a boy",
+            "Hà Nội",
+        ] {
+            let words = Wish::Search(text.to_owned());
+            assert_eq!(understand(text), Ok(words), "{text}");
+        }
+        // A question mark says that these are words.
+        for (text, words) in [("?example.com", "example.com"), (" ? /etc", "/etc")] {
+            let words = Wish::Search(words.to_owned());
+            assert_eq!(understand(text), Ok(words));
+        }
+    }
+
+    #[test]
+    fn some_texts_are_neither_words_nor_addresses() {
+        for (text, problem) in [
+            ("", "No address given"),
+            ("? ", "No words given"),
+            (
+                "/home/me/diary.html",
+                "There is no file named /home/me/diary.html",
+            ),
+            ("~/no such file", "There is no file named ~/no such file"),
+            ("../x", "There is no file named ../x"),
+            ("ftp://a.test/", "Cannot open ftp: addresses"),
+            ("mailto:me@example.com", "Cannot open mailto: addresses"),
+            ("javascript:alert(1)", "Cannot open javascript: addresses"),
+        ] {
+            assert_eq!(understand(text), Err(problem.to_owned()));
+        }
+        assert!(understand("https://").is_err());
+        let file = std::env::current_exe().unwrap();
+        let url = Url::from_file_path(std::fs::canonicalize(&file).unwrap()).unwrap();
+        let found = understand(file.to_str().unwrap());
+        assert_eq!(found, Ok(Wish::Address(url)));
     }
 
     #[test]

@@ -594,6 +594,18 @@ pub fn post(page: &Url, url: Url, content_type: String, body: Vec<u8>) -> Reques
     request
 }
 
+/// The request for a link on a page. Some sites only forward the user to a search result or a file
+/// if they know that the link was on a page of their own. Others do not learn where it was.
+pub fn follow(page: &Url, target: Url) -> Request {
+    let is_same = page.origin() == target.origin();
+    let referer = referer(page, &target).filter(|_| is_same);
+    let mut request = Request::get(target);
+    if let Some(referer) = referer.and_then(|referer| referer.parse().ok()) {
+        request.headers.insert("referer", referer);
+    }
+    request
+}
+
 /// The address that a page tells a server the user came from. Other sites only learn the page's
 /// site, and connections that anyone can read learn nothing about an encrypted page.
 pub fn referer(page: &Url, target: &Url) -> Option<String> {

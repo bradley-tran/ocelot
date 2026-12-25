@@ -1,0 +1,132 @@
+//! What the user has decided on in the file `settings`, which has lines like `search = https://…`.
+//! It is read whenever it is needed, so that changes have an effect at once.
+
+use std::path::Path;
+
+use url::Url;
+use url::form_urlencoded::byte_serialize;
+
+use crate::files;
+
+/// Needs scripts. Its page for browsers without them has asked for proof that Ocelot is no robot.
+const SEARCH: &str = "https://duckduckgo.com/?q=%s";
+
+#[derive(PartialEq, Debug)]
+pub struct Settings {
+    /// The address of a search, with `%s` in place of the words.
+    search: String,
+}
+
+impl Settings {
+    /// Gives the usual settings if there is no such file.
+    pub fn read(file: Option<&Path>) -> Result<Self, String> {
+        let content = file.map(files::read).transpose();
+        let explain = |error| match file {
+            Some(file) => format!("{}: {error}", files::readable(file)),
+            None => error,
+        };
+        let content = content.map_err(explain)?.flatten().unwrap_or_default();
+        let content = String::from_utf8(content).map_err(|_| explain("not text".into()))?;
+        Self::parse(&content).map_err(explain)
+    }
+
+    fn parse(content: &str) -> Result<Self, String> {
+        let mut settings = Self {
+            search: SEARCH.into(),
+        };
+        for (index, line) in content.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let explain = |problem| format!("{problem} in line {}", index + 1);
+            let (name, value) = line
+                .split_once('=')
+                .ok_or_else(|| explain("there is no ="))?;
+            match name.trim() {
+                "search" => value.trim().clone_into(&mut settings.search),
+                _ => return Err(explain("there is no such setting")),
+            }
+            if settings.search_for("x").is_err() || !settings.search.contains("%s") {
+                return Err(explain("search needs an address with %s for the words"));
+            }
+        }
+        Ok(settings)
+    }
+
+    /// The address that searches the web for some words.
+    pub fn search_for(&self, words: &str) -> Result<Url, String> {
+        // A plus only means a space in some parts of an address.
+        let words = byte_serialize(words.as_bytes()).collect::<String>();
+        let address = self.search.replace("%s", &words.replace('+', "%20"));
+        let url = Url::parse(&address).map_err(|error| error.to_string())?;
+        match url.scheme() {
+            "http" | "https" => Ok(url),
+            scheme => Err(format!("cannot search with {scheme}: addresses")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn search(content: &str, words: &str) -> Result<String, String> {
+        let url = Settings::parse(content)?.search_for(words)?;
+        Ok(url.into())
+    }
+
+    #[test]
+    fn words_become_part_of_an_address() {
+        let found = |words| search("", words).unwrap();
+        let start = "https://duckduckgo.com/?q=";
+        assert_eq!(found("margay cat"), format!("{start}margay%20cat"));
+        assert_eq!(
+            found("c++ & #1 100%"),
+            format!("{start}c%2B%2B%20%26%20%231%20100%25")
+        );
+        assert_eq!(found("mèo rừng"), format!("{start}m%C3%A8o%20r%E1%BB%ABng"));
+    }
+
+    #[test]
+    fn people_can_use_another_search_engine() {
+        let content = "# mine\n\n  search=https://a.test/find/%s?again=%s \n";
+        assert_eq!(
+            search(content, "a/b").unwrap(),
+            "https://a.test/find/a%2Fb?again=a%2Fb"
+        );
+        for (content, expected) in [
+            (
+                "search = https://a.test/",
+                "with %s for the words in line 1",
+            ),
+            ("\nsearch = a.test/%s", "with %s for the words in line 2"),
+            ("search = file:///%s", "with %s for the words in line 1"),
+            ("serach = https://a.test/%s", "no such setting in line 1"),
+            ("search https://a.test/%s", "no = in line 1"),
+        ] {
+            let problem = search(content, "x").unwrap_err();
+            assert!(problem.ends_with(expected), "{content}: {problem}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_a_mistake_is_named() {
+        let usual = Settings::parse("").unwrap();
+        assert_eq!(Settings::read(None), Ok(usual));
+        let temp = files::Temp::new("settings");
+        std::fs::create_dir_all(&temp.0).unwrap();
+        let file = temp.0.join("settings");
+        assert_eq!(Settings::read(Some(&file)), Settings::parse(""));
+        std::fs::write(&file, "x = 1").unwrap();
+        let problem = Settings::read(Some(&file)).unwrap_err();
+        let expected = format!("{}: there is no such setting in line 1", file.display());
+        assert_eq!(problem, expected);
+        std::fs::write(&file, b"\xff").unwrap();
+        assert!(
+            Settings::read(Some(&file))
+                .unwrap_err()
+                .ends_with("not text")
+        );
+    }
+}

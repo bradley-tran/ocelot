@@ -1533,3 +1533,40 @@ fn photos_are_shown_upright() {
         assert_eq!(sides, [Some(false), Some(true)], "{path}");
     }
 }
+
+#[test]
+fn only_the_same_site_learns_which_link_was_clicked() {
+    let (other, at_other) = serve_and_tell(&[("/", "200 OK\r\n\r\n<p>other")]);
+    let target = other.clone();
+    let (server, requests) = serve_with(move |request| match request.split(' ').nth(1) {
+        Some("/away") => format!("302 Found\r\nLocation: {target}\r\n\r\n"),
+        Some("/on") => "302 Found\r\nLocation: /next\r\n\r\n".into(),
+        _ => "200 OK\r\n\r\n<p>fine".to_owned(),
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let loader = page::Loader::forgetful();
+    let referer = |requests: &Receiver<String>| {
+        let request = requests.recv().unwrap();
+        let mut lines = request.lines();
+        lines.find_map(|line| Some(line.strip_prefix("referer: ")?.to_owned()))
+    };
+    let mut page = server.join("/list?q=1#part").unwrap();
+    page.set_password(Some("secret")).unwrap();
+    let follow = |target: Url| {
+        let load = loader
+            .clone()
+            .load(crate::forms::follow(&page, target), manner(40));
+        runtime.block_on(load).unwrap();
+    };
+    let list = Some(server.join("/list?q=1").unwrap().to_string());
+    for (path, count) in [("/next", 1), ("/on", 2)] {
+        follow(server.join(path).unwrap());
+        for _ in 0..count {
+            assert_eq!(referer(&requests), list);
+        }
+    }
+    follow(server.join("/away").unwrap());
+    assert_eq!((referer(&requests), referer(&at_other)), (list, None));
+    follow(other);
+    assert_eq!(referer(&at_other), None);
+}

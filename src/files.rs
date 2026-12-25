@@ -9,6 +9,11 @@ pub fn data_dir() -> Result<PathBuf, String> {
     user_dir("XDG_DATA_HOME", ".local/share")
 }
 
+/// The folder for what the user has decided on.
+pub fn config_dir() -> Result<PathBuf, String> {
+    user_dir("XDG_CONFIG_HOME", ".config")
+}
+
 /// The folder for what Ocelot can get again if it is gone.
 pub fn cache_dir() -> Result<PathBuf, String> {
     user_dir("XDG_CACHE_HOME", ".cache")
@@ -91,6 +96,16 @@ pub fn kind_of(name: &str) -> &'static str {
 
 pub fn home() -> Option<PathBuf> {
     named_dir("HOME")
+}
+
+/// Where a path leads that the user has typed.
+pub fn full_path(typed: &str) -> PathBuf {
+    let rest = typed.strip_prefix('~');
+    let rest = rest.filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    match (rest, home()) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        _ => typed.into(),
+    }
 }
 
 /// The folder where the user wants to have downloads. Its name depends on their language.

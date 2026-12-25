@@ -18,13 +18,13 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::{Instant, sleep, sleep_until};
 use url::{Position, Url};
 
-use crate::address;
+use crate::address::{self, Wish};
 use crate::bookmarks::Bookmarks;
 use crate::downloads::{self, Download, Offer, size_text};
 use crate::external::{self, Exports};
 use crate::files;
 use crate::find::{self, Found};
-use crate::forms::{Choice, Control};
+use crate::forms::{self, Choice, Control};
 use crate::grid::Spot;
 use crate::icons;
 use crate::live;
@@ -34,6 +34,7 @@ use crate::paint::Action;
 use crate::picker::{Picker, Row, Step};
 use crate::prompt::Prompt;
 use crate::screen::{Screen, fit, shorten_middle, width};
+use crate::settings::Settings;
 use crate::storage::site_name;
 use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View};
 
@@ -82,6 +83,8 @@ pub struct Viewer {
     exports: Rc<RefCell<Exports>>,
     /// Where files go that the user saves.
     folder: Option<PathBuf>,
+    /// The file with what the user has decided on.
+    settings: Option<PathBuf>,
     /// The folder where the user has last chosen a file for a page, as they would type it.
     source: String,
     /// A file that the user has not been asked about yet.
@@ -226,6 +229,7 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     let bookmarks = files::data_dir().ok().map(|dir| dir.join("bookmarks"));
     viewer.bookmarks = Bookmarks::open(bookmarks);
     viewer.folder = files::downloads_dir().ok();
+    viewer.settings = files::config_dir().ok().map(|dir| dir.join("settings"));
     match url {
         Some(url) => viewer.load(Request::get(url), Target::New, Reuse::Allowed),
         None => viewer.mode = Mode::Address(Prompt::default()),
@@ -348,6 +352,7 @@ impl Viewer {
             export: None,
             exports: Rc::default(),
             folder: None,
+            settings: None,
             source: "~/".into(),
             offer: None,
             downloads: Vec::new(),
@@ -793,10 +798,18 @@ impl Viewer {
         }
     }
 
+    /// Where to go for an address or words that the user has typed.
+    fn wanted(&self, text: &str) -> Result<Url, String> {
+        match address::understand(text)? {
+            Wish::Address(url) => Ok(url),
+            Wish::Search(words) => Settings::read(self.settings.as_deref())?.search_for(&words),
+        }
+    }
+
     fn address_key(&mut self, key: KeyEvent, mut prompt: Prompt) {
         match key.code {
             KeyCode::Esc => return,
-            KeyCode::Enter => match address::parse(prompt.text()) {
+            KeyCode::Enter => match self.wanted(prompt.text()) {
                 Ok(url) => return self.open(url),
                 Err(message) => self.message = Some(message),
             },
@@ -1016,7 +1029,10 @@ impl Viewer {
             Some(Action::Open(href)) => {
                 let target = page.borrow().resolve(&href);
                 match target {
-                    Ok(url) => self.open(url),
+                    Ok(url) => {
+                        let request = forms::follow(&page.borrow().url, url);
+                        self.go_to(request);
+                    }
                     Err(message) => self.message = Some(message),
                 }
             }
@@ -1080,6 +1096,12 @@ impl Viewer {
 
     /// Goes to an address, without loading anything if it is a part of the current page.
     fn open(&mut self, url: Url) {
+        self.go_to(Request::get(url));
+    }
+
+    /// Opens a page, or goes to another part of the current one.
+    fn go_to(&mut self, request: Request) {
+        let url = request.url.clone();
         // Pages with scripts can do anything with their address, so they start again.
         let is_still = |page: &Rc<RefCell<Page>>| !page.borrow().is_live();
         let same_page = self.history.get(self.current).filter(|entry| {
@@ -1088,7 +1110,7 @@ impl Viewer {
                 && entry.url[..Position::AfterQuery] == url[..Position::AfterQuery]
         });
         let Some(entry) = same_page else {
-            return self.load(Request::get(url), Target::New, Reuse::Allowed);
+            return self.load(request, Target::New, Reuse::Allowed);
         };
         let (page, is_answer) = (entry.page.clone(), entry.is_answer);
         match page
@@ -1914,7 +1936,9 @@ impl Viewer {
         });
         let count = count.unwrap_or_default();
         let prompt = match &self.mode {
-            Mode::Address(prompt) => Some((" Go to: ", prompt, "")),
+            Mode::Address(prompt) => {
+                Some((" Go to: ", prompt, "An address, or words to search for "))
+            }
             Mode::Find { prompt, .. } => Some((" Find: ", prompt, count.as_str())),
             Mode::Question {
                 text,

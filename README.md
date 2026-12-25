@@ -27,7 +27,7 @@ cargo run -- news.ycombinator.com
 | `i` | Label the images on screen, then type a label to open one in another program |
 | `y` | Save the picture that you have opened by itself |
 | `H` `L` | Go back or forward |
-| `o` `O` | Open an address, or edit the current one |
+| `o` `O` | Open an address or search the web, or edit the current address |
 | `r` | Load the page again |
 | `R` | Load the page and all of its files again, without reusing any |
 | `s` | Turn scripts on or off for this site, and load the page again |
@@ -52,6 +52,25 @@ To print a page as colored text instead, with `--js` to run its scripts first:
 
 ```sh
 cargo run -- --dump --color news.ycombinator.com | less -R
+```
+
+### Searching the web
+
+Press `o` and type words instead of an address. When you press `Enter`, Ocelot sends them to
+[DuckDuckGo](https://duckduckgo.com). Its results need scripts, so the first time you have to press `s`
+to turn them on for that site.
+
+Words that could be an address, such as `readme.md`, need a question mark before them: `?readme.md`. A
+computer in your own network needs a slash or a port after its name: `nas/`. Paths of files are never
+sent to a search engine.
+
+To use another search engine, write its address into `~/.config/ocelot/settings`, or
+`$XDG_CONFIG_HOME/ocelot/settings` if that is set, with `%s` in place of the words. You have to make this
+file yourself, and changes have an effect at once:
+
+```
+# Works without scripts, but blocks you for a while after many searches in a short time.
+search = https://search.brave.com/search?q=%s
 ```
 
 ### Pictures and other files
@@ -159,7 +178,8 @@ Images, stylesheets and scripts are kept for as long as their servers allow, so 
 the next time. Each site has its own copies, because otherwise a page could find out where else you
 have been from how fast a file arrives. Pages themselves are always loaded again. Web fonts and frames
 are never loaded, since Ocelot does not show them. Cookies only go along with what a page loads from
-its own site, and pages on the internet cannot reach your own network.
+its own site, and pages on the internet cannot reach your own network. When you click on a link to
+another site, that site is not told where you came from.
 
 Scripts run in [QuickJS](https://github.com/quickjs-ng/quickjs), and Ocelot provides what browsers
 offer to them, such as the document, events, timers and requests. Each page with scripts has a

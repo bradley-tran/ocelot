@@ -723,3 +723,32 @@ fn files_can_be_put_in_forms() {
     press(&mut viewer, "\n");
     assert_eq!(rows(&viewer, 1), ["a.png"]);
 }
+
+#[test]
+fn words_can_be_searched_on_the_web() {
+    let mut viewer = viewer();
+    press(&mut viewer, "omargay cat\n");
+    let usual = "https://duckduckgo.com/?q=margay%20cat";
+    assert_eq!(loading(&viewer), Some((usual, Target::New)));
+
+    // Changes in the file count at once.
+    let temp = files::Temp::new("search");
+    std::fs::create_dir_all(&temp.0).unwrap();
+    let file = temp.0.join("settings");
+    viewer.settings = Some(file.clone());
+    std::fs::write(&file, "search = https://b.test/%s").unwrap();
+    press(&mut viewer, "\x1bomargay\n");
+    let own = Some(("https://b.test/margay", Target::New));
+    assert_eq!(loading(&viewer), own);
+    // The words stay when something is wrong, and addresses do not need the file.
+    std::fs::write(&file, "find = x").unwrap();
+    press(&mut viewer, "\x1bomargay\n");
+    let message = viewer.message.clone().unwrap();
+    assert!(
+        message.ends_with("there is no such setting in line 1"),
+        "{message}"
+    );
+    assert!(matches!(&viewer.mode, Mode::Address(prompt) if prompt.text() == "margay"));
+    press(&mut viewer, "\x1bob.test\n");
+    assert_eq!(loading(&viewer), Some(("https://b.test/", Target::New)));
+}

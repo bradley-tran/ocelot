@@ -26,6 +26,7 @@ mod reach;
 mod sandbox;
 mod screen;
 mod script;
+mod settings;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -67,7 +68,7 @@ Keys:
   i                  Label the images on screen, then type a label to open one in another program
   y                  Save the picture that you have opened by itself
   H L                Go back or forward
-  o O                Open an address, or edit the current one
+  o O                Open an address or search the web, or edit the current address
   r R                Load the page again, or load everything again without reusing any files
   s                  Turn scripts on or off for this site, and load the page again
   t                  Allow or block ads and trackers on this site, and load the page again

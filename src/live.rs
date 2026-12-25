@@ -385,7 +385,7 @@ pub fn request(page: &Url, open: Open) -> Result<Request, String> {
         Some((content_type, body)) if url.scheme() != "file" => {
             forms::post(page, url, content_type, body)
         }
-        _ => Request::get(url),
+        _ => forms::follow(page, url),
     })
 }
 

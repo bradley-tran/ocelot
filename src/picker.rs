@@ -8,7 +8,7 @@ use std::time::UNIX_EPOCH;
 use url::Url;
 
 use crate::downloads::size_text;
-use crate::files::{home, kind_of};
+use crate::files::{full_path, kind_of};
 use crate::find::{place_in, simplify};
 use crate::prompt::Prompt;
 use crate::screen::{fit, shorten_middle, width};
@@ -282,16 +282,6 @@ impl Folder {
             (!entry.is_folder, simplify(&entry.name).collect::<String>())
         });
         folder
-    }
-}
-
-/// Where a path leads that the user has typed.
-fn full_path(typed: &str) -> PathBuf {
-    let rest = typed.strip_prefix('~');
-    let rest = rest.filter(|rest| rest.is_empty() || rest.starts_with('/'));
-    match (rest, home()) {
-        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
-        _ => typed.into(),
     }
 }
 

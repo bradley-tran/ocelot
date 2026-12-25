@@ -237,6 +237,7 @@ impl Client {
         }
         let page = headers.get(REFERER).and_then(|page| page.to_str().ok());
         let page = page.and_then(|page| Url::parse(page).ok());
+        let is_link = method == Method::GET;
         for _ in 0..MAX_REDIRECTS {
             let mut request = reqwest::Request::new(method.clone(), url.clone());
             *request.headers_mut() = headers.clone();
@@ -263,7 +264,9 @@ impl Client {
                     headers.remove(CONTENT_TYPE);
                     headers.remove(ORIGIN);
                 }
-                let referer = page.as_ref().and_then(|page| referer(page, &target));
+                let page = page.as_ref();
+                let page = page.filter(|page| !is_link || page.origin() == target.origin());
+                let referer = page.and_then(|page| referer(page, &target));
                 match referer.and_then(|referer| referer.parse().ok()) {
                     Some(referer) => headers.insert(REFERER, referer),
                     None => headers.remove(REFERER),

@@ -59,7 +59,7 @@ impl Running {
         };
         running.tell(ToPage::Start(Box::new(Start {
             url: URL.into(),
-            html: html.into(),
+            markup: html.to_owned().into(),
             hiding: ".an-ad{display:none!important}".into(),
             referrer: String::new(),
             cols: 60,

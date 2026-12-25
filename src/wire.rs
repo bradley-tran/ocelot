@@ -6,6 +6,7 @@ use blitz_dom::NodeId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::page::Markup;
 use crate::paint::Painting;
 
 /// No message is larger than this. A page that asks for more is broken or up to no good.
@@ -65,7 +66,7 @@ impl ToPage {
 #[derive(Serialize, Deserialize)]
 pub struct Start {
     pub url: String,
-    pub html: String,
+    pub markup: Markup,
     /// The stylesheet that hides ads.
     pub hiding: String,
     pub referrer: String,

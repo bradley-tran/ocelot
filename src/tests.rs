@@ -14,7 +14,7 @@ use crate::storage::Sites;
 
 fn open(html: &str, cols: usize) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
-    let mut doc = page::parse(&html, cols, 40, None, None, "");
+    let mut doc = page::parse(&html.into(), cols, 40, None, None, "");
     doc.resolve_at_time_origin();
     Page::new(
         Url::parse("https://example.com/dir/page").unwrap(),
@@ -928,6 +928,57 @@ fn only_pages_are_shown_as_pages() {
             .unwrap_err()
             .ends_with("/image is not a page of text")
     );
+}
+
+#[test]
+fn only_the_server_says_what_is_xml() {
+    const CLAIM: &str = "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\"
+        \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">
+        <html xmlns=\"http://www.w3.org/1999/xhtml\">";
+    // Pages that claim to be XHTML rarely follow its rules.
+    let claims = format!(
+        "{CLAIM}<head><title>title</title><script>if (1 < 2) {{}}</script></head>
+        <body><p>one<br>two<p>three</body></html>"
+    );
+    // Without the rules of XML, the script would never end.
+    let xhtml = "<?xml version='1.0'?><html xmlns='http://www.w3.org/1999/xhtml'>
+        <head><title>title</title><script src='x.js'/></head>
+        <body><p>one<br/>two &lt;</p><div/><p>three</p></body></html>";
+    let answer = |kind: &str, body: &str| format!("200 OK\r\nContent-Type: {kind}\r\n\r\n{body}");
+    let bare = format!("200 OK\r\n\r\n{xhtml}");
+    let answers = [
+        ("/claims", answer("text/html", &claims)),
+        (
+            "/plain",
+            answer("text/html", &claims.replace(CLAIM, "<html>")),
+        ),
+        (
+            "/xhtml",
+            answer("application/xhtml+xml; charset=utf-8", xhtml),
+        ),
+        ("/xml", answer("text/xml", xhtml)),
+        ("/bare", bare),
+    ];
+    let (server, _requests) = serve_with(move |request| {
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        let answer = answers.iter().find(|(served, _)| *served == path);
+        answer.map_or("404 Not Found\r\n\r\n".into(), |(_, answer)| answer.clone())
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (path, second) in [
+        ("claims", "two"),
+        ("plain", "two"),
+        ("xhtml", "two <"),
+        ("xml", "two <"),
+        ("bare", "two <"),
+    ] {
+        let request = Request::get(server.join(path).unwrap());
+        let page = runtime.block_on(page::Loader::forgetful().load(request, manner(40)));
+        let text = page.unwrap().painting.grid.to_text();
+        let lines: Vec<_> = text.split('\n').map(str::trim).collect();
+        let lines: Vec<_> = lines.into_iter().filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines, ["one", second, "three"], "{path}");
+    }
 }
 
 #[test]

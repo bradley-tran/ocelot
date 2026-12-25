@@ -103,9 +103,12 @@ impl Client {
                 let path = url.to_file_path().map_err(|()| "it is not a local file")?;
                 let body = fs::read(&path).map_err(|error| error.to_string())?;
                 let ending = path.extension().and_then(|ending| ending.to_str());
-                let is_page =
-                    ending.is_some_and(|ending| ["html", "htm", "xhtml"].contains(&ending));
-                Ok(found(body.into(), if is_page { "text/html" } else { "" }))
+                let kind = match ending {
+                    Some("html" | "htm") => "text/html",
+                    Some("xhtml" | "xht") => "application/xhtml+xml",
+                    _ => "",
+                };
+                Ok(found(body.into(), kind))
             }
             _ => self.fetch_http(request).await,
         }

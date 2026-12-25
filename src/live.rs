@@ -19,7 +19,7 @@ use url::{Origin, Url};
 
 use crate::forms;
 use crate::net::{USER_AGENT, lock};
-use crate::page::resolve;
+use crate::page::{Markup, resolve};
 use crate::policy::{Asker, Gate};
 use crate::sandbox;
 use crate::script;
@@ -78,7 +78,7 @@ struct Office {
 
 /// A page to run.
 pub struct Source {
-    pub html: String,
+    pub markup: Markup,
     /// The stylesheet that hides ads.
     pub hiding: String,
     /// The page as others know it.
@@ -91,7 +91,7 @@ impl Live {
     pub fn start(scripts: Arc<Scripts>, source: Source) -> Result<Self, String> {
         let explain = |error: io::Error| format!("could not run the page: {error}");
         let Source {
-            html,
+            markup,
             hiding,
             asker,
             cols,
@@ -123,7 +123,7 @@ impl Live {
         let (sender, messages) = channel(WAITING);
         let start = Start {
             url: asker.page.to_string(),
-            html,
+            markup,
             hiding,
             referrer: String::new(),
             cols,

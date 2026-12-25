@@ -132,7 +132,7 @@ impl HtmlParserProvider for Reader {
 
     /// Pages inside the page are not shown, so there is no use in loading their images.
     fn parse_document(&self, _: &str, config: DocumentConfig) -> Box<dyn blitz_dom::Document> {
-        Box::new(HtmlDocument::from_markup("", config))
+        Box::new(HtmlDocument::from_html("", config))
     }
 }
 

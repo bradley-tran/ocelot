@@ -1,6 +1,5 @@
 //! Fetches a page and lays it out so that its text falls on terminal cells.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -15,6 +14,7 @@ use blitz_traits::shell::{ColorScheme, Viewport};
 use parley::GenericFamily;
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use reqwest::header::{ACCEPT, CACHE_CONTROL, HeaderValue};
+use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
@@ -490,9 +490,27 @@ pub struct Manner {
     pub reuse: Reuse,
 }
 
+/// The text that a page is made from.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Markup {
+    pub text: String,
+    /// Whether it follows the rules of XML. Only what the server says matters, because many pages
+    /// claim to be XHTML without following its rules.
+    pub is_xml: bool,
+}
+
+impl From<String> for Markup {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            is_xml: false,
+        }
+    }
+}
+
 /// A page as the server has sent it.
 struct Html {
-    text: String,
+    markup: Markup,
     problem: Option<String>,
     asker: Asker,
     /// The stylesheet that hides ads.
@@ -604,8 +622,8 @@ impl Loader {
         } = self.fetch(request).await?;
         // A server that reports a problem usually sends a page that explains it.
         let problem = problem.map(|status| format!("The server answered {status}"));
-        let html = to_html(&body, &kind).filter(|_| !(problem.is_some() && is_blank(&body)));
-        let html = html.ok_or_else(|| match &problem {
+        let markup = to_markup(&body, &kind).filter(|_| !(problem.is_some() && is_blank(&body)));
+        let markup = markup.ok_or_else(|| match &problem {
             Some(problem) => format!("Could not load {url}. {problem}"),
             None => format!("{url} is not a page of text"),
         })?;
@@ -614,7 +632,7 @@ impl Loader {
         }
         Ok(Html {
             hiding: self.gate.blocker.hiding(&final_url).await,
-            text: html.into_owned(),
+            markup,
             problem,
             asker: Asker {
                 page: final_url,
@@ -627,7 +645,7 @@ impl Loader {
     /// Starts a page with scripts, and waits until there is something to see.
     async fn run(&self, html: Html, manner: Manner) -> Result<Started, String> {
         let source = live::Source {
-            html: html.text.clone(),
+            markup: html.markup.clone(),
             hiding: html.hiding.clone(),
             asker: html.asker.clone(),
             cols: manner.cols,
@@ -673,7 +691,7 @@ impl Loader {
             ..
         } = manner;
         let Html {
-            text,
+            markup,
             problem,
             asker,
             hiding,
@@ -687,7 +705,7 @@ impl Loader {
         };
         let mut doc = guarded(|| {
             parse(
-                &text,
+                &markup,
                 cols,
                 rows,
                 Some(url.to_string()),
@@ -810,8 +828,8 @@ fn is_blank(bytes: &[u8]) -> bool {
     bytes.iter().all(u8::is_ascii_whitespace)
 }
 
-/// The page's HTML. Plain text is wrapped to keep its lines, and other files give nothing.
-fn to_html<'a>(bytes: &'a [u8], kind: &str) -> Option<Cow<'a, str>> {
+/// What a page is made from. Plain text is wrapped to keep its lines, and other files give nothing.
+fn to_markup(bytes: &[u8], kind: &str) -> Option<Markup> {
     /// How pages start when nobody says that they are one.
     const STARTS: [&str; 21] = [
         "<!doctype",
@@ -856,10 +874,14 @@ fn to_html<'a>(bytes: &'a [u8], kind: &str) -> Option<Cow<'a, str>> {
         _ => false,
     };
     if is_page {
-        return Some(text);
+        return Some(Markup {
+            text: text.into_owned(),
+            is_xml: kind.ends_with("xml") || (kind.is_empty() && start.starts_with("<?xml")),
+        });
     }
     let escaped = text.replace('&', "&amp;").replace('<', "&lt;");
-    Some(format!("<!doctype html><pre style='white-space:pre-wrap'>\n{escaped}</pre>").into())
+    let html = format!("<!doctype html><pre style='white-space:pre-wrap'>\n{escaped}</pre>");
+    Some(html.into())
 }
 
 pub fn viewport(cols: usize, rows: usize) -> Viewport {
@@ -870,7 +892,7 @@ pub fn viewport(cols: usize, rows: usize) -> Viewport {
 /// Builds a document that still has to be laid out with one of its `resolve` methods. Takes a
 /// stylesheet that hides ads.
 pub fn parse(
-    html: &str,
+    markup: &Markup,
     cols: usize,
     rows: usize,
     base_url: Option<String>,
@@ -897,7 +919,12 @@ pub fn parse(
         subdocument_depth: usize::MAX,
         ..Default::default()
     };
-    HtmlDocument::from_markup(html, config).into_inner()
+    let read = if markup.is_xml {
+        HtmlDocument::from_xml
+    } else {
+        HtmlDocument::from_html
+    };
+    read(&markup.text, config).into_inner()
 }
 
 /// A font collection that holds only the cell font, whatever family is asked for.

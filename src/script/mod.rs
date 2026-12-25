@@ -66,7 +66,7 @@ pub fn run(
     let resources = Arc::new(Resources(outbox.clone()));
     let doc = page::guarded(|| {
         page::parse(
-            &start.html,
+            &start.markup,
             start.cols,
             start.rows,
             Some(start.url.clone()),

@@ -28,6 +28,7 @@ rquickjs = { version = "0.15", default-features = false, features = ["std", "loa
 serde = { version = "1", features = ["derive"] }
 stylo = "0.26"
 stylo_dom = "0.26"
+stylo_static_prefs = "0.26"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 unicode-width = "0.2"
 url = "2"

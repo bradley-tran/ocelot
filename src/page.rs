@@ -456,6 +456,8 @@ struct Html {
     text: String,
     problem: Option<String>,
     asker: Asker,
+    /// The stylesheet that hides ads.
+    hiding: String,
 }
 
 impl Loader {
@@ -484,8 +486,12 @@ impl Loader {
     /// Remembers nothing, and leaves the user's own files alone.
     #[cfg(test)]
     pub fn forgetful() -> Self {
+        Self::with(Blocker::open(None, Sites::open(None)))
+    }
+
+    #[cfg(test)]
+    pub fn with(blocker: Arc<Blocker>) -> Self {
         let client = Client::new(Jar::default()).unwrap();
-        let blocker = Blocker::open(None, Sites::open(None));
         let gate = Gate::new(client, Cache::default(), blocker);
         Self::new(gate, Storage::default(), Sites::open(None))
     }
@@ -568,6 +574,7 @@ impl Loader {
             final_url.set_fragment(url.fragment());
         }
         Ok(Html {
+            hiding: self.gate.blocker.hiding(&final_url).await,
             text: html.into_owned(),
             problem,
             asker: Asker {
@@ -582,6 +589,7 @@ impl Loader {
     async fn run(&self, html: Html, manner: Manner) -> Result<Started, String> {
         let source = live::Source {
             html: html.text.clone(),
+            hiding: html.hiding.clone(),
             asker: html.asker.clone(),
             cols: manner.cols,
             rows: manner.rows,
@@ -629,6 +637,7 @@ impl Loader {
             text,
             problem,
             asker,
+            hiding,
         } = html;
         let url = asker.page.clone();
         let counts = Arc::new(Counts::default());
@@ -644,6 +653,7 @@ impl Loader {
                 rows,
                 Some(url.to_string()),
                 Some(Arc::new(resources)),
+                &hiding,
             )
         })?;
 
@@ -818,20 +828,26 @@ pub fn viewport(cols: usize, rows: usize) -> Viewport {
     Viewport::new(width as u32, height as u32, 1.0, ColorScheme::Light)
 }
 
-/// Builds a document that still has to be laid out with one of its `resolve` methods.
+/// Builds a document that still has to be laid out with one of its `resolve` methods. Takes a
+/// stylesheet that hides ads.
 pub fn parse(
     html: &str,
     cols: usize,
     rows: usize,
     base_url: Option<String>,
     net_provider: Option<Arc<dyn NetProvider>>,
+    hiding: &str,
 ) -> BaseDocument {
+    // Off in Blitz, which does not notice when a change elsewhere makes a difference for it. Pages
+    // with scripts take care of that themselves.
+    stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
     let config = DocumentConfig {
         viewport: Some(viewport(cols, rows)),
         base_url,
         ua_stylesheets: vec![
             UserAgentStylesheet::default_sheet(),
             UserAgentStylesheet::parse(CELL_CSS),
+            UserAgentStylesheet::parse(hiding),
         ],
         net_provider,
         font_ctx: Some(cell_fonts()),

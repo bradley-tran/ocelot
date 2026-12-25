@@ -5,7 +5,8 @@ use crate::files::Temp;
 use crate::tests::serve;
 
 const ADS: &str = "[Adblock Plus 2.0]\n! Title: Ads\n||ads.test^\n/banner/*$image\n@@||ads.test/fine.js$script\n\
-     ||shop.test^$third-party\n||count.test/pixel$ping\n||only.test^$domain=news.test\nnews.test##.ad\n";
+     ||shop.test^$third-party\n||count.test/pixel$ping\n||only.test^$domain=news.test\nnews.test##.ad\n\
+     ##.any-ad\n@@||shop.test^$generichide\nshop.test##.own-ad\n";
 
 fn write(temp: &Temp, name: &str, list: &str) {
     files::update(&temp.0.join(name), |_| Ok(Some(list.into()))).unwrap();
@@ -65,6 +66,25 @@ fn lists_decide_what_is_blocked() {
 }
 
 #[test]
+fn lists_decide_what_is_hidden() {
+    let temp = Temp::new("blocker-hiding");
+    write(&temp, LISTS[0].0, ADS);
+    let blocker = Blocker::open(Some(temp.0.clone()), Sites::open(None));
+    let runtime = Runtime::new().unwrap();
+    let hidden = |page| runtime.block_on(blocker.hiding(&Url::parse(page).unwrap()));
+    let rule = |selector| format!("{selector}{{display:none!important}}\n");
+    let any = rule(".any-ad");
+    assert_eq!(hidden("https://a.test/"), any);
+    assert_eq!(hidden("https://www.news.test/"), rule(".ad") + &any);
+    // Shows less when it is told to hide everything.
+    assert_eq!(hidden("https://shop.test/"), rule(".own-ad"));
+    assert_eq!(hidden("file:///home/me/a.html"), "");
+    let page = Url::parse("https://a.test/").unwrap();
+    lock(&blocker.allowed).set(&page, true).unwrap();
+    assert_eq!(hidden("https://a.test/"), "");
+}
+
+#[test]
 fn nothing_is_blocked_without_lists() {
     let temp = Temp::new("blocker-none");
     for dir in [None, Some(temp.0.clone())] {
@@ -75,6 +95,9 @@ fn nothing_is_blocked_without_lists() {
             "https://ads.test/",
             Kind::Script
         ));
+        let page = Url::parse("https://a.test/").unwrap();
+        let hiding = Runtime::new().unwrap().block_on(blocker.hiding(&page));
+        assert_eq!(hiding, "");
         assert_eq!(blocker.problem(), None);
     }
 }

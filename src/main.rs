@@ -8,6 +8,7 @@ mod files;
 mod fixes;
 mod forms;
 mod grid;
+mod hiding;
 mod icons;
 mod live;
 mod net;

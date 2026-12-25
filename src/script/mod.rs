@@ -71,6 +71,7 @@ pub fn run(
             start.rows,
             Some(start.url.clone()),
             Some(resources),
+            &start.hiding,
         )
     })?;
     let shared = Shared::new(Document::new(doc), base, outbox, Inbox::new(messages));

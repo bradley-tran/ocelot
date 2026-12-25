@@ -1719,6 +1719,7 @@ dependencies = [
  "serde",
  "stylo",
  "stylo_dom",
+ "stylo_static_prefs",
  "tokio",
  "unicode-width",
  "url",

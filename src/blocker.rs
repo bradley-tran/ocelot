@@ -16,6 +16,7 @@ use tokio::task::spawn_blocking;
 use url::Url;
 
 use crate::files;
+use crate::hiding::Hiding;
 use crate::net::{cause, http, lock, read_body};
 use crate::storage::Sites;
 use crate::wire::Kind;
@@ -48,7 +49,13 @@ enum Rules {
     Loading,
     /// There are no lists yet.
     Missing,
-    Ready(Arc<Engine>),
+    Ready(Arc<Lists>),
+}
+
+/// What the lists say.
+struct Lists {
+    engine: Engine,
+    hiding: Hiding,
 }
 
 impl Blocker {
@@ -75,6 +82,7 @@ impl Blocker {
     /// Reads the lists that are there. This takes about a tenth of a second.
     fn load(&self) {
         let mut set = FilterSet::new(false);
+        let mut hiding = Hiding::default();
         let mut is_empty = true;
         for (name, _) in LISTS {
             let file = self.dir.as_ref().map(|dir| dir.join(name));
@@ -83,6 +91,7 @@ impl Blocker {
                     rule_types: RuleTypes::NetworkOnly,
                     ..ParseOptions::default()
                 };
+                hiding.add(&list);
                 set.add_filter_list(list, options);
                 is_empty = false;
             }
@@ -90,23 +99,38 @@ impl Blocker {
         self.rules.send_replace(if is_empty {
             Rules::Missing
         } else {
-            Rules::Ready(Arc::new(Engine::new_with_filter_set(set)))
+            let engine = Engine::new_with_filter_set(set);
+            Rules::Ready(Arc::new(Lists { engine, hiding }))
         });
+    }
+
+    /// The lists, if they are there and count for this page.
+    async fn lists(&self, page: &Url) -> Option<Arc<Lists>> {
+        if page.scheme() == "file" || lock(&self.allowed).contains(page) {
+            return None;
+        }
+        let mut rules = self.rules.subscribe();
+        let ready = rules.wait_for(|rules| !matches!(rules, Rules::Loading));
+        match ready.await.as_deref() {
+            Ok(Rules::Ready(lists)) => Some(lists.clone()),
+            _ => None,
+        }
+    }
+
+    /// The stylesheet that hides ads on a page. Empty if nothing should be hidden.
+    pub async fn hiding(&self, page: &Url) -> String {
+        let Some(lists) = self.lists(page).await else {
+            return String::new();
+        };
+        let about = lists.engine.url_cosmetic_resources(page.as_str());
+        lists.hiding.css(page, !about.generichide)
     }
 
     /// Whether to keep a page from asking for something.
     pub async fn blocks(&self, page: &Url, url: &Url, kind: Kind) -> bool {
-        let engine = {
-            let mut rules = self.rules.subscribe();
-            let ready = rules.wait_for(|rules| !matches!(rules, Rules::Loading));
-            match ready.await.as_deref() {
-                Ok(Rules::Ready(engine)) => engine.clone(),
-                _ => return false,
-            }
-        };
-        if page.scheme() == "file" || lock(&self.allowed).contains(page) {
+        let Some(lists) = self.lists(page).await else {
             return false;
-        }
+        };
         let kinds: &[&str] = match kind {
             Kind::Script => &["script"],
             Kind::Style => &["stylesheet"],
@@ -117,7 +141,7 @@ impl Blocker {
         };
         kinds.iter().any(|kind| {
             let request = Request::new(url.as_str(), page.as_str(), kind, "GET");
-            request.is_ok_and(|request| engine.check_network_request(&request).should_block())
+            request.is_ok_and(|request| lists.engine.check_network_request(&request).should_block())
         })
     }
 

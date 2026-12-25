@@ -10,7 +10,8 @@ use std::sync::Arc;
 use blitz_dom::node::{Attribute, ImageData};
 use blitz_dom::{
     BaseDocument, BoundingRect, CopyStyleGetters, DocumentConfig, DocumentMutator,
-    HtmlParserProvider, LocalName, Node, NodeData, NodeId, QualName, ns, parse_media_query,
+    HtmlParserProvider, LocalName, Node, NodeData, NodeId, QualName, RestyleHint, ns,
+    parse_media_query,
 };
 use blitz_html::{HtmlDocument, HtmlProvider};
 use rquickjs::{Array, Ctx, FromJs, Function, IntoJs, Object, Result, Value};
@@ -134,6 +135,17 @@ impl Document {
         }
     }
 
+    /// Makes the next layout look at the styles of the whole page. Blitz only does that for what
+    /// has changed, which misses what `:has()` makes of the elements around it.
+    fn restyle(&mut self) {
+        if let Some(root) = self.doc.try_root_element().map(|root| root.id)
+            && self.is_stale
+            && let Some(root) = self.doc.get_node_mut(root)
+        {
+            root.set_restyle_hint(RestyleHint::restyle_subtree());
+        }
+    }
+
     /// Finds the components that have no slot for their own content, which is only there for
     /// browsers that do not know components.
     fn mark_replaced(&mut self) {
@@ -164,6 +176,7 @@ impl Document {
     pub fn paint(&mut self, cols: usize) -> std::result::Result<Painting, String> {
         let page = self;
         guarded(move || {
+            page.restyle();
             page.lay_out();
             page.fixes.apply(&mut page.doc);
             page.is_stale = false;

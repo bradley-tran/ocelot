@@ -66,6 +66,8 @@ impl ToPage {
 pub struct Start {
     pub url: String,
     pub html: String,
+    /// The stylesheet that hides ads.
+    pub hiding: String,
     pub referrer: String,
     pub cols: usize,
     pub rows: usize,

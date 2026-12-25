@@ -60,6 +60,7 @@ impl Running {
         running.tell(ToPage::Start(Box::new(Start {
             url: URL.into(),
             html: html.into(),
+            hiding: ".an-ad{display:none!important}".into(),
             referrer: String::new(),
             cols: 60,
             rows: 20,
@@ -1043,4 +1044,28 @@ fn components_show_their_own_content_only_where_they_want_it() {
     assert!(line.contains("Text") && line.contains("Card:"), "{line}");
     assert!(text.contains("[Wait]") && text.contains("[Fine]"), "{text}");
     assert_eq!(page.log, ["log: Oct 3 old 0"]);
+}
+
+#[test]
+fn ads_stay_hidden_whatever_scripts_do() {
+    let mut page = Running::start(
+        r#"<style>p:has(> .sold) { display: none }</style>
+        <p class=an-ad style="display: block !important">Ad 1</p><p id=a>Text <b>new</b></p><p id=b>More <b class=sold>old</b></p>
+        <button onclick="document.querySelector('#a b').className = 'sold'; document.querySelector('#b b').className = ''">Go</button>
+        <script>
+            const ad = document.createElement('div'); ad.className = 'an-ad'; ad.textContent = 'Ad 2'; document.body.append(ad);
+            console.log(ad.offsetHeight, getComputedStyle(ad).display);
+        </script>"#,
+    );
+    assert_eq!(page.log, ["log: 0 none"]);
+    let text = page.text();
+    assert!(text.contains("Text new"), "{text}");
+    assert!(!text.contains("Ad") && !text.contains("More"), "{text}");
+    // What an element holds can also change how it looks itself.
+    page.click("Go");
+    let text = page.text();
+    assert!(
+        text.contains("More old") && !text.contains("Text"),
+        "{text}"
+    );
 }

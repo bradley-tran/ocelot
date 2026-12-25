@@ -79,6 +79,8 @@ struct Office {
 /// A page to run.
 pub struct Source {
     pub html: String,
+    /// The stylesheet that hides ads.
+    pub hiding: String,
     /// The page as others know it.
     pub asker: Asker,
     pub cols: usize,
@@ -90,6 +92,7 @@ impl Live {
         let explain = |error: io::Error| format!("could not run the page: {error}");
         let Source {
             html,
+            hiding,
             asker,
             cols,
             rows,
@@ -121,6 +124,7 @@ impl Live {
         let start = Start {
             url: asker.page.to_string(),
             html,
+            hiding,
             referrer: String::new(),
             cols,
             rows,

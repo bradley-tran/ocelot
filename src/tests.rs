@@ -5,13 +5,16 @@ use std::sync::mpsc::Receiver;
 use blitz_traits::net::Request;
 use url::Url;
 
+use crate::blocker::Blocker;
+use crate::files::{self, Temp};
 use crate::grid::Grid;
 use crate::page::{self, Page};
 use crate::paint::Action;
+use crate::storage::Sites;
 
 fn open(html: &str, cols: usize) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
-    let mut doc = page::parse(&html, cols, 40, None, None);
+    let mut doc = page::parse(&html, cols, 40, None, None, "");
     doc.resolve_at_time_origin();
     Page::new(
         Url::parse("https://example.com/dir/page").unwrap(),
@@ -694,4 +697,34 @@ fn servers_can_send_a_form_on() {
     assert!(result.unwrap_err().contains("in circles"));
     assert_eq!(asked.len(), crate::net::MAX_REDIRECTS);
     assert!(send("/away").0.unwrap_err().contains("not a server"));
+}
+
+#[test]
+fn ads_leave_no_empty_space() {
+    let server = serve(&[(
+        "/",
+        "200 OK\r\nContent-Type: text/html\r\n\r\n<style>.ad, .box { height: 200px }</style>\
+         <p>Before<div class=ad style='display: block !important'>Advertisement</div>\
+         <div class=box><i data-ad></i></div><div class=box>Box</div><p>After",
+    )]);
+    let temp = Temp::new("hiding");
+    let list = "[Adblock Plus 2.0]\n##.ad\n##:broken(\n##.x:not-a-thing\n##.box:has(> [data-ad])\n";
+    files::update(&temp.0.join("easylist.txt"), |_| Ok(Some(list.into()))).unwrap();
+    let show = |blocker| {
+        let load = page::Loader::with(blocker).load(Request::get(server.clone()), manner(40));
+        let page = tokio::runtime::Runtime::new().unwrap().block_on(load);
+        page.unwrap().painting.grid.to_text()
+    };
+    let all = show(Blocker::open(None, Sites::open(None)));
+    assert!(all.contains("Advertisement"), "{all}");
+    let text = show(Blocker::open(Some(temp.0.clone()), Sites::open(None)));
+    assert!(!text.contains("Advertisement"), "{text}");
+    assert!(text.contains("Box") && text.contains("After"), "{text}");
+    // The page is 200 pixels shorter for each of the two.
+    let rows = |text: &str| {
+        text.lines()
+            .position(|line| line.trim() == "After")
+            .unwrap()
+    };
+    assert!(rows(&all) - rows(&text) >= 20, "{all}\n{text}");
 }

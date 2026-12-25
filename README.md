@@ -57,7 +57,11 @@ Pages can ask you something in the status bar: answer with `y` or `n`, or type a
 Ocelot blocks what [EasyList and EasyPrivacy](https://easylist.to) name as ads and trackers. It gets
 these lists from `easylist.to` when you open the first page, and looks for new ones after four days.
 Until they have arrived, nothing is blocked. If a site does not work, press `t` to turn blocking off
-for the whole site. Blocking does not hide the empty places that ads leave.
+for the whole site.
+
+The lists also say which parts of a page only hold ads, and Ocelot hides these, so that most ads leave
+no empty space. Some remains where the lists only name an ad and not the box around it. Rules that
+need more than CSS, such as looking for a certain text, have no effect.
 
 ### Your data
 

@@ -98,6 +98,24 @@ fn floats_sit_beside_text() {
 }
 
 #[test]
+fn boxes_below_floats_do_not_cover_text() {
+    // The box that has to be below the floating one starts with a floating box itself.
+    let page = |height: u32| {
+        let html = format!(
+            "<style>body, p {{ margin: 0 }} b {{ float: right; height: {height}px }}
+            i {{ float: left; margin-right: 8px }} section {{ clear: both }}</style>
+            <b>old</b><p>one<p>two<p>three</p><section><i>new</i><div>below</div></section>last"
+        );
+        let grid = render(&html, 20);
+        assert_eq!(grid.collisions, 0);
+        grid.to_text().trim_end().to_owned()
+    };
+    let first = "one              old\ntwo\nthree";
+    assert_eq!(page(16), format!("{first}\nnew below\nlast"));
+    assert_eq!(page(80), format!("{first}\n\n\nnew below\nlast"));
+}
+
+#[test]
 fn hidden_text_is_not_drawn() {
     let html = "<p>seen<span style='display:none'>gone</span></p>\
         <p style='visibility:hidden'>gone <b style='visibility:visible'>kept</b></p>\

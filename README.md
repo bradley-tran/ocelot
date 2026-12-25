@@ -107,6 +107,9 @@ show as empty rows in the middle of a list, so vertical spacing is rounded to wh
 layout. This needs a changed copy of a small part of Blitz, which is in
 [vendor/stylo_taffy](vendor/stylo_taffy).
 
+The library that places the boxes of a page is also a changed copy, in [vendor/taffy](vendor/taffy). It
+has one correction, without which some boxes would cover the text above them.
+
 Images are drawn with block characters, six blocks to a cell, so they work in terminals without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws
 those itself as Alacritty and Kitty do.

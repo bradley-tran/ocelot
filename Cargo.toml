@@ -59,3 +59,5 @@ debug-assertions = false
 # spacing to whole rows, see src/rows.rs in there.
 [patch.crates-io]
 stylo_taffy = { path = "vendor/stylo_taffy" }
+# A copy of the layout library with one correction, see its README.md.
+taffy = { path = "vendor/taffy" }

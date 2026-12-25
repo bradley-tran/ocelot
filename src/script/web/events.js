@@ -238,6 +238,8 @@ class EventTarget {
   }
 }
 
+const hasListeners = (target) => [...(target[LISTENERS]?.values() ?? [])].some((all) => all.length > 0) || [...(target[HANDLERS]?.values() ?? [])].some(({ run }) => run);
+
 /** Adds properties such as `onclick`. */
 const handlers = (proto, types) => {
   for (const type of types) {

@@ -23,6 +23,7 @@ use crate::net::{
 };
 use crate::reach::is_local;
 use crate::storage::site_name;
+use crate::uploads::Sent;
 use crate::wire::{Answer, Credentials, Fetch, Kind, Purpose, Reuse};
 
 /// How long a server may take to send the next part of an answer.
@@ -131,6 +132,8 @@ struct Trip<'a> {
     url: Url,
     headers: HeaderMap,
     body: Vec<u8>,
+    is_watched: bool,
+    sent: Sent,
     /// The site that asks, as the server gets to know it.
     origin: String,
     /// Whether it has been at a server other than the page's own.
@@ -154,6 +157,16 @@ impl Gate {
 
     /// Gets something for a page, if the page may have it.
     pub async fn fetch(&self, asker: &Asker, fetch: Fetch) -> Result<Answer, String> {
+        self.fetch_counting(asker, fetch, Sent::default()).await
+    }
+
+    /// The same, and tells how much of a large request has been sent.
+    pub async fn fetch_counting(
+        &self,
+        asker: &Asker,
+        fetch: Fetch,
+        sent: Sent,
+    ) -> Result<Answer, String> {
         let limit = match fetch.kind {
             Kind::Image | Kind::Style => PART_LIMIT,
             Kind::Script | Kind::Data | Kind::Notice => Duration::MAX,
@@ -161,6 +174,7 @@ impl Gate {
         let what = format!("{} {:.150}", fetch.method, fetch.url);
         let start = Instant::now();
         let mut trip = Trip::new(asker, fetch)?;
+        trip.sent = sent;
         let result = timeout(limit, self.follow(&mut trip))
             .await
             .unwrap_or_else(|_| Err("the server took too long".into()));
@@ -187,7 +201,8 @@ impl Gate {
             if self.blocker.blocks(page, &trip.url, trip.kind).await {
                 return Err("blocked as an ad or tracker".into());
             }
-            if trip.needs_permission() && !trip.is_simple() {
+            // How fast a request is sent would tell the page something about the other site.
+            if trip.needs_permission() && (!trip.is_simple() || trip.is_watched) {
                 self.ask_first(trip).await?;
             }
             let reply = self.ask(trip).await?;
@@ -284,7 +299,10 @@ impl Gate {
         }
         let mut sending = None;
         if !trip.is_reading() {
-            let (body, count) = self.client.uploads.body(trip.body.clone().into());
+            let (body, count) = self
+                .client
+                .uploads
+                .body(trip.body.clone().into(), trip.sent.clone());
             *request.body_mut() = Some(body);
             sending = count;
         }
@@ -417,7 +435,8 @@ impl<'a> Trip<'a> {
             kind,
             credentials,
             reuse,
-            ..
+            is_watched,
+            id: _,
         } = fetch;
         let mut url = Url::parse(&url).map_err(|error| error.to_string())?;
         url.set_fragment(None);
@@ -446,6 +465,8 @@ impl<'a> Trip<'a> {
             url,
             headers,
             body,
+            is_watched,
+            sent: Sent::default(),
             origin: asker.page.origin().ascii_serialization(),
             is_foreign: false,
             is_same_site: true,

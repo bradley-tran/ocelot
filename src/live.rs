@@ -6,7 +6,9 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::pin::pin;
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll};
 use std::thread;
@@ -17,6 +19,7 @@ use encoding_rs::UTF_8;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::AbortHandle;
+use tokio::time::timeout;
 use url::{Origin, Url};
 
 use crate::forms;
@@ -26,7 +29,8 @@ use crate::policy::{Asker, Gate};
 use crate::sandbox;
 use crate::script;
 use crate::storage::{Sites, Storage};
-use crate::wire::{self, Fetch, FromPage, Open, Reuse, Start, ToPage};
+use crate::uploads::Sent;
+use crate::wire::{self, Answer, Fetch, FromPage, Open, Purpose, Reuse, Start, ToPage};
 
 /// Tells Ocelot that it is the process of a page.
 pub const PROCESS_FLAG: &str = "--page-process";
@@ -325,12 +329,39 @@ impl Office {
         let office = self.clone();
         let asker = lock(&self.asker).clone();
         let task = self.runtime.spawn(async move {
-            let result = office.scripts.gate.fetch(&asker, fetch).await;
+            let result = office.get(&asker, fetch).await;
             // Waits until the request is in the list below.
             lock(&office.requests).remove(&id);
             office.tell(ToPage::Answer { id, result });
         });
         requests.insert(id, task.abort_handle());
+    }
+}
+
+impl Office {
+    /// Gets something for the page, and tells it from time to time how much has been sent.
+    async fn get(&self, asker: &Asker, fetch: Fetch) -> Result<Answer, String> {
+        const STEP: Duration = Duration::from_millis(200);
+        let id = fetch.id;
+        // Other requests do not need the permission of the site that gets them.
+        let is_watched = fetch.is_watched && fetch.purpose == Purpose::Data;
+        let sent = Sent::default();
+        let gate = &self.scripts.gate;
+        let mut work = pin!(gate.fetch_counting(asker, fetch, sent.clone()));
+        if !is_watched {
+            return work.await;
+        }
+        let mut told = 0;
+        loop {
+            if let Ok(result) = timeout(STEP, work.as_mut()).await {
+                return result;
+            }
+            let bytes = sent.load(Ordering::Relaxed);
+            if bytes > told {
+                told = bytes;
+                self.tell(ToPage::Sent { id, bytes });
+            }
+        }
     }
 }
 

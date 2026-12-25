@@ -218,6 +218,11 @@ impl Running {
                 }
                 return;
             }
+            ToPage::Sent { id, bytes } => {
+                self.engine.call::<_, ()>("sending", |ctx| {
+                    Ok(vec![id.into_js(ctx)?, (bytes as f64).into_js(ctx)?])
+                });
+            }
             ToPage::Seen => {
                 self.is_seen = true;
                 return;

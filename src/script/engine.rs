@@ -312,6 +312,7 @@ impl Shared {
         modules.insert(url.to_owned(), Source::Coming);
         let fetch = Fetch {
             id: 0,
+            is_watched: false,
             method: "GET".into(),
             url: url.to_owned(),
             headers: Vec::new(),
@@ -1000,6 +1001,7 @@ fn wanted<'js>(ctx: &Ctx<'js>, args: Vec<Value<'js>>) -> Result<Fetch> {
             "no-store" => Reuse::Never,
             _ => Reuse::Allowed,
         },
+        is_watched: next().as_bool() == Some(true),
     })
 }
 

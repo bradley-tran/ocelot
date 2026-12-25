@@ -428,18 +428,20 @@ expose({ Headers, FormData, Response, Request });
 
 // === Requests ===
 const requests = new Map();
-const startRequest = (method, url, headers, body, purpose, credentials, cache, answered) => {
-  const id = host.fetch(method, url, headers, body, purpose, credentials, cache);
-  requests.set(id, answered);
+/** With `sending`, the page is told how many bytes have been sent. */
+const startRequest = (method, url, headers, body, purpose, credentials, cache, answered, sending = null) => {
+  const id = host.fetch(method, url, headers, body, purpose, credentials, cache, sending !== null);
+  requests.set(id, { answered, sending });
   return id;
 };
 const forgetRequest = (id) => { if (requests.delete(id)) host.cancel(id); };
 /** Called with what a server has answered, or an error. */
 const answered = (id, error, status, url, headers, buffer) => {
-  const callback = requests.get(id);
+  const request = requests.get(id);
   requests.delete(id);
-  callback?.(error, { status, url, headers, bytes: buffer ? new Uint8Array(buffer) : new Uint8Array(0) });
+  request?.answered(error, { status, url, headers, bytes: buffer ? new Uint8Array(buffer) : new Uint8Array(0) });
 };
+const sending = (id, bytes) => requests.get(id)?.sending?.(bytes);
 const headersOf = (list) => {
   const headers = new Headers();
   for (let i = 0; i < list.length; i += 2) {
@@ -488,7 +490,7 @@ const textOf = ({ bytes, mime, got }) => host.read_text(bytes, mime ?? got.get("
 class XMLHttpRequest extends XMLHttpRequestEventTarget {
   constructor() {
     super();
-    hide(this, { [REQUEST]: { state: 0, id: 0, type: "", bytes: null, response: undefined, status: 0, url: "", got: new Headers(), upload: new XMLHttpRequestUpload(), mime: null } });
+    hide(this, { [REQUEST]: { state: 0, id: 0, type: "", bytes: null, response: undefined, status: 0, url: "", got: new Headers(), upload: new XMLHttpRequestUpload(), unsent: null, mime: null } });
     this.timeout = 0;
     this.withCredentials = false;
   }
@@ -522,7 +524,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const full = host.parse_link(String(url), document.baseURI)?.[0];
     if (!full) throw new DOMException(`Invalid URL: ${url}`, "SyntaxError");
     forgetRequest(this[REQUEST].id);
-    Object.assign(this[REQUEST], { method: String(method).toUpperCase(), full, isAsync, headers: new Headers(), got: new Headers(), bytes: null, text: undefined, response: undefined, status: 0, isSent: false });
+    Object.assign(this[REQUEST], { method: String(method).toUpperCase(), full, isAsync, headers: new Headers(), got: new Headers(), bytes: null, text: undefined, response: undefined, status: 0, isSent: false, unsent: null });
     changeState(this, 1);
   }
   setRequestHeader(name, value) { if (this.readyState !== 1) throw new DOMException("The request is not open", "InvalidStateError"); this[REQUEST].headers.append(name, value); }
@@ -557,22 +559,39 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       if (error) { finishRequest(this, null); throw new DOMException(error, "NetworkError"); }
       receive(this, null, { status, url, headers, bytes: new Uint8Array(buffer) });
     } else {
+      const isWatched = bytes !== null && hasListeners(request.upload);
+      request.unsent = bytes?.length ?? null;
       dispatch(this, new ProgressEvent("loadstart"));
-      request.id = startRequest(...args, (error, answer) => receive(this, error, answer));
+      if (bytes) tellUpload(this, "loadstart", 0, bytes.length);
+      // The page may have changed its mind by now.
+      if (request.state !== 1 || !request.isSent) return;
+      request.id = startRequest(...args, (error, answer) => receive(this, error, answer), isWatched ? (sent) => uploaded(this, sent) : null);
       if (this.timeout > 0) setTimer((id) => { if (request.id === id && requests.has(id)) { forgetRequest(id); finishRequest(this, "timeout"); } }, this.timeout, false, [request.id]);
     }
   }
 }
 const changeState = (xhr, state) => { xhr[REQUEST].state = state; dispatch(xhr, new Event("readystatechange")); };
+const tellUpload = (xhr, type, loaded, total) => dispatch(xhr.upload, new ProgressEvent(type, { lengthComputable: total > 0, loaded, total }));
+/** Tells a page how much of what it uploads has been sent. */
+const uploaded = (xhr, sent) => {
+  const request = xhr[REQUEST], total = request.unsent;
+  if (total === null) return;
+  if (sent < total) return tellUpload(xhr, "progress", sent, total);
+  request.unsent = null;
+  for (const type of ["progress", "load", "loadend"]) tellUpload(xhr, type, total, total);
+};
 const finishRequest = (xhr, event) => {
-  Object.assign(xhr[REQUEST], { isSent: false, bytes: null, status: 0 });
+  const targets = xhr[REQUEST].unsent === null ? [xhr] : [xhr.upload, xhr];
+  Object.assign(xhr[REQUEST], { isSent: false, bytes: null, status: 0, unsent: null });
   changeState(xhr, 4);
   if (!event) return;
-  for (const type of [event, "loadend"]) dispatch(xhr, new ProgressEvent(type));
+  for (const target of targets) for (const type of [event, "loadend"]) dispatch(target, new ProgressEvent(type));
 };
 const receive = (xhr, error, answer) => {
   const request = xhr[REQUEST];
   if (error) return finishRequest(xhr, "error");
+  uploaded(xhr, Infinity);
+  if (!request.isSent) return;
   Object.assign(request, { status: answer.status, url: answer.url, got: headersOf(answer.headers) });
   changeState(xhr, 2);
   request.bytes = answer.bytes;

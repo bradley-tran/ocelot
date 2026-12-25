@@ -751,3 +751,36 @@ fn stopping_a_form_stops_its_progress() {
     session.press("\x1b");
     assert!(!screen(&session.viewer).contains('↑'));
 }
+
+#[test]
+fn quitting_does_not_cut_off_an_upload_unasked() {
+    let (server, go_on) = serve_slowly(
+        "<button id=b>Send it</button><p id=p>ready<p id=q><script>b.onclick = () => {\
+         const xhr = new XMLHttpRequest();\
+         xhr.upload.onprogress = (e) => { q.textContent = e.loaded < e.total && e.total === 15e6 ? 'on its way' : 'sent'; };\
+         xhr.onload = () => { p.innerHTML = xhr.responseText; };\
+         xhr.open('POST', '/'); xhr.send(new Uint8Array(15e6)); };</script>",
+    );
+    let quit = |session: &mut Session, key| session.viewer.event(Event::Key(key));
+    let mut session = Session::open(&server);
+    session.until_shown("ready");
+    session.pick("Send it");
+    session.until_shown("on its way");
+    session.press("q");
+    let shown = screen(&session.viewer);
+    let (_, question) = shown.split_once("The upload is at ").unwrap();
+    assert!(
+        question.contains("%. Quit anyway?  (y: yes, n: no)"),
+        "{question}"
+    );
+    session.press("n");
+    assert!(matches!(session.viewer.mode, Mode::Normal));
+    session.press("q");
+    go_on.send(()).unwrap();
+    // The question stays, but not what is no longer true.
+    session.until_shown("Everything is done now. Quit?");
+    session.press("n");
+    session.until_shown("got true of 15000000");
+    session.until_shown("sent");
+    assert_eq!(quit(&mut session, KeyCode::Char('q').into()), Flow::Quit);
+}

@@ -24,7 +24,7 @@ use crate::files;
 use crate::forms::referer;
 use crate::reach::{Internet, OwnNetwork, is_local, is_local_ip};
 use crate::storage::site_name;
-use crate::uploads::Uploads;
+use crate::uploads::{Sent, Uploads};
 use crate::wire::{Credentials, Fetch, Kind, Purpose, Reuse};
 
 /// Some sites turn away browsers that they do not know, or that are too old.
@@ -243,7 +243,9 @@ impl Client {
             if let Some(cookies) = self.jar.cookies(&url) {
                 request.headers_mut().insert(COOKIE, cookies);
             }
-            let sending = body.clone().map(|body| self.uploads.body(body));
+            let sending = body
+                .clone()
+                .map(|body| self.uploads.body(body, Sent::default()));
             let (body_to_send, sending) = sending.unzip();
             *request.body_mut() = body_to_send;
 
@@ -457,6 +459,7 @@ pub fn for_layout(request: Request) -> Option<Fetch> {
         .any(|(name, value)| name == "accept" && value.starts_with("text/css"));
     Some(Fetch {
         id: 0,
+        is_watched: false,
         method: request.method.to_string(),
         url: request.url.into(),
         headers,

@@ -15,6 +15,9 @@ use crate::net::lock;
 /// Smaller requests are gone before anyone could look.
 const WORTH_SHOWING: usize = 256 << 10;
 
+/// How many bytes of a request have been sent.
+pub type Sent = Arc<AtomicU64>;
+
 /// The large requests that have no answer yet, and the ones that were sent beside them.
 #[derive(Default)]
 pub struct Uploads {
@@ -22,10 +25,9 @@ pub struct Uploads {
     started: Notify,
 }
 
-#[derive(Default)]
 struct Request {
     size: u64,
-    sent: AtomicU64,
+    sent: Sent,
     is_answered: AtomicBool,
 }
 
@@ -37,14 +39,17 @@ impl Request {
 
 impl Uploads {
     /// Makes the body of a request. A large one counts for as long as the second value is kept,
-    /// which should be until there is an answer.
-    pub fn body(self: &Arc<Self>, content: Bytes) -> (reqwest::Body, Option<Sending>) {
+    /// which should be until there is an answer. Only large ones are counted in `sent`.
+    pub fn body(self: &Arc<Self>, content: Bytes, sent: Sent) -> (reqwest::Body, Option<Sending>) {
+        // This can be the same request on its way to another server.
+        sent.store(0, Ordering::Relaxed);
         if content.len() < WORTH_SHOWING {
             return (content.into(), None);
         }
         let upload = Arc::new(Request {
             size: content.len() as u64,
-            ..Request::default()
+            sent,
+            is_answered: AtomicBool::new(false),
         });
         lock(&self.all).push(upload.clone());
         self.started.notify_one();
@@ -136,7 +141,7 @@ mod tests {
     use super::*;
 
     fn start(uploads: &Arc<Uploads>, size: usize) -> (Counted, Sending) {
-        let (_, sending) = uploads.body(vec![0; size].into());
+        let (_, sending) = uploads.body(vec![0; size].into(), Sent::default());
         let sending = sending.unwrap();
         let body = Counted {
             rest: vec![0; size].into(),
@@ -161,7 +166,7 @@ mod tests {
     #[test]
     fn only_large_requests_are_counted() {
         let uploads = Arc::new(Uploads::default());
-        let (body, sending) = uploads.body(vec![1; 1000].into());
+        let (body, sending) = uploads.body(vec![1; 1000].into(), Sent::default());
         assert!(sending.is_none() && body.as_bytes().is_some());
         assert_eq!(uploads.progress(), None);
         let size = WORTH_SHOWING + 5;

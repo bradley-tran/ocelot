@@ -19,6 +19,11 @@ pub const MAX_SENT: usize = 120 << 20;
 pub enum ToPage {
     /// Always the first message.
     Start(Box<Start>),
+    /// How many bytes of a [`Fetch`] have been sent so far.
+    Sent {
+        id: u32,
+        bytes: u64,
+    },
     /// What came of a [`Fetch`].
     Answer {
         id: u32,
@@ -211,6 +216,8 @@ pub enum Focus {
 #[derive(Serialize, Deserialize)]
 pub struct Fetch {
     pub id: u32,
+    /// Whether the page wants to know how much of it has been sent.
+    pub is_watched: bool,
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,

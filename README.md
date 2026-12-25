@@ -84,7 +84,8 @@ A page learns the name, type, date and content of the files that you choose, and
 All files that you choose at once can have up to 50 MB.
 
 While something large is on its way to a server, the status bar shows how much has been sent, such as
-`↑ 45%`. It stays at `↑ 100%` until the server answers. `Esc` stops sending a form.
+`↑ 45%`. It stays at `↑ 100%` until the server answers. `Esc` stops sending a form, and `q` asks before it
+cuts anything off.
 
 ### Scripts
 

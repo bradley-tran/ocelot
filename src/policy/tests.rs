@@ -124,6 +124,7 @@ impl Web {
 fn get(url: &str) -> Fetch {
     Fetch {
         id: 1,
+        is_watched: false,
         method: "GET".into(),
         url: url.into(),
         headers: Vec::new(),
@@ -291,6 +292,32 @@ fn scripts_cannot_pretend_to_be_the_browser() {
         ..get(&page)
     };
     assert!(web.ask(Some(&page), bad).is_err());
+}
+
+#[test]
+fn only_sites_that_agree_let_pages_watch() {
+    let web = Web::new();
+    let page = web.at("127.0.0.1", "/app");
+    let ask = |host: &str, path: &str, is_watched| {
+        let post = Fetch {
+            method: "POST".into(),
+            body: b"body".to_vec(),
+            is_watched,
+            ..get(&web.at(host, path))
+        };
+        let is_fine = web.ask(Some(&page), post).is_ok();
+        let methods = web.asked().into_iter().map(|request| {
+            let method = request.split(' ').next();
+            method.unwrap_or_default().to_owned()
+        });
+        (is_fine, methods.collect::<Vec<_>>().join(" "))
+    };
+    let answer = |is_fine, methods: &str| (is_fine, methods.to_owned());
+    // Any page can send this, as long as it does not see what comes of it.
+    assert_eq!(ask("localhost", "/none", false), answer(false, "post"));
+    assert_eq!(ask("localhost", "/none", true), answer(false, "options"));
+    assert_eq!(ask("localhost", "/any", true), answer(true, "options post"));
+    assert_eq!(ask("127.0.0.1", "/none", true), answer(true, "post"));
 }
 
 #[test]

@@ -240,7 +240,7 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
         let live = page.clone().filter(|_| viewer.can_listen());
         let can_notice = viewer.can_notice();
         let uploads = viewer.loader.uploads();
-        let has_progress = !viewer.downloads.is_empty() || uploads.progress().is_some();
+        let has_progress = viewer.is_busy();
         tokio::select! {
             event = events.recv() => {
                 // Handle everything that is waiting before drawing again, so that holding a key
@@ -427,7 +427,7 @@ impl Viewer {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('q') if self.downloads.is_empty() => return Flow::Quit,
+            KeyCode::Char('q') if !self.is_busy() => return Flow::Quit,
             KeyCode::Char('q') => self.mode = Mode::Confirm(Confirm::Quit),
             KeyCode::Esc if self.loading.is_some() || self.export.is_some() => {
                 (self.loading, self.export) = (None, None);
@@ -1383,6 +1383,11 @@ impl Viewer {
         format!("in {}", shorten_middle(&folder.unwrap_or_default(), 24))
     }
 
+    /// Whether files are on their way that would not arrive if the user quits now.
+    fn is_busy(&self) -> bool {
+        !self.downloads.is_empty() || self.loader.uploads().progress().is_some()
+    }
+
     /// What is being saved.
     fn unsaved(&self) -> String {
         match &self.downloads[..] {
@@ -1391,12 +1396,10 @@ impl Viewer {
         }
     }
 
-    /// How much of what pages send is on its way, such as `↑ 45%`.
-    fn sent(&self) -> String {
-        match self.loader.uploads().progress() {
-            Some((sent, size)) => format!(" ↑ {}%", sent * 100 / size),
-            None => String::new(),
-        }
+    /// How much of what pages send is on its way, in percent. Nothing if they are not sending.
+    fn sent(&self) -> Option<u64> {
+        let (sent, size) = self.loader.uploads().progress()?;
+        Some(sent * 100 / size)
     }
 
     /// How far the downloads are, such as `↓ 45%`.
@@ -1431,8 +1434,17 @@ impl Viewer {
                 } else {
                     "are"
                 };
-                let unsaved = self.unsaved();
-                return format!("{unsaved} {verb} not saved yet. Quit anyway?{KEYS}");
+                let unsaved = format!("{} {verb} not saved yet", self.unsaved());
+                // Either can come to its end while the user thinks about it.
+                let what = match (self.downloads.is_empty(), self.sent()) {
+                    (true, None) => return format!("Everything is done now. Quit?{KEYS}"),
+                    (true, Some(percent)) => format!("The upload is at {percent}%"),
+                    (false, None) => unsaved,
+                    (false, Some(percent)) => {
+                        format!("{unsaved}, and the upload is at {percent}%")
+                    }
+                };
+                return format!("{what}. Quit anyway?{KEYS}");
             }
         };
         let size = offer.size().map(|size| format!(" ({})", size_text(size)));
@@ -1963,7 +1975,8 @@ impl Viewer {
         // The keys are only worth showing if they leave enough room for the title.
         let is_live = self.page().is_some_and(|page| page.borrow().is_live());
         let scripts = if is_live { " JS" } else { "" };
-        let progress = self.saved_part() + &self.sent();
+        let sent = self.sent().map(|percent| format!(" ↑ {percent}%"));
+        let progress = self.saved_part() + &sent.unwrap_or_default();
         let mut right = format!(" {count}{progress}{scripts} {position:>4} ");
         let is_asking = matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_));
         let (keys, enough) = match self.picture(|_| ()) {

@@ -210,6 +210,7 @@ fn pages_only_get_what_belongs_to_their_site() {
     // What it asks for goes through the rules, whatever it says.
     page.say(&FromPage::Fetch(Fetch {
         id: 7,
+        is_watched: false,
         method: "GET".into(),
         url: "file:///etc/passwd".into(),
         headers: Vec::new(),

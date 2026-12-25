@@ -82,6 +82,13 @@ impl Running {
     }
 
     fn fetch(&mut self, fetch: &Fetch) {
+        if fetch.is_watched {
+            let bytes = fetch.body.len() as u64 / 2;
+            self.tell(ToPage::Sent {
+                id: fetch.id,
+                bytes,
+            });
+        }
         let result = match self.files.get(&fetch.url) {
             Some((kind, content)) => Ok(Answer {
                 status: 200,
@@ -733,6 +740,48 @@ fn servers_can_be_asked_for_data() {
         (beacon.url.as_str(), &beacon.body[..]),
         ("https://a.test/beacon", &b"bye"[..])
     );
+}
+
+#[test]
+fn scripts_can_watch_what_they_send() {
+    let send = |listen: &str, url: &str, body: &str| {
+        js(&format!(
+            "const xhr = new XMLHttpRequest(), seen = [];
+            const watch = (target, name) => {{ for (const type of ['loadstart', 'progress', 'load', 'error', 'abort', 'loadend'])
+                target.addEventListener(type, (e) => {{ seen.push(`${{name}} ${{type}} ${{e.loaded}}/${{e.total}}`); if (name === 'page' && type === 'loadend') console.log(seen.join(', ')); }}); }};
+            watch(xhr, 'page'); {listen}
+            xhr.open('POST', '{url}'); xhr.send({body});"
+        ))
+    };
+    let both = "watch(xhr.upload, 'sent');";
+    // What comes after this is about the answer.
+    let first = |all: String| all.split(", page progress").next().unwrap().to_owned();
+    let start = "page loadstart 0/0, sent loadstart 0/8, sent progress 4/8";
+    assert_eq!(
+        first(send(both, "/echo", "'12345678'")),
+        format!("{start}, sent progress 8/8, sent load 8/8, sent loadend 8/8")
+    );
+    assert_eq!(
+        send(both, "/none", "'12345678'"),
+        format!("{start}, sent error 0/0, sent loadend 0/0, page error 0/0, page loadend 0/0")
+    );
+    let stop = format!("{both} xhr.upload.onprogress = () => xhr.abort();");
+    assert_eq!(
+        send(&stop, "/echo", "'12345678'"),
+        format!("{start}, sent abort 0/0, sent loadend 0/0, page abort 0/0, page loadend 0/0")
+    );
+    assert_eq!(first(send(both, "/echo", "")), "page loadstart 0/0");
+    // Without listeners, other sites do not have to agree to anything.
+    assert_eq!(first(send("", "/echo", "'12345678'")), "page loadstart 0/0");
+    let page = Running::start(
+        "<script>for (const listen of [true, false]) { const xhr = new XMLHttpRequest();
+        if (listen) xhr.upload.onload = () => {}; xhr.open('POST', '/echo'); xhr.send('x'); }</script>",
+    );
+    let watched = page.said.iter().filter_map(|message| match message {
+        FromPage::Fetch(fetch) => Some(fetch.is_watched),
+        _ => None,
+    });
+    assert_eq!(watched.collect::<Vec<_>>(), [true, false]);
 }
 
 #[test]

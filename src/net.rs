@@ -14,8 +14,8 @@ use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use tokio::sync::Semaphore;
 use url::Url;
 
-/// Some sites turn away browsers they do not know.
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:60.0) Gecko/20100101 Firefox/81.0";
+/// Some sites turn away browsers that they do not know, or that are too old.
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0";
 /// Requests that one server gets at the same time, which is what other browsers allow.
 const REQUESTS_PER_HOST: usize = 6;
 

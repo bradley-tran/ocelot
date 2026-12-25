@@ -13,6 +13,7 @@ use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use parley::GenericFamily;
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
+use reqwest::header::{ACCEPT, HeaderValue};
 use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
@@ -24,6 +25,10 @@ use crate::net::{Client, Jar, Response};
 use crate::paint::{self, Area, Painting};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Asks for a page to read. Some servers answer "not found" to anything that does not say this,
+/// because they take it for a program that wants data.
+const ACCEPT_PAGE: HeaderValue =
+    HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
 /// Stylesheets and images that take longer than this are left out.
 pub const RESOURCE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -331,12 +336,13 @@ impl Loader {
     /// [`Page::refit`] if they take longer.
     pub async fn load(
         self,
-        request: Request,
+        mut request: Request,
         cols: usize,
         rows: usize,
         patience: Duration,
     ) -> Result<Page, String> {
         let url = request.url.clone();
+        request.headers.insert(ACCEPT, ACCEPT_PAGE);
         let Response {
             url: mut final_url,
             body,

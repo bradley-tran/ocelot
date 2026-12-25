@@ -1,5 +1,7 @@
 //! Lays out small pages and checks the cells they produce.
 
+use std::sync::mpsc::Receiver;
+
 use blitz_traits::net::Request;
 use url::Url;
 
@@ -456,7 +458,13 @@ fn icons_that_add_nothing_have_no_name() {
 
 /// Answers every request to a path with the same response. Gives the server's address.
 fn serve(answers: &'static [(&str, &str)]) -> Url {
+    serve_and_tell(answers).0
+}
+
+/// Like [`serve`], and also tells what was asked for.
+fn serve_and_tell(answers: &'static [(&str, &str)]) -> (Url, Receiver<String>) {
     use std::io::{Read, Write};
+    let (sender, requests) = std::sync::mpsc::channel();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -468,9 +476,27 @@ fn serve(answers: &'static [(&str, &str)]) -> Url {
             let answer = answers.iter().find(|(served, _)| *served == path);
             let answer = answer.map_or("404 Not Found\r\n\r\nno such file", |(_, answer)| answer);
             let _ = write!(stream, "HTTP/1.1 {answer}");
+            let _ = sender.send(request);
         }
     });
-    Url::parse(&address).unwrap()
+    (Url::parse(&address).unwrap(), requests)
+}
+
+#[test]
+fn servers_are_told_that_a_page_is_wanted() {
+    let (server, requests) = serve_and_tell(&[("/", "200 OK\r\n\r\n<p>fine<img src=/a.png>")]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let loader = page::Loader::new(Jar::default()).unwrap();
+    let load = loader.load(Request::get(server), 40, 40, page::RESOURCE_TIMEOUT);
+    runtime.block_on(load).unwrap();
+    let accept = |request: String| {
+        let mut lines = request.lines().map(str::to_ascii_lowercase);
+        lines.find_map(|line| Some(line.strip_prefix("accept: ")?.to_owned()))
+    };
+    let page = accept(requests.recv().unwrap()).unwrap();
+    assert!(page.starts_with("text/html,"), "{page}");
+    let image = accept(requests.recv().unwrap()).unwrap();
+    assert!(image.starts_with("image/"), "{image}");
 }
 
 #[test]

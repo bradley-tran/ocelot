@@ -531,6 +531,29 @@ fn bookmarks_lead_back_to_a_page() {
 }
 
 #[test]
+fn addresses_are_shown_with_their_letters() {
+    let mut viewer = viewer();
+    let coded = "https://b.test/H%C3%A0_N%E1%BB%99i%20x";
+    show(&mut viewer, coded, "<title>City</title>Two");
+    let status = |viewer: &Viewer| rows(viewer, 10).pop().unwrap();
+    assert!(status(&viewer).contains("City  https://b.test/Hà_Nội%20x"));
+    press(&mut viewer, "mM");
+    assert_eq!(rows(&viewer, 1), [" City  b.test/Hà_Nội%20x"]);
+    for words in ["hà_nội", "%E1%BB"] {
+        press(&mut viewer, words);
+        assert_eq!(rows(&viewer, 1), [" City  b.test/Hà_Nội%20x"]);
+        press(&mut viewer, "\x1bM");
+    }
+    // Changing the address starts from the same text, and leads to the same place.
+    press(&mut viewer, "\x1bO");
+    assert!(status(&viewer).contains("https://b.test/Hà_Nội%20x"));
+    press(&mut viewer, "y\n");
+    let changed = format!("{coded}y");
+    assert_eq!(loading(&viewer), Some((changed.as_str(), Target::New)));
+    assert!(status(&viewer).contains("https://b.test/Hà_Nội%20xy"));
+}
+
+#[test]
 fn bookmarks_can_be_removed_in_two_ways() {
     let mut viewer = viewer();
     press(&mut viewer, "mm");

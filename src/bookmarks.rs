@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use url::Url;
 
+use crate::address::readable;
 use crate::files;
 use crate::find::has_words;
 
@@ -43,8 +44,11 @@ impl Bookmarks {
     /// The bookmarks that have all of these words in their title or address, newest first.
     pub fn search(&self, words: &str) -> Vec<&Bookmark> {
         let all = self.all.iter().rev();
-        all.filter(|mark| has_words(&format!("{} {}", mark.title, mark.url), words))
-            .collect()
+        all.filter(|mark| {
+            let Bookmark { url, title } = mark;
+            has_words(&format!("{title} {url} {}", readable(url)), words)
+        })
+        .collect()
     }
 
     /// Adds a bookmark for a page, or removes the one that is there. Tells whether there is one now.

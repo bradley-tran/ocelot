@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
+use crate::address::readable;
 use crate::blocker::Blocker;
 use crate::cache::Cache;
 use crate::cell_font::{self, CELL_H, CELL_W};
@@ -558,7 +559,7 @@ impl Loader {
         timeout(PAGE_TIMEOUT, self.gate.client.fetch(request))
             .await
             .unwrap_or_else(|_| Err("the server took too long".into()))
-            .map_err(|reason| format!("Could not load {url}: {reason}"))
+            .map_err(|reason| format!("Could not load {}: {reason}", readable(&url)))
     }
 
     /// Fetches a file as it is.
@@ -566,7 +567,8 @@ impl Loader {
         let response = self.fetch(Request::get(url.clone())).await?;
         match response.problem {
             Some(status) => Err(format!(
-                "Could not load {url}: the server answered {status}"
+                "Could not load {}: the server answered {status}",
+                readable(&url)
             )),
             None => Ok(response.body),
         }
@@ -624,8 +626,8 @@ impl Loader {
         let problem = problem.map(|status| format!("The server answered {status}"));
         let markup = to_markup(&body, &kind).filter(|_| !(problem.is_some() && is_blank(&body)));
         let markup = markup.ok_or_else(|| match &problem {
-            Some(problem) => format!("Could not load {url}. {problem}"),
-            None => format!("{url} is not a page of text"),
+            Some(problem) => format!("Could not load {}. {problem}", readable(&url)),
+            None => format!("{} is not a page of text", readable(&url)),
         })?;
         if final_url.fragment().is_none() {
             final_url.set_fragment(url.fragment());

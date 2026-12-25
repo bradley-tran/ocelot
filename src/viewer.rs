@@ -407,7 +407,7 @@ impl Viewer {
                 let url = self
                     .history
                     .get(self.current)
-                    .map(|entry| entry.url.to_string());
+                    .map(|entry| address::editable(&entry.url));
                 self.mode = Mode::Address(Prompt::new(url.unwrap_or_default()));
             }
             KeyCode::Char('m') if !control => self.toggle_bookmark(),
@@ -1510,8 +1510,8 @@ impl Viewer {
             } else {
                 ("\x1b[0m", "\x1b[2m")
             };
-            let address = mark.url.as_str();
-            let address = address.strip_prefix("https://").unwrap_or(address);
+            let address = address::readable(&mark.url);
+            let address = address.strip_prefix("https://").unwrap_or(&address);
             let gap = if titles == 0 { 0 } else { 2 };
             let title = fit(&icons::shorten(&mark.title, titles), titles) + &" ".repeat(gap);
             let address = fit(address, space.saturating_sub(titles + gap));
@@ -1665,7 +1665,8 @@ impl Viewer {
         } else if let Some(message) = &self.message {
             message.clone()
         } else if let Some(loading) = &self.loading {
-            format!("{} {}  (Esc to stop)", loading.label, loading.url)
+            let address = address::readable(&loading.url);
+            format!("{} {address}  (Esc to stop)", loading.label)
         } else if self.export.is_some() {
             "Opening the image in another program".into()
         } else if let Mode::Hints { kind, .. } = self.mode {
@@ -1688,10 +1689,11 @@ impl Viewer {
                 .page()
                 .map(|page| page.borrow().title.clone())
                 .unwrap_or_default();
+            let address = address::readable(&entry.url);
             if title.is_empty() {
-                entry.url.to_string()
+                address
             } else {
-                format!("{title}  {}", entry.url)
+                format!("{title}  {address}")
             }
         } else {
             "Press o to open an address, or q to quit".into()

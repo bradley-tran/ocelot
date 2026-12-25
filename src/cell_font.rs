@@ -48,6 +48,26 @@ pub fn char_width(c: char) -> usize {
     }
 }
 
+/// Whether a character adds something to the one before it, such as an accent.
+pub fn is_mark(c: char) -> bool {
+    // These cannot be seen.
+    let is_ignored = matches!(
+        c,
+        '\u{34F}'
+            | '\u{61C}'
+            | '\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    );
+    c.width() == Some(0) && !is_layout_control(c) && !is_private_use(c) && !is_ignored
+}
+
 pub fn is_private_use(c: char) -> bool {
     matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{10FFFF}')
 }

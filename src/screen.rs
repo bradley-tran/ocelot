@@ -11,7 +11,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
-use crate::cell_font::char_width;
+use crate::cell_font::{char_width, is_mark};
 
 static LAST_PANIC: Mutex<String> = Mutex::new(String::new());
 
@@ -69,12 +69,14 @@ impl Drop for Screen {
 pub fn fit(text: &str, cols: usize) -> String {
     let mut out = String::new();
     let mut used = 0;
-    for c in text.chars().filter(|c| char_width(*c) > 0) {
+    for c in text.chars() {
         if used + char_width(c) > cols {
             break;
         }
         used += char_width(c);
-        out.push(c);
+        if char_width(c) > 0 || (used > 0 && is_mark(c)) {
+            out.push(c);
+        }
     }
     out.extend(std::iter::repeat_n(' ', cols - used));
     out

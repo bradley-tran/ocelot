@@ -121,6 +121,20 @@ input[type="checkbox"], input[type="radio"] {
 :root [ocelot-replaced] > :not(ocelot-shadow) {
     display: none !important;
 }
+/* Names that stand sideways next to the rows of a table have their letters below each other. The
+   margins take back the width of the letters, because pages leave no room for it. */
+:root [ocelot-upright] {
+    position: static !important;
+    transform: none !important;
+    width: 8px !important;
+    margin: 0 -4px !important;
+    text-align: center !important;
+}
+:root [ocelot-upright], :root [ocelot-upright] * {
+    white-space: normal !important;
+    word-break: break-all !important;
+    line-break: anywhere !important;
+}
 "#;
 
 /// A loaded page, laid out and drawn for one terminal width.

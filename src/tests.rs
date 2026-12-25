@@ -158,6 +158,96 @@ fn cells_grow_to_fit_their_text() {
 }
 
 #[test]
+fn table_columns_fit_their_words() {
+    let table = |table: &str, cell: &str| {
+        let html = format!(
+            "<style>td, th {{ padding: 0 }}</style><table style='{table}'>
+            <tr><th style='{cell}'>Day<th>People<tr><td>31/12/2015<td>7.558.956</table>"
+        );
+        let grid = render(&html, 30);
+        (grid.to_text().trim().to_owned(), grid.collisions)
+    };
+    let fitting = "Day     People\n31/12/2015 7.558.956";
+    for cell in ["", "width: 3em", "width: 3em; box-sizing: border-box"] {
+        assert_eq!(table("text-align: center", cell), (fitting.into(), 0));
+    }
+    // A column that is wide enough keeps its width.
+    let (text, _) = table("", "width: 160px; text-align: left");
+    assert_eq!(
+        text,
+        "Day                   People\n31/12/2015           7.558.956"
+    );
+    // This asks for columns that do not depend on what is in them.
+    let (text, _) = table("table-layout: fixed; width: 200px", "width: 40px");
+    assert!(text.ends_with("31/12/7.558.956"), "{text}");
+}
+
+#[test]
+fn tables_make_room_for_their_pictures() {
+    let picture = "<img width=80 height=16 alt=picture>";
+    let html = format!(
+        "<style>td, th {{ padding: 0 }} table {{ width: 100% }}</style><table cellspacing=0>
+        <tr><th colspan=2>Title<tr><td>{}<td style='width: 1px'><div>{picture}</div></table>",
+        "word ".repeat(12)
+    );
+    // The text gets the 30 columns that the picture leaves.
+    let expected = [
+        "                  Title",
+        "word word word word word word",
+        "word word word word word word picture",
+    ];
+    assert_eq!(lines(&html, 40), expected);
+}
+
+#[test]
+fn tables_ignore_what_is_placed_freely() {
+    let marker = "<div style='position: absolute; left: 900px'>far</div>";
+    let html = format!(
+        "<table style='float: right; width: 80px' cellspacing=0><tr><td style='padding: 0'>
+        <div style='position: relative'><div>map</div>{marker}</div></table>
+        <p style='margin: 0'>{}",
+        "word ".repeat(8)
+    );
+    let expected = ["word word word word word word map", "word word"];
+    assert_eq!(lines(&html, 40), expected);
+}
+
+#[test]
+fn boxes_made_for_a_word_do_not_break_it() {
+    for tenths in 0..30 {
+        let html = format!(
+            "<style>table {{ width: 10px; overflow-wrap: break-word }}
+            td {{ padding: 0 {}px }}</style>
+            <table><tr><td>extraordinary words<td>software</table>",
+            f64::from(tenths) / 10.0
+        );
+        let text = render(&html, 40).to_text();
+        assert!(
+            text.contains("extraordinary") && text.contains("software"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn sideways_names_go_from_top_to_bottom() {
+    let html = "<style>a { white-space: nowrap } td, th { padding: 0 16px } td { padding: 0 }
+        div { position: absolute; transform: translate(-50%, -50%) rotate(270deg) }</style>
+        <table><tr><th><div><a href='/cats'>Cats (all)</a></div>
+        <td>1<br>2<br>3<br>4<br>5<br>6<br>7<br>8<br>9</table>";
+    let page = open(html, 20);
+    let grid = &page.painting.grid;
+    let rows = ["C", "a", "t", "s", "(", "a", "l", "l", ")"];
+    let expected: Vec<_> = rows
+        .iter()
+        .zip(1..)
+        .map(|(c, n)| format!("  {c}  {n}"))
+        .collect();
+    assert_eq!(lines(html, 20), expected);
+    assert_eq!(grid.collisions, 0);
+}
+
+#[test]
 fn columns_are_laid_out_as_one() {
     let html = "<div style='float:right;width:40px;height:64px'>side</div>\
         <div style='column-width:80px'>one two three four five six</div>";

@@ -85,6 +85,13 @@ pub(crate) fn saturating_u16<T: Ord + From<u16> + TryInto<i32>>(input: T) -> u16
     saturating_i16(input) as u16
 }
 
+/// Added for Ocelot: a length in steps of 1/64 px, like in browsers. Sums of these are exact. Without
+/// that, a box made to fit a word can end up a tiny bit too narrow for it, which breaks the word.
+#[inline]
+fn in_steps(px: f32) -> f32 {
+    (px * 64.0).round() / 64.0
+}
+
 #[inline]
 pub fn length_percentage(val: &stylo::LengthPercentage) -> taffy::LengthPercentage {
     match val.unpack() {
@@ -95,7 +102,7 @@ pub fn length_percentage(val: &stylo::LengthPercentage) -> taffy::LengthPercenta
             // SAFETY: calc is a valid value for LengthPercentage
             unsafe { taffy::LengthPercentage::from_raw(val) }
         }
-        stylo::UnpackedLengthPercentage::Length(len) => length(len.px()),
+        stylo::UnpackedLengthPercentage::Length(len) => length(in_steps(len.px())),
         stylo::UnpackedLengthPercentage::Percentage(percentage) => percent(percentage.0),
     }
 }

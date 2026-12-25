@@ -2,17 +2,25 @@
 
 use std::collections::{HashMap, HashSet};
 
-use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeData, NodeId, qual_name};
+use blitz_dom::{
+    BaseDocument, CopyStyleGetters, LocalName, Node, NodeData, NodeId, QualName, ns, qual_name,
+};
 use style::computed_values::box_sizing::T as BoxSizing;
+use style::computed_values::table_layout::T as TableLayout;
 use style::properties::ComputedValues;
-use style::values::computed::{LengthPercentage, Margin};
+use style::values::computed::{LengthPercentage, Margin, Size};
 use style::values::generics::position::PreferredRatio;
-use style::values::specified::box_::DisplayOutside;
+use style::values::specified::box_::{DisplayInside, DisplayOutside, Overflow};
 
 use crate::cell_font::CELL_W;
 use crate::dom::{attr, inside, tag};
 use crate::forms::{self, Control};
 use crate::screen::width;
+
+/// Marks names that are written from top to bottom. The styles in `page.rs` use it.
+const UPRIGHT: &str = "ocelot-upright";
+/// Marks what stays too narrow for its content, however wide it is.
+const SPILLING: &str = "ocelot-spilling";
 
 /// The text that was added to a page to correct it. The page's scripts must not see it.
 #[derive(Default)]
@@ -37,6 +45,7 @@ impl Fixes {
         self.space_inline_elements(doc);
         reserve_image_space(doc);
         size_fields(doc);
+        stand_up_sideways_names(doc);
         refit(doc);
     }
 
@@ -59,10 +68,61 @@ impl Fixes {
     }
 }
 
+/// A table or a cell of one that is too narrow for what is in it.
+struct Narrow {
+    node: NodeId,
+    /// Its width now, as the page can set it.
+    width: f32,
+    missing: f32,
+}
+
 /// Lays out a corrected page again after its viewport changed.
 pub fn refit(doc: &mut BaseDocument) {
+    // Widening something can make the table around it too narrow.
+    const MAX_PASSES: usize = 5;
+    let mut widened = HashMap::new();
+    for _ in 0..MAX_PASSES {
+        doc.resolve_at_time_origin();
+        // With wide enough columns, most tables need nothing else.
+        let columns = narrow_columns(doc);
+        let (property, narrow) = if columns.is_empty() {
+            ("min-width", narrow_tables(doc))
+        } else {
+            ("width", columns)
+        };
+        if narrow.is_empty() {
+            return;
+        }
+        for Narrow {
+            node,
+            width,
+            missing,
+        } in narrow
+        {
+            let before = widened.insert(node, missing);
+            match before.filter(|before| missing > before / 2.0) {
+                None => {
+                    let width = (width + missing).ceil();
+                    doc.set_style_property(node, property, &format!("{width}px"));
+                }
+                // Its content grows along, so this would never end.
+                Some(before) => {
+                    mark(doc, node, SPILLING);
+                    if property == "width" {
+                        doc.set_style_property(node, property, &format!("{}px", width - before));
+                    } else {
+                        doc.remove_style_property(node, property);
+                    }
+                }
+            }
+        }
+    }
     doc.resolve_at_time_origin();
-    widen_tables(doc);
+}
+
+fn mark(doc: &mut BaseDocument, node: NodeId, name: &str) {
+    let name = QualName::new(None, ns!(), LocalName::from(name));
+    doc.mutate().set_attribute(node, name, "");
 }
 
 /// Something that affects the space between two pieces of text, in page order.
@@ -385,31 +445,143 @@ fn reserve_image_space(doc: &mut BaseDocument) {
     }
 }
 
-/// Makes every table at least as wide as its content. Blitz keeps the width the page asked for, so
-/// the content would spill over whatever is beside the table.
-fn widen_tables(doc: &mut BaseDocument) {
-    // Widening a table can make the table around it too narrow.
-    const MAX_PASSES: usize = 4;
-    for _ in 0..MAX_PASSES {
-        let narrow = narrow_tables(doc);
-        if narrow.is_empty() {
-            return;
-        }
-        for (table, width) in narrow {
-            doc.set_style_property(table, "min-width", &format!("{width}px"));
-        }
-        doc.resolve_at_time_origin();
-    }
-}
-
-/// Tables whose content is wider than they are, with the width they need.
-fn narrow_tables(doc: &BaseDocument) -> Vec<(NodeId, f64)> {
+/// The tables that are too narrow. Blitz keeps the width the page asked for, so the content would
+/// spill over whatever is beside the table.
+fn narrow_tables(doc: &BaseDocument) -> Vec<Narrow> {
     inside(doc, doc.root_node().id)
         .filter(|node| node.flags.is_table_root())
         .filter_map(|table| {
-            let needed = table.scrollable_overflow().x1.ceil();
-            let is_narrow = needed > f64::from(table.final_layout().size.width) + 1.0;
-            is_narrow.then_some((table.id, needed))
+            let width = table.unrounded_layout().size.width;
+            narrow(table, width, needed_width(doc, table) - width)
         })
         .collect()
+}
+
+fn narrow(node: &Node, width: f32, missing: f32) -> Option<Narrow> {
+    // Less than this covers nothing.
+    const TOLERANCE: f32 = 0.5;
+    let is_narrow = missing > TOLERANCE && attr(node, SPILLING).is_none();
+    is_narrow.then_some(Narrow {
+        node: node.id,
+        width,
+        missing,
+    })
+}
+
+/// The cells with a width that is too small for what is in their column. For a page such a width is
+/// only the least, but Blitz takes it as the final one, so a long word or a picture would cover the
+/// next column.
+fn narrow_columns(doc: &BaseDocument) -> Vec<Narrow> {
+    let mut columns = Vec::new();
+    for table in inside(doc, doc.root_node().id).filter(|node| node.flags.is_table_root()) {
+        let keeps_widths = table.primary_styles().is_none_or(|style| {
+            style.clone_table_layout() == TableLayout::Fixed
+                && !style.get_position().width.is_auto()
+        });
+        if keeps_widths {
+            continue;
+        }
+        let cells = table.layout_children.borrow();
+        let cells: Vec<_> = cells.iter().flatten().collect();
+        let cells = || cells.iter().filter_map(|id| doc.get_node(**id));
+        let place = |cell: &Node| cell.unrounded_layout().location;
+        let is_wide = |cell: &Node| attr(cell, "colspan").is_some_and(|span| span.trim() != "1");
+        let top = cells().next().map(|cell| place(cell).y);
+        for cell in cells() {
+            let Some(inset) = set_width_inset(cell) else {
+                continue;
+            };
+            let mut needed = needed_width(doc, cell);
+            // The cells in the first row set the width of the whole column.
+            if Some(place(cell).y) == top {
+                needed = cells()
+                    .filter(|other| place(other).x == place(cell).x && !is_wide(other))
+                    .map(|other| needed_width(doc, other))
+                    .fold(needed, f32::max);
+            }
+            let width = cell.unrounded_layout().size.width;
+            columns.extend(narrow(cell, width - inset, needed - width));
+        }
+    }
+    columns
+}
+
+/// How much wider a cell is than the length that the page set as its width, if it did.
+fn set_width_inset(cell: &Node) -> Option<f32> {
+    let style = cell.primary_styles()?;
+    let position = style.get_position();
+    let Size::LengthPercentage(width) = &position.width else {
+        return None;
+    };
+    width.0.to_length()?;
+    Some(match position.box_sizing {
+        BoxSizing::BorderBox => 0.0,
+        BoxSizing::ContentBox => horizontal_inset(cell),
+    })
+}
+
+/// How much of a node's width is not for its content.
+fn horizontal_inset(node: &Node) -> f32 {
+    let layout = node.unrounded_layout();
+    let inset = layout.padding + layout.border;
+    inset.left + inset.right
+}
+
+/// The width that a box needs for what is in it, with the lines of text as they are now. What a page
+/// places freely does not count, because it can be anywhere.
+fn needed_width(doc: &BaseDocument, node: &Node) -> f32 {
+    let layout = node.unrounded_layout();
+    let inset = layout.padding + layout.border;
+    let text = node
+        .element_data()
+        .and_then(|element| element.inline_layout_data.as_deref())
+        .filter(|_| node.flags.is_inline_root());
+    let end = if let Some(text) = text {
+        inset.left + text.layout.width()
+    } else {
+        let children = node.layout_children.borrow();
+        let children = children.iter().flatten().filter_map(|id| doc.get_node(*id));
+        let end = |child: &Node| {
+            let layout = child.unrounded_layout();
+            let width = layout.size.width.max(needed_width(doc, child));
+            layout.location.x + width + layout.margin.right.min(0.0)
+        };
+        children
+            .filter(|child| !is_out_of_flow(child))
+            .map(end)
+            .fold(0.0, f32::max)
+    };
+    let hides_rest = node
+        .primary_styles()
+        .is_some_and(|style| style.get_box().overflow_x != Overflow::Visible);
+    if hides_rest { 0.0 } else { end + inset.right }
+}
+
+fn is_out_of_flow(node: &Node) -> bool {
+    node.primary_styles()
+        .is_some_and(|style| style.get_box().position.is_absolutely_positioned())
+}
+
+/// Marks names that a page has turned sideways to put them next to the rows of a table. The page
+/// leaves no room for their width, so they would cover what is there.
+fn stand_up_sideways_names(doc: &mut BaseDocument) {
+    let is_cell = |node: &Node| {
+        let style = node.primary_styles();
+        style.is_some_and(|style| style.clone_display().inside() == DisplayInside::TableCell)
+    };
+    let is_sideways = |node: &Node| {
+        node.transform().as_deref().is_some_and(|transform| {
+            let [across, along, ..] = transform.as_coeffs();
+            along.abs() > across.abs()
+        })
+    };
+    let names: Vec<_> = inside(doc, doc.root_node().id)
+        .filter(|node| is_cell(node))
+        .flat_map(|cell| cell.children.iter().filter_map(|id| doc.get_node(*id)))
+        .filter(|node| is_out_of_flow(node) && is_sideways(node))
+        .map(|node| node.id)
+        .collect();
+    for name in names {
+        mark(doc, name, UPRIGHT);
+    }
 }

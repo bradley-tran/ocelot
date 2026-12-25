@@ -792,6 +792,60 @@ fn lists_made_by_scripts_have_even_gaps() {
 }
 
 #[test]
+fn text_makes_room_for_what_grows_beside_it() {
+    // Text only looks at what is beside it in its own part of the page, such as a scrolling box.
+    for part in ["", "overflow: auto"] {
+        let words = "word ".repeat(24);
+        let mut page = Running::start(&format!(
+            "<style>body, p {{ margin: 0 }} b {{ float: right; width: 80px; height: 16px }}</style>
+            <button>Widen</button> <button>Lengthen</button>
+            <div style='{part}'><b id=box>box</b><p>{words}</p></div>
+            <script>
+            const [widen, lengthen] = document.querySelectorAll('button');
+            widen.onclick = () => box.style.width = '160px';
+            lengthen.onclick = () => box.style.height = '32px';
+            </script>"
+        ));
+        let words_in_rows = |page: &Running| {
+            assert_eq!(page.view().painting.grid.collisions, 0);
+            let text = page.text();
+            let rows = text.lines().map(|row| row.matches("word").count());
+            rows.filter(|count| *count > 0).collect::<Vec<_>>()
+        };
+        assert_eq!(words_in_rows(&page), [10, 12, 2]);
+        page.click("Widen");
+        assert_eq!(words_in_rows(&page), [8, 12, 4]);
+        page.click("Lengthen");
+        assert_eq!(words_in_rows(&page), [8, 8, 8]);
+    }
+}
+
+#[test]
+fn tables_do_not_grow_with_every_drawing() {
+    // What is in these is wider than its cell, however wide that is.
+    for item in ["width: 110%", "position: relative; left: 20px"] {
+        for cell in ["", "width: 160px"] {
+            let mut page = Running::start(&format!(
+                "<button>Draw</button><p id=p></p>
+                <table id=table><tr><td style='{cell}'><div style='{item}'>one two</div></table>
+                <script>
+                const widths = [];
+                document.querySelector('button').onclick = () => {{
+                    widths.push(table.offsetWidth);
+                    p.textContent = widths.length;
+                    if (widths.length == 4) console.log(new Set(widths).size, widths[0] < 200);
+                }};
+                </script>"
+            ));
+            for _ in 0..4 {
+                page.click("Draw");
+            }
+            assert_eq!(page.log, ["log: 1 true"], "{item} in {cell}");
+        }
+    }
+}
+
+#[test]
 fn scripts_learn_what_is_on_screen() {
     let mut page = Running::start(
         "<p id=a>Top</p><div style='height: 3000px'></div><p id=b>Bottom</p>

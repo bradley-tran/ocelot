@@ -186,6 +186,7 @@ impl Client {
                 let kind = match ending {
                     Some("html" | "htm") => "text/html",
                     Some("xhtml" | "xht") => "application/xhtml+xml",
+                    Some("svg") => "image/svg+xml",
                     _ => "",
                 };
                 Ok(found(body, kind))

@@ -29,7 +29,7 @@ use crate::grid::Spot;
 use crate::icons;
 use crate::live;
 use crate::net::lock;
-use crate::page::{Allow, Loader, Manner, Page, Visit};
+use crate::page::{Allow, Loader, Manner, Page, PictureFile, Visit};
 use crate::paint::Action;
 use crate::prompt::Prompt;
 use crate::screen::{Screen, fit, width};
@@ -37,6 +37,8 @@ use crate::storage::site_name;
 use crate::wire::{Focus, FromPage, Reuse, ToPage, Typed, View};
 
 const KEYS: &str = "f:pick  Tab:type  /:find  i:image  o:open  s:scripts  H:back  q:quit";
+/// The same for a picture that the user has opened by itself.
+const PICTURE_KEYS: &str = "y:save  i:image viewer  H:back  q:quit";
 /// Black on light yellow, for the field or menu that the user is working in.
 const ACTIVE: &str = "\x1b[0;38;2;0;0;0;48;2;255;240;170m";
 /// Black on gray, for the rest of a menu.
@@ -49,6 +51,7 @@ const FOUND_CURRENT: &str = "\x1b[0;38;2;0;0;0;48;2;255;150;40m";
 const IMAGE_PATIENCE: Duration = Duration::from_millis(500);
 /// How often a page is laid out again while images arrive.
 const REFRESH: Duration = Duration::from_millis(700);
+const NO_FOLDER: &str = "There is no folder to save this file in";
 /// How often the status bar shows how far downloads are.
 const PROGRESS: Duration = Duration::from_millis(500);
 /// Letters for link labels, with the ones that are easiest to reach first.
@@ -460,7 +463,9 @@ impl Viewer {
             KeyCode::Char('n') if !control => self.find_next(false),
             KeyCode::Char('N') => self.find_next(true),
             KeyCode::Char('f') => self.show_hints(Hint::Action),
+            KeyCode::Char('i') if self.picture(|_| ()).is_some() => self.export_picture(),
             KeyCode::Char('i') => self.show_hints(Hint::Image),
+            KeyCode::Char('y') if !control => self.save_picture(),
             KeyCode::Tab => self.next_field(None, false),
             KeyCode::BackTab => self.next_field(None, true),
             _ => {}
@@ -976,12 +981,37 @@ impl Viewer {
             Some(Err(message)) => return self.message = Some(message),
             None => return,
         };
-        let (loader, exports) = (self.loader.clone(), self.exports.clone());
+        let loader = self.loader.clone();
+        self.export(async move { loader.load_file(url).await });
+    }
+
+    fn export(&mut self, bytes: impl Future<Output = Result<Vec<u8>, String>> + 'static) {
+        let exports = self.exports.clone();
         self.export = Some(Box::pin(async move {
-            let bytes = loader.load_file(url).await?;
+            let bytes = bytes.await?;
             let path = exports.borrow_mut().save(&bytes)?;
             external::open(path).await
         }));
+    }
+
+    /// Looks at the picture that the user has opened by itself, if that is what is on screen.
+    fn picture<T>(&self, look: impl Fn(&PictureFile) -> T) -> Option<T> {
+        self.page()?.borrow().picture.as_ref().map(look)
+    }
+
+    fn export_picture(&mut self) {
+        if let Some(bytes) = self.picture(|picture| picture.bytes.to_vec()) {
+            self.export(async { Ok(bytes) });
+        }
+    }
+
+    fn save_picture(&mut self) {
+        let offer = |picture: &PictureFile| Offer::of(picture.name.clone(), picture.bytes.to_vec());
+        match self.picture(offer) {
+            Some(offer) if self.folder.is_some() => self.save(offer),
+            Some(_) => self.message = Some(NO_FOLDER.into()),
+            None => {}
+        }
     }
 
     /// Goes to an address, without loading anything if it is a part of the current page.
@@ -1379,7 +1409,7 @@ impl Viewer {
         let page = match result {
             Ok(Visit::Page(page)) => *page,
             Ok(Visit::File(_)) if self.folder.is_none() => {
-                self.message = Some("There is no folder to save this file in".into());
+                self.message = Some(NO_FOLDER.into());
                 return;
             }
             Ok(Visit::File(offer)) => {
@@ -1511,11 +1541,11 @@ impl Viewer {
         self.scroll_by(0);
     }
 
-    /// Lays the current page out again if the terminal's width has changed.
+    /// Lays the current page out again if the terminal's size has changed.
     fn fit_page(&mut self) {
         let is_unfit = |page: Rc<RefCell<Page>>| {
             let page = page.borrow();
-            page.is_live() || page.painting.grid.cols != self.cols
+            page.is_live() || !page.fits(self.cols, self.rows)
         };
         if self.page().is_some_and(is_unfit) {
             self.refresh();
@@ -1830,8 +1860,12 @@ impl Viewer {
         let progress = self.progress();
         let mut right = format!(" {count}{progress}{scripts} {position:>4} ");
         let is_asking = matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_));
-        if self.cols >= 110 && self.message.is_none() && !is_asking {
-            right.insert_str(0, &format!("  {KEYS} "));
+        let (keys, enough) = match self.picture(|_| ()) {
+            Some(()) => (PICTURE_KEYS, 80),
+            None => (KEYS, 110),
+        };
+        if self.cols >= enough && self.message.is_none() && !is_asking {
+            right.insert_str(0, &format!("  {keys} "));
         }
         let space = self.cols.saturating_sub(width(&right));
         let left = if let Mode::Question { text, .. } = &self.mode {

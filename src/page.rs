@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::poll_fn;
+use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,9 +10,10 @@ use std::time::Duration;
 
 use blitz_dom::{BaseDocument, DocumentConfig, FontContext, NodeId, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
-use blitz_traits::net::{NetHandler, NetProvider, Request};
+use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use encoding_rs::UTF_8;
+use image::ImageDecoder;
 use parley::GenericFamily;
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use reqwest::Method;
@@ -27,6 +29,7 @@ use crate::cell_font::{self, CELL_H, CELL_W};
 use crate::charset::{self, Charset};
 use crate::dom::{attr, inside, plain_text, tag};
 use crate::downloads::{self, Offer, Origin};
+use crate::external;
 use crate::files;
 use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
@@ -38,6 +41,8 @@ use crate::storage::{Sites, Storage};
 use crate::wire::{FromPage, Kind, Reuse, ToPage, View};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pictures that take longer than this are not shown, but can still be saved.
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Asks for a page to read. Some servers answer "not found" to anything that does not say this,
 /// because they take it for a program that wants data.
 const ACCEPT_PAGE: HeaderValue =
@@ -152,7 +157,17 @@ pub struct Page {
     pub painting: Painting,
     /// How often the page has been drawn.
     pub drawings: usize,
+    /// Set if this is a picture that the user has opened by itself.
+    pub picture: Option<PictureFile>,
     source: Source,
+}
+
+/// A picture as the server has sent it.
+pub struct PictureFile {
+    pub name: String,
+    pub bytes: Bytes,
+    /// The height of the terminal that it is laid out for.
+    rows: usize,
 }
 
 enum Source {
@@ -185,6 +200,7 @@ impl Page {
             problem: None,
             painting,
             drawings: 1,
+            picture: None,
             source: Source::Still(Box::new(Still {
                 entered,
                 doc,
@@ -203,6 +219,7 @@ impl Page {
             problem: None,
             painting: Painting::empty(cols),
             drawings: 1,
+            picture: None,
             source: Source::Live(Box::new(live)),
         }
     }
@@ -278,9 +295,18 @@ impl Page {
             paint::paint(doc, &still.entered, None, cols)
         })?;
         still.used = used;
+        if let Some(picture) = &mut self.picture {
+            picture.rows = rows;
+        }
         let new_top = self.follow_row(top, &painting);
         self.set_painting(painting);
         Ok(new_top)
+    }
+
+    /// Whether the page is laid out for this terminal size. Only pictures depend on its height.
+    pub fn fits(&self, cols: usize, rows: usize) -> bool {
+        let picture = self.picture.as_ref();
+        self.painting.grid.cols == cols && picture.is_none_or(|picture| picture.rows == rows)
     }
 
     fn set_painting(&mut self, painting: Painting) {
@@ -533,7 +559,7 @@ pub enum Visit {
 
 /// The same before a page is laid out.
 enum Loaded {
-    Html(Html),
+    Html(Box<Html>),
     File(Box<Offer>),
 }
 
@@ -541,6 +567,7 @@ enum Loaded {
 enum Sent {
     /// What it is, and all of its bytes.
     Text(Box<Response>, Vec<u8>),
+    Picture(Box<Response>, Vec<u8>),
     File(Box<Offer>),
 }
 
@@ -551,6 +578,8 @@ struct Html {
     asker: Asker,
     /// The stylesheet that hides ads.
     hiding: String,
+    /// Set if the page only shows this picture.
+    picture: Option<PictureFile>,
 }
 
 impl Loader {
@@ -611,8 +640,24 @@ impl Loader {
             return Ok(Sent::Text(Box::new(response), bytes));
         }
         let can_ask_again = request.method == Method::GET;
+        let was_unpacked = downloads::was_unpacked(&response, &start);
+        if !was_unpacked && is_picture(&response, &start) {
+            let bytes = std::mem::take(&mut response.body).all();
+            let bytes = timeout(PICTURE_TIMEOUT, bytes).await;
+            match bytes.unwrap_or_else(|_| Err("the server took too long".into())) {
+                Ok(bytes) if picture_style(&bytes).is_some() => {
+                    return Ok(Sent::Picture(Box::new(response), bytes));
+                }
+                Ok(bytes) => response.body = bytes.into(),
+                // It may still be possible to save it, which can take as long as it needs.
+                Err(_) if can_ask_again => {
+                    response = self.gate.client.open(request.clone(), false).await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let mut packed = false;
-        if can_ask_again && downloads::was_unpacked(&response, &start) {
+        if can_ask_again && was_unpacked {
             let raw = self.gate.client.open(request.clone(), true).await;
             if let Ok(raw) = raw
                 && raw.problem.is_none()
@@ -652,7 +697,7 @@ impl Loader {
     pub async fn visit(self, mut request: Request, manner: Manner) -> Result<Visit, String> {
         for _ in 0..MAX_FORWARDS {
             let html = match self.load_html(request, manner.reuse).await? {
-                Loaded::Html(html) => html,
+                Loaded::Html(html) => *html,
                 Loaded::File(offer) => return Ok(Visit::File(offer)),
             };
             if !html.asker.is_local {
@@ -663,12 +708,12 @@ impl Loader {
                 Allow::None => false,
                 Allow::All => true,
             };
-            if !is_on {
+            if !is_on || html.picture.is_some() {
                 return Ok(Visit::Page(Box::new(self.show(html, manner).await?)));
             }
             match self.run(html, manner).await? {
-                Started::Page(page) => return Ok(Visit::Page(Box::new(page))),
-                Started::Forward(next) => request = next,
+                Started::Page(page) => return Ok(Visit::Page(page)),
+                Started::Forward(next) => request = *next,
             }
         }
         Err("The pages keep sending each other on".into())
@@ -683,6 +728,10 @@ impl Loader {
         }
         let (response, bytes) = match in_time(&url, self.ask(request)).await? {
             Sent::Text(response, bytes) => (response, bytes),
+            Sent::Picture(response, bytes) => {
+                let html = picture_page(*response, bytes, reuse);
+                return Ok(Loaded::Html(Box::new(html)));
+            }
             Sent::File(_) if url.scheme() == "file" => return Err(not_a_page(&url)),
             Sent::File(offer) => return Ok(Loaded::File(offer)),
         };
@@ -703,7 +752,7 @@ impl Loader {
         if final_url.fragment().is_none() {
             final_url.set_fragment(url.fragment());
         }
-        Ok(Loaded::Html(Html {
+        Ok(Loaded::Html(Box::new(Html {
             hiding: self.gate.blocker.hiding(&final_url).await,
             markup,
             problem,
@@ -712,7 +761,8 @@ impl Loader {
                 is_local,
                 reuse,
             },
-        }))
+            picture: None,
+        })))
     }
 
     /// Starts a page with scripts, and waits until there is something to see.
@@ -731,7 +781,8 @@ impl Loader {
             match poll_fn(|cx| live.poll_message(cx)).await {
                 // Many pages do nothing but send the user to another one.
                 Some(FromPage::Open(open)) => {
-                    return Ok(Started::Forward(live::request(&url, open)?));
+                    let next = live::request(&url, open)?;
+                    return Ok(Started::Forward(Box::new(next)));
                 }
                 Some(message) => {
                     // It waits for the user to answer a question.
@@ -744,7 +795,7 @@ impl Loader {
                 None => {
                     let mut page = self.show(html, manner).await?;
                     page.problem = Some("The scripts of this page have crashed".into());
-                    return Ok(Started::Page(page));
+                    return Ok(Started::Page(Box::new(page)));
                 }
             }
         }
@@ -753,7 +804,7 @@ impl Loader {
         let mut page = Page::live(url, live, manner.cols);
         page.charset = charset;
         page.problem = html.problem;
-        Ok(Started::Page(page))
+        Ok(Started::Page(Box::new(page)))
     }
 
     /// Lays out a page that does not run scripts.
@@ -769,7 +820,11 @@ impl Loader {
             problem,
             asker,
             hiding,
+            mut picture,
         } = html;
+        if let Some(picture) = &mut picture {
+            picture.rows = rows;
+        }
         let url = asker.page.clone();
         let counts = Arc::new(Counts::default());
         let resources = Resources {
@@ -777,6 +832,7 @@ impl Loader {
             asker: Arc::new(asker),
             charset: markup.charset,
             counts: counts.clone(),
+            picture: picture.as_ref().map(|picture| picture.bytes.clone()),
         };
         let mut doc = guarded(|| {
             parse(
@@ -809,6 +865,7 @@ impl Loader {
             if counts.started() == started || out_of_time {
                 let mut page = Page::new(url, doc, cols)?;
                 (page.problem, page.charset) = (problem, markup.charset);
+                page.picture = picture;
                 if let Source::Still(still) = &mut page.source {
                     (still.counts, still.used) = (counts, used);
                 }
@@ -819,9 +876,9 @@ impl Loader {
 }
 
 enum Started {
-    Page(Page),
+    Page(Box<Page>),
     /// The page has sent the user to another one before it showed anything.
-    Forward(Request),
+    Forward(Box<Request>),
 }
 
 /// Fetches what one page asks for, and keeps count so that the page knows when it is complete.
@@ -830,6 +887,8 @@ struct Resources {
     asker: Arc<Asker>,
     charset: Charset,
     counts: Arc<Counts>,
+    /// The only thing on the page, which has arrived already.
+    picture: Option<Bytes>,
 }
 
 #[derive(Default)]
@@ -871,7 +930,12 @@ impl NetProvider for Resources {
         let in_flight = InFlight(self.counts.clone());
         let (gate, asker, charset) = (self.gate.clone(), self.asker.clone(), self.charset);
         let is_style = fetch.kind == Kind::Style;
+        let picture = self.picture.clone();
         tokio::spawn(async move {
+            if let Some(picture) = picture {
+                handler.bytes(url.into(), picture);
+                return drop(in_flight);
+            }
             let get = async {
                 if url.scheme() == "data" {
                     let (kind, body) = decode_data(&url)?;
@@ -948,6 +1012,104 @@ fn is_readable(response: &Response, start: &[u8]) -> bool {
     !is_empty_file && !start.iter().any(is_binary)
 }
 
+/// Whether an answer is a picture, although Ocelot may not know how to draw it.
+fn is_picture(response: &Response, start: &[u8]) -> bool {
+    use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+    if downloads::is_attachment(&response.disposition) || response.body.size > Some(MAX_BODY as u64)
+    {
+        return false;
+    }
+    match response.kind.as_str() {
+        // Nobody has said what it is.
+        "" | "application/octet-stream" => {
+            matches!(image::guess_format(start), Ok(Gif | Jpeg | Png | WebP))
+        }
+        kind => kind.starts_with("image/"),
+    }
+}
+
+/// How to lay out a picture so that all of it is on screen, and its size if it has one. Gives
+/// nothing if Ocelot cannot draw it.
+fn picture_style(bytes: &[u8]) -> Option<(String, Option<(u32, u32)>)> {
+    /// Small pictures grow until each of their pixels has a block of its own.
+    const GROWTH: u32 = 6;
+    /// Pictures that are this many times as high as wide would be too narrow to see anything, so
+    /// they only fit the width of the screen.
+    const STRIP: f64 = 3.0;
+    let Some((width, height)) = picture_size(bytes) else {
+        let is_svg = external::image_type(bytes) == Some("svg");
+        let style = "width: 100vw; height: 100vh; object-fit: contain";
+        return is_svg.then(|| (style.into(), None));
+    };
+    let ratio = f64::from(width) / f64::from(height);
+    let widest = u64::from(width) * u64::from(GROWTH);
+    let style = if ratio * STRIP < 1.0 {
+        format!("width: min(100vw, {width}px)")
+    } else {
+        format!("width: min(100vw, {widest}px, 100vh * {ratio})")
+    };
+    Some((style, Some((width, height))))
+}
+
+/// The width and height of a picture that is made of pixels.
+fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    use image::metadata::Orientation;
+    let reader = image::ImageReader::new(Cursor::new(bytes));
+    let mut decoder = reader.with_guessed_format().ok()?.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let is_turned = matches!(
+        decoder.orientation(),
+        Ok(Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH)
+    );
+    Some(if is_turned {
+        (height, width)
+    } else {
+        (width, height)
+    })
+    .filter(|(width, height)| *width > 0 && *height > 0)
+}
+
+/// A page that only has a picture.
+fn picture_page(mut response: Response, bytes: Vec<u8>, reuse: Reuse) -> Html {
+    if let Ok(format) = image::guess_format(&bytes) {
+        // The server may not know it.
+        response.kind = format.to_mime_type().into();
+    }
+    let name = downloads::file_name(&response);
+    let mut about = downloads::size_text(bytes.len() as u64);
+    let (style, size) = picture_style(&bytes).unwrap_or_default();
+    if let Some((width, height)) = size {
+        about = format!("{width} × {height}, {about}");
+    }
+    let title = escape(&format!("{name} ({about})"));
+    let text = format!(
+        "<!doctype html><title>{title}</title><style>body {{ margin: 0 }} \
+         img {{ display: block; margin: 0 auto; {style} }}</style><img src='data:,'>"
+    );
+    Html {
+        markup: text.into(),
+        problem: None,
+        asker: Asker {
+            page: response.url,
+            is_local: response.is_local,
+            reuse,
+        },
+        hiding: String::new(),
+        picture: Some(PictureFile {
+            name,
+            bytes: bytes.into(),
+            rows: 0,
+        }),
+    }
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;")
+}
+
 fn is_blank(bytes: &[u8]) -> bool {
     bytes.iter().all(u8::is_ascii_whitespace)
 }
@@ -1005,7 +1167,7 @@ fn to_markup(response: &Response, bytes: &[u8]) -> Option<Markup> {
             is_xml: kind.ends_with("xml") || (kind.is_empty() && start.starts_with("<?xml")),
         });
     }
-    let escaped = text.replace('&', "&amp;").replace('<', "&lt;");
+    let escaped = escape(&text);
     Some(Markup {
         text: format!("<!doctype html><pre style='white-space:pre-wrap'>\n{escaped}</pre>"),
         charset,

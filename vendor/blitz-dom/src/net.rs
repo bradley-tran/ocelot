@@ -591,11 +591,23 @@ impl NetHandler for ResourceHandler<ImageHandler> {
 
 impl ImageHandler {
     fn parse(&self, bytes: Bytes) -> Result<Resource, String> {
-        let image_err = match image::ImageReader::new(Cursor::new(&bytes))
-            .with_guessed_format()
-            .expect("IO errors impossible with Cursor")
-            .decode()
-        {
+        // Ocelot: turns pictures the way that they say is up, as browsers do.
+        let decode = || {
+            use image::ImageDecoder;
+            let mut limits = image::Limits::default();
+            let mut decoder = image::ImageReader::new(Cursor::new(&bytes))
+                .with_guessed_format()?
+                .into_decoder()?;
+            limits.reserve(decoder.total_bytes())?;
+            decoder.set_limits(limits)?;
+            let orientation = decoder.orientation();
+            let mut image = image::DynamicImage::from_decoder(decoder)?;
+            if let Ok(orientation) = orientation {
+                image.apply_orientation(orientation);
+            }
+            image::ImageResult::Ok(image)
+        };
+        let image_err = match decode() {
             Ok(image) => {
                 let width = image.width();
                 let height = image.height();

@@ -25,6 +25,7 @@ cargo run -- news.ycombinator.com
 | `f` | Label the links, fields and buttons on screen, then type a label to pick one |
 | `Tab` | Type in the next text field |
 | `i` | Label the images on screen, then type a label to open one in another program |
+| `y` | Save the picture that you have opened by itself |
 | `H` `L` | Go back or forward |
 | `o` `O` | Open an address, or edit the current one |
 | `r` | Load the page again |
@@ -53,7 +54,11 @@ To print a page as colored text instead, with `--js` to run its scripts first:
 cargo run -- --dump --color news.ycombinator.com | less -R
 ```
 
-### Saving files
+### Pictures and other files
+
+A link to a picture shows it as large as the screen allows. The status bar says how large it really is.
+Press `y` to save it, or `i` to open it in another program. Pictures that are very high and narrow, such
+as comics, use the width of the screen, and you can scroll down.
 
 When a link leads to something that Ocelot does not show, such as a PDF or an archive, it asks in the
 status bar whether to save it. `y` or `Enter` says yes, `n` or `Esc` says no. The page you are on stays,

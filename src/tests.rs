@@ -1338,6 +1338,7 @@ fn files_are_told_apart_from_pages() {
             "/feed" => ("application/rss+xml", b"<rss>"),
             "/a.pdf" => ("text/html", b"%PDF-1.7 text"),
             "/a.svg" => ("image/svg+xml", b"<svg>"),
+            "/a.avif" => ("image/avif", b"\0\0\0\x20ftypavif"),
             "/a.zip" => ("application/octet-stream", b"PK\x03\x04"),
             "/empty" => ("application/zip", b""),
             "/sheet" => ("text/csv\r\nContent-Disposition: attachment", b"a,b"),
@@ -1353,10 +1354,10 @@ fn files_are_told_apart_from_pages() {
         let request = Request::get(server.join(path).unwrap());
         runtime.block_on(page::Loader::forgetful().visit(request, manner(40)))
     };
-    for path in ["/page", "/log", "/feed", "/shown"] {
+    for path in ["/page", "/log", "/feed", "/shown", "/a.svg"] {
         assert!(matches!(visit(path), Ok(page::Visit::Page(_))), "{path}");
     }
-    for path in ["/a.pdf", "/a.svg", "/a.zip", "/empty", "/sheet"] {
+    for path in ["/a.pdf", "/a.avif", "/a.zip", "/empty", "/sheet"] {
         assert!(matches!(visit(path), Ok(page::Visit::File(_))), "{path}");
     }
     let error = visit("/broken").err().unwrap();
@@ -1374,4 +1375,161 @@ fn files_are_told_apart_from_pages() {
     let name = runtime.block_on(crate::downloads::finished(&mut all));
     let saved = std::fs::read(folder.0.join(name.unwrap()));
     assert_eq!(saved.unwrap(), PACKED);
+}
+
+/// A picture with a red upper half and a blue lower half.
+fn two_halves(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+    let picture = image::RgbImage::from_fn(width, height, |_, y| {
+        image::Rgb(if y < height / 2 {
+            [255, 0, 0]
+        } else {
+            [0, 0, 255]
+        })
+    });
+    let mut file = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut file, format).unwrap();
+    file.into_inner()
+}
+
+/// Whether a cell of a page is rather red than blue, or nothing if it is neither.
+fn is_red(page: &Page, col: usize, row: usize) -> Option<bool> {
+    let [red, green, blue] = page.painting.grid.background(col as i64, row as i64);
+    (red.abs_diff(blue) > 200 && green < 50).then_some(red > blue)
+}
+
+/// The columns and rows that a picture takes up at the start of a page.
+fn extent(page: &Page) -> (std::ops::Range<usize>, usize) {
+    let grid = &page.painting.grid;
+    let rows = (0..grid.height()).take_while(|row| {
+        let mut cols = 0..grid.cols;
+        cols.any(|col| is_red(page, col, *row).is_some())
+    });
+    let mut cols = (0..grid.cols).filter(|col| is_red(page, *col, 0).is_some());
+    let first = cols.next().unwrap();
+    (first..cols.next_back().unwrap() + 1, rows.count())
+}
+
+#[test]
+fn pictures_can_be_opened_by_themselves() {
+    use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+    let (server, _requests) = serve_with(|request| {
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        let (kind, body) = match path {
+            "/wide.png" => ("image/png", two_halves(1600, 320, Png)),
+            "/high.jpg" => ("image/jpeg", two_halves(300, 600, Jpeg)),
+            "/small.gif" => ("image/gif", two_halves(32, 16, Gif)),
+            "/strip.webp" => ("image/webp", two_halves(80, 1600, WebP)),
+            "/unknown" => ("application/octet-stream", two_halves(1600, 320, Png)),
+            "/saved" => (
+                "image/png\r\nContent-Disposition: attachment",
+                two_halves(9, 9, Png),
+            ),
+            "/a%3Cb%3E&.svg" => (
+                "image/svg+xml",
+                b"<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>\
+                  <rect width='10' height='5' fill='#f00'/><rect y='5' width='10' height='5' fill='#00f'/></svg>"
+                    .to_vec(),
+            ),
+            _ => ("image/png", b"\x89PNG\r\n\x1a\n broken".to_vec()),
+        };
+        let head = format!("200 OK\r\nContent-Type: {kind}\r\n\r\n");
+        [head.as_bytes(), &body].concat()
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let visit = |path: &str| {
+        let request = Request::get(server.join(path).unwrap());
+        // Scripts are of no use here, even if the user has turned them on for the site.
+        let mut manner = manner(100);
+        manner.scripts = page::Allow::All;
+        runtime
+            .block_on(page::Loader::forgetful().visit(request, manner))
+            .unwrap()
+    };
+    // The screen has 100x40 cells of 8x16 pixels.
+    for (path, title, cols, rows) in [
+        ("/wide.png", "wide.png (1600 × 320, ", 0..100, 10),
+        ("/unknown", "unknown.png (1600 × 320, ", 0..100, 10),
+        ("/high.jpg", "high.jpg (300 × 600, ", 30..70, 40),
+        ("/small.gif", "small.gif (32 × 16, ", 38..62, 6),
+        ("/strip.webp", "strip.webp (80 × 1600, ", 45..55, 100),
+        ("/a%3Cb%3E&.svg", "a<b>&.svg (", 10..90, 40),
+    ] {
+        let page::Visit::Page(page) = visit(path) else {
+            panic!("{path} is not shown")
+        };
+        assert!(page.title.starts_with(title), "{}", page.title);
+        assert_eq!(extent(&page), (cols.clone(), rows), "{path}");
+        assert_eq!(page.painting.grid.height(), rows, "{path}");
+        let middle = cols.start + cols.len() / 2;
+        assert_eq!(is_red(&page, middle, 0), Some(true), "{path}");
+        assert_eq!(is_red(&page, middle, rows - 1), Some(false), "{path}");
+    }
+    for path in ["/saved", "/broken.png"] {
+        assert!(matches!(visit(path), page::Visit::File(_)), "{path}");
+    }
+
+    // They always fit the window.
+    let page::Visit::Page(mut page) = visit("/high.jpg") else {
+        panic!("it is not shown")
+    };
+    assert!(page.fits(100, 40) && !page.fits(100, 20));
+    page.refit(100, 20, 0).unwrap();
+    assert_eq!(extent(&page), (40..60, 20));
+    assert!(page.fits(100, 20));
+}
+
+#[test]
+fn pictures_can_be_local_files() {
+    let folder = crate::files::Temp::new("pictures");
+    std::fs::create_dir_all(&folder.0).unwrap();
+    let load = |name: &str, bytes: &[u8]| {
+        let path = folder.0.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let request = Request::get(Url::from_file_path(path).unwrap());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(page::Loader::forgetful().load(request, manner(100)))
+    };
+    let png = two_halves(20, 20, image::ImageFormat::Png);
+    assert!(
+        load("a", &png)
+            .unwrap()
+            .title
+            .starts_with("a.png (20 × 20, ")
+    );
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
+    assert_eq!(load("a.svg", svg).unwrap().title, "a.svg (41 bytes)");
+    // This is how some other pictures start.
+    let text = load("text", b"BMW is a company").unwrap();
+    assert!(text.painting.grid.to_text().contains("BMW is a company"));
+}
+
+#[test]
+fn photos_are_shown_upright() {
+    let mut photo = two_halves(160, 160, image::ImageFormat::Jpeg);
+    // The camera was turned to the left, so the top of the photo is on its right side.
+    let note =
+        b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    photo.splice(2..2, note.iter().copied());
+    let (server, _requests) = serve_with(move |request| {
+        let (kind, body) = match request.starts_with("GET / ") {
+            true => (
+                "text/html",
+                b"<body style='margin:0'><img src=/a.jpg>".to_vec(),
+            ),
+            false => ("image/jpeg", photo.clone()),
+        };
+        [
+            format!("200 OK\r\nContent-Type: {kind}\r\n\r\n").as_bytes(),
+            &body,
+        ]
+        .concat()
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for path in ["", "a.jpg"] {
+        let request = Request::get(server.join(path).unwrap());
+        let load = page::Loader::forgetful().load(request, manner(20));
+        let page = runtime.block_on(load).unwrap();
+        let sides = [1, 18].map(|col| is_red(&page, col, 5));
+        assert_eq!(sides, [Some(false), Some(true)], "{path}");
+    }
 }

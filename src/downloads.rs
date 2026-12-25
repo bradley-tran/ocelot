@@ -56,6 +56,16 @@ impl Offer {
         }
     }
 
+    /// A file that is here already.
+    pub fn of(name: String, bytes: Vec<u8>) -> Self {
+        Self {
+            name,
+            body: bytes.into(),
+            since: Instant::now(),
+            origin: None,
+        }
+    }
+
     /// How many bytes it has, if the server says so.
     pub fn size(&self) -> Option<u64> {
         self.body.size
@@ -268,7 +278,7 @@ pub fn was_unpacked(response: &Response, start: &[u8]) -> bool {
 }
 
 /// What to call a file. The server may give it a name, and its address has one too.
-fn file_name(response: &Response) -> String {
+pub fn file_name(response: &Response) -> String {
     let given = given_name(&response.disposition).map(|name| clean_name(&name));
     if let Some(name) = given.filter(|name| !name.is_empty()) {
         return with_ending(&name, &response.kind, false);

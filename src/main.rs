@@ -63,6 +63,7 @@ Keys:
   f                  Label the links, fields and buttons on screen, then type a label to pick one
   Tab                Type in the next text field
   i                  Label the images on screen, then type a label to open one in another program
+  y                  Save the picture that you have opened by itself
   H L                Go back or forward
   o O                Open an address, or edit the current one
   r R                Load the page again, or load everything again without reusing any files

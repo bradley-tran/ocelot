@@ -59,7 +59,7 @@ impl Drop for Exports {
     }
 }
 
-fn image_type(bytes: &[u8]) -> Option<&'static str> {
+pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
     if let Ok(format) = image::guess_format(bytes) {
         return format.extensions_str().first().copied();
     }

@@ -19,9 +19,11 @@ What is different from the original:
 - `node_to_paint_order` in `src/layout/paint_tree.rs` draws a box that floats and has a `position` in the
   order of the page. The original drew it over what the page puts on top of it, such as the labels of a
   map.
+- `ImageHandler::parse` in `src/net.rs` turns photos the way that the camera has noted. The original
+  showed many photos from phones sideways.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a
 new copy with the same changes, unless it does this itself. These tests fail without them:
 `tables_have_captions`, `captions_leave_the_columns_of_a_table_alone`,
-`everything_in_a_table_is_shown`, `pictures_in_frames_are_shown`, `boxes_that_float_can_have_labels` and
-`scripts_can_change_tables`.
+`everything_in_a_table_is_shown`, `pictures_in_frames_are_shown`, `boxes_that_float_can_have_labels`,
+`scripts_can_change_tables` and `photos_are_shown_upright`.

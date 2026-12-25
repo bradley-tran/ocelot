@@ -590,3 +590,40 @@ fn saving_can_be_stopped() {
     drop(session);
     assert!(!part.exists());
 }
+
+#[test]
+fn pictures_can_be_saved() {
+    const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>";
+    let server = serve(&[
+        (
+            "/",
+            "200 OK\r\nContent-Type: text/html\r\n\r\n<a href=/a.svg>one</a>",
+        ),
+        (
+            "/a.svg",
+            "200 OK\r\nContent-Type: image/svg+xml\r\n\r\n\
+             <svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>",
+        ),
+    ]);
+    let folder = files::Temp::new("picture");
+    let mut session = Session::open(&server);
+    session.viewer.folder = Some(folder.0.clone());
+    session.until_shown("one");
+    // There is no picture yet.
+    session.press("y");
+    assert!(session.viewer.downloads.is_empty());
+    session.pick("one");
+    session.until_shown("a.svg (62 bytes)");
+    assert!(screen(&session.viewer).contains("y:save"));
+    session.press("y");
+    session.until_shown("Saved a.svg in ");
+    assert_eq!(
+        std::fs::read_to_string(folder.0.join("a.svg")).unwrap(),
+        SVG
+    );
+    // It is a page like any other.
+    session.press("H");
+    assert!(screen(&session.viewer).contains("one"));
+    session.press("L");
+    assert!(screen(&session.viewer).contains("y:save"));
+}

@@ -131,6 +131,65 @@ fn pages_do_not_end_after_one_screen() {
 }
 
 #[test]
+fn what_boxes_cut_off_does_not_make_pages_longer() {
+    let height = |html: &str| open(html, 20).painting.grid.height();
+    // Code editors have an area like this for their lines.
+    let huge = "<div style='position:absolute;width:9999999px;height:9999999px'>text</div>";
+    let tall = "<div style='height:3200px'>text</div>";
+    for (style, content) in [
+        ("position:relative;overflow:hidden", huge),
+        ("position:absolute;top:16px;overflow:hidden", huge),
+        ("transform:translate(0,16px);overflow:hidden", huge),
+        ("overflow:hidden", tall),
+        ("overflow:auto", tall),
+        ("overflow-y:clip", tall),
+    ] {
+        let html = format!("<p>one<div style='height:32px;{style}'>{content}</div><p>two");
+        assert!(height(&html) < 12, "{style}: {}", height(&html));
+    }
+    // These are not cut off.
+    for (style, content) in [
+        ("position:relative", tall),
+        ("overflow-x:clip", tall),
+        (
+            "overflow:hidden",
+            "<div style='position:absolute;top:0;height:3200px'>text</div>",
+        ),
+    ] {
+        let html = format!("<p>one<div style='height:32px;{style}'>{content}</div><p>two");
+        assert!(height(&html) >= 200, "{style}: {}", height(&html));
+    }
+}
+
+#[test]
+fn pages_are_long_enough_for_all_that_is_drawn() {
+    // Some sites have everything in an area of their own that scrolls.
+    let html = |area: &str, inner: &str| {
+        let rows = "<p>word".repeat(50);
+        format!(
+            "<style>html, body {{ height: 100%; margin: 0 }}</style>\
+            <div style='height:320px;{area}'><div style='position:relative;{inner}'>{rows}<p>last</div></div>"
+        )
+    };
+    let in_front = html("overflow:auto", "z-index:1");
+    assert_eq!(lines(&in_front, 20).last().unwrap(), "last");
+    let deeper = html("overflow:hidden", "z-index:1;height:100%;overflow:visible");
+    assert_eq!(lines(&deeper, 20).last().unwrap(), "last");
+    // Nothing of this can be read.
+    for inner in [
+        "z-index:1;opacity:0",
+        "z-index:1;visibility:hidden",
+        "z-index:1;left:-9999px",
+        "",
+    ] {
+        let page = open(&html("overflow:auto", inner), 20);
+        assert!(page.painting.is_valid());
+        let height = page.painting.grid.height();
+        assert!(height <= 40, "{inner}: {height}");
+    }
+}
+
+#[test]
 fn hidden_text_is_not_drawn() {
     let html = "<p>seen<span style='display:none'>gone</span></p>\
         <p style='visibility:hidden'>gone <b style='visibility:visible'>kept</b></p>\
@@ -543,6 +602,20 @@ fn anchors_know_their_row() {
         (Some(0), Some(1), Some(3))
     );
     assert_eq!(row("missing"), None);
+}
+
+#[test]
+fn anchors_are_never_outside_of_the_page() {
+    // The second one is where the box ends that cuts it off, and the last one beyond the longest page.
+    let html = "<body style='margin:0'><p style='margin:0' id=top>one</p>\
+        <div style='height:32px;overflow:hidden'><div style='height:3200px'></div><p id=cut>two</div>three";
+    let page = open(html, 20);
+    assert!(page.painting.is_valid());
+    assert_eq!(page.painting.grid.height(), 4);
+    assert_eq!(page.painting.anchors["cut"], 3);
+    let page = open("<div style='height:9999999px'></div><p id=end>end", 20);
+    assert!(page.painting.is_valid());
+    assert_eq!(page.painting.anchors["end"], page.painting.grid.height());
 }
 
 #[test]

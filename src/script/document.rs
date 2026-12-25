@@ -159,6 +159,8 @@ pub struct Document {
     is_stale: bool,
     /// What [`float_places`] gave at the last drawing.
     float_places: Vec<u64>,
+    /// How long the page is, if someone has asked since the last layout.
+    height: Option<f64>,
     /// Whether the user may be looking at something that is out of date.
     pub has_changed: bool,
     /// Which part of the page is on screen, in pixels.
@@ -185,6 +187,7 @@ impl Document {
             in_use: 0,
             is_stale: true,
             float_places: Vec::new(),
+            height: None,
             has_changed: true,
             scroll: 0.0,
             has_scrolled: false,
@@ -220,6 +223,7 @@ impl Document {
     /// Makes styles and positions match what scripts have changed.
     fn lay_out(&mut self) {
         if self.is_stale {
+            self.height = None;
             self.mark_replaced();
             if guarded(|| self.doc.resolve_at_frame_time()).is_err() {
                 // Updating only what has changed is new in Blitz, and has more bugs than the rest.
@@ -229,6 +233,12 @@ impl Document {
             // It does nothing while stylesheets are missing.
             self.is_stale = self.doc.has_pending_critical_resources();
         }
+    }
+
+    /// How long the page is, in pixels.
+    fn height(&mut self) -> f64 {
+        self.lay_out();
+        *self.height.get_or_insert_with(|| paint::height(&self.doc))
     }
 
     /// Makes the next layout look at the styles of the whole page. Blitz only does that for what
@@ -249,6 +259,7 @@ impl Document {
         if float_places(&self.doc) == self.float_places {
             return;
         }
+        self.height = None;
         let is_incremental = self.doc.incremental_layout();
         self.doc.set_incremental_layout(false);
         self.doc.resolve_at_frame_time();
@@ -766,7 +777,7 @@ impl Document {
         let mut width = f64::from(size.width - border.left - border.right);
         let mut height = f64::from(size.height - border.top - border.bottom);
         let all = node.scrollable_overflow();
-        let whole = (all.x1.max(width), all.y1.max(height));
+        let mut whole = (all.x1.max(width), all.y1.max(height));
         if self
             .doc
             .try_root_element()
@@ -774,6 +785,7 @@ impl Document {
         {
             let (wide, high) = self.doc.viewport().window_size;
             (width, height) = (wide.into(), high.into());
+            whole.1 = self.height();
         }
         vec![
             width,
@@ -1288,11 +1300,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             vec![f64::from(width), f64::from(height), it.scroll]
         };
         scroll_to = |it, y: f64| {
-            it.lay_out();
-            let height = it.doc.try_root_element().map_or(0.0, |root| {
-                root.scrollable_overflow().y1.max(root.final_layout().size.height.into())
-            });
-            let end = height - f64::from(it.doc.viewport().window_size.1);
+            let end = it.height() - f64::from(it.doc.viewport().window_size.1);
             let y = y.min(end).max(0.0);
             it.has_scrolled |= y != it.scroll;
             it.scroll = y;

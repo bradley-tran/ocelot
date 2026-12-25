@@ -162,7 +162,7 @@ impl Running {
     fn next(&mut self) {
         match wire::read(&mut self.page).unwrap() {
             FromPage::View(view) => {
-                assert!(view.painting.grid.is_valid());
+                assert!(view.painting.is_valid());
                 self.view = Some(*view);
                 self.tell(ToPage::Seen);
             }
@@ -1306,6 +1306,30 @@ fn a_script_that_never_ends_is_stopped() {
     );
     assert!(page.log.contains(&"log: next".into()));
     assert!(page.text().contains("Text"));
+}
+
+#[test]
+fn the_height_of_a_page_follows_what_boxes_cut_off() {
+    let log = logged(
+        "<div id=around><div id=box style='height:32px'><div style='height:3200px'>text</div></div></div><script>
+        const heights = () => [document.documentElement.scrollHeight > 3000, around.scrollHeight > 3000, box.scrollHeight].join();
+        console.log(heights());
+        for (const value of ['hidden', 'visible', 'auto', '']) { box.style.overflow = value; console.log(heights()); }
+        box.style.overflow = 'hidden'; heights(); box.firstChild.style.height = '6400px'; console.log(heights());
+        </script>",
+    );
+    let (cut_off, shown) = ("false,false,3200", "true,true,3200");
+    let last = "false,false,6400";
+    assert_eq!(log, [shown, cut_off, shown, cut_off, shown, last]);
+    // What is drawn anyway counts for the page, which has to be able to get there.
+    let log = logged(
+        "<div style='height:32px;overflow:auto'><div id=front style='position:relative;height:3200px'><br>text<p style='margin-top:3000px'>last</div></div><script>
+        const height = () => document.documentElement.scrollHeight > 3000;
+        console.log(height()); front.style.zIndex = 1; console.log(height()); scrollTo(0, 2000); console.log(scrollY);
+        front.style.zIndex = 'auto'; console.log(height()); scrollTo(0, 2000); console.log(scrollY);
+        </script>",
+    );
+    assert_eq!(log, ["false", "true", "2000", "false", "0"]);
 }
 
 #[test]

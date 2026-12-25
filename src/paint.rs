@@ -166,9 +166,7 @@ pub fn paint(
         pieces: 0,
     };
     if let Some(root) = doc.try_root_element() {
-        let height = f64::from(root.final_layout().size.height);
-        let height = root.scrollable_overflow().y1.max(height);
-        let rows = (height / CELL_H).ceil().clamp(0.0, MAX_ROWS) as usize;
+        let rows = (height(doc) / CELL_H).ceil().clamp(0.0, MAX_ROWS) as usize;
         painter.grid = Grid::new(cols, rows, canvas_color(doc, root));
         painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, f64::MAX));
         painter.replaced_boxes();
@@ -182,6 +180,135 @@ pub fn paint(
         anchors: painter.anchors,
         rows: painter.rows,
     }
+}
+
+/// How long a page is, in pixels.
+pub fn height(doc: &BaseDocument) -> f64 {
+    let Some(root) = doc.try_root_element() else {
+        return 0.0;
+    };
+    let height = f64::from(root.final_layout().size.height);
+    let height = root.scrollable_overflow().y1.max(height);
+    // What a box cuts off does not make the page longer. But if the page has moved something in there in
+    // front of others, it is drawn all the same, because it may be all that there is to read.
+    let width = doc.viewport().window_size.0.into();
+    let everything = Rect::new(0.0, 0.0, width, f64::MAX);
+    height.max(end_of_content(doc, root, Point::ZERO, everything))
+}
+
+/// Where the last thing ends that the user can read or use in an element. This goes through the page
+/// like [`Painter::element`] does.
+fn end_of_content(doc: &BaseDocument, node: &Node, origin: Point, clip: Rect) -> f64 {
+    let Some((element, style)) = node.element_data().zip(node.primary_styles()) else {
+        return 0.0;
+    };
+    let border_box = border_box(node, origin);
+    if style.clone_display().outside() == DisplayOutside::None
+        || style.get_effects().opacity == 0.0
+        || is_clipped_away(&style, border_box.size())
+    {
+        return 0.0;
+    }
+    let inside = clip_inside(doc, node, &style, border_box, clip);
+    let mut end = 0.0_f64;
+    if style.get_inherited_box().visibility == Visibility::Visible {
+        let layout = node.unrounded_layout();
+        let text = element.inline_layout_data.as_ref();
+        let text = text.filter(|text| node.flags.is_inline_root() && !text.text.trim().is_empty());
+        let text = text.map(|text| {
+            let top = border_box.y0 + f64::from(layout.border.top + layout.padding.top);
+            let bottom = top + f64::from(text.block_offset + text.layout.height());
+            Rect::new(border_box.x0, top, border_box.x1, bottom).intersect(inside)
+        });
+        let is_thing = element.image_data().is_some() || Control::of(node).is_some();
+        let thing = is_thing.then(|| border_box.intersect(clip));
+        for seen in [text, thing].into_iter().flatten() {
+            if seen.width() >= SMALLEST_ICON && seen.height() >= SMALLEST_ICON {
+                end = end.max(seen.y1);
+            }
+        }
+    }
+    let origin = origin_inside(node, border_box);
+    each_child(node, |id| {
+        if let Some(child) = doc.get_node(id) {
+            let origin = origin_of_child(doc, child, node, origin);
+            end = end.max(end_of_content(doc, child, origin, inside));
+        }
+    });
+    end
+}
+
+/// Where an element is, if the box that contains it starts at `origin`.
+fn border_box(node: &Node, origin: Point) -> Rect {
+    // The final layout has whole pixels, but only for boxes. Text would sometimes end up in another
+    // row than its background, which then covers what is there.
+    let layout = node.unrounded_layout();
+    let shift = node
+        .transform()
+        .as_deref()
+        .map_or(Vec2::ZERO, |t| t.translation());
+    let origin = origin + Vec2::new(layout.location.x.into(), layout.location.y.into()) + shift;
+    let size = Size::new(layout.size.width.into(), layout.size.height.into());
+    Rect::from_origin_size(origin, size)
+}
+
+/// What can be seen of what is in an element.
+fn clip_inside(
+    doc: &BaseDocument,
+    node: &Node,
+    style: &ComputedValues,
+    border_box: Rect,
+    clip: Rect,
+) -> Rect {
+    // The whole page scrolls instead of its root and body, which are often only one screen high.
+    let root = doc.try_root_element().map(|root| root.id);
+    let is_page = Some(node.id) == root || (tag(node) == "body" && node.parent == root);
+    if is_page {
+        clip
+    } else {
+        clip_overflow(style, border_box, clip)
+    }
+}
+
+/// Where the box starts that contains what is in an element.
+fn origin_inside(node: &Node, border_box: Rect) -> Point {
+    let scroll = node.scroll_offset();
+    border_box.origin() - Vec2::new(scroll.x, scroll.y)
+}
+
+/// Goes through what belongs to the drawing of an element, from back to front.
+fn each_child(node: &Node, mut work: impl FnMut(NodeId)) {
+    let stacking = node.stacking_context.as_deref();
+    let below = stacking
+        .into_iter()
+        .flat_map(|s| s.neg_z_hoisted_children());
+    let above = stacking
+        .into_iter()
+        .flat_map(|s| s.pos_z_hoisted_children());
+    for child in below {
+        work(child.node_id);
+    }
+    for id in node.paint_children.borrow().iter().flatten() {
+        work(*id);
+    }
+    for child in above {
+        work(child.node_id);
+    }
+}
+
+/// Where the box starts that contains an element. The element belongs to the drawing of `painter`, but
+/// may be laid out inside of something that comes in between.
+fn origin_of_child(doc: &BaseDocument, node: &Node, painter: &Node, mut origin: Point) -> Point {
+    let mut outer = node.containing_block();
+    while let Some(between) = outer.filter(|id| *id != painter.id) {
+        let Some(between) = doc.get_node(between) else {
+            break;
+        };
+        let (location, scroll) = (between.unrounded_layout().location, between.scroll_offset());
+        origin += Vec2::new(location.x.into(), location.y.into()) - Vec2::new(scroll.x, scroll.y);
+        outer = between.containing_block();
+    }
+    origin
 }
 
 /// The page background comes from the root element, or from the body if the root has none.
@@ -255,17 +382,11 @@ impl<'a> Painter<'a> {
             return;
         }
 
-        // The final layout has whole pixels, but only for boxes. Text would sometimes end up in another
-        // row than its background, which then covers what is there.
         let layout = node.unrounded_layout();
-        let shift = node
-            .transform()
-            .as_deref()
-            .map_or(Vec2::ZERO, |t| t.translation());
-        let origin = origin + Vec2::new(layout.location.x.into(), layout.location.y.into()) + shift;
-        let size = Size::new(layout.size.width.into(), layout.size.height.into());
-        let border_box = Rect::from_origin_size(origin, size);
-        self.anchor(node, cell_row(origin.y));
+        let border_box = border_box(node, origin);
+        let (origin, size) = (border_box.origin(), border_box.size());
+        // What a box cuts off is found at the edge of the box.
+        self.anchor(node, cell_row(origin.y.min(clip.y1).max(clip.y0)));
         if is_clipped_away(&style, size) {
             return;
         }
@@ -296,16 +417,8 @@ impl<'a> Painter<'a> {
             }
         }
 
-        // The whole page scrolls instead of its root and body, which are often only one screen high.
-        let root = self.doc.try_root_element().map(|root| root.id);
-        let is_page = Some(node.id) == root || (tag(node) == "body" && node.parent == root);
-        let clip = if is_page {
-            clip
-        } else {
-            clip_overflow(&style, border_box, clip)
-        };
-        let scroll = node.scroll_offset();
-        let scrolled = origin - Vec2::new(scroll.x, scroll.y);
+        let clip = clip_inside(self.doc, node, &style, border_box, clip);
+        let scrolled = origin_inside(node, border_box);
         let content = scrolled
             + Vec2::new(
                 (layout.border.left + layout.padding.left).into(),
@@ -592,41 +705,17 @@ impl<'a> Painter<'a> {
         })
     }
 
+    /// Draws what belongs to the drawing of an element.
     fn children(&mut self, node: &Node, origin: Point, clip: Rect) {
-        let stacking = node.stacking_context.as_deref();
-        let below = stacking
-            .into_iter()
-            .flat_map(|s| s.neg_z_hoisted_children());
-        let above = stacking
-            .into_iter()
-            .flat_map(|s| s.pos_z_hoisted_children());
-        for child in below {
-            self.child(child.node_id, node, origin, clip);
-        }
-        for id in node.paint_children.borrow().iter().flatten() {
-            self.child(*id, node, origin, clip);
-        }
-        for child in above {
-            self.child(child.node_id, node, origin, clip);
-        }
+        each_child(node, |id| {
+            if let Some(child) = self.doc.get_node(id) {
+                let origin = origin_of_child(self.doc, child, node, origin);
+                self.child(child, origin, clip);
+            }
+        });
     }
 
-    /// Draws an element that belongs to the drawing of another one, but may be laid out inside of
-    /// something that comes in between.
-    fn child(&mut self, id: NodeId, painter: &Node, mut origin: Point, clip: Rect) {
-        let Some(node) = self.doc.get_node(id) else {
-            return;
-        };
-        let mut outer = node.containing_block();
-        while let Some(between) = outer.filter(|id| *id != painter.id) {
-            let Some(between) = self.doc.get_node(between) else {
-                break;
-            };
-            let (location, scroll) = (between.unrounded_layout().location, between.scroll_offset());
-            origin +=
-                Vec2::new(location.x.into(), location.y.into()) - Vec2::new(scroll.x, scroll.y);
-            outer = between.containing_block();
-        }
+    fn child(&mut self, node: &Node, origin: Point, clip: Rect) {
         let around = self.is_label;
         self.is_label = self.is_label(node);
         self.element(node, origin, clip);
@@ -891,7 +980,7 @@ impl<'a> Painter<'a> {
         // Table rows and inline elements are not drawn on their own. They start where the first
         // thing inside them does, so record them together with it.
         let mut current = Some(node);
-        let row = usize::try_from(row).unwrap_or(0);
+        let row = usize::try_from(row).unwrap_or(0).min(self.grid.height());
         while let Some(node) = current.filter(|node| self.anchored.insert(node.id)) {
             self.rows.push(Start { node: node.id, row });
             for name in [attr(node, "id"), attr(node, "name")].into_iter().flatten() {

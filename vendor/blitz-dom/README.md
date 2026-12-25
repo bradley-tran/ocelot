@@ -21,9 +21,13 @@ What is different from the original:
   map.
 - `ImageHandler::parse` in `src/net.rs` turns photos the way that the camera has noted. The original
   showed many photos from phones sideways.
+- `overflow_to_pass_on` in `src/resolve.rs` leaves out what a box cuts off when it works out how large the
+  boxes around it are. In the original, pages with a code editor were hundreds of thousands of rows long.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a
 new copy with the same changes, unless it does this itself. These tests fail without them:
 `tables_have_captions`, `captions_leave_the_columns_of_a_table_alone`,
 `everything_in_a_table_is_shown`, `pictures_in_frames_are_shown`, `boxes_that_float_can_have_labels`,
-`scripts_can_change_tables` and `photos_are_shown_upright`.
+`scripts_can_change_tables`, `photos_are_shown_upright`,
+`what_boxes_cut_off_does_not_make_pages_longer` and
+`the_height_of_a_page_follows_what_boxes_cut_off`.

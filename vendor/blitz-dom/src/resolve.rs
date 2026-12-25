@@ -223,7 +223,7 @@ impl BaseDocument {
                 transform *= *t
             }
 
-            let overflow = *node.scrollable_overflow();
+            let overflow = self.overflow_to_pass_on(node_id, *node.scrollable_overflow());
             return transform.transform_rect_bbox(overflow);
         }
 
@@ -278,7 +278,40 @@ impl BaseDocument {
             Affine::translate((scaled_x, scaled_y))
         };
 
-        full.transform_rect_bbox(overflow)
+        full.transform_rect_bbox(self.overflow_to_pass_on(node_id, overflow))
+    }
+
+    /// Added for Ocelot: how much of the overflow of a box counts for the boxes around it. What the box
+    /// cuts off or lets people scroll to does not make anything else larger. The page scrolls in place
+    /// of its body, so all of the body counts.
+    fn overflow_to_pass_on(&self, node_id: NodeId, mut overflow: Rect) -> Rect {
+        use style::values::computed::Overflow;
+
+        let node = &self.nodes[node_id];
+        let Some(style) = node.primary_styles() else {
+            return overflow;
+        };
+        let is_visible = |overflow| matches!(overflow, Overflow::Visible);
+        let (x, y) = (style.get_box().overflow_x, style.get_box().overflow_y);
+        let is_body_of_page = || {
+            node.data
+                .is_element_with_tag_name(&markup5ever::local_name!("body"))
+                && node
+                    .parent
+                    .is_some_and(|parent| self.nodes[parent].is_root_element())
+        };
+        if (is_visible(x) && is_visible(y)) || is_body_of_page() {
+            return overflow;
+        }
+        let scale = self.viewport.scale_f64();
+        let size = node.final_layout().size;
+        if !is_visible(x) {
+            (overflow.x0, overflow.x1) = (0.0, f64::from(size.width) * scale);
+        }
+        if !is_visible(y) {
+            (overflow.y0, overflow.y1) = (0.0, f64::from(size.height) * scale);
+        }
+        overflow
     }
 
     /// Ensure that the layout_children field is populated for all nodes

@@ -1,18 +1,24 @@
 //! Corrects a page where Blitz's layout differs from what CSS asks for.
 
-use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeData, NodeId};
+use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeData, NodeId, qual_name};
+use style::computed_values::box_sizing::T as BoxSizing;
 use style::properties::ComputedValues;
 use style::values::computed::{LengthPercentage, Margin};
 use style::values::generics::position::PreferredRatio;
 use style::values::specified::box_::DisplayOutside;
 
 use crate::cell_font::CELL_W;
+use crate::dom::{attr, inside, tag};
+use crate::forms::{self, Control};
+use crate::screen::width;
 
 /// Applies every correction. The page must have been laid out once, because the corrections depend
 /// on its computed styles.
 pub fn apply(doc: &mut BaseDocument) {
+    fill_controls(doc);
     space_inline_elements(doc);
     reserve_image_space(doc);
+    size_fields(doc);
     refit(doc);
 }
 
@@ -152,28 +158,116 @@ fn inline_edges(style: &ComputedValues) -> (f64, f64) {
     )
 }
 
+/// Gives form controls a label, or empty space for the value that is drawn over it, where Blitz
+/// would leave them without a size.
+fn fill_controls(doc: &mut BaseDocument) {
+    const FIELD_WIDTH: usize = 20;
+    const WIDEST_MENU: usize = 40;
+    // Blitz makes room for these itself, but only if they are in lower case.
+    const KNOWN_FIELDS: [&str; 7] = [
+        "text", "password", "email", "number", "search", "tel", "url",
+    ];
+    let space = |cells| "\u{a0}".repeat(cells);
+    let (mut kinds, mut labels) = (Vec::new(), Vec::new());
+    for node in inside(doc, doc.root_node().id) {
+        let Some(control) = Control::of(node) else {
+            continue;
+        };
+        let kind = attr(node, "type").unwrap_or("text");
+        let known_kind = kind.to_ascii_lowercase();
+        if tag(node) == "input" && known_kind != kind {
+            kinds.push((node.id, known_kind.clone()));
+        }
+        let label = match control {
+            Control::Select => {
+                let choices = forms::choices(doc, node);
+                let widths = choices.iter().map(|choice| width(&choice.label));
+                // Several choices are shown side by side, with a comma and a space in between.
+                let needed = if forms::takes_several(node) {
+                    widths.map(|width| width + 2).sum()
+                } else {
+                    widths.max().unwrap_or(0)
+                };
+                space(needed.min(WIDEST_MENU) + 2)
+            }
+            Control::File => "No file chosen".into(),
+            Control::Submit | Control::Reset if tag(node) == "input" => {
+                let has_label = !node.children.is_empty();
+                let default = if control == Control::Reset {
+                    "Reset"
+                } else {
+                    "Submit"
+                };
+                let name = if known_kind == "image" {
+                    "alt"
+                } else {
+                    "value"
+                };
+                match attr(node, name) {
+                    _ if has_label => continue,
+                    Some(label) => label.to_owned(),
+                    None => default.into(),
+                }
+            }
+            Control::Text {
+                multiline: false, ..
+            } if !KNOWN_FIELDS.contains(&&*known_kind) => space(FIELD_WIDTH),
+            _ => continue,
+        };
+        labels.push((node.id, label));
+    }
+    for (control, kind) in kinds {
+        doc.mutate()
+            .set_attribute(control, qual_name!("type"), &kind);
+    }
+    for (control, label) in labels {
+        let text = doc.create_text_node(&label);
+        doc.mutate().append_children(control, &[text]);
+    }
+}
+
+/// Makes text fields as wide as the page says in characters, unless its styles set a width. Blitz
+/// only looks at the styles.
+fn size_fields(doc: &mut BaseDocument) {
+    const DEFAULT: usize = 20;
+    let mut widths = Vec::new();
+    for node in inside(doc, doc.root_node().id) {
+        let name = match Control::of(node) {
+            Some(Control::Text { multiline, .. }) if multiline => "cols",
+            Some(Control::Text { .. }) => "size",
+            _ => continue,
+        };
+        let Some(style) = node.primary_styles() else {
+            continue;
+        };
+        if !style.get_position().width.is_auto() {
+            continue;
+        }
+        let size = attr(node, name).and_then(|size| size.trim().parse().ok());
+        let size: usize = size
+            .filter(|size| (1..1000).contains(size))
+            .unwrap_or(DEFAULT);
+        let mut width = size as f64 * CELL_W;
+        if style.clone_box_sizing() == BoxSizing::BorderBox {
+            let layout = node.final_layout();
+            let inset = layout.padding + layout.border;
+            width += f64::from(inset.left + inset.right);
+        }
+        widths.push((node.id, width));
+    }
+    for (field, width) in widths {
+        doc.set_style_property(field, "width", &format!("{width}px"));
+    }
+}
+
 /// Gives images the shape that their `width` and `height` attributes promise. Blitz only learns it
 /// from the image itself, so the page would jump when an image arrives late.
 fn reserve_image_space(doc: &mut BaseDocument) {
     let mut shapes = Vec::new();
-    let mut pending: Vec<NodeId> = doc
-        .try_root_element()
-        .map(|root| root.id)
-        .into_iter()
-        .collect();
-    while let Some(node) = pending.pop().and_then(|id| doc.get_node(id)) {
-        pending.extend(&node.children);
-        let Some(element) = node.element_data().filter(|e| &*e.name.local == "img") else {
-            continue;
-        };
+    for node in inside(doc, doc.root_node().id).filter(|node| tag(node) == "img") {
         let size = |name: &str| {
-            let attrs = element.attrs().iter();
-            let value = attrs
-                .filter(|attr| &*attr.name.local == name)
-                .map(|attr| &*attr.value);
-            value
-                .filter_map(|value| value.trim().parse::<f64>().ok())
-                .find(|size| *size > 0.0)
+            let value = attr(node, name)?.trim().parse::<f64>().ok();
+            value.filter(|size| *size > 0.0)
         };
         let has_ratio = node
             .primary_styles()
@@ -206,20 +300,12 @@ fn widen_tables(doc: &mut BaseDocument) {
 
 /// Tables whose content is wider than they are, with the width they need.
 fn narrow_tables(doc: &BaseDocument) -> Vec<(NodeId, f64)> {
-    let mut found = Vec::new();
-    let mut pending: Vec<NodeId> = doc
-        .try_root_element()
-        .map(|root| root.id)
-        .into_iter()
-        .collect();
-    while let Some(node) = pending.pop().and_then(|id| doc.get_node(id)) {
-        if node.flags.is_table_root() {
-            let needed = node.scrollable_overflow().x1.ceil();
-            if needed > f64::from(node.final_layout().size.width) + 1.0 {
-                found.push((node.id, needed));
-            }
-        }
-        pending.extend(&node.children);
-    }
-    found
+    inside(doc, doc.root_node().id)
+        .filter(|node| node.flags.is_table_root())
+        .filter_map(|table| {
+            let needed = table.scrollable_overflow().x1.ceil();
+            let is_narrow = needed > f64::from(table.final_layout().size.width) + 1.0;
+            is_narrow.then_some((table.id, needed))
+        })
+        .collect()
 }

@@ -4,6 +4,7 @@
 //! end up in the right order.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use blitz_dom::node::{ImageData, ListItemLayoutPosition, Marker, TextBrush};
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
@@ -18,32 +19,61 @@ use style::values::computed::{Image, Overflow, TextDecorationLine, font::FontSty
 use style::values::specified::box_::DisplayOutside;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
+use crate::dom::{attr, tag};
+use crate::forms::{self, Control, Entered};
 use crate::grid::{Grid, Id, Rgb, Style, blend};
 use crate::picture::{Picture, Placement};
+use crate::prompt::{mask, wrap};
+use crate::screen::fit;
 
 const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
+/// How much of its text color a field's background gets. Borders are not drawn, so an empty field
+/// would be invisible without this.
+const FIELD_SHADE: f32 = 0.1;
 /// Stops a broken layout from asking for an enormous grid.
 const MAX_ROWS: f64 = 50_000.0;
 
 pub struct Painting {
     pub grid: Grid,
-    pub links: Vec<String>,
-    /// The address of each image.
+    /// What the cells of the grid do. They refer to these by position.
+    pub actions: Vec<Action>,
+    /// Image addresses as the page wrote them, which cells refer to in the same way.
     pub images: Vec<String>,
+    /// The cells where text fields and menus show their value, in page order.
+    pub fields: Vec<(NodeId, Area)>,
+    /// The row where each element with an `id` starts.
     pub anchors: HashMap<String, usize>,
-    /// The row where each element starts, in the order they were drawn.
+    /// The row where every element starts, in the order they were drawn.
     pub rows: Vec<(NodeId, usize)>,
 }
 
-pub fn paint(doc: &BaseDocument, cols: usize) -> Painting {
+/// What happens when the user picks something on the page.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Action {
+    /// Follow a link, to an address as the page wrote it.
+    Open(String),
+    /// Use a form control.
+    Use(NodeId),
+}
+
+/// A part of the grid that is at least one cell large.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Area {
+    pub cols: Range<usize>,
+    pub rows: Range<usize>,
+}
+
+pub fn paint(doc: &BaseDocument, entered: &Entered, cols: usize) -> Painting {
     let mut painter = Painter {
         doc,
+        entered,
         grid: Grid::new(cols, 0, WHITE),
         markers: Vec::new(),
-        links: Vec::new(),
+        actions: Vec::new(),
+        action_nodes: HashMap::new(),
         images: Vec::new(),
-        link_nodes: HashMap::new(),
+        fields: Vec::new(),
         anchors: HashMap::new(),
         anchored: HashSet::new(),
         rows: Vec::new(),
@@ -57,8 +87,9 @@ pub fn paint(doc: &BaseDocument, cols: usize) -> Painting {
     }
     Painting {
         grid: painter.grid,
-        links: painter.links,
+        actions: painter.actions,
         images: painter.images,
+        fields: painter.fields,
         anchors: painter.anchors,
         rows: painter.rows,
     }
@@ -70,10 +101,7 @@ fn canvas_color(doc: &BaseDocument, root: &Node) -> Rgb {
         .children
         .iter()
         .filter_map(|id| doc.get_node(*id))
-        .find(|node| {
-            node.element_data()
-                .is_some_and(|element| &*element.name.local == "body")
-        });
+        .find(|node| tag(node) == "body");
     [Some(root), body]
         .into_iter()
         .flatten()
@@ -84,13 +112,15 @@ fn canvas_color(doc: &BaseDocument, root: &Node) -> Rgb {
 
 struct Painter<'a> {
     doc: &'a BaseDocument,
+    entered: &'a Entered,
     grid: Grid,
     /// List markers waiting for the first line of text in their item, which sets their row.
     markers: Vec<ListMarker>,
-    links: Vec<String>,
+    actions: Vec<Action>,
+    /// The number given to each link and control.
+    action_nodes: HashMap<NodeId, Id>,
     images: Vec<String>,
-    /// The number given to each link element.
-    link_nodes: HashMap<NodeId, Id>,
+    fields: Vec<(NodeId, Area)>,
     anchors: HashMap<String, usize>,
     /// Elements whose row has been recorded.
     anchored: HashSet<NodeId>,
@@ -113,7 +143,7 @@ impl Painter<'_> {
         let Some(style) = node.primary_styles() else {
             return;
         };
-        let hidden_input = &*element.name.local == "input" && attr(node, "type") == Some("hidden");
+        let hidden_input = tag(node) == "input" && attr(node, "type") == Some("hidden");
         if style.clone_display().outside() == DisplayOutside::None
             || style.get_effects().opacity == 0.0
             || hidden_input
@@ -139,7 +169,11 @@ impl Painter<'_> {
         let masks = &style.get_svg().mask_image.0;
         let is_masked = masks.iter().any(|mask| !matches!(mask, Image::None));
         if visible && !is_masked && !node.is_inline_with_only_block_children() {
-            self.fill(border_box.intersect(clip), background_color(&style));
+            let area = match Control::of(node) {
+                Some(Control::Summary) | None => border_box,
+                Some(_) => whole_rows(border_box),
+            };
+            self.fill(area.intersect(clip), background_color(&style));
         }
 
         let is_root = self
@@ -168,20 +202,14 @@ impl Painter<'_> {
                 border_box.y1 - f64::from(inset.bottom),
             );
             self.image(node, content_box, clip, &style);
-            if element.text_input_data().is_some() || &*element.name.local == "input" {
-                let label = attr(node, "value")
-                    .or(attr(node, "placeholder"))
-                    .unwrap_or_default();
-                let row = cell_row(border_box.center().y - CELL_H / 2.0);
-                let area = border_box.intersect(clip);
-                self.label(
-                    label,
-                    cell_col(content.x),
-                    row,
-                    area,
-                    self.text_style(&style),
-                );
-            }
+            self.control(node, border_box, content_box, clip, &style);
+        }
+        if matches!(
+            Control::of(node),
+            Some(Control::Text { .. } | Control::Select)
+        ) {
+            // All that is inside is the space that was reserved for the value.
+            return;
         }
         let waiting = self.markers.len();
         if visible
@@ -222,6 +250,146 @@ impl Painter<'_> {
         for marker in self.markers.split_off(from.min(self.markers.len())) {
             self.label(&marker.text, marker.col, row, marker.clip, marker.style);
         }
+    }
+
+    /// Draws the value of a form control, and makes the control something the user can pick.
+    fn control(
+        &mut self,
+        node: &Node,
+        border_box: Rect,
+        content: Rect,
+        clip: Rect,
+        computed: &ComputedValues,
+    ) {
+        let action = self.own_action(node).filter(|_| tag(node) != "a");
+        let control = Control::of(node);
+        if action.is_none() && control.is_none() {
+            return;
+        }
+        let mut style = self.text_style(computed);
+        let middle = cell_row(border_box.center().y - CELL_H / 2.0);
+        let is_field = matches!(control, Some(Control::Text { .. } | Control::Select));
+        if is_field || control == Some(Control::File) {
+            let [r, g, b, _] = srgb(&computed.clone_color());
+            let area = whole_rows(border_box).intersect(clip);
+            self.fill(area, [r, g, b, FIELD_SHADE]);
+        }
+
+        let mut rows = middle..middle + 1;
+        if control == Some(Control::Check) || control == Some(Control::Radio) {
+            let mark = match (control, forms::is_checked(node)) {
+                (Some(Control::Check), true) => "■",
+                (Some(Control::Check), false) => "□",
+                (_, true) => "●",
+                (_, false) => "○",
+            };
+            let start = cell_col(border_box.x0);
+            let cols = start..cell_col(border_box.x1).max(start + 1);
+            let Some(area) = self.visible_cells(cols, rows.clone(), clip) else {
+                return;
+            };
+            // Pages do not expect their text color to apply to these, so it may be unreadable.
+            let col = area.cols.start as i64;
+            let is_dark = self
+                .grid
+                .background(col, middle)
+                .map(u32::from)
+                .iter()
+                .sum::<u32>()
+                < 384;
+            style.fg = if is_dark { WHITE } else { [0; 3] };
+            self.label(mark, col, middle, clip, style);
+        } else if is_field {
+            if let Some(Control::Text {
+                multiline: true, ..
+            }) = control
+            {
+                rows = cell_row(content.y0)..cell_row(content.y1);
+            }
+            // Padding that is less than a cell wide would only leave a gap at one side.
+            let edge = |outer: f64, inner: f64| {
+                let is_near = (outer - inner).abs() < CELL_W;
+                cell_col(if is_near { outer } else { inner })
+            };
+            let cols = edge(border_box.x0, content.x0)..edge(border_box.x1, content.x1);
+            let Some(area) = self.visible_cells(cols, rows.clone(), clip) else {
+                return;
+            };
+            let lines = self.field_text(node, control, &area, &mut style);
+            for (row, line) in area.rows.clone().zip(lines) {
+                let line = fit(&line, area.cols.len());
+                self.label(&line, area.cols.start as i64, row as i64, clip, style);
+            }
+            self.fields.push((node.id, area));
+        }
+        if let Some(action) = action {
+            let cols = cell_col(border_box.x0)..cell_col(border_box.x1);
+            if let Some(Area { cols, rows }) = self.visible_cells(cols, rows, clip) {
+                let (cols, rows) = (
+                    cols.start as i64..cols.end as i64,
+                    rows.start as i64..rows.end as i64,
+                );
+                self.grid.set_action(cols, rows, action);
+            }
+        }
+    }
+
+    /// The lines of text to show in a field or menu. A hint about what to enter is made fainter.
+    fn field_text(
+        &self,
+        node: &Node,
+        control: Option<Control>,
+        area: &Area,
+        style: &mut Style,
+    ) -> Vec<String> {
+        let Some(Control::Text { multiline, masked }) = control else {
+            let chosen = self.entered.chosen(self.doc, node);
+            let labels: Vec<_> = forms::choices(self.doc, node)
+                .into_iter()
+                .filter(|choice| chosen.contains(&choice.id))
+                .map(|choice| choice.label)
+                .collect();
+            let space = area.cols.len().saturating_sub(2);
+            return vec![format!("{} ▾", fit(&labels.join(", "), space))];
+        };
+        let mut text = self.entered.text(node);
+        if text.is_empty() {
+            let [r, g, b] = style.fg.map(|channel| f32::from(channel) / 255.0);
+            style.fg = blend([r, g, b, 0.55], style.bg);
+            text = attr(node, "placeholder")
+                .or(expected_format(node))
+                .unwrap_or_default()
+                .to_owned();
+        } else if masked {
+            text = mask(&text);
+        }
+        if multiline {
+            let lines = wrap(&text, area.cols.len());
+            lines
+                .into_iter()
+                .map(|line| text[line].to_owned())
+                .collect()
+        } else {
+            vec![text]
+        }
+    }
+
+    /// The cells of an area that can be seen, unless there are none.
+    fn visible_cells(&self, cols: Range<i64>, rows: Range<i64>, clip: Rect) -> Option<Area> {
+        let within = |range: Range<i64>, low: i64, high: i64, end: usize| {
+            let start = range.start.max(low).clamp(0, end as i64) as usize;
+            let end = range.end.min(high).clamp(0, end as i64) as usize;
+            (start < end).then_some(start..end)
+        };
+        Some(Area {
+            cols: within(cols, cell_col(clip.x0), cell_col(clip.x1), self.grid.cols)?,
+            rows: within(
+                rows,
+                cell_row(clip.y0),
+                cell_row(clip.y1),
+                self.grid.height(),
+            )?,
+        })
     }
 
     fn children(&mut self, node: &Node, origin: Point, clip: Rect) {
@@ -332,7 +500,7 @@ impl Painter<'_> {
         }
 
         self.anchor(node, row);
-        let link = self.link_of(node);
+        let action = self.action_of(node);
         let mut style = self.text_style(&computed);
         let decoration = self.decoration(node_id, inline_root);
         style.underline = decoration.contains(TextDecorationLine::UNDERLINE);
@@ -343,7 +511,7 @@ impl Painter<'_> {
             if contains(clip, x + advance / 2.0, top + CELL_H / 2.0) {
                 let mut col = cell_col(x);
                 for c in text.chars() {
-                    self.write(col, row, c, style, link);
+                    self.write(col, row, c, style, action);
                     col += char_width(c) as i64;
                 }
             }
@@ -374,7 +542,7 @@ impl Painter<'_> {
                 svg.tree.size().height().into(),
             ),
             // An image that is missing still shows where it belongs.
-            _ if &*element.name.local == "img" => content.size(),
+            _ if tag(node) == "img" => content.size(),
             _ => return,
         };
         if content.is_zero_area() || natural.is_zero_area() {
@@ -437,8 +605,8 @@ impl Painter<'_> {
                     .set_image(visible_cols.clone(), visible_rows.clone(), id);
             }
         }
-        if let Some(link) = self.link_of(node) {
-            self.grid.set_link(visible_cols, visible_rows, link);
+        if let Some(action) = self.action_of(node) {
+            self.grid.set_action(visible_cols, visible_rows, action);
         }
     }
 
@@ -457,28 +625,37 @@ impl Painter<'_> {
         }
     }
 
-    /// The link that an element is in, if any.
-    fn link_of(&mut self, node: &Node) -> Option<Id> {
+    /// What happens when the user picks this element, which may be up to an element around it.
+    fn action_of(&mut self, node: &Node) -> Option<Id> {
         let mut current = Some(node);
         while let Some(node) = current {
-            let is_link = node
-                .element_data()
-                .is_some_and(|element| &*element.name.local == "a");
-            if let Some(href) = attr(node, "href").filter(|_| is_link) {
-                return Some(*self.link_nodes.entry(node.id).or_insert_with(|| {
-                    self.links.push(href.to_owned());
-                    self.links.len() as Id - 1
-                }));
+            if let Some(action) = self.own_action(node) {
+                return Some(action);
             }
             current = node.parent.and_then(|id| self.doc.get_node(id));
         }
         None
     }
 
-    fn write(&mut self, col: i64, row: i64, c: char, mut style: Style, link: Option<Id>) {
+    fn own_action(&mut self, node: &Node) -> Option<Id> {
+        let href = attr(node, "href").filter(|_| tag(node) == "a");
+        let (id, action) = match href {
+            Some(href) => (node.id, Action::Open(href.to_owned())),
+            None => {
+                let control = forms::target(self.doc, node)?;
+                (control, Action::Use(control))
+            }
+        };
+        Some(*self.action_nodes.entry(id).or_insert_with(|| {
+            self.actions.push(action);
+            self.actions.len() as Id - 1
+        }))
+    }
+
+    fn write(&mut self, col: i64, row: i64, c: char, mut style: Style, action: Option<Id>) {
         let under = self.grid.background(col, row);
         style.bg = under;
-        self.grid.put(col, row, c, style, link);
+        self.grid.put(col, row, c, style, action);
     }
 
     fn fill(&mut self, area: Rect, color: [f32; 4]) {
@@ -519,11 +696,25 @@ impl Painter<'_> {
     }
 }
 
-fn attr<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
-    node.attrs()?
-        .iter()
-        .find(|attr| &*attr.name.local == name)
-        .map(|attr| &*attr.value)
+/// Moves the top and bottom of a control to the edges of cells, keeping its text in the middle. Its
+/// height would otherwise depend on where on the page it is.
+fn whole_rows(control: Rect) -> Rect {
+    let rows = (control.height() / CELL_H).round().max(1.0);
+    let top = (control.center().y - rows * CELL_H / 2.0) / CELL_H;
+    let top = top.round() * CELL_H;
+    Rect::new(control.x0, top, control.x1, top + rows * CELL_H)
+}
+
+/// How a field expects its value to be written, for the kinds where that is not obvious.
+fn expected_format(field: &Node) -> Option<&'static str> {
+    Some(match attr(field, "type")? {
+        "date" => "yyyy-mm-dd",
+        "month" => "yyyy-mm",
+        "time" => "hh:mm",
+        "datetime-local" => "yyyy-mm-ddThh:mm",
+        "color" => "#rrggbb",
+        _ => return None,
+    })
 }
 
 /// Where a whole image goes, given the box it should fit. Parts outside the box are cut off.

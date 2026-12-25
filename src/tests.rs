@@ -1,9 +1,11 @@
 //! Lays out small pages and checks the cells they produce.
 
+use blitz_traits::net::Request;
 use url::Url;
 
 use crate::grid::Grid;
 use crate::page::{self, Page};
+use crate::paint::Action;
 
 fn open(html: &str, cols: usize) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
@@ -18,7 +20,7 @@ fn open(html: &str, cols: usize) -> Page {
 }
 
 fn render(html: &str, cols: usize) -> Grid {
-    open(html, cols).grid
+    open(html, cols).painting.grid
 }
 
 /// The page's text without empty lines.
@@ -176,11 +178,17 @@ fn drawing_over_text_is_counted() {
 }
 
 /// The target of each link on a page, with the column and row of its first cell.
-fn link_spots(page: &Page) -> Vec<(&str, usize, usize)> {
-    let spots = page.grid.links_in(0..page.grid.height());
+fn link_spots(page: &Page) -> Vec<(String, usize, usize)> {
+    let spots = page
+        .painting
+        .grid
+        .actions_in(0..page.painting.grid.height());
     spots
         .iter()
-        .map(|spot| (&*page.links[spot.id as usize], spot.col, spot.row))
+        .map(|spot| match &page.painting.actions[spot.id as usize] {
+            Action::Open(href) => (href.clone(), spot.col, spot.row),
+            Action::Use(_) => panic!("not a link"),
+        })
         .collect()
 }
 
@@ -191,9 +199,13 @@ fn links_are_found_where_they_are_drawn() {
     let page = open(html, 20);
     assert_eq!(
         link_spots(&page),
-        [("one", 3, 0), ("two", 13, 0), ("three", 0, 1)]
+        [
+            ("one".into(), 3, 0),
+            ("two".into(), 13, 0),
+            ("three".into(), 0, 1)
+        ]
     );
-    assert_eq!(page.grid.links_in(1..9).len(), 1);
+    assert_eq!(page.painting.grid.actions_in(1..9).len(), 1);
 }
 
 #[test]
@@ -215,7 +227,7 @@ fn anchors_know_their_row() {
     let html = "<p style='margin:0' id=top>a<br>b <span id=inline>c</span></p>\
         <table cellspacing=0 cellpadding=0><tr><td>x<tr id=row><td>y</table>";
     let page = open(html, 20);
-    let row = |id: &str| page.anchors.get(id).copied();
+    let row = |id: &str| page.painting.anchors.get(id).copied();
     assert_eq!(
         (row("top"), row("inline"), row("row")),
         (Some(0), Some(1), Some(3))
@@ -228,11 +240,11 @@ fn pages_can_be_laid_out_again_for_another_width() {
     let html = "<table cellspacing=0 cellpadding=0 style='float:right;width:16px'>\
         <tr><td>abcdefgh</table><p style='margin:0'>one<b style='margin-left:8px'>two</b> three</p>";
     let mut page = open(html, 40);
-    let wide = page.grid.to_text();
+    let wide = page.painting.grid.to_text();
     page.refit(16, 40, 0).unwrap();
-    assert_eq!(page.grid.to_text(), "one two abcdefgh\nthree\n");
+    assert_eq!(page.painting.grid.to_text(), "one two abcdefgh\nthree\n");
     page.refit(40, 40, 0).unwrap();
-    assert_eq!(page.grid.to_text(), wide);
+    assert_eq!(page.painting.grid.to_text(), wide);
 }
 
 #[test]
@@ -268,7 +280,12 @@ fn load(html: &str, cols: usize) -> Page {
     .unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let url = Url::from_file_path(&path).unwrap();
-    let page = runtime.block_on(page::Loader::new().load(url, cols, 40, page::RESOURCE_TIMEOUT));
+    let page = runtime.block_on(page::Loader::new().load(
+        Request::get(url),
+        cols,
+        40,
+        page::RESOURCE_TIMEOUT,
+    ));
     std::fs::remove_file(path).unwrap();
     page.unwrap()
 }
@@ -291,10 +308,10 @@ fn images_are_drawn_in_place() {
     );
     let (red, blue, white) = ([255, 0, 0], [0, 0, 255], [255; 3]);
     let expected = [&[white][..], &[red; 5], &[blue; 5], &[white]].concat();
-    assert_eq!(backgrounds(&page.grid, 0), expected);
-    assert_eq!(backgrounds(&page.grid, 3), expected);
-    assert_eq!(page.grid.height(), 4);
-    assert_eq!(page.grid.images_in(0..4).len(), 1);
+    assert_eq!(backgrounds(&page.painting.grid, 0), expected);
+    assert_eq!(backgrounds(&page.painting.grid, 3), expected);
+    assert_eq!(page.painting.grid.height(), 4);
+    assert_eq!(page.painting.grid.images_in(0..4).len(), 1);
 }
 
 #[test]
@@ -305,7 +322,7 @@ fn images_keep_their_shape_or_fill_their_box() {
             red_and_blue()
         )
     };
-    let row = |fit| backgrounds(&load(&image(fit), 20).grid, 1);
+    let row = |fit| backgrounds(&load(&image(fit), 20).painting.grid, 1);
     let (red, blue, white) = ([255, 0, 0], [0, 0, 255], [255; 3]);
     assert_eq!(row("fill"), [[red; 10], [blue; 10]].concat());
     assert_eq!(row("cover"), [[red; 10], [blue; 10]].concat());
@@ -320,20 +337,20 @@ fn missing_images_keep_their_space_and_show_their_description() {
     let html = "<style>img { display: block; height: auto }</style>\
         <img src=missing.png width=80 height=64 alt=cat><p style='margin:0'>after</p>";
     let page = open(html, 20);
-    assert_eq!(page.grid.to_text(), "cat\n\n\n\nafter\n");
+    assert_eq!(page.painting.grid.to_text(), "cat\n\n\n\nafter\n");
 }
 
 #[test]
 fn links_around_images_can_be_followed() {
     let page = open("<a href=x><img src=missing.png width=80 height=64></a>", 20);
-    assert_eq!(link_spots(&page), [("x", 0, 0)]);
+    assert_eq!(link_spots(&page), [("x".into(), 0, 0)]);
 }
 
 #[test]
 fn the_largest_version_of_an_image_is_opened() {
     let largest = |attrs: &str| {
         let page = open(&format!("<img {attrs} width=80 height=64>"), 20);
-        page.images.first().cloned()
+        page.painting.images.first().cloned()
     };
     assert_eq!(largest("src=a.png").as_deref(), Some("a.png"));
     assert_eq!(
@@ -354,9 +371,9 @@ fn the_same_text_stays_on_top_when_the_page_changes() {
         .map(|n| format!("<p id=p{n}>{}</p>", "word ".repeat(40)))
         .collect();
     let mut page = open(&text, 80);
-    let top = page.anchors["p20"];
+    let top = page.painting.anchors["p20"];
     let new_top = page.refit(40, 40, top).unwrap();
-    assert_eq!(new_top, page.anchors["p20"]);
+    assert_eq!(new_top, page.painting.anchors["p20"]);
     assert!(new_top > top);
     // The end of a paragraph is still its end.
     let end = page.refit(80, 40, new_top + 4).unwrap();

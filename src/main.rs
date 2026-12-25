@@ -1,7 +1,9 @@
 mod address;
 mod cell_font;
+mod dom;
 mod external;
 mod fixes;
+mod forms;
 mod grid;
 mod page;
 mod paint;
@@ -16,6 +18,7 @@ use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use blitz_traits::net::Request;
 use tokio::runtime::Runtime;
 use url::Url;
 
@@ -29,13 +32,19 @@ Keys:
   j k, arrows        Scroll by a line
   d u, space b       Scroll by half a screen, or by a screen
   g G                Go to the top or bottom
-  f                  Label the links on screen, then type a label to follow it
+  f                  Label the links, fields and buttons on screen, then type a label to pick one
+  Tab                Type in the next text field
   i                  Label the images on screen, then type a label to open one in another program
   H L                Go back or forward
   o O                Open an address, or edit the current one
   r                  Load the page again
   Esc                Stop loading
   q                  Quit
+
+In a text field:
+  Enter              Send the form, or start a new line in a large field
+  Tab, Shift+Tab     Go to the next or previous field
+  Esc                Go back to the page and keep the text
 
 Options for --dump:
   --cols <N>   Page width in columns (default: the terminal's width, or 120)
@@ -130,10 +139,11 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
     const ROWS: usize = 40;
     let url = args.url.ok_or(USAGE)?;
     let start = Instant::now();
-    let page =
-        runtime.block_on(page::Loader::new().load(url, args.cols, ROWS, page::RESOURCE_TIMEOUT))?;
+    let request = Request::get(url);
+    let load = page::Loader::new().load(request, args.cols, ROWS, page::RESOURCE_TIMEOUT);
+    let page = runtime.block_on(load)?;
     let loaded = start.elapsed();
-    let grid = &page.grid;
+    let grid = &page.painting.grid;
 
     let text = if args.color {
         grid.to_ansi()

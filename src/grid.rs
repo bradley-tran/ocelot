@@ -23,7 +23,7 @@ struct Cell {
     /// The character and any combining marks. Empty for the right half of a wide character.
     text: String,
     style: Style,
-    link: Option<Id>,
+    action: Option<Id>,
     image: Option<Id>,
 }
 
@@ -35,7 +35,7 @@ impl Cell {
     }
 }
 
-/// Identifies a link or image by its position in the page's list of them.
+/// Identifies an action or image by its position in the page's list of them.
 pub type Id = u32;
 
 pub struct Grid {
@@ -59,7 +59,7 @@ impl Grid {
         let blank = Cell {
             text: " ".into(),
             style,
-            link: None,
+            action: None,
             image: None,
         };
         Self {
@@ -87,7 +87,7 @@ impl Grid {
                 cell.style.bg = blend(color, cell.style.bg);
                 if color[3] > 0.5 {
                     cell.text = " ".into();
-                    cell.link = None;
+                    cell.action = None;
                     cell.image = None;
                     cell.style.underline = false;
                     cell.style.strike = false;
@@ -96,11 +96,11 @@ impl Grid {
         }
     }
 
-    /// Makes an area part of a link.
-    pub fn set_link(&mut self, cols: Range<i64>, rows: Range<i64>, link: Id) {
+    /// Makes an area do something when it is picked.
+    pub fn set_action(&mut self, cols: Range<i64>, rows: Range<i64>, action: Id) {
         for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
             for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
-                self.rows[row as usize][col as usize].link = Some(link);
+                self.rows[row as usize][col as usize].action = Some(action);
             }
         }
     }
@@ -128,7 +128,7 @@ impl Grid {
     }
 
     /// Draws one character, keeping the background that is already there.
-    pub fn put(&mut self, col: i64, row: i64, c: char, mut style: Style, link: Option<Id>) {
+    pub fn put(&mut self, col: i64, row: i64, c: char, mut style: Style, action: Option<Id>) {
         let width = char_width(c);
         if width == 0 {
             // A combining mark belongs to the character before it.
@@ -161,7 +161,7 @@ impl Grid {
             *cell = Cell {
                 text: String::new(),
                 style,
-                link,
+                action,
                 image: None,
             };
         }
@@ -212,9 +212,9 @@ impl Grid {
         out.push_str("\x1b[0m");
     }
 
-    /// The first cell of each link in the given rows, in reading order.
-    pub fn links_in(&self, rows: Range<usize>) -> Vec<Spot> {
-        self.spots(rows, |cell| cell.link)
+    /// The first cell of each action in the given rows, in reading order.
+    pub fn actions_in(&self, rows: Range<usize>) -> Vec<Spot> {
+        self.spots(rows, |cell| cell.action)
     }
 
     /// The first cell of each image in the given rows, in reading order.
@@ -237,7 +237,7 @@ impl Grid {
     }
 }
 
-/// Where a link or image starts.
+/// Where the cells of an action or image start.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Spot {
     pub id: Id,

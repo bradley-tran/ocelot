@@ -23,7 +23,7 @@ fn long_page() -> String {
 }
 
 fn show(viewer: &mut Viewer, url: &str, html: &str) {
-    viewer.load(Url::parse(url).unwrap(), Target::New);
+    viewer.load(Request::get(Url::parse(url).unwrap()), Target::New);
     viewer.loaded(Ok(page(url, html, viewer.cols)));
 }
 
@@ -210,11 +210,11 @@ fn resizing_lays_the_page_out_again() {
     viewer.event(Event::Resize(40, 10));
     viewer.fit_page();
     let page = viewer.page().unwrap();
-    assert_eq!(page.borrow().grid.cols, 40);
+    assert_eq!(page.borrow().painting.grid.cols, 40);
     assert!(scroll(&viewer) > viewer.last_scroll() / 2);
     // Another page in the history is only laid out again once it is visited.
     press(&mut viewer, "H");
-    assert_eq!(viewer.page().unwrap().borrow().grid.cols, 40);
+    assert_eq!(viewer.page().unwrap().borrow().painting.grid.cols, 40);
 }
 
 #[test]
@@ -242,4 +242,127 @@ fn page_titles_cannot_send_terminal_commands() {
     );
     let frame = viewer.frame();
     assert!(!frame.contains("\x1b]") && !frame.contains('\u{9b}') && !frame.contains("\x1b[31m"));
+}
+
+const FORM: &str = "<title>Form</title><style>*{margin:0}</style><form action=/s>\
+    <input name=q value=a><br><input type=password name=p><br><textarea name=t></textarea><br>\
+    <select name=s><option>Red<option>Green<option>Blue</select><br><button>Go</button></form>";
+
+fn form(html: &str) -> Viewer {
+    let mut viewer = Viewer::new(80, 10);
+    show(&mut viewer, "https://a.test/form", html);
+    viewer
+}
+
+fn press_key(viewer: &mut Viewer, code: KeyCode) {
+    assert_eq!(viewer.event(Event::Key(code.into())), Flow::Continue);
+}
+
+#[test]
+fn fields_can_be_filled_in_and_sent() {
+    let mut viewer = form(FORM);
+    press_key(&mut viewer, KeyCode::Tab);
+    press(&mut viewer, "bqj");
+    press_key(&mut viewer, KeyCode::Tab);
+    press(&mut viewer, "secret");
+    let frame = viewer.frame();
+    assert!(frame.contains("abqj") && frame.contains("••••••") && !frame.contains("secret"));
+    press_key(&mut viewer, KeyCode::Tab);
+    press(&mut viewer, "x\ny\x1b");
+    assert_eq!(loading(&viewer), None);
+    press_key(&mut viewer, KeyCode::Tab);
+    press(&mut viewer, "\n");
+    let url = "https://a.test/s?q=abqj&p=secret&t=x%0D%0Ay&s=Red";
+    assert_eq!(loading(&viewer), Some((url, Target::New)));
+}
+
+#[test]
+fn tab_goes_around_the_text_fields() {
+    let mut viewer = form(FORM);
+    let field = |viewer: &Viewer| viewer.active().unwrap();
+    press_key(&mut viewer, KeyCode::Tab);
+    let first = field(&viewer);
+    press_key(&mut viewer, KeyCode::BackTab);
+    let last = field(&viewer);
+    assert_ne!(first, last);
+    press_key(&mut viewer, KeyCode::Tab);
+    assert_eq!(field(&viewer), first);
+    show(&mut viewer, "https://a.test/none", "nothing here");
+    press_key(&mut viewer, KeyCode::Tab);
+    assert_eq!(
+        viewer.message.as_deref(),
+        Some("No text fields on this page")
+    );
+}
+
+#[test]
+fn menus_can_be_searched() {
+    let mut viewer = form(FORM);
+    press(&mut viewer, "ff");
+    let Mode::Choose(menu) = &viewer.mode else {
+        panic!("the menu did not open")
+    };
+    let select = menu.select;
+    assert!(viewer.frame().contains("Green"));
+    press(&mut viewer, "bl");
+    assert!(!viewer.frame().contains("Green"));
+    press(&mut viewer, "\n");
+    assert!(matches!(viewer.mode, Mode::Normal));
+    let page = viewer.page().unwrap();
+    let page = page.borrow();
+    assert_eq!(page.chosen(select), [page.choices(select)[2].id]);
+}
+
+#[test]
+fn fields_scroll_into_view_and_follow_the_page() {
+    let mut viewer = form(&format!("{}{FORM}", "<p>text</p>".repeat(30)));
+    press_key(&mut viewer, KeyCode::Tab);
+    assert!((22..=30).contains(&scroll(&viewer)));
+    for (cols, rows) in [(40, 5), (1, 1), (80, 10)] {
+        viewer.event(Event::Resize(cols, rows));
+        viewer.fit_page();
+        viewer.frame();
+    }
+    press(&mut viewer, "b");
+    assert!(viewer.frame().contains("ab"));
+}
+
+#[test]
+fn text_is_kept_when_another_page_replaces_the_one_being_edited() {
+    let mut viewer = form(FORM);
+    press_key(&mut viewer, KeyCode::Tab);
+    press(&mut viewer, "bc");
+    show(&mut viewer, "https://a.test/two", "short");
+    assert!(matches!(viewer.mode, Mode::Normal));
+    press(&mut viewer, "H");
+    assert!(viewer.frame().contains("abc"));
+}
+
+#[test]
+fn posted_forms_are_not_sent_again_unasked() {
+    let mut viewer = form("<form method=post action=/s><input name=q></form>");
+    press_key(&mut viewer, KeyCode::Tab);
+    press(&mut viewer, "\n");
+    assert!(viewer.loading.as_ref().unwrap().is_post);
+    viewer.loaded(Ok(page("https://a.test/s", "<p id=x>done", 80)));
+    press(&mut viewer, "r");
+    assert_eq!(loading(&viewer), None);
+    // The page also stays in memory, however far back it is, and so do links into it.
+    viewer.open(Url::parse("https://a.test/s#x").unwrap());
+    for number in 0..KEPT_PAGES + 2 {
+        show(&mut viewer, &format!("https://a.test/{number}"), "short");
+    }
+    let kept: Vec<_> = viewer.history.iter().map(|e| e.page.is_some()).collect();
+    assert_eq!(kept[..4], [false, true, true, false]);
+}
+
+#[test]
+fn a_page_that_a_form_redirects_to_can_be_loaded_again() {
+    let mut viewer = form("<form method=post action=/s><input name=q></form>");
+    press_key(&mut viewer, KeyCode::Tab);
+    press(&mut viewer, "\n");
+    viewer.loaded(Ok(page("https://a.test/done", "done", 80)));
+    press(&mut viewer, "r");
+    let target = Target::Existing(1);
+    assert_eq!(loading(&viewer), Some(("https://a.test/done", target)));
 }

@@ -1587,6 +1587,7 @@ dependencies = [
  "parley",
  "resvg",
  "stylo",
+ "stylo_dom",
  "tokio",
  "unicode-width",
  "url",

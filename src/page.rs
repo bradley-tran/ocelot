@@ -18,9 +18,10 @@ use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
 use crate::cell_font::{self, CELL_H, CELL_W};
+use crate::dom::plain_text;
 use crate::fixes;
-use crate::grid::Grid;
-use crate::paint::{self, Painting};
+use crate::forms::{self, Choice, Control, Entered};
+use crate::paint::{self, Area, Painting};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Stylesheets and images that take longer than this are left out.
@@ -50,21 +51,40 @@ h1, h2, h3, h4, h5, h6 {
 sub, sup, a, b, i, em, strong, small, span, code, label {
     vertical-align: baseline !important;
 }
+/* Puts the middle of a control level with the middle of the text beside it. */
+input, select, button {
+    vertical-align: middle !important;
+}
+input, select, textarea {
+    color: black;
+    background-color: white;
+}
+select {
+    display: inline-block;
+}
+/* Borders are not drawn. Without them and with this padding, controls fill whole cells. */
+input, select, textarea, button,
+input[type="submit"], input[type="reset"], input[type="button"], input[type="file"] {
+    border-width: 0;
+    padding: 0;
+    margin: 0;
+}
+button, input[type="submit"], input[type="reset"], input[type="button"] {
+    padding: 0 8px;
+}
+input[type="checkbox"], input[type="radio"] {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+}
 "#;
 
 /// A loaded page, laid out and drawn for one terminal width.
 pub struct Page {
     pub url: Url,
     pub title: String,
-    pub grid: Grid,
-    /// Link targets as the page wrote them. Cells in the grid refer to them by position.
-    pub links: Vec<String>,
-    /// Image addresses as the page wrote them, which cells refer to in the same way.
-    pub images: Vec<String>,
-    /// The row where each element with an `id` starts.
-    pub anchors: HashMap<String, usize>,
-    /// The row where every element starts.
-    rows: Vec<(NodeId, usize)>,
+    pub painting: Painting,
+    entered: Entered,
     doc: BaseDocument,
     counts: Arc<Counts>,
     /// How many resources had arrived when the page was last laid out.
@@ -73,33 +93,19 @@ pub struct Page {
 
 impl Page {
     pub fn new(url: Url, mut doc: BaseDocument, cols: usize) -> Result<Self, String> {
-        let title = doc
-            .find_title_node()
-            .map(|node| node.text_content())
-            .unwrap_or_default();
+        let title = doc.find_title_node().map(plain_text).unwrap_or_default();
+        let entered = Entered::default();
         let painting = guarded(|| {
             fixes::apply(&mut doc);
-            paint::paint(&doc, cols)
+            paint::paint(&doc, &entered, cols)
         })?;
-        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-        let Painting {
-            grid,
-            links,
-            images,
-            anchors,
-            rows,
-        } = painting;
-        let counts = Arc::default();
         Ok(Self {
             url,
             title,
-            grid,
-            links,
-            images,
-            anchors,
-            rows,
+            painting,
+            entered,
             doc,
-            counts,
+            counts: Arc::default(),
             used: 0,
         })
     }
@@ -112,25 +118,112 @@ impl Page {
         let painting = guarded(|| {
             doc.set_viewport(viewport(cols, rows));
             fixes::refit(doc);
-            paint::paint(doc, cols)
+            paint::paint(doc, &self.entered, cols)
         })?;
         let new_top = self.follow_row(top, &painting);
-        let Painting {
-            grid,
-            links,
-            images,
-            anchors,
-            rows,
-        } = painting;
-        (self.grid, self.links, self.images) = (grid, links, images);
-        (self.anchors, self.rows, self.used) = (anchors, rows, used);
+        (self.painting, self.used) = (painting, used);
         Ok(new_top)
+    }
+
+    /// Draws the page again without changing its layout, to show what the user has entered.
+    fn repaint(&mut self) -> Result<(), String> {
+        let cols = self.painting.grid.cols;
+        self.painting = guarded(|| paint::paint(&self.doc, &self.entered, cols))?;
+        Ok(())
+    }
+
+    pub fn control(&self, id: NodeId) -> Option<Control> {
+        Control::of(self.doc.get_node(id)?)
+    }
+
+    /// Where a text field or menu shows its value, if it can be seen.
+    pub fn field_area(&self, id: NodeId) -> Option<&Area> {
+        let mut fields = self.painting.fields.iter();
+        fields.find(|(field, _)| *field == id).map(|(_, area)| area)
+    }
+
+    /// The text fields that the user can type in, with the row where they start.
+    pub fn text_fields(&self) -> Vec<(NodeId, usize)> {
+        let is_usable = |id| {
+            matches!(self.control(id), Some(Control::Text { .. }))
+                && self
+                    .doc
+                    .get_node(id)
+                    .is_some_and(|node| forms::target(&self.doc, node).is_some())
+        };
+        let fields = self.painting.fields.iter();
+        fields
+            .filter(|(id, _)| is_usable(*id))
+            .map(|(id, area)| (*id, area.rows.start))
+            .collect()
+    }
+
+    pub fn text(&self, field: NodeId) -> String {
+        let node = self.doc.get_node(field);
+        node.map(|node| self.entered.text(node)).unwrap_or_default()
+    }
+
+    pub fn set_text(&mut self, field: NodeId, text: String) -> Result<(), String> {
+        if text == self.text(field) {
+            return Ok(());
+        }
+        self.entered.set_text(field, text);
+        self.repaint()
+    }
+
+    /// What a menu lets the user choose.
+    pub fn choices(&self, select: NodeId) -> Vec<Choice> {
+        let choices = self
+            .doc
+            .get_node(select)
+            .map(|node| forms::choices(&self.doc, node));
+        let mut choices = choices.unwrap_or_default();
+        choices.retain(|choice| forms::is_choosable(&self.doc, choice.id));
+        choices
+    }
+
+    pub fn chosen(&self, select: NodeId) -> Vec<NodeId> {
+        let node = self.doc.get_node(select);
+        node.map(|node| self.entered.chosen(&self.doc, node))
+            .unwrap_or_default()
+    }
+
+    pub fn takes_several(&self, select: NodeId) -> bool {
+        self.doc.get_node(select).is_some_and(forms::takes_several)
+    }
+
+    pub fn choose(&mut self, select: NodeId, option: NodeId) -> Result<(), String> {
+        if let Some(node) = self.doc.get_node(select) {
+            self.entered.choose(&self.doc, node, option);
+        }
+        self.repaint()
+    }
+
+    /// Operates a control that has only one use. The page needs a [`Page::refit`] afterwards,
+    /// because this can show or hide other parts of it.
+    pub fn toggle(&mut self, control: NodeId) {
+        forms::toggle(&mut self.doc, control);
+    }
+
+    /// Undoes everything the user entered in the form that a button belongs to. The page needs a
+    /// [`Page::refit`] afterwards.
+    pub fn reset(&mut self, button: NodeId) {
+        let node = self.doc.get_node(button);
+        if let Some(form) = node.and_then(|node| forms::owner(&self.doc, node)) {
+            self.entered.reset(&mut self.doc, form);
+        }
+    }
+
+    /// The request that sends the form a control belongs to.
+    pub fn submit(&self, control: NodeId) -> Result<Request, String> {
+        self.entered.request(&self.doc, &self.url, control)
     }
 
     /// Finds the row in a new painting that shows what is in the given row now.
     fn follow_row(&self, row: usize, new: &Painting) -> usize {
         let new_rows: HashMap<NodeId, usize> = new.rows.iter().copied().collect();
         let moved = self
+            .painting
             .rows
             .iter()
             .filter_map(|(node, old)| Some((*old, *new_rows.get(node)?)));
@@ -141,11 +234,11 @@ impl Page {
             .max_by_key(|(old, _)| *old)
             .unwrap_or((0, 0));
         let inside = row - old;
-        if new.grid.cols == self.grid.cols {
+        if new.grid.cols == self.painting.grid.cols {
             return new_row + inside;
         }
         // Text has wrapped differently, so go equally far towards the next element.
-        let end = (self.grid.height(), new.grid.height());
+        let end = (self.painting.grid.height(), new.grid.height());
         let next = moved
             .filter(|(old, _)| *old > row)
             .min_by_key(|(old, _)| *old)
@@ -174,16 +267,20 @@ impl Page {
 
     /// The full address of a link on this page, if it is one the browser can open.
     pub fn resolve(&self, href: &str) -> Result<Url, String> {
-        let url = self
-            .url
-            .join(href.trim())
-            .map_err(|_| format!("Not a valid link: {href}"))?;
-        match url.scheme() {
-            "http" | "https" => Ok(url),
-            // A page from the web has no business opening local files.
-            "file" if self.url.scheme() == "file" => Ok(url),
-            scheme => Err(format!("Cannot open {scheme}: links")),
-        }
+        resolve(&self.url, href)
+    }
+}
+
+/// The full address of a link or form on the given page.
+pub fn resolve(page: &Url, href: &str) -> Result<Url, String> {
+    let url = page
+        .join(href.trim())
+        .map_err(|_| format!("Not a valid link: {href}"))?;
+    match url.scheme() {
+        "http" | "https" => Ok(url),
+        // A page from the web has no business opening local files.
+        "file" if page.scheme() == "file" => Ok(url),
+        scheme => Err(format!("Cannot open {scheme}: links")),
     }
 }
 
@@ -200,31 +297,30 @@ impl Loader {
         }
     }
 
-    async fn fetch(&self, url: &Url) -> Result<(String, Bytes), String> {
-        timeout(
-            PAGE_TIMEOUT,
-            self.provider.fetch_async(Request::get(url.clone())),
-        )
-        .await
-        .map_err(|_| format!("Could not load {url}: the server took too long"))?
-        .map_err(|error| format!("Could not load {url}: {}", describe(&error)))
+    async fn fetch(&self, request: Request) -> Result<(String, Bytes), String> {
+        let url = request.url.clone();
+        timeout(PAGE_TIMEOUT, self.provider.fetch_async(request))
+            .await
+            .map_err(|_| format!("Could not load {url}: the server took too long"))?
+            .map_err(|error| format!("Could not load {url}: {}", describe(&error)))
     }
 
     /// Fetches a file as it is.
     pub async fn load_file(self, url: Url) -> Result<Bytes, String> {
-        Ok(self.fetch(&url).await?.1)
+        Ok(self.fetch(Request::get(url)).await?.1)
     }
 
     /// Loads a page. Images may hold it up for `patience`, and only show after a
     /// [`Page::refit`] if they take longer.
     pub async fn load(
         self,
-        url: Url,
+        request: Request,
         cols: usize,
         rows: usize,
         patience: Duration,
     ) -> Result<Page, String> {
-        let (final_url, bytes) = self.fetch(&url).await?;
+        let url = request.url.clone();
+        let (final_url, bytes) = self.fetch(request).await?;
         let html = to_html(&bytes).ok_or_else(|| format!("{url} is not a page of text"))?;
 
         let mut final_url = Url::parse(&final_url).unwrap_or_else(|_| url.clone());

@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use blitz_traits::net::{Body, Bytes, NetHandler, NetProvider, Request};
+use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Rest;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -21,9 +21,11 @@ use rquickjs::{
 use url::Url;
 
 use super::document::{Document, Text, define};
-use crate::net::decode_data;
+use crate::net::{decode_data, for_layout};
 use crate::page::guarded;
-use crate::wire::{self, Answer, Credentials, Fetch, FromPage, Purpose, Start, Store, ToPage};
+use crate::wire::{
+    self, Answer, Credentials, Fetch, FromPage, Kind, Purpose, Reuse, Start, Store, ToPage,
+};
 
 /// The web's interfaces, which are one program in several files.
 const WEB: &str = concat!(
@@ -110,27 +112,18 @@ impl Outbox {
     }
 }
 
-/// A request without anything special.
-fn get(url: String, purpose: Purpose) -> Fetch {
-    Fetch {
-        id: 0,
-        method: "GET".into(),
-        url,
-        headers: Vec::new(),
-        body: Vec::new(),
-        purpose,
-        credentials: Credentials::SameOrigin,
-    }
-}
-
 /// Gets stylesheets and images for the layout.
 pub struct Resources(pub Arc<Outbox>);
 
 impl NetProvider for Resources {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
-        let url = request.url.to_string();
-        if request.url.scheme() == "data" {
-            let data = decode_data(&request.url);
+        let address = request.url.clone();
+        let url = address.to_string();
+        let Some(fetch) = for_layout(request) else {
+            return handler.error(url, "fonts are of no use here".into());
+        };
+        if address.scheme() == "data" {
+            let data = decode_data(&address);
             lock(&self.0.parts).insert(url.clone(), Some(data.is_ok()));
             match data {
                 Ok((_, body)) => handler.bytes(url, body.into()),
@@ -139,16 +132,6 @@ impl NetProvider for Resources {
             return;
         }
         lock(&self.0.parts).insert(url.clone(), None);
-        let mut fetch = get(url.clone(), Purpose::Part);
-        fetch.method = request.method.to_string();
-        for (name, value) in &request.headers {
-            if let Ok(value) = value.to_str() {
-                fetch.headers.push((name.to_string(), value.to_owned()));
-            }
-        }
-        if let Body::Bytes(body) = request.body {
-            fetch.body = body.to_vec();
-        }
         self.0.fetch(Waiting::Resource(handler, url), fetch);
     }
 }
@@ -321,7 +304,17 @@ impl Shared {
             return;
         }
         modules.insert(url.to_owned(), Source::Coming);
-        let fetch = get(url.to_owned(), Purpose::Data);
+        let fetch = Fetch {
+            id: 0,
+            method: "GET".into(),
+            url: url.to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            purpose: Purpose::Data,
+            kind: Kind::Script,
+            credentials: Credentials::SameOrigin,
+            reuse: Reuse::Allowed,
+        };
         self.outbox.fetch(Waiting::Module(url.to_owned()), fetch);
     }
 
@@ -875,6 +868,11 @@ fn wanted<'js>(ctx: &Ctx<'js>, args: Vec<Value<'js>>) -> Result<Fetch> {
         .collect::<Result<Vec<_>>>()?;
     let (headers, _) = headers.as_chunks();
     let body = Option::<TypedArray<u8>>::from_js(ctx, next())?;
+    let (purpose, kind) = match text(next())?.as_str() {
+        "script" => (Purpose::Part, Kind::Script),
+        "notice" => (Purpose::Notice, Kind::Notice),
+        _ => (Purpose::Data, Kind::Data),
+    };
     Ok(Fetch {
         id: 0,
         method,
@@ -884,15 +882,18 @@ fn wanted<'js>(ctx: &Ctx<'js>, args: Vec<Value<'js>>) -> Result<Fetch> {
             .map(|[name, value]| (name.0.clone(), value.0.clone()))
             .collect(),
         body: body.as_ref().map_or(Vec::new(), bytes_of),
-        purpose: match text(next())?.as_str() {
-            "part" => Purpose::Part,
-            "notice" => Purpose::Notice,
-            _ => Purpose::Data,
-        },
+        purpose,
+        kind,
         credentials: match text(next())?.as_str() {
             "omit" => Credentials::Never,
             "include" => Credentials::Always,
             _ => Credentials::SameOrigin,
+        },
+        reuse: match text(next())?.as_str() {
+            "no-cache" => Reuse::Checked,
+            "reload" => Reuse::Renewed,
+            "no-store" => Reuse::Never,
+            _ => Reuse::Allowed,
         },
     })
 }

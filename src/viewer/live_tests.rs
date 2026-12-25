@@ -4,7 +4,7 @@ use tokio::runtime::Runtime;
 use tokio::time::timeout;
 
 use super::*;
-use crate::tests::serve;
+use crate::tests::{serve, serve_with};
 
 struct Session {
     runtime: Runtime,
@@ -333,4 +333,78 @@ fn a_page_that_crashes_takes_nothing_else_with_it() {
     session.press("r");
     session.until("loading", |viewer| viewer.loading.is_none());
     assert!(!Rc::ptr_eq(&page, &session.viewer.page().unwrap()));
+}
+
+#[test]
+fn the_user_can_have_everything_new() {
+    let (server, requests) = serve_with(|request| {
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        let kind = "Content-Type: text/html";
+        let html = "<script src=/a.js></script><script>\
+             const say = (text) => { document.getElementById('p').textContent = text };\
+             const load = (path, cache) => fetch(path, { cache });\
+             addEventListener('load', async () => { await load('/default'); say('done') });\
+             const more = async () => {\
+                 await load('/late'); await load('/checked', 'no-cache'); await load('/new', 'reload');\
+                 await load('/none', 'no-store'); say('all of it');\
+             };</script><p id=p>empty</p><button onclick=more()>more</button>";
+        let body = if path == "/" { html } else { "" };
+        format!("200 OK\r\n{kind}\r\n\r\n{body}")
+    });
+    let mut session = Session::open(&server);
+    session.until_shown("done");
+    let asked = || {
+        let mut asked: Vec<_> = requests
+            .try_iter()
+            .map(|request| {
+                let request = request.to_lowercase();
+                let path = request.split(' ').nth(1).unwrap().to_owned();
+                let mut lines = request.lines();
+                let rule = lines.find_map(|line| line.strip_prefix("cache-control: "));
+                format!("{path} {}", rule.unwrap_or_default())
+            })
+            .collect();
+        asked.sort();
+        asked
+    };
+    assert_eq!(asked(), ["/ ", "/a.js ", "/default "]);
+    session.press("R");
+    session.until("a new page", |viewer| viewer.loading.is_none());
+    session.until_shown("done");
+    assert_eq!(
+        asked(),
+        ["/ no-cache", "/a.js no-cache", "/default no-cache"]
+    );
+    // Once that is done, the page can do as it likes.
+    session.until("the end of loading", |viewer| {
+        let page = viewer.page().unwrap();
+        !page.borrow_mut().as_live().unwrap().renews()
+    });
+    session.pick("more");
+    session.until_shown("all of it");
+    let expected = [
+        "/checked max-age=0",
+        "/late ",
+        "/new no-cache",
+        "/none no-cache",
+    ];
+    assert_eq!(asked(), expected);
+}
+
+#[test]
+fn the_user_decides_about_trackers() {
+    let server = serve(&[("/", "200 OK\r\nContent-Type: text/html\r\n\r\n<p>page")]);
+    let mut session = Session::open(&server);
+    session.until_shown("page");
+    let label = |session: &Session| session.viewer.loading.as_ref().unwrap().label;
+    let is_allowed =
+        |session: &Session| lock(session.viewer.loader.tracker_sites()).contains(&server);
+    for (allowed, text) in [
+        (true, "Loading with ads and trackers:"),
+        (false, "Loading without ads and trackers:"),
+    ] {
+        session.press("t");
+        assert_eq!((is_allowed(&session), label(&session)), (allowed, text));
+        session.until("a new page", |viewer| viewer.loading.is_none());
+    }
 }

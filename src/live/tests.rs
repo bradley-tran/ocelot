@@ -7,7 +7,7 @@ use super::*;
 use crate::grid::Grid;
 use crate::page::Loader;
 use crate::paint::{Area, Field, Painting};
-use crate::wire::{Credentials, Focus, Purpose, Store, View};
+use crate::wire::{Credentials, Focus, Kind, Purpose, Store, View};
 
 #[test]
 #[ignore = "this is the program that runs pages for the other tests"]
@@ -35,6 +35,7 @@ impl Hostage {
             asker: Mutex::new(Asker {
                 page: Url::parse(url).unwrap(),
                 is_local: false,
+                reuse: Reuse::Allowed,
             }),
             to,
             requests: Mutex::default(),
@@ -186,7 +187,7 @@ fn pages_only_get_what_belongs_to_their_site() {
     let mut page = Hostage::new("https://a.test/");
     let scripts = page.office.scripts.clone();
     let url = |url: &str| Url::parse(url).unwrap();
-    let jar = scripts.client.jar();
+    let jar = scripts.gate.client.jar();
     jar.set_for_script(&url("https://b.test/"), "theirs=1");
     page.say(&FromPage::SetCookie("mine=1".into()));
     page.say(&FromPage::SetCookie("wide=1; domain=test".into()));
@@ -214,7 +215,9 @@ fn pages_only_get_what_belongs_to_their_site() {
         headers: Vec::new(),
         body: Vec::new(),
         purpose: Purpose::Part,
+        kind: Kind::Data,
         credentials: Credentials::Always,
+        reuse: Reuse::Allowed,
     }));
     let ToPage::Answer { id: 7, result } = page.answer() else {
         panic!("this is not an answer")

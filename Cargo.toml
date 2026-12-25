@@ -5,6 +5,7 @@ edition = "2024"
 description = "A terminal-based web browser"
 
 [dependencies]
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 # Blitz is in beta and changes its API between releases, so these are pinned exactly.
 blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["complex-scripts", "floats", "svg"] }
@@ -14,6 +15,7 @@ cookie_store = "0.22"
 crossterm = "0.29"
 data-url = "0.3"
 getrandom = "0.4"
+httpdate = "1"
 # Blitz decodes images with this crate too, but leaves every format turned off.
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 kurbo = "0.13"

@@ -23,7 +23,11 @@ fn long_page() -> String {
 }
 
 fn show(viewer: &mut Viewer, url: &str, html: &str) {
-    viewer.load(Request::get(Url::parse(url).unwrap()), Target::New);
+    viewer.load(
+        Request::get(Url::parse(url).unwrap()),
+        Target::New,
+        Reuse::Allowed,
+    );
     viewer.loaded(Ok(page(url, html, viewer.cols)));
 }
 

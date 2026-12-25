@@ -1,4 +1,4 @@
-//! What the scripts of pages store, and which sites may run scripts at all.
+//! What the scripts of pages store, and what the user has decided for whole sites.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -198,7 +198,7 @@ fn write(orders: &Receiver<Order>) {
     }
 }
 
-/// The sites where the user has turned scripts on.
+/// The sites where the user has turned something on, such as scripts.
 pub struct Sites {
     /// One site per line.
     file: Option<PathBuf>,
@@ -223,7 +223,7 @@ impl Sites {
         self.names.contains(&site_name(page))
     }
 
-    /// Turns scripts on or off for the site of a page.
+    /// Turns it on or off for the site of a page.
     pub fn set(&mut self, page: &Url, is_on: bool) -> Result<(), String> {
         let name = site_name(page);
         let change = |names: &mut BTreeSet<String>| {
@@ -245,7 +245,7 @@ impl Sites {
             let content: String = names.iter().map(|name| format!("{name}\n")).collect();
             Ok(Some(content.into_bytes()))
         })
-        .map_err(|error| format!("Could not save where scripts are on: {error}"))
+        .map_err(|error| format!("Could not save this for the next time: {error}"))
     }
 }
 

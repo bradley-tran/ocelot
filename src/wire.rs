@@ -170,7 +170,9 @@ pub struct Fetch {
     #[serde(with = "bytes")]
     pub body: Vec<u8>,
     pub purpose: Purpose,
+    pub kind: Kind,
     pub credentials: Credentials,
+    pub reuse: Reuse,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -181,6 +183,28 @@ pub enum Purpose {
     Data,
     /// To tell a server something without learning the answer.
     Notice,
+}
+
+/// What the page needs something for. Lists of ads and trackers make a difference between these.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Kind {
+    Script,
+    Style,
+    Image,
+    Data,
+    Notice,
+}
+
+/// Whether an answer from before will do. The later ones are stricter.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+pub enum Reuse {
+    /// For as long as the server allows.
+    Allowed,
+    /// Only if the server says that nothing has changed.
+    Checked,
+    /// No, but the new one can be used again.
+    Renewed,
+    Never,
 }
 
 /// When to send the user's cookies along.

@@ -26,7 +26,7 @@ const load = (url) =>
       else reject(new Error("there is no such file"));
       return;
     }
-    startRequest("GET", url, [], null, "part", "include", (error, answer) => {
+    startRequest("GET", url, [], null, "script", "include", "default", (error, answer) => {
       if (error || answer.status >= 400) reject(new Error(error ?? `the server answered ${answer.status}`));
       else resolve(decodeText(answer.bytes));
     });

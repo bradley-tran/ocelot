@@ -1,4 +1,6 @@
 mod address;
+mod blocker;
+mod cache;
 mod cell_font;
 mod dom;
 mod external;
@@ -14,6 +16,7 @@ mod paint;
 mod picture;
 mod policy;
 mod prompt;
+mod reach;
 mod sandbox;
 mod screen;
 mod script;
@@ -35,7 +38,7 @@ use tokio::time::sleep;
 use url::Url;
 
 use page::{Allow, Manner, Page};
-use wire::{FromPage, ToPage};
+use wire::{FromPage, Reuse, ToPage};
 
 /// Some pages never stop changing, so they are printed as they are after this time.
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -55,8 +58,9 @@ Keys:
   i                  Label the images on screen, then type a label to open one in another program
   H L                Go back or forward
   o O                Open an address, or edit the current one
-  r                  Load the page again
+  r R                Load the page again, or load everything again without reusing any files
   s                  Turn scripts on or off for this site, and load the page again
+  t                  Allow or block ads and trackers on this site, and load the page again
   Esc                Stop loading
   q                  Quit
 
@@ -69,7 +73,7 @@ Options for --dump:
   --cols <N>   Page width in columns (default: the terminal's width, or 120)
   --color      Print colors even if the output is not a terminal
   --js         Run the page's scripts
-  --stats      Report timings, layout problems and what scripts log on stderr";
+  --stats      Report requests, timings, layout problems and what scripts log on stderr";
 
 struct Args {
     url: Option<Url>,
@@ -170,6 +174,7 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
         rows: 40,
         patience: page::RESOURCE_TIMEOUT,
         scripts: if args.js { Allow::All } else { Allow::None },
+        reuse: Reuse::Allowed,
     };
     let load = async {
         let mut request = Request::get(url);
@@ -191,10 +196,7 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
     let mut page = runtime.block_on(load)?;
     let loaded = start.elapsed();
     let memory = page.as_live().and_then(|live| live.memory());
-    for problem in [&page.problem, &loader.cookie_problem()]
-        .into_iter()
-        .flatten()
-    {
+    for problem in [&page.problem, &loader.problem()].into_iter().flatten() {
         eprintln!("ocelot: {problem}");
     }
     let grid = &page.painting.grid;

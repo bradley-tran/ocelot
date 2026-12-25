@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use blitz_dom::{BaseDocument, DocumentConfig, FontContext, NodeId, UserAgentStylesheet};
@@ -14,20 +14,23 @@ use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use parley::GenericFamily;
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
-use reqwest::header::{ACCEPT, HeaderValue};
+use reqwest::header::{ACCEPT, CACHE_CONTROL, HeaderValue};
 use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
+use crate::blocker::Blocker;
+use crate::cache::Cache;
 use crate::cell_font::{self, CELL_H, CELL_W};
 use crate::dom::{attr, inside, plain_text, tag};
 use crate::files;
 use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::live::{self, Live, Scripts};
-use crate::net::{Client, Jar, Response, lock};
+use crate::net::{Client, Jar, Response, decode_data, for_layout, lock};
 use crate::paint::{self, Area, Field, Painting, Start};
+use crate::policy::{Asker, Gate};
 use crate::storage::{Sites, Storage};
-use crate::wire::{FromPage, ToPage, View};
+use crate::wire::{FromPage, Reuse, ToPage, View};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Asks for a page to read. Some servers answer "not found" to anything that does not say this,
@@ -422,7 +425,7 @@ pub fn resolve(page: &Url, href: &str) -> Result<Url, String> {
 /// Loads pages. Clones share connections, cookies and everything else.
 #[derive(Clone)]
 pub struct Loader {
-    client: Arc<Client>,
+    gate: Arc<Gate>,
     pub scripts: Arc<Scripts>,
 }
 
@@ -444,46 +447,52 @@ pub struct Manner {
     /// [`Page::refit`].
     pub patience: Duration,
     pub scripts: Allow,
+    /// Whether the page can use files that Ocelot has kept.
+    pub reuse: Reuse,
 }
 
 /// A page as the server has sent it.
 struct Html {
-    url: Url,
     text: String,
     problem: Option<String>,
-    is_local: bool,
+    asker: Asker,
 }
 
 impl Loader {
     /// Uses the user's own cookies and everything else that Ocelot remembers.
     pub fn open(shows_log: bool) -> Result<Self, String> {
-        let dir = files::data_dir().ok();
-        let file = |name: &str| Some(dir.as_ref()?.join(name));
+        let (data, cached) = (files::data_dir().ok(), files::cache_dir().ok());
+        let file = |name: &str| Some(data.as_ref()?.join(name));
+        let cached = |name: &str| Some(cached.as_ref()?.join(name));
+
+        let cache = cached("files").map_or_else(Cache::default, Cache::open);
+        let blocker = Blocker::open(cached("lists"), Sites::open(file("tracker-sites")));
+        let mut gate = Gate::new(Client::new(Jar::open_default())?, cache, blocker);
+        gate.shows_log = shows_log;
         let storage = file("storage").map_or_else(Storage::default, Storage::open);
-        let sites = Sites::open(file("script-sites"));
-        Self::new(Jar::open_default(), storage, sites, shows_log)
+        Ok(Self::new(gate, storage, Sites::open(file("script-sites"))))
     }
 
-    pub fn new(jar: Jar, storage: Storage, sites: Sites, shows_log: bool) -> Result<Self, String> {
-        let client = Arc::new(Client::new(jar)?);
-        let mut scripts = Scripts::new(client.clone(), storage, sites)?;
-        scripts.shows_log = shows_log;
-        Ok(Self {
-            client,
-            scripts: Arc::new(scripts),
-        })
+    fn new(gate: Gate, storage: Storage, sites: Sites) -> Self {
+        let gate = Arc::new(gate);
+        Self {
+            scripts: Arc::new(Scripts::new(gate.clone(), storage, sites)),
+            gate,
+        }
     }
 
     /// Remembers nothing, and leaves the user's own files alone.
     #[cfg(test)]
     pub fn forgetful() -> Self {
-        let sites = Sites::open(None);
-        Self::new(Jar::default(), Storage::default(), sites, false).unwrap()
+        let client = Client::new(Jar::default()).unwrap();
+        let blocker = Blocker::open(None, Sites::open(None));
+        let gate = Gate::new(client, Cache::default(), blocker);
+        Self::new(gate, Storage::default(), Sites::open(None))
     }
 
     async fn fetch(&self, request: Request) -> Result<Response, String> {
         let url = request.url.clone();
-        timeout(PAGE_TIMEOUT, self.client.fetch(request))
+        timeout(PAGE_TIMEOUT, self.gate.client.fetch(request))
             .await
             .unwrap_or_else(|_| Err("the server took too long".into()))
             .map_err(|reason| format!("Could not load {url}: {reason}"))
@@ -500,17 +509,26 @@ impl Loader {
         }
     }
 
-    /// What went wrong with storing cookies since the last time this was called, if anything.
-    pub fn cookie_problem(&self) -> Option<String> {
-        self.client.cookie_problem()
+    /// What has gone wrong since the last time this was called that the user should know.
+    pub fn problem(&self) -> Option<String> {
+        let cookies = self.gate.client.cookie_problem();
+        cookies.or_else(|| self.gate.blocker.problem())
+    }
+
+    /// Where the user wants to have ads and trackers.
+    pub fn tracker_sites(&self) -> &Mutex<Sites> {
+        &self.gate.blocker.allowed
     }
 
     /// Loads a page.
     pub async fn load(self, mut request: Request, manner: Manner) -> Result<Page, String> {
         for _ in 0..MAX_FORWARDS {
-            let html = self.load_html(request).await?;
+            let html = self.load_html(request, manner.reuse).await?;
+            if !html.asker.is_local {
+                self.gate.blocker.keep_up();
+            }
             let is_on = match manner.scripts {
-                Allow::Chosen => lock(&self.scripts.sites).contains(&html.url),
+                Allow::Chosen => lock(&self.scripts.sites).contains(&html.asker.page),
                 Allow::None => false,
                 Allow::All => true,
             };
@@ -525,9 +543,13 @@ impl Loader {
         Err("The pages keep sending each other on".into())
     }
 
-    async fn load_html(&self, mut request: Request) -> Result<Html, String> {
+    async fn load_html(&self, mut request: Request, reuse: Reuse) -> Result<Html, String> {
         let url = request.url.clone();
         request.headers.insert(ACCEPT, ACCEPT_PAGE);
+        if reuse != Reuse::Allowed {
+            let value = HeaderValue::from_static("no-cache");
+            request.headers.insert(CACHE_CONTROL, value);
+        }
         let Response {
             url: mut final_url,
             body,
@@ -546,29 +568,32 @@ impl Loader {
             final_url.set_fragment(url.fragment());
         }
         Ok(Html {
-            url: final_url,
             text: html.into_owned(),
             problem,
-            is_local,
+            asker: Asker {
+                page: final_url,
+                is_local,
+                reuse,
+            },
         })
     }
 
     /// Starts a page with scripts, and waits until there is something to see.
     async fn run(&self, html: Html, manner: Manner) -> Result<Started, String> {
         let source = live::Source {
-            url: html.url.clone(),
             html: html.text.clone(),
-            is_local: html.is_local,
+            asker: html.asker.clone(),
             cols: manner.cols,
             rows: manner.rows,
         };
         let mut live = Live::start(self.scripts.clone(), source)?;
+        let url = html.asker.page.clone();
         let mut early = Vec::new();
         loop {
             match poll_fn(|cx| live.poll_message(cx)).await {
                 // Many pages do nothing but send the user to another one.
                 Some(FromPage::Open(open)) => {
-                    return Ok(Started::Forward(live::request(&html.url, open)?));
+                    return Ok(Started::Forward(live::request(&url, open)?));
                 }
                 Some(message) => {
                     // It waits for the user to answer a question.
@@ -587,7 +612,7 @@ impl Loader {
         }
         // The page's address can have changed already, so everything has to be done in order.
         live.keep(early);
-        let mut page = Page::live(html.url, live, manner.cols);
+        let mut page = Page::live(url, live, manner.cols);
         page.problem = html.problem;
         Ok(Started::Page(page))
     }
@@ -601,13 +626,16 @@ impl Loader {
             ..
         } = manner;
         let Html {
-            url, text, problem, ..
+            text,
+            problem,
+            asker,
         } = html;
+        let url = asker.page.clone();
         let counts = Arc::new(Counts::default());
         let resources = Resources {
-            client: self.client.clone(),
+            gate: self.gate.clone(),
+            asker: Arc::new(asker),
             counts: counts.clone(),
-            allow_files: url.scheme() == "file",
         };
         let mut doc = guarded(|| {
             parse(
@@ -656,9 +684,9 @@ enum Started {
 
 /// Fetches what one page asks for, and keeps count so that the page knows when it is complete.
 struct Resources {
-    client: Arc<Client>,
+    gate: Arc<Gate>,
+    asker: Arc<Asker>,
     counts: Arc<Counts>,
-    allow_files: bool,
 }
 
 #[derive(Default)]
@@ -692,25 +720,30 @@ impl Drop for InFlight {
 
 impl NetProvider for Resources {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
-        let url = request.url.to_string();
-        // Blitz reads local files for any page. A web page could use that to make the browser read
-        // something endless, such as /dev/zero.
-        if request.url.scheme() == "file" && !self.allow_files {
-            handler.error(url, "local files are off limits to web pages".into());
-            return;
-        }
+        let url = request.url.clone();
+        let Some(fetch) = for_layout(request) else {
+            return handler.error(url.into(), "fonts are of no use here".into());
+        };
         self.counts.started.fetch_add(1, Ordering::SeqCst);
         let in_flight = InFlight(self.counts.clone());
-        let client = self.client.clone();
+        let (gate, asker) = (self.gate.clone(), self.asker.clone());
         tokio::spawn(async move {
-            match timeout(RESOURCE_TIMEOUT, client.fetch(request)).await {
-                Ok(Ok(response)) => match response.problem {
+            let get = async {
+                if url.scheme() == "data" {
+                    let (_, body) = decode_data(&url)?;
+                    return Ok((url.to_string(), body));
+                }
+                let answer = gate.fetch(&asker, fetch).await?;
+                match answer.status {
+                    200..300 => Ok((answer.url, answer.body)),
                     // The explanation is a page, not the image or stylesheet that was asked for.
-                    Some(status) => handler.error(url, status.to_string()),
-                    None => handler.bytes(response.url.into(), response.body),
-                },
-                Ok(Err(error)) => handler.error(url, error),
-                Err(_) => handler.error(url, "timed out".into()),
+                    status => Err(format!("the server answered {status}")),
+                }
+            };
+            match timeout(RESOURCE_TIMEOUT, get).await {
+                Ok(Ok((url, body))) => handler.bytes(url, body.into()),
+                Ok(Err(error)) => handler.error(url.into(), error),
+                Err(_) => handler.error(url.into(), "timed out".into()),
             }
             drop(in_flight);
         });
@@ -805,6 +838,8 @@ pub fn parse(
         // Incremental layout keeps the old height of text that rewraps because a float beside it
         // changed size, which cuts off the end of the page.
         incremental: Some(false),
+        // Frames are not shown, so there is no need to load what is in them.
+        subdocument_depth: usize::MAX,
         ..Default::default()
     };
     HtmlDocument::from_markup(html, config).into_inner()

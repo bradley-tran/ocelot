@@ -8,14 +8,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use blitz_traits::net::{Body, Bytes, Request};
 use cookie_store::{Cookie, CookieDomain, CookieStore};
 use data_url::DataUrl;
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
-use reqwest::{StatusCode, Version};
+use reqwest::cookie::CookieStore as _;
+use reqwest::header::{
+    CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER, SET_COOKIE,
+};
+use reqwest::{Method, StatusCode, Version, redirect};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 use crate::files;
-use crate::policy::is_local_ip;
+use crate::forms::referer;
+use crate::reach::{Internet, OwnNetwork, is_local, is_local_ip};
 use crate::storage::site_name;
+use crate::wire::{Credentials, Fetch, Kind, Purpose, Reuse};
 
 /// Some sites turn away browsers that they do not know, or that are too old.
 pub const USER_AGENT: &str =
@@ -30,10 +35,16 @@ const MOST_FROM_SCRIPTS: usize = 150;
 const REQUESTS_PER_HOST: usize = 6;
 /// The same for servers that can send several answers at once.
 const REQUESTS_PER_FAST_HOST: usize = 32;
+/// How many servers can send a request on before one answers it.
+pub const MAX_REDIRECTS: usize = 20;
 
+/// Connections to servers, which pages and their parts share. Redirects and cookies are up to who
+/// uses them, because the rules differ.
 pub struct Client {
-    http: reqwest::Client,
-    jar: Arc<Jar>,
+    /// Never leads to the user's own computer or network.
+    internet: reqwest::Client,
+    everywhere: reqwest::Client,
+    jar: Jar,
     hosts: Mutex<HashMap<String, Host>>,
 }
 
@@ -61,18 +72,19 @@ pub fn http() -> reqwest::ClientBuilder {
 
 impl Client {
     pub fn new(jar: Jar) -> Result<Self, String> {
-        let jar = Arc::new(jar);
-        let http = http()
-            .cookie_provider(jar.clone())
-            .build()
-            .map_err(|error| format!("could not set up the network: {}", cause(&error)))?;
+        let build = |builder: reqwest::ClientBuilder| {
+            let built = builder.redirect(redirect::Policy::none()).build();
+            built.map_err(|error| format!("could not set up the network: {}", cause(&error)))
+        };
         Ok(Self {
-            http,
+            internet: build(http().dns_resolver(Arc::new(Internet)))?,
+            everywhere: build(http())?,
             jar,
             hosts: Mutex::default(),
         })
     }
 
+    /// Fetches what the user wants to see, wherever it is.
     pub async fn fetch(&self, request: Request) -> Result<Response, String> {
         let url = request.url.clone();
         let found = |body, kind: &str| Response {
@@ -100,30 +112,86 @@ impl Client {
     }
 
     async fn fetch_http(&self, request: Request) -> Result<Response, String> {
-        let _permit = self.permit(&request.url).await;
-        let mut http = self
-            .http
-            .request(request.method, request.url)
-            .headers(request.headers);
-        if let Some(content_type) = request.content_type {
-            http = http.header(CONTENT_TYPE, content_type);
+        let Request {
+            mut method,
+            mut url,
+            mut headers,
+            content_type,
+            body,
+            ..
+        } = request;
+        let mut body = match body {
+            Body::Bytes(body) => Some(body),
+            _ => None,
+        };
+        if let Some(kind) = content_type.and_then(|kind| kind.parse().ok()) {
+            headers.insert(CONTENT_TYPE, kind);
         }
-        if let Body::Bytes(body) = request.body {
-            http = http.body(body);
+        let page = headers.get(REFERER).and_then(|page| page.to_str().ok());
+        let page = page.and_then(|page| Url::parse(page).ok());
+        for _ in 0..MAX_REDIRECTS {
+            let mut request = reqwest::Request::new(method.clone(), url.clone());
+            *request.headers_mut() = headers.clone();
+            if let Some(cookies) = self.jar.cookies(&url) {
+                request.headers_mut().insert(COOKIE, cookies);
+            }
+            *request.body_mut() = body.clone().map(reqwest::Body::from);
+
+            let permit = self.permit(&url).await;
+            let response = self.send(request, true).await;
+            let mut response = response.map_err(|error| cause(&error))?;
+            drop(permit);
+            let mut cookies = response.headers().get_all(SET_COOKIE).iter();
+            self.jar.set_cookies(&mut cookies, &url);
+            let status = response.status();
+            if let Some(target) = redirect_target(status, response.headers(), &url)? {
+                if loses_body(status, &method) {
+                    (method, body) = (Method::GET, None);
+                    headers.remove(CONTENT_TYPE);
+                    headers.remove(ORIGIN);
+                }
+                let referer = page.as_ref().and_then(|page| referer(page, &target));
+                match referer.and_then(|referer| referer.parse().ok()) {
+                    Some(referer) => headers.insert(REFERER, referer),
+                    None => headers.remove(REFERER),
+                };
+                url = target;
+                continue;
+            }
+            let kind = response.headers().get(CONTENT_TYPE);
+            let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
+            return Ok(Response {
+                kind: essence(kind),
+                is_local: comes_from_near(&response),
+                problem: (!status.is_success()).then_some(status),
+                body: read_body(&mut response).await?.into(),
+                url,
+            });
         }
-        let mut response = http.send().await.map_err(|error| cause(&error))?;
-        self.note_version(response.url(), response.version());
-        let status = response.status();
-        let address = response.remote_addr();
-        let kind = response.headers().get(CONTENT_TYPE);
-        let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
-        Ok(Response {
-            kind: essence(kind),
-            is_local: address.is_some_and(|address| is_local_ip(address.ip())),
-            url: response.url().clone(),
-            problem: (!status.is_success()).then_some(status),
-            body: read_body(&mut response).await?.into(),
-        })
+        Err("the server sends the request in circles".into())
+    }
+
+    /// Sends a request to a server, which can only be in the user's own network if that is allowed.
+    pub async fn send(
+        &self,
+        request: reqwest::Request,
+        may_be_local: bool,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let url = request.url().clone();
+        let response = if may_be_local && is_local(&url) {
+            self.everywhere.execute(request).await?
+        } else {
+            let again = request.try_clone().filter(|_| may_be_local);
+            match (self.internet.execute(request).await, again) {
+                // It was not sent, because only now is it known where the name leads.
+                (Err(error), Some(again)) if OwnNetwork::is_reason_for(&error) => {
+                    self.everywhere.execute(again).await?
+                }
+                (result, _) => result?,
+            }
+        };
+        self.note_version(&url, response.version());
+        Ok(response)
     }
 
     /// Waits until a server can take another request.
@@ -142,7 +210,7 @@ impl Client {
     }
 
     /// Takes note of what a server can do from the way that it has answered.
-    pub fn note_version(&self, url: &Url, version: Version) {
+    fn note_version(&self, url: &Url, version: Version) {
         if let Some(host) = lock(&self.hosts).get_mut(url.host_str().unwrap_or_default())
             && version == Version::HTTP_2
             && !host.is_fast
@@ -164,7 +232,7 @@ impl Client {
 }
 
 /// A compressed answer can grow to a thousand times its size, so this stops when it is too much.
-async fn read_body(response: &mut reqwest::Response) -> Result<Vec<u8>, String> {
+pub async fn read_body(response: &mut reqwest::Response) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     while let Some(part) = response.chunk().await.map_err(|error| cause(&error))? {
         add_part(&mut body, &part)?;
@@ -180,13 +248,89 @@ pub fn add_part(body: &mut Vec<u8>, part: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// The type and content of a `data:` address.
+/// Whether a server is in the user's own network.
+pub fn comes_from_near(response: &reqwest::Response) -> bool {
+    let address = response.remote_addr();
+    address.is_some_and(|address| is_local_ip(address.ip()))
+}
+
+/// Where a server sends the request on to, if it does.
+pub fn redirect_target(
+    status: StatusCode,
+    headers: &HeaderMap,
+    from: &Url,
+) -> Result<Option<Url>, String> {
+    if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    let Some(target) = headers.get(LOCATION) else {
+        return Ok(None);
+    };
+    let target = String::from_utf8_lossy(target.as_bytes());
+    let target = from.join(&target).map_err(|error| error.to_string())?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("the server sends the request to something that is not a server".into());
+    }
+    Ok(Some(target))
+}
+
+/// Whether a redirect with this status only asks for the next address, without sending the same
+/// content there.
+pub fn loses_body(status: StatusCode, method: &Method) -> bool {
+    match status {
+        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => *method == Method::POST,
+        StatusCode::SEE_OTHER => !matches!(*method, Method::GET | Method::HEAD),
+        _ => false,
+    }
+}
+
+/// Turns what the layout wants for a page into the page's request. Gives nothing for fonts,
+/// because Ocelot has its own.
+pub fn for_layout(request: Request) -> Option<Fetch> {
+    const FONTS: [&str; 5] = [".woff2", ".woff", ".ttf", ".otf", ".eot"];
+    const FONT_DATA: [&str; 3] = ["font/", "application/font", "application/x-font"];
+    let path = request.url.path();
+    let is_font = if request.url.scheme() == "data" {
+        FONT_DATA.iter().any(|kind| path.starts_with(kind))
+    } else {
+        let start = path.len().saturating_sub(6);
+        let ending = path.get(start..).unwrap_or_default().to_ascii_lowercase();
+        FONTS.iter().any(|font| ending.ends_with(font))
+    };
+    if is_font {
+        return None;
+    }
+    let headers = request.headers.iter().filter_map(|(name, value)| {
+        let value = value.to_str().ok()?;
+        Some((name.to_string(), value.to_owned()))
+    });
+    let headers: Vec<_> = headers.collect();
+    let is_style = headers
+        .iter()
+        .any(|(name, value)| name == "accept" && value.starts_with("text/css"));
+    Some(Fetch {
+        id: 0,
+        method: request.method.to_string(),
+        url: request.url.into(),
+        headers,
+        body: match request.body {
+            Body::Bytes(body) => body.to_vec(),
+            _ => Vec::new(),
+        },
+        purpose: Purpose::Part,
+        kind: if is_style { Kind::Style } else { Kind::Image },
+        credentials: Credentials::SameOrigin,
+        reuse: Reuse::Allowed,
+    })
+}
+
 /// A content type without its details, such as the character set.
 fn essence(content_type: &str) -> String {
     let essence = content_type.split(';').next().unwrap_or_default();
     essence.trim().to_ascii_lowercase()
 }
 
+/// The type and content of a `data:` address.
 pub fn decode_data(url: &Url) -> Result<(String, Vec<u8>), String> {
     let data = DataUrl::process(url.as_str()).map_err(|error| format!("{error:?}"))?;
     let (body, _) = data.decode_to_vec().map_err(|error| format!("{error:?}"))?;
@@ -319,6 +463,10 @@ impl reqwest::cookie::CookieStore for Jar {
         let headers: Vec<_> = headers
             .filter_map(|header| std::str::from_utf8(header.as_bytes()).ok())
             .collect();
+        // Most answers have none, and looking into the file takes time.
+        if headers.is_empty() {
+            return;
+        }
         self.change(|cookies| {
             for header in &headers {
                 if let Some(cookie) = accept(header, url) {
@@ -375,7 +523,6 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use crate::files::Temp;
-    use reqwest::cookie::CookieStore as _;
 
     const KEPT: &str = "; Max-Age=3600";
 

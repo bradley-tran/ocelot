@@ -275,6 +275,7 @@ fn manner(cols: usize) -> page::Manner {
         rows: 40,
         patience: page::RESOURCE_TIMEOUT,
         scripts: page::Allow::None,
+        reuse: crate::wire::Reuse::Allowed,
     }
 }
 
@@ -488,6 +489,8 @@ pub fn serve_with(answer: impl Fn(&str) -> String + Send + 'static) -> (Url, Rec
             let answer = answer(&request);
             // Whoever gets the answer can rely on the request being known by then.
             let _ = sender.send(request);
+            // Without a word about it, the browser could send its next request to a closed connection.
+            let answer = answer.replacen("\r\n", "\r\nConnection: close\r\n", 1);
             let _ = write!(stream, "HTTP/1.1 {answer}");
         }
     });
@@ -613,4 +616,82 @@ fn problems_are_not_mistaken_for_files() {
     let loader = page::Loader::forgetful();
     let error = runtime.block_on(loader.load_file(server)).unwrap_err();
     assert!(error.contains("404 Not Found"), "{error}");
+}
+
+#[test]
+fn pages_only_load_what_they_show() {
+    let (server, requests) = serve_with(|request| {
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        let answer = match path {
+            "/" => {
+                "200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=1\r\n\r\n<link rel=stylesheet href=/a.css>\
+                 <iframe src=/frame></iframe><iframe srcdoc='<img src=/inner.png>'></iframe><img src=/a.png>\
+                 <p class=icon>fine"
+            }
+            "/a.css" => {
+                "200 OK\r\n\r\n@import '/b.css'; @font-face { font-family: F; src: url(/f.woff2) format('woff2') }\
+                 @font-face { font-family: G; src: url(/g.TTF?v=1#x) format('truetype') }\
+                 @font-face { font-family: H; src: url(data:font/woff2;base64,AAAA) format('woff2') }\
+                 * { font-family: F, G, H }"
+            }
+            "/b.css" => "200 OK\r\n\r\n.icon { background-image: url(/font.png) }",
+            _ => "404 Not Found\r\n\r\n",
+        };
+        answer.to_owned()
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let load = page::Loader::forgetful().load(Request::get(server.clone()), manner(40));
+    let page = runtime.block_on(load).unwrap();
+    assert!(page.painting.grid.to_text().contains("fine"));
+    let asked: Vec<_> = requests.try_iter().collect();
+    let mut paths: Vec<_> = asked
+        .iter()
+        .map(|request| request.split(' ').nth(1).unwrap())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["/", "/a.css", "/a.png", "/b.css", "/font.png"]);
+    let of_page = asked[1..].iter().map(|request| request.to_lowercase());
+    for request in of_page {
+        assert!(request.contains(&format!("referer: {server}")), "{request}");
+        assert!(request.contains("cookie: a=1"), "{request}");
+    }
+}
+
+#[test]
+fn servers_can_send_a_form_on() {
+    let (server, requests) = serve_with(|request| {
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        let answer = match path {
+            "/login" => "302 Found\r\nSet-Cookie: login=bob\r\nLocation: /home#top\r\n\r\n",
+            "/keep" => "307 Temporary Redirect\r\nLocation: /home\r\n\r\n",
+            "/circle" => "302 Found\r\nLocation: /circle\r\n\r\n",
+            "/away" => "302 Found\r\nLocation: file:///etc/passwd\r\n\r\n",
+            _ => "200 OK\r\n\r\n<p>home",
+        };
+        answer.to_owned()
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let loader = page::Loader::forgetful();
+    let page = server.join("/form").unwrap();
+    let send = |path: &str| {
+        let url = server.join(path).unwrap();
+        let request = crate::forms::post(&page, url, "text/plain".into(), "name=bob".into());
+        let result = runtime.block_on(loader.clone().load(request, manner(40)));
+        let asked: Vec<_> = requests.try_iter().map(|r| r.to_lowercase()).collect();
+        (result.map(|page| page.url), asked)
+    };
+    let (url, asked) = send("/login");
+    assert_eq!(url.unwrap(), server.join("/home#top").unwrap());
+    assert!(asked[0].starts_with("post /login ") && asked[0].ends_with("name=bob"));
+    assert!(asked[1].starts_with("get /home ") && asked[1].contains("cookie: login=bob"));
+    assert!(asked[1].contains(&format!("referer: {page}")));
+    for gone in ["name=bob", "content-type", "origin: "] {
+        assert!(!asked[1].contains(gone), "{gone}");
+    }
+    let (_, asked) = send("/keep");
+    assert!(asked[1].starts_with("post /home ") && asked[1].ends_with("name=bob"));
+    let (result, asked) = send("/circle");
+    assert!(result.unwrap_err().contains("in circles"));
+    assert_eq!(asked.len(), crate::net::MAX_REDIRECTS);
+    assert!(send("/away").0.unwrap_err().contains("not a server"));
 }

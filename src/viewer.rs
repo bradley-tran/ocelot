@@ -27,7 +27,7 @@ use crate::paint::Action;
 use crate::prompt::Prompt;
 use crate::screen::{Screen, fit, width};
 use crate::storage::site_name;
-use crate::wire::{Focus, FromPage, ToPage, Typed, View};
+use crate::wire::{Focus, FromPage, Reuse, ToPage, Typed, View};
 
 const KEYS: &str = "f:pick  Tab:type  i:image  o:open  s:scripts  H:back  q:quit";
 /// Black on light yellow, for the field or menu that the user is working in.
@@ -162,7 +162,7 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     let mut events = read_events();
     let mut viewer = Viewer::new(cols, rows, loader);
     match url {
-        Some(url) => viewer.load(Request::get(url), Target::New),
+        Some(url) => viewer.load(Request::get(url), Target::New, Reuse::Allowed),
         None => viewer.mode = Mode::Address(Prompt::default()),
     }
     let mut refresh_at = Instant::now();
@@ -252,10 +252,17 @@ fn read_events() -> UnboundedReceiver<Event> {
     receiver
 }
 
+/// What the user can decide for each site.
+#[derive(Clone, Copy)]
+enum Switch {
+    Scripts,
+    Trackers,
+}
+
 impl Viewer {
     fn new(cols: u16, rows: u16, loader: Loader) -> Self {
         let mut viewer = Self {
-            message: loader.cookie_problem(),
+            message: loader.problem(),
             loader,
             history: Vec::new(),
             current: 0,
@@ -343,18 +350,10 @@ impl Viewer {
             KeyCode::Char('L') => self.go(1),
             KeyCode::Left if alt => self.go(-1),
             KeyCode::Right if alt => self.go(1),
-            KeyCode::Char('r') if !control => match self.history.get(self.current) {
-                Some(entry) if entry.is_answer => {
-                    self.message =
-                        Some("This page answers a form. Go back to send the form again".into());
-                }
-                Some(entry) => {
-                    let request = Request::get(entry.url.clone());
-                    self.load(request, Target::Existing(self.current));
-                }
-                None => {}
-            },
-            KeyCode::Char('s') if !control => self.toggle_scripts(),
+            KeyCode::Char('r') if !control => self.reload(Reuse::Allowed),
+            KeyCode::Char('R') => self.reload(Reuse::Renewed),
+            KeyCode::Char('s') if !control => self.toggle(Switch::Scripts),
+            KeyCode::Char('t') if !control => self.toggle(Switch::Trackers),
             KeyCode::Char('o') => self.mode = Mode::Address(Prompt::default()),
             KeyCode::Char('O') => {
                 let url = self
@@ -528,7 +527,7 @@ impl Viewer {
         let Some(page) = self.page() else { return };
         let request = page.borrow().submit(control);
         match request {
-            Ok(request) => self.load(request, Target::New),
+            Ok(request) => self.load(request, Target::New, Reuse::Allowed),
             Err(message) => self.message = Some(message),
         }
     }
@@ -700,7 +699,7 @@ impl Viewer {
                 && entry.url[..Position::AfterQuery] == url[..Position::AfterQuery]
         });
         let Some(entry) = same_page else {
-            return self.load(Request::get(url), Target::New);
+            return self.load(Request::get(url), Target::New, Reuse::Allowed);
         };
         let (page, is_answer) = (entry.page.clone(), entry.is_answer);
         match page
@@ -723,12 +722,13 @@ impl Viewer {
         }
     }
 
-    fn load(&mut self, request: Request, target: Target) {
+    fn load(&mut self, request: Request, target: Target, reuse: Reuse) {
         let manner = Manner {
             cols: self.cols,
             rows: self.rows,
             patience: IMAGE_PATIENCE,
             scripts: Allow::Chosen,
+            reuse,
         };
         let is_post = request.method == Method::POST;
         self.loading = Some(Loading {
@@ -744,14 +744,32 @@ impl Viewer {
         });
     }
 
-    /// Turns scripts on or off for the site of the current page, and loads it again.
-    fn toggle_scripts(&mut self) {
+    /// Loads the current page again.
+    fn reload(&mut self, reuse: Reuse) {
+        match self.history.get(self.current) {
+            Some(entry) if entry.is_answer => {
+                self.message =
+                    Some("This page answers a form. Go back to send the form again".into());
+            }
+            Some(entry) => {
+                let request = Request::get(entry.url.clone());
+                self.load(request, Target::Existing(self.current), reuse);
+            }
+            None => {}
+        }
+    }
+
+    /// Turns something on or off for the site of the current page, and loads it again.
+    fn toggle(&mut self, switch: Switch) {
         let Some(entry) = self.history.get(self.current) else {
             return;
         };
         let (url, is_answer) = (entry.url.clone(), entry.is_answer);
         let result = {
-            let mut sites = lock(&self.loader.scripts.sites);
+            let mut sites = lock(match switch {
+                Switch::Scripts => &self.loader.scripts.sites,
+                Switch::Trackers => self.loader.tracker_sites(),
+            });
             let is_on = !sites.contains(&url);
             sites.set(&url, is_on).map(|()| is_on)
         };
@@ -760,19 +778,26 @@ impl Viewer {
             Err(message) => return self.message = Some(message),
         };
         if is_answer {
-            let state = if is_on { "on" } else { "off" };
+            let what = match (switch, is_on) {
+                (Switch::Scripts, true) => "Scripts are on",
+                (Switch::Scripts, false) => "Scripts are off",
+                (Switch::Trackers, true) => "Ads and trackers are allowed",
+                (Switch::Trackers, false) => "Ads and trackers are blocked",
+            };
             self.message = Some(format!(
-                "Scripts are {state} for {}, but not on this page, because it answers a form",
+                "{what} for {} from the next page on. This one answers a form",
                 site_name(&url)
             ));
             return;
         }
-        self.load(Request::get(url), Target::Existing(self.current));
+        let target = Target::Existing(self.current);
+        self.load(Request::get(url), target, Reuse::Allowed);
         if let Some(loading) = &mut self.loading {
-            loading.label = if is_on {
-                "Loading with scripts:"
-            } else {
-                "Loading without scripts:"
+            loading.label = match (switch, is_on) {
+                (Switch::Scripts, true) => "Loading with scripts:",
+                (Switch::Scripts, false) => "Loading without scripts:",
+                (Switch::Trackers, true) => "Loading with ads and trackers:",
+                (Switch::Trackers, false) => "Loading without ads and trackers:",
             };
         }
     }
@@ -791,7 +816,7 @@ impl Viewer {
                     Target::New
                 };
                 match request {
-                    Ok(request) => self.load(request, target),
+                    Ok(request) => self.load(request, target, Reuse::Allowed),
                     Err(message) => self.message = Some(message),
                 }
             }
@@ -953,7 +978,7 @@ impl Viewer {
         self.leave_page();
         self.questions = 0;
         let problem = page.problem.clone();
-        if let Some(problem) = problem.or_else(|| self.loader.cookie_problem()) {
+        if let Some(problem) = problem.or_else(|| self.loader.problem()) {
             self.message = Some(problem);
         } else if page.needs_scripts() {
             self.message = Some(format!(
@@ -1033,7 +1058,7 @@ impl Viewer {
             self.visit(index);
         } else {
             let request = Request::get(self.history[index].url.clone());
-            self.load(request, Target::Existing(index));
+            self.load(request, Target::Existing(index), Reuse::Allowed);
         }
     }
 

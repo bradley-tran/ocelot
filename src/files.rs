@@ -6,14 +6,22 @@ use std::path::{Path, PathBuf};
 
 /// The folder for everything that Ocelot remembers.
 pub fn data_dir() -> Result<PathBuf, String> {
+    user_dir("XDG_DATA_HOME", ".local/share")
+}
+
+/// The folder for what Ocelot can get again if it is gone.
+pub fn cache_dir() -> Result<PathBuf, String> {
+    user_dir("XDG_CACHE_HOME", ".cache")
+}
+
+fn user_dir(variable: &str, usual: &str) -> Result<PathBuf, String> {
     let dir = |name| {
         std::env::var_os(name)
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
     };
-    let data = dir("XDG_DATA_HOME").or_else(|| Some(dir("HOME")?.join(".local/share")));
-    let data = data.ok_or("there is no home folder")?;
-    Ok(data.join("ocelot"))
+    let dir = dir(variable).or_else(|| Some(dir("HOME")?.join(usual)));
+    Ok(dir.ok_or("there is no home folder")?.join("ocelot"))
 }
 
 /// The content of a file, or nothing if there is no such file.
@@ -34,13 +42,7 @@ pub fn update(
 ) -> Result<(), String> {
     let explain = |error: io::Error| error.to_string();
     let dir = file.parent().ok_or("it has no folder")?;
-    if !dir.exists() {
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(dir).map_err(explain)?;
-    }
+    make_dir(dir).map_err(explain)?;
     // Held until this function returns.
     let guard = create(&file.with_extension("lock")).map_err(explain)?;
     guard.lock().map_err(explain)?;
@@ -55,8 +57,20 @@ pub fn update(
     Ok(())
 }
 
+/// Makes a folder that nobody else can look into, unless it is there already.
+pub fn make_dir(dir: &Path) -> io::Result<()> {
+    if dir.exists() {
+        return Ok(());
+    }
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
 /// These files give access to the user's accounts, so nobody else may read them.
-fn create(path: &Path) -> io::Result<File> {
+pub fn create(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]

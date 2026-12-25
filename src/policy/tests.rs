@@ -3,7 +3,9 @@ use std::sync::mpsc::Receiver;
 use tokio::runtime::Runtime;
 
 use super::*;
+use crate::files::{self, Temp};
 use crate::net::Jar;
+use crate::storage::Sites;
 use crate::tests::serve_with;
 
 /// Several sites on this computer. `localhost` and `127.0.0.1` count as different ones, as do
@@ -36,26 +38,45 @@ fn headers_for(path: &str) -> &'static str {
             "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: *\r\nAccess-Control-Allow-Headers: *\r\n"
         }
         "/cookie" => "Set-Cookie: own=1\r\n",
+        "/good" => {
+            "Cache-Control: max-age=600\r\nAccess-Control-Allow-Origin: *\r\nSet-Cookie: g=1\r\n"
+        }
+        "/check" => "Cache-Control: no-cache\r\nETag: \"1\"\r\nX-Old: 1\r\n",
+        "/old" => "Last-Modified: Fri, 01 Jan 2010 00:00:00 GMT\r\n",
         _ => "",
     }
 }
 
 impl Web {
     fn new() -> Self {
+        Self::with(Cache::default(), Blocker::open(None, Sites::open(None)))
+    }
+
+    fn with(cache: Cache, blocker: Arc<Blocker>) -> Self {
         let (server, requests) = serve_with(|request| {
             let path = request.split(' ').nth(1).unwrap_or_default();
+            if request.to_ascii_lowercase().contains("x-broken") {
+                return "500 Oh No\r\n\r\n".into();
+            }
+            if request
+                .to_ascii_lowercase()
+                .contains("if-none-match: \"1\"")
+            {
+                return "304 Not Modified\r\nX-New: 1\r\n\r\n".into();
+            }
             // An address in an address is where to go next.
             if let Some((code, target)) = path.strip_prefix("/to/").and_then(|p| p.split_once('/'))
             {
                 let allow = "Access-Control-Allow-Origin: *";
-                return format!("{code} Go\r\nLocation: {target}\r\n{allow}\r\n\r\n");
+                let keep = "Cache-Control: max-age=600";
+                return format!("{code} Go\r\nLocation: {target}\r\n{allow}\r\n{keep}\r\n\r\n");
             }
             format!("200 OK\r\n{}\r\nsecret", headers_for(path))
         });
-        let client = Arc::new(Client::new(Jar::default()).unwrap());
+        let client = Client::new(Jar::default()).unwrap();
         Self {
             runtime: Runtime::new().unwrap(),
-            gate: Gate::new(client).unwrap(),
+            gate: Gate::new(client, cache, blocker),
             server,
             requests,
         }
@@ -71,6 +92,7 @@ impl Web {
         let asker = Asker {
             page: Url::parse(page.unwrap_or("http://127.0.0.1:1/app")).unwrap(),
             is_local: true,
+            reuse: Reuse::Allowed,
         };
         self.runtime.block_on(self.gate.fetch(&asker, fetch))
     }
@@ -107,13 +129,16 @@ fn get(url: &str) -> Fetch {
         headers: Vec::new(),
         body: Vec::new(),
         purpose: Purpose::Data,
+        kind: Kind::Data,
         credentials: Credentials::SameOrigin,
+        reuse: Reuse::Allowed,
     }
 }
 
+/// The headers that a page gets to see, except for the one that all answers here have.
 fn names(answer: &Answer) -> Vec<&str> {
     let names = answer.headers.iter().map(|(name, _)| name.as_str());
-    names.collect()
+    names.filter(|name| *name != "connection").collect()
 }
 
 #[test]
@@ -365,6 +390,7 @@ fn pages_on_the_internet_cannot_reach_the_users_network() {
         let asker = Asker {
             page: Url::parse(page).unwrap(),
             is_local: false,
+            reuse: Reuse::Allowed,
         };
         let fetch = Fetch {
             purpose,
@@ -385,16 +411,9 @@ fn pages_on_the_internet_cannot_reach_the_users_network() {
             assert!(error.unwrap().contains("your own network"), "{host}");
         }
         let error = ask("http://a.test/", "file:///etc/hostname", purpose).err();
-        assert_eq!(error.unwrap(), "local files are off limits to scripts");
+        assert!(error.unwrap().starts_with("local files are off limits"));
     }
     assert_eq!(web.asked(), Vec::<String>::new());
-    // Names that lead there are found out when they are looked up.
-    let look_up = |name: &str| {
-        web.runtime
-            .block_on(Internet.resolve(name.parse().unwrap()))
-    };
-    assert!(look_up("ip6-localhost").is_err());
-    assert!(look_up("localhost").is_ok());
     // Pages in local files can show others, but not read them.
     let file = std::env::current_dir().unwrap().join("Cargo.toml");
     let file = Url::from_file_path(file).unwrap();
@@ -405,52 +424,11 @@ fn pages_on_the_internet_cannot_reach_the_users_network() {
 }
 
 #[test]
-fn local_addresses_are_recognized() {
-    let is_local = |ip: &str| is_local_ip(ip.parse().unwrap());
-    for ip in [
-        "127.0.0.1",
-        "127.9.9.9",
-        "10.0.0.1",
-        "172.16.0.1",
-        "172.31.255.255",
-        "192.168.1.1",
-        "169.254.169.254",
-        "100.64.0.1",
-        "0.0.0.0",
-        "255.255.255.255",
-        "224.0.0.1",
-        "::1",
-        "::",
-        "fe80::1",
-        "fc00::1",
-        "fd12::1",
-        "ff02::1",
-        "::ffff:127.0.0.1",
-        "::ffff:10.0.0.1",
-        "::7f00:1",
-        "64:ff9b::a00:1",
-    ] {
-        assert!(is_local(ip), "{ip}");
-    }
-    for ip in [
-        "1.1.1.1",
-        "172.32.0.1",
-        "192.169.0.1",
-        "100.128.0.1",
-        "93.184.216.34",
-        "2606:4700::1111",
-        "::ffff:1.1.1.1",
-        "64:ff9b::101:101",
-    ] {
-        assert!(!is_local(ip), "{ip}");
-    }
-}
-
-#[test]
 fn encrypted_pages_only_ask_for_encrypted_things() {
     let asker = Asker {
         page: Url::parse("https://a.test/").unwrap(),
         is_local: false,
+        reuse: Reuse::Allowed,
     };
     let url = |url: &str| {
         Trip::new(&asker, get(url))
@@ -471,4 +449,209 @@ fn encrypted_pages_only_ask_for_encrypted_things() {
     assert!(!is_same("https://a.github.io/", "https://b.github.io/"));
     assert!(!is_same("https://a.test/", "http://a.test/"));
     assert!(!is_same("file:///a", "file:///a"));
+}
+
+/// The first lines of the requests that a server got.
+fn paths(web: &Web) -> Vec<String> {
+    let asked = web.asked();
+    let first = asked
+        .iter()
+        .map(|request| request.split('|').next().unwrap());
+    first.map(str::to_owned).collect()
+}
+
+#[test]
+fn files_are_used_again_if_the_server_allows_it() {
+    let temp = Temp::new("policy-cache");
+    let web = Web::with(
+        Cache::open(temp.0.clone()),
+        Blocker::open(None, Sites::open(None)),
+    );
+    let page = web.at("127.0.0.1", "/app");
+    let own = |path: &str| get(&web.at("127.0.0.1", path));
+    let ask = |fetch: Fetch| {
+        let answer = web.ask(Some(&page), fetch).unwrap();
+        assert_eq!(
+            (answer.status, answer.body.as_slice()),
+            (200, &b"secret"[..])
+        );
+        answer
+    };
+    let (first, second) = (ask(own("/good")), ask(own("/good")));
+    assert_eq!(names(&first), names(&second));
+    assert_eq!(paths(&web), ["get /good"]);
+    // What the user or the page asks for can be stricter.
+    let with = |path: &str, reuse| Fetch { reuse, ..own(path) };
+    for (reuse, header) in [
+        (Reuse::Checked, "max-age=0"),
+        (Reuse::Renewed, "no-cache"),
+        (Reuse::Never, "no-cache"),
+    ] {
+        ask(with("/good", reuse));
+        let asked = web.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(
+            asked[0].contains(&format!("cache-control: {header}")),
+            "{asked:?}"
+        );
+    }
+    let own_words = Fetch {
+        headers: vec![("Cache-Control".into(), "no-cache".into())],
+        ..own("/good")
+    };
+    ask(own_words);
+    assert_eq!(paths(&web), ["get /good"]);
+    // The server only has to say that nothing has changed, and can add something.
+    ask(own("/check"));
+    let answer = ask(own("/check"));
+    let mut found = names(&answer);
+    found.sort_unstable();
+    assert_eq!(found, ["cache-control", "etag", "x-new", "x-old"]);
+    let asked = web.asked();
+    assert!(!asked[0].contains("if-none-match") && asked[1].contains("if-none-match: \"1\""));
+    // It is still there after the server was out of order for a while.
+    let broken = Fetch {
+        headers: vec![("X-Broken".into(), "1".into())],
+        ..own("/check")
+    };
+    assert_eq!(web.ask(Some(&page), broken).unwrap().status, 500);
+    ask(own("/check"));
+    let asked = web.asked();
+    assert!(asked[1].contains("if-none-match: \"1\""), "{asked:?}");
+    // A script that asks this itself gets to know.
+    let question = Fetch {
+        headers: vec![("If-None-Match".into(), "\"1\"".into())],
+        ..own("/check")
+    };
+    assert_eq!(web.ask(Some(&page), question).unwrap().status, 304);
+    // This server is on the user's own computer, where files change at any time.
+    ask(own("/old"));
+    ask(own("/old"));
+    // Nothing is kept of answers to other requests, nor to people with a password.
+    let login = || Fetch {
+        headers: vec![("Authorization".into(), "x".into())],
+        ..own("/good")
+    };
+    ask(login());
+    let answers = ["/check", "/old", "/old", "/good"].map(|path| format!("get {path}"));
+    assert_eq!(paths(&web), answers);
+    // Redirects are files too.
+    let detour = format!("/to/302/{}", web.at("localhost", "/good"));
+    for _ in 0..2 {
+        assert_eq!(ask(own(&detour)).url, web.at("localhost", "/good"));
+    }
+    assert_eq!(paths(&web).len(), 2);
+    // Sending something changes what is at that address.
+    let post = || Fetch {
+        method: "POST".into(),
+        ..own("/good")
+    };
+    ask(post());
+    ask(own("/good"));
+    ask(post());
+    assert_eq!(paths(&web), ["post /good", "get /good", "post /good"]);
+}
+
+#[test]
+fn files_of_one_page_are_not_mixed_up_with_others() {
+    let temp = Temp::new("policy-copies");
+    let web = Web::with(
+        Cache::open(temp.0.clone()),
+        Blocker::open(None, Sites::open(None)),
+    );
+    let url = web.at("localhost", "/good");
+    let ask = |page: &str, fetch: Fetch| web.ask(Some(page), fetch).unwrap();
+    let part = || Fetch {
+        purpose: Purpose::Part,
+        ..get(&url)
+    };
+    let mine = web.at("127.0.0.1", "/app");
+    ask(&mine, part());
+    // To read it, the page needs an answer that was meant for it.
+    ask(&mine, get(&url));
+    ask(&mine, get(&url));
+    assert_eq!(paths(&web), ["get /good", "get /good"]);
+    // Another site cannot find out from the time it takes that the user has been here.
+    ask("http://b.test/", part());
+    ask("http://www.b.test/", part());
+    assert_eq!(paths(&web), ["get /good"]);
+    // The one with the user's cookies is another file than the one without.
+    let known = web.at("localhost", "/app");
+    for credentials in [Credentials::Never, Credentials::Always] {
+        for _ in 0..2 {
+            let fetch = Fetch {
+                credentials,
+                ..get(&url)
+            };
+            ask(&known, fetch);
+        }
+    }
+    let asked = web.asked();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+}
+
+#[test]
+fn a_file_that_is_wanted_twice_is_only_loaded_once() {
+    let temp = Temp::new("policy-twice");
+    let web = Web::with(
+        Cache::open(temp.0.clone()),
+        Blocker::open(None, Sites::open(None)),
+    );
+    let asker = Asker {
+        page: Url::parse(&web.at("127.0.0.1", "/app")).unwrap(),
+        is_local: true,
+        reuse: Reuse::Allowed,
+    };
+    let url = web.at("127.0.0.1", "/good");
+    let answers = web.runtime.block_on(async {
+        let ask = || web.gate.fetch(&asker, get(&url));
+        tokio::join!(ask(), ask(), ask())
+    });
+    for answer in [answers.0, answers.1, answers.2] {
+        assert_eq!(answer.unwrap().body, b"secret");
+    }
+    assert_eq!(paths(&web), ["get /good"]);
+}
+
+#[test]
+fn trackers_are_not_even_asked() {
+    let temp = Temp::new("policy-blocker");
+    let list = "[Adblock Plus 2.0]\n/follow$third-party\n/pixel$image\n";
+    files::update(&temp.0.join("easyprivacy.txt"), |_| Ok(Some(list.into()))).unwrap();
+    let blocker = Blocker::open(Some(temp.0.clone()), Sites::open(None));
+    let web = Web::with(Cache::default(), blocker);
+    let page = web.at("127.0.0.1", "/app");
+    let ask = |url: &str, purpose, kind| {
+        let fetch = Fetch {
+            purpose,
+            kind,
+            ..get(url)
+        };
+        web.ask(Some(&page), fetch).err()
+    };
+    let follow = web.at("localhost", "/follow");
+    let detour = web.at("127.0.0.1", &format!("/to/302/{follow}"));
+    for (purpose, kind) in [
+        (Purpose::Part, Kind::Script),
+        (Purpose::Data, Kind::Data),
+        (Purpose::Notice, Kind::Notice),
+    ] {
+        for url in [&follow, &detour] {
+            let error = ask(url, purpose, kind).unwrap();
+            assert!(error.contains("blocked"), "{error}");
+        }
+    }
+    assert!(
+        paths(&web)
+            .iter()
+            .all(|path| path.starts_with("get /to/302/"))
+    );
+    let pixel = web.at("127.0.0.1", "/pixel");
+    assert!(ask(&pixel, Purpose::Part, Kind::Image).is_some());
+    assert_eq!(ask(&pixel, Purpose::Part, Kind::Script), None);
+    lock(&web.gate.blocker.allowed)
+        .set(&Url::parse(&page).unwrap(), true)
+        .unwrap();
+    assert_eq!(ask(&follow, Purpose::Part, Kind::Script), None);
+    assert_eq!(paths(&web), ["get /pixel", "get /follow"]);
 }

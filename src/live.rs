@@ -10,7 +10,6 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll};
 use std::thread;
-use std::time::Instant;
 
 use blitz_traits::net::Request;
 use tokio::runtime::Handle;
@@ -19,13 +18,13 @@ use tokio::task::AbortHandle;
 use url::{Origin, Url};
 
 use crate::forms;
-use crate::net::{Client, USER_AGENT, lock};
+use crate::net::{USER_AGENT, lock};
 use crate::page::resolve;
 use crate::policy::{Asker, Gate};
 use crate::sandbox;
 use crate::script;
 use crate::storage::{Sites, Storage};
-use crate::wire::{self, Fetch, FromPage, Open, Start, ToPage};
+use crate::wire::{self, Fetch, FromPage, Open, Reuse, Start, ToPage};
 
 /// Tells Ocelot that it is the process of a page.
 pub const PROCESS_FLAG: &str = "--page-process";
@@ -36,24 +35,19 @@ const MAX_REQUESTS: usize = 1000;
 
 /// Everything that pages with scripts share.
 pub struct Scripts {
-    client: Arc<Client>,
-    gate: Gate,
+    gate: Arc<Gate>,
     storage: Storage,
     /// Where the user has turned scripts on.
     pub sites: Mutex<Sites>,
-    /// Whether to show what scripts log and what goes wrong in them.
-    pub shows_log: bool,
 }
 
 impl Scripts {
-    pub fn new(client: Arc<Client>, storage: Storage, sites: Sites) -> Result<Self, String> {
-        Ok(Self {
-            gate: Gate::new(client.clone())?,
-            client,
+    pub fn new(gate: Arc<Gate>, storage: Storage, sites: Sites) -> Self {
+        Self {
+            gate,
             storage,
             sites: Mutex::new(sites),
-            shows_log: false,
-        })
+        }
     }
 }
 
@@ -84,10 +78,9 @@ struct Office {
 
 /// A page to run.
 pub struct Source {
-    pub url: Url,
     pub html: String,
-    /// Whether it comes from the user's own computer or network.
-    pub is_local: bool,
+    /// The page as others know it.
+    pub asker: Asker,
     pub cols: usize,
     pub rows: usize,
 }
@@ -96,12 +89,12 @@ impl Live {
     pub fn start(scripts: Arc<Scripts>, source: Source) -> Result<Self, String> {
         let explain = |error: io::Error| format!("could not run the page: {error}");
         let Source {
-            url,
             html,
-            is_local,
+            asker,
             cols,
             rows,
         } = source;
+        let shows_log = scripts.gate.shows_log;
         let (ours, theirs) = UnixStream::pair().map_err(explain)?;
         let mut command = command();
         command
@@ -109,7 +102,7 @@ impl Live {
             .env_clear()
             .stdin(OwnedFd::from(theirs))
             .stdout(Stdio::null())
-            .stderr(if scripts.shows_log {
+            .stderr(if shows_log {
                 Stdio::inherit()
             } else {
                 Stdio::null()
@@ -126,23 +119,20 @@ impl Live {
         let (to, outgoing) = mpsc::channel();
         let (sender, messages) = channel(WAITING);
         let start = Start {
-            url: url.to_string(),
+            url: asker.page.to_string(),
             html,
             referrer: String::new(),
             cols,
             rows,
-            local: scripts.storage.lasting(&url),
-            session: scripts.storage.for_session(&url),
+            local: scripts.storage.lasting(&asker.page),
+            session: scripts.storage.for_session(&asker.page),
             user_agent: USER_AGENT.into(),
             time_zone: time_zone().unwrap_or_default(),
-            shows_log: scripts.shows_log,
+            shows_log,
         };
         let office = Arc::new(Office {
             scripts,
-            asker: Mutex::new(Asker {
-                page: url,
-                is_local,
-            }),
+            asker: Mutex::new(asker),
             to,
             requests: Mutex::default(),
             runtime: Handle::current(),
@@ -227,6 +217,12 @@ impl Live {
         self.tell(ToPage::Visit { entry, url });
     }
 
+    /// Whether the page still has to get everything new.
+    #[cfg(test)]
+    pub fn renews(&self) -> bool {
+        lock(&self.office.asker).reuse != Reuse::Allowed
+    }
+
     /// Ends the process as if it had crashed.
     #[cfg(test)]
     pub fn crash(&mut self) {
@@ -266,7 +262,7 @@ impl Office {
     fn listen(self: &Arc<Self>, mut from: UnixStream, viewer: &Sender<FromPage>) {
         while let Ok(message) = wire::read(&mut from) {
             let page = lock(&self.asker).page.clone();
-            let jar = self.scripts.client.jar();
+            let jar = self.scripts.gate.client.jar();
             match message {
                 FromPage::Fetch(fetch) => self.fetch(fetch),
                 FromPage::Cancel(id) => {
@@ -284,6 +280,10 @@ impl Office {
                             // The engine does not let scripts do this.
                             None => return,
                         }
+                    }
+                    if matches!(message, FromPage::Settled) {
+                        // The user only wanted everything new while the page was loading.
+                        lock(&self.asker).reuse = Reuse::Allowed;
                     }
                     if matches!(&message, FromPage::View(view) if !view.painting.is_valid())
                         || viewer.blocking_send(message).is_err()
@@ -305,19 +305,7 @@ impl Office {
         let office = self.clone();
         let asker = lock(&self.asker).clone();
         let task = self.runtime.spawn(async move {
-            let what = format!("{} {:.150}", fetch.method, fetch.url);
-            let start = Instant::now();
             let result = office.scripts.gate.fetch(&asker, fetch).await;
-            if office.scripts.shows_log {
-                let time = start.elapsed().as_millis();
-                match &result {
-                    Ok(answer) => {
-                        let (status, size) = (answer.status, answer.body.len() >> 10);
-                        eprintln!("net: {time} ms, {status}, {size} kB, {what}");
-                    }
-                    Err(error) => eprintln!("net: {time} ms, {error}, {what}"),
-                }
-            }
             // Waits until the request is in the list below.
             lock(&office.requests).remove(&id);
             office.tell(ToPage::Answer { id, result });

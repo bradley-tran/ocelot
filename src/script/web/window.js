@@ -543,7 +543,7 @@ hide(Navigator.prototype, {
     const full = host.parse_url(String(url), document.baseURI)?.[0];
     if (!full) throw new TypeError(`Invalid URL: ${url}`);
     const [bytes, type] = body === null ? [null, null] : encodeBody(body);
-    startRequest("POST", full, type ? ["content-type", type] : [], bytes, "notice", "include", () => {});
+    startRequest("POST", full, type ? ["content-type", type] : [], bytes, "notice", "include", "default", () => {});
     return true;
   },
   clipboard: Object.assign(new EventTarget(), { writeText: none, readText: none, write: none, read: none }),

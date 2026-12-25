@@ -1,0 +1,193 @@
+//! Recognizes ads, and requests that only serve to follow people around.
+//!
+//! This uses the lists that most blockers have, which volunteers keep up to date.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use std::{fs, thread};
+
+use adblock::lists::{ParseOptions, RuleTypes};
+use adblock::request::Request;
+use adblock::{Engine, FilterSet};
+use tokio::sync::watch;
+use tokio::task::spawn_blocking;
+use url::Url;
+
+use crate::files;
+use crate::net::{cause, http, lock, read_body};
+use crate::storage::Sites;
+use crate::wire::Kind;
+
+/// The lists, by the name of their file.
+const LISTS: [(&str, &str); 2] = [
+    ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
+    (
+        "easyprivacy.txt",
+        "https://easylist.to/easylist/easyprivacy.txt",
+    ),
+];
+/// The lists say themselves that this is how often to look for new ones.
+const MAX_AGE: Duration = Duration::from_secs(4 * 24 * 60 * 60);
+
+/// How long it may take to get a list.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+pub struct Blocker {
+    /// Where the lists are kept. Without it, nothing is blocked.
+    dir: Option<PathBuf>,
+    rules: watch::Sender<Rules>,
+    /// Where the user wants to have ads and trackers.
+    pub allowed: Mutex<Sites>,
+    has_checked: AtomicBool,
+    problem: Mutex<Option<String>>,
+}
+
+enum Rules {
+    Loading,
+    /// There are no lists yet.
+    Missing,
+    Ready(Arc<Engine>),
+}
+
+impl Blocker {
+    pub fn open(dir: Option<PathBuf>, allowed: Sites) -> Arc<Self> {
+        let is_there = dir.is_some();
+        let blocker = Arc::new(Self {
+            dir,
+            rules: watch::Sender::new(if is_there {
+                Rules::Loading
+            } else {
+                Rules::Missing
+            }),
+            allowed: Mutex::new(allowed),
+            has_checked: AtomicBool::new(false),
+            problem: Mutex::default(),
+        });
+        if is_there {
+            let blocker = blocker.clone();
+            thread::spawn(move || blocker.load());
+        }
+        blocker
+    }
+
+    /// Reads the lists that are there. This takes about a tenth of a second.
+    fn load(&self) {
+        let mut set = FilterSet::new(false);
+        let mut is_empty = true;
+        for (name, _) in LISTS {
+            let file = self.dir.as_ref().map(|dir| dir.join(name));
+            if let Some(list) = file.and_then(|file| fs::read_to_string(file).ok()) {
+                let options = ParseOptions {
+                    rule_types: RuleTypes::NetworkOnly,
+                    ..ParseOptions::default()
+                };
+                set.add_filter_list(list, options);
+                is_empty = false;
+            }
+        }
+        self.rules.send_replace(if is_empty {
+            Rules::Missing
+        } else {
+            Rules::Ready(Arc::new(Engine::new_with_filter_set(set)))
+        });
+    }
+
+    /// Whether to keep a page from asking for something.
+    pub async fn blocks(&self, page: &Url, url: &Url, kind: Kind) -> bool {
+        let engine = {
+            let mut rules = self.rules.subscribe();
+            let ready = rules.wait_for(|rules| !matches!(rules, Rules::Loading));
+            match ready.await.as_deref() {
+                Ok(Rules::Ready(engine)) => engine.clone(),
+                _ => return false,
+            }
+        };
+        if page.scheme() == "file" || lock(&self.allowed).contains(page) {
+            return false;
+        }
+        let kinds: &[&str] = match kind {
+            Kind::Script => &["script"],
+            Kind::Style => &["stylesheet"],
+            Kind::Image => &["image"],
+            Kind::Data => &["xhr"],
+            // Lists mean both by this.
+            Kind::Notice => &["ping", "xhr"],
+        };
+        kinds.iter().any(|kind| {
+            let request = Request::new(url.as_str(), page.as_str(), kind, "GET");
+            request.is_ok_and(|request| engine.check_network_request(&request).should_block())
+        })
+    }
+
+    /// Gets new lists in the background if the ones that are there are too old. This only happens
+    /// once, and not before the user opens a page.
+    pub fn keep_up(self: &Arc<Self>) {
+        if self.dir.is_some() && !self.has_checked.swap(true, Ordering::Relaxed) {
+            let blocker = self.clone();
+            tokio::spawn(async move {
+                let result = blocker.update(&LISTS).await;
+                let is_missing = matches!(*blocker.rules.borrow(), Rules::Missing);
+                if let Err(error) = result
+                    && is_missing
+                {
+                    *lock(&blocker.problem) = Some(format!(
+                        "Ads and trackers are not blocked, because the lists of them are missing: {error}"
+                    ));
+                }
+            });
+        }
+    }
+
+    async fn update(self: &Arc<Self>, lists: &[(&str, &str)]) -> Result<(), String> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let old = lists.iter().map(|(name, url)| (dir.join(name), *url));
+        let old: Vec<_> = old.filter(|(file, _)| is_old(file)).collect();
+        if old.is_empty() {
+            return Ok(());
+        }
+        // The server learns nothing about the user except that they have a blocker.
+        let http = http().timeout(PATIENCE).build();
+        let http = http.map_err(|error| cause(&error))?;
+        let mut result = Ok(());
+        for (file, url) in old {
+            if let Err(error) = update_list(&http, &file, url).await {
+                result = Err(error);
+            }
+        }
+        let blocker = self.clone();
+        let _ = spawn_blocking(move || blocker.load()).await;
+        result
+    }
+
+    /// What has gone wrong since the last time this was called, if the user should know.
+    pub fn problem(&self) -> Option<String> {
+        lock(&self.problem).take()
+    }
+}
+
+async fn update_list(http: &reqwest::Client, file: &Path, url: &str) -> Result<(), String> {
+    let response = http.get(url).send().await;
+    let mut response = response.map_err(|error| cause(&error))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("the server answered {status}"));
+    }
+    let list = read_body(&mut response).await?;
+    // Some networks answer everything with a page of their own.
+    if !list.starts_with(b"[Adblock") {
+        return Err("the server sent something else".into());
+    }
+    files::update(file, |_| Ok(Some(list)))
+}
+
+fn is_old(file: &Path) -> bool {
+    let changed = fs::metadata(file).and_then(|about| about.modified());
+    // A time in the future is as good as none.
+    let age = changed.ok().and_then(|changed| changed.elapsed().ok());
+    age.is_none_or(|age| age > MAX_AGE)
+}
+
+#[cfg(test)]
+mod tests;

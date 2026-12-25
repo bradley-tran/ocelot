@@ -425,8 +425,8 @@ expose({ Headers, FormData, Response, Request });
 
 // === Requests ===
 const requests = new Map();
-const startRequest = (method, url, headers, body, purpose, credentials, answered) => {
-  const id = host.fetch(method, url, headers, body, purpose, credentials);
+const startRequest = (method, url, headers, body, purpose, credentials, cache, answered) => {
+  const id = host.fetch(method, url, headers, body, purpose, credentials, cache);
   requests.set(id, answered);
   return id;
 };
@@ -463,7 +463,7 @@ const fetch = async (input, init) => {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const headers = [...request.headers].flat();
-    const id = startRequest(method, url, headers, body, request.mode === "no-cors" ? "notice" : "data", request.credentials, (error, answer) => {
+    const id = startRequest(method, url, headers, body, request.mode === "no-cors" ? "notice" : "data", request.credentials, String(request.cache), (error, answer) => {
       if (error) return reject(new TypeError(`Could not load ${url.slice(0, 200)}: ${error}`));
       const isOpaque = request.mode === "no-cors" && answer.status === 0;
       const isRedirect = !isOpaque && answer.url !== url.split("#")[0];
@@ -541,7 +541,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       if (type && !request.headers.has("content-type")) request.headers.set("content-type", type);
       bytes = content;
     }
-    const args = [request.method, request.full, [...request.headers].flat(), bytes, "data", this.withCredentials ? "include" : "same-origin"];
+    const args = [request.method, request.full, [...request.headers].flat(), bytes, "data", this.withCredentials ? "include" : "same-origin", "default"];
     if (/^(blob|data):/.test(request.full)) {
       const file = localFile(request.full);
       const answer = () => receive(this, file ? null : "there is no such file", { status: 200, url: request.full, headers: ["content-type", file?.type ?? ""], bytes: file?.[BYTES] });

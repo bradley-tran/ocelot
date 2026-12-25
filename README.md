@@ -26,7 +26,9 @@ cargo run -- news.ycombinator.com
 | `H` `L` | Go back or forward |
 | `o` `O` | Open an address, or edit the current one |
 | `r` | Load the page again |
+| `R` | Load the page and all of its files again, without reusing any |
 | `s` | Turn scripts on or off for this site, and load the page again |
+| `t` | Allow or block ads and trackers on this site, and load the page again |
 | `Esc` | Stop loading |
 | `q` | Quit |
 
@@ -50,6 +52,13 @@ A page with scripts reacts to every key you type in a field, and decides itself 
 Pages can ask you something in the status bar: answer with `y` or `n`, or type an answer and press
 `Enter`. `Esc` says no.
 
+### Ads and trackers
+
+Ocelot blocks what [EasyList and EasyPrivacy](https://easylist.to) name as ads and trackers. It gets
+these lists from `easylist.to` when you open the first page, and looks for new ones after four days.
+Until they have arrived, nothing is blocked. If a site does not work, press `t` to turn blocking off
+for the whole site. Blocking does not hide the empty places that ads leave.
+
 ### Your data
 
 Ocelot keeps its files in `~/.local/share/ocelot`, or in `$XDG_DATA_HOME/ocelot` if that is set. Only
@@ -59,7 +68,15 @@ you can read them, and you can delete them at any time while Ocelot is not runni
 |---|---|
 | `cookies.json` | Logins and other cookies |
 | `script-sites` | The sites where scripts are on, one per line |
+| `tracker-sites` | The sites where ads and trackers are allowed, one per line |
 | `storage/` | What the scripts of each site have stored |
+
+What Ocelot can get again is in `~/.cache/ocelot`, or in `$XDG_CACHE_HOME/ocelot`:
+
+| File | Content |
+|---|---|
+| `files/` | Images, scripts and other files of pages, up to 300 MB |
+| `lists/` | The lists of ads and trackers |
 
 ## How it works
 
@@ -73,12 +90,17 @@ Images are drawn with block characters, six blocks to a cell, so they work in te
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws
 those itself as Alacritty and Kitty do.
 
+Images, stylesheets and scripts are kept for as long as their servers allow, so that pages load faster
+the next time. Each site has its own copies, because otherwise a page could find out where else you
+have been from how fast a file arrives. Pages themselves are always loaded again. Web fonts and frames
+are never loaded, since Ocelot does not show them. Cookies only go along with what a page loads from
+its own site, and pages on the internet cannot reach your own network.
+
 Scripts run in [QuickJS](https://github.com/quickjs-ng/quickjs), and Ocelot provides what browsers
-offer to them, such as the document, events, timers and requests. Each page with scripts has a process
-of its own, which cannot open files, connect to servers or start programs. It can only ask Ocelot, which
-follows the same rules between sites as other browsers do, and keeps pages on the internet away from
-your own network. A script is stopped after 10 seconds without a break, and a page can use up to 1 GB
-of memory for its scripts.
+offer to them, such as the document, events, timers and requests. Each page with scripts has a
+process of its own, which cannot open files, connect to servers or start programs. It can only ask
+Ocelot, which follows the same rules between sites as other browsers do. A script is stopped after
+10 seconds without a break, and a page can use up to 1 GB of memory for its scripts.
 
 What scripts cannot use yet includes workers, WebSockets, canvas, video and WebAssembly. Databases
 (IndexedDB) only last as long as the page is open.

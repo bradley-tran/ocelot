@@ -22,7 +22,7 @@ use style::values::specified::box_::DisplayOutside;
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
 use crate::dom::{attr, tag};
 use crate::forms::{self, Choice, Control, Entered};
-use crate::grid::{Grid, Id, Rgb, Style, blend};
+use crate::grid::{Grid, Id, Piece, Rgb, Style, blend};
 use crate::icons;
 use crate::picture::{Picture, Placement};
 use crate::prompt::{mask, wrap};
@@ -154,6 +154,8 @@ pub fn paint(
         anchors: HashMap::new(),
         anchored: HashSet::new(),
         rows: Vec::new(),
+        piece: Piece::default(),
+        pieces: 0,
     };
     if let Some(root) = doc.try_root_element() {
         let height = f64::from(root.final_layout().size.height);
@@ -211,6 +213,10 @@ struct Painter<'a> {
     /// Elements whose row has been recorded.
     anchored: HashSet<NodeId>,
     rows: Vec<Start>,
+    /// What the text that is being drawn belongs to.
+    piece: Piece,
+    /// How many pieces of text there are.
+    pieces: Id,
 }
 
 struct ListMarker {
@@ -602,7 +608,12 @@ impl<'a> Painter<'a> {
         inline_root: NodeId,
         clip: Rect,
     ) {
+        self.start_piece();
+        let mut is_in_word = false;
         for line in layout.lines() {
+            self.piece.goes_on = is_in_word;
+            let shown = text.get(line.text_range()).unwrap_or_default();
+            is_in_word = !shown.ends_with(char::is_whitespace);
             // Text shaped together is split into one glyph run per style. Each of them only knows
             // the whole shaped run, so count how much of it the previous ones covered.
             let (mut shaped_run, mut covered) = (None, 0);
@@ -690,6 +701,8 @@ impl<'a> Painter<'a> {
 
     /// Draws text that Blitz's layout has no cell positions for, such as list markers.
     fn label(&mut self, text: &str, mut col: i64, row: i64, clip: Rect, style: Style) {
+        // This can be a marker beside the first line of a text.
+        let around = self.start_piece();
         for c in text.chars() {
             let (x, y) = ((col as f64 + 0.5) * CELL_W, (row as f64 + 0.5) * CELL_H);
             if contains(clip, x, y) {
@@ -697,6 +710,17 @@ impl<'a> Painter<'a> {
             }
             col += char_width(c) as i64;
         }
+        self.piece = around;
+    }
+
+    /// Makes the text that is drawn next belong together, and gives the piece before it.
+    fn start_piece(&mut self) -> Piece {
+        self.pieces += 1;
+        let piece = Piece {
+            id: self.pieces,
+            goes_on: false,
+        };
+        std::mem::replace(&mut self.piece, piece)
     }
 
     fn image(&mut self, node: &Node, content: Rect, clip: Rect, computed: &ComputedValues) {
@@ -868,6 +892,7 @@ impl<'a> Painter<'a> {
                 continue;
             };
             let action = self.own_action(node);
+            self.start_piece();
             let mut col = cols.start + (cols.len() - width(&name).min(cols.len())) / 2;
             for c in name.chars() {
                 self.write(col as i64, row as i64, c, style, action);
@@ -949,7 +974,7 @@ impl<'a> Painter<'a> {
     fn write(&mut self, col: i64, row: i64, c: char, mut style: Style, action: Option<Id>) {
         let under = self.grid.background(col, row);
         style.bg = under;
-        self.grid.put(col, row, c, style, action);
+        self.grid.put(col, row, c, style, action, self.piece);
     }
 
     fn fill(&mut self, area: Rect, color: [f32; 4]) {

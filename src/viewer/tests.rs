@@ -383,3 +383,107 @@ fn problems_are_reported_beside_the_page() {
     press(&mut viewer, "j");
     assert_eq!(viewer.message, None);
 }
+
+/// What is marked on screen, with a star at the one that the user has got to.
+fn marked(viewer: &Viewer) -> Vec<String> {
+    let frame = viewer.frame();
+    let mut all = Vec::new();
+    for (style, star) in [(FOUND, ""), (FOUND_CURRENT, "*")] {
+        for part in frame.split(style).skip(1) {
+            all.push(star.to_owned() + part.split('\x1b').next().unwrap());
+        }
+    }
+    all
+}
+
+fn current(viewer: &Viewer) -> Option<usize> {
+    viewer.find.as_ref()?.current
+}
+
+#[test]
+fn text_is_searched_while_the_user_types() {
+    let mut viewer = viewer();
+    press(&mut viewer, "jj/row 2");
+    // Rows 2 and 20 to 29. The first is on the third row, below the links.
+    assert_eq!((scroll(&viewer), current(&viewer)), (2, Some(0)));
+    assert_eq!(marked(&viewer), ["*row 2"]);
+    assert!(viewer.frame().contains("1 of 11"), "{}", viewer.frame());
+    press(&mut viewer, "5");
+    assert_eq!(viewer.find.as_ref().unwrap().found.len(), 1);
+    assert!((scroll(&viewer)..scroll(&viewer) + 9).contains(&26));
+    press(&mut viewer, "\x08");
+    assert_eq!((scroll(&viewer), current(&viewer)), (2, Some(0)));
+    viewer.event(Event::Paste("9".into()));
+    assert_eq!(marked(&viewer), ["*row 29"]);
+    // Esc goes back to where the page was.
+    press(&mut viewer, "\x1b");
+    assert_eq!((scroll(&viewer), marked(&viewer).len()), (2, 0));
+    assert!(matches!(viewer.mode, Mode::Normal));
+}
+
+#[test]
+fn found_places_can_be_visited_in_a_circle() {
+    let mut viewer = viewer();
+    press(&mut viewer, "n");
+    assert!(viewer.message.as_ref().unwrap().contains("Press /"));
+    press(&mut viewer, "/row 4\n");
+    // Rows 4 and 40 to 45.
+    assert_eq!(current(&viewer), Some(0));
+    press(&mut viewer, "nn");
+    assert_eq!(current(&viewer), Some(2));
+    assert_eq!(marked(&viewer).len(), 6);
+    press(&mut viewer, "nnnn");
+    assert_eq!((current(&viewer), scroll(&viewer)), (Some(6), 39));
+    press(&mut viewer, "n");
+    assert_eq!(current(&viewer), Some(0));
+    assert!((scroll(&viewer)..scroll(&viewer) + 9).contains(&5));
+    press(&mut viewer, "N");
+    assert_eq!(current(&viewer), Some(6));
+    // After scrolling, it goes on from what is on screen.
+    press(&mut viewer, "gddd");
+    assert_eq!(scroll(&viewer), 12);
+    press(&mut viewer, "N");
+    assert_eq!(current(&viewer), Some(0));
+    press(&mut viewer, "ddn");
+    assert_eq!(current(&viewer), Some(1));
+    press(&mut viewer, "\x1b");
+    assert_eq!(marked(&viewer), Vec::<String>::new());
+}
+
+#[test]
+fn a_search_can_go_on_at_another_page() {
+    let mut viewer = viewer();
+    press(&mut viewer, "/ROW 7\n");
+    assert_eq!(marked(&viewer), ["*row 7"]);
+    show(&mut viewer, "https://a.test/two", "<p>A row 7<p>Row 77");
+    assert_eq!(marked(&viewer), Vec::<String>::new());
+    press(&mut viewer, "n");
+    assert_eq!(marked(&viewer), ["Row 7", "*row 7"]);
+    show(&mut viewer, "https://a.test/three", "<p>Nothing");
+    press(&mut viewer, "n");
+    let message = viewer.message.as_ref().unwrap();
+    assert_eq!(message, "This page does not have “ROW 7”");
+    press(&mut viewer, "/zzz");
+    assert!(viewer.frame().contains("Not found"));
+    press(&mut viewer, "\n");
+    assert!(viewer.message.as_ref().unwrap().contains("“zzz”"));
+}
+
+#[test]
+fn found_places_move_with_the_page() {
+    let mut viewer = viewer();
+    let text = "<style>*{margin:0}</style><p>".to_owned() + &"Some words and more. ".repeat(40);
+    show(&mut viewer, "https://a.test/two", &text);
+    press(&mut viewer, "/words\nnnnn");
+    assert_eq!(current(&viewer), Some(4));
+    viewer.event(Event::Resize(30, 10));
+    viewer.fit_page();
+    // The page is much longer now, but still shows the same place.
+    assert_eq!(current(&viewer), Some(4));
+    assert!(
+        marked(&viewer)
+            .iter()
+            .all(|text| text.trim_start_matches('*') == "words")
+    );
+    assert!(marked(&viewer).contains(&"*words".to_owned()));
+}

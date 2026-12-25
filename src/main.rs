@@ -5,6 +5,7 @@ mod cell_font;
 mod dom;
 mod external;
 mod files;
+mod find;
 mod fixes;
 mod forms;
 mod grid;
@@ -54,6 +55,8 @@ Keys:
   j k, arrows        Scroll by a line
   d u, space b       Scroll by half a screen, or by a screen
   g G                Go to the top or bottom
+  /                  Search for text on the page
+  n N                Go to the next or previous place that has the text
   f                  Label the links, fields and buttons on screen, then type a label to pick one
   Tab                Type in the next text field
   i                  Label the images on screen, then type a label to open one in another program
@@ -62,7 +65,7 @@ Keys:
   r R                Load the page again, or load everything again without reusing any files
   s                  Turn scripts on or off for this site, and load the page again
   t                  Allow or block ads and trackers on this site, and load the page again
-  Esc                Stop loading
+  Esc                Stop loading, or end the search
   q                  Quit
 
 In a text field:

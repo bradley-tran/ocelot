@@ -408,3 +408,39 @@ fn the_user_decides_about_trackers() {
         session.until("a new page", |viewer| viewer.loading.is_none());
     }
 }
+
+#[test]
+fn a_search_follows_what_scripts_change() {
+    let server = serve(&[(
+        "/",
+        "200 OK\r\nContent-Type: text/html\r\n\r\n<style>*{margin:0}</style><div id=top></div>\
+         <p>First word</p><div style='height:400px'></div><p id=end>Second word</p>\
+         <div style='height:800px'></div><button>Go</button><script>\
+         const add = () => { document.getElementById('top').innerHTML = '<p>New word</p>'.repeat(30);\
+         document.title = 'Changed' };\
+         document.querySelector('button').onclick = () => setTimeout(add, 50)</script>",
+    )]);
+    let mut session = Session::open(&server);
+    session.until_shown("First word");
+    session.press("/word\nn");
+    assert!(screen(&session.viewer).contains("Second word"));
+    let find = |viewer: &Viewer| {
+        let find = viewer.find.as_ref().unwrap();
+        (find.found.len(), find.current)
+    };
+    assert_eq!(find(&session.viewer), (2, Some(1)));
+    let page = session.viewer.page().unwrap();
+    let button = page.borrow().painting.actions.len() as u32 - 1;
+    let spot = Spot {
+        id: button,
+        col: 0,
+        row: 0,
+    };
+    session.viewer.pick(spot);
+    session.until("a change", |viewer| {
+        viewer.page().unwrap().borrow().title == "Changed"
+    });
+    // It is still at the same place, which is further down now.
+    assert!(screen(&session.viewer).contains("Second word"));
+    assert_eq!(find(&session.viewer), (32, Some(31)));
+}

@@ -20,6 +20,8 @@ cargo run -- news.ycombinator.com
 | `d` `u` | Scroll by half a screen |
 | `space` `b` | Scroll by a screen |
 | `g` `G` | Go to the top or bottom |
+| `/` | Search for text on the page |
+| `n` `N` | Go to the next or previous place that has the text |
 | `f` | Label the links, fields and buttons on screen, then type a label to pick one |
 | `Tab` | Type in the next text field |
 | `i` | Label the images on screen, then type a label to open one in another program |
@@ -29,8 +31,12 @@ cargo run -- news.ycombinator.com
 | `R` | Load the page and all of its files again, without reusing any |
 | `s` | Turn scripts on or off for this site, and load the page again |
 | `t` | Allow or block ads and trackers on this site, and load the page again |
-| `Esc` | Stop loading |
+| `Esc` | Stop loading, or end the search |
 | `q` | Quit |
+
+A search starts while you type. `Enter` keeps it, and `Esc` goes back to where you were. Capital letters
+make no difference, and accents only count if you type them: `ha noi` finds `Hà Nội`, but `hà` does not
+find `ha`. After you open another page, `n` searches there for the same text.
 
 While you type in a field, `Enter` sends the form, `Tab` and `Shift+Tab` go to the next or previous
 field, and `Esc` goes back to the page and keeps the text. In a menu, type to search, use the arrows

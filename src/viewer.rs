@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::fmt::Write;
 use std::future::poll_fn;
 use std::io;
+use std::ops::Range;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Poll;
@@ -18,6 +19,7 @@ use url::{Position, Url};
 
 use crate::address;
 use crate::external::{self, Exports};
+use crate::find::{self, Found};
 use crate::forms::{Choice, Control};
 use crate::grid::Spot;
 use crate::live;
@@ -29,11 +31,15 @@ use crate::screen::{Screen, fit, width};
 use crate::storage::site_name;
 use crate::wire::{Focus, FromPage, Reuse, ToPage, Typed, View};
 
-const KEYS: &str = "f:pick  Tab:type  i:image  o:open  s:scripts  H:back  q:quit";
+const KEYS: &str = "f:pick  Tab:type  /:find  i:image  o:open  s:scripts  H:back  q:quit";
 /// Black on light yellow, for the field or menu that the user is working in.
 const ACTIVE: &str = "\x1b[0;38;2;0;0;0;48;2;255;240;170m";
 /// Black on gray, for the rest of a menu.
 const MENU: &str = "\x1b[0;38;2;0;0;0;48;2;215;215;215m";
+/// Black on yellow, for text that the user searches for.
+const FOUND: &str = "\x1b[0;38;2;0;0;0;48;2;255;225;90m";
+/// Black on orange, for the one that the user has got to.
+const FOUND_CURRENT: &str = "\x1b[0;38;2;0;0;0;48;2;255;150;40m";
 /// How long a page waits for images before it is shown without them.
 const IMAGE_PATIENCE: Duration = Duration::from_millis(500);
 /// How often a page is laid out again while images arrive.
@@ -56,6 +62,9 @@ pub struct Viewer {
     /// Position in the history. The history is empty until the first page has loaded.
     current: usize,
     mode: Mode,
+    find: Option<Find>,
+    /// What the user has searched for last, maybe on another page.
+    last_find: String,
     loading: Option<Loading>,
     /// An image on its way to another program.
     export: Option<Work<()>>,
@@ -87,6 +96,12 @@ enum Mode {
         typed: String,
     },
     Address(Prompt),
+    /// Typing what to search for on the page.
+    Find {
+        prompt: Prompt,
+        /// Where the page was before.
+        scroll: usize,
+    },
     /// Typing in a text field on the page.
     Edit {
         field: NodeId,
@@ -99,6 +114,16 @@ enum Mode {
         /// Nothing if it can only be yes or no.
         reply: Option<Prompt>,
     },
+}
+
+/// A search on the current page.
+struct Find {
+    text: String,
+    found: Vec<Found>,
+    /// Position among these of the one that the user has got to.
+    current: Option<usize>,
+    /// Which drawing of the page this is about.
+    drawing: usize,
 }
 
 /// An open menu on the page.
@@ -168,6 +193,7 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     let mut refresh_at = Instant::now();
     loop {
         viewer.tell_scroll();
+        viewer.update_find(0);
         screen.show(&viewer.frame()).map_err(explain)?;
         let page = viewer.changing_page();
         let live = page.clone().filter(|_| viewer.can_listen());
@@ -267,6 +293,8 @@ impl Viewer {
             history: Vec::new(),
             current: 0,
             mode: Mode::Normal,
+            find: None,
+            last_find: String::new(),
             loading: None,
             export: None,
             exports: Rc::default(),
@@ -289,6 +317,7 @@ impl Viewer {
             Event::Paste(text) => {
                 let before = self.typed_text();
                 if let Mode::Address(prompt)
+                | Mode::Find { prompt, .. }
                 | Mode::Edit { prompt, .. }
                 | Mode::Question {
                     reply: Some(prompt),
@@ -299,6 +328,7 @@ impl Viewer {
                     prompt.insert(&text);
                 }
                 self.tell_text("", before);
+                self.find_typed();
             }
             Event::Resize(cols, rows) => {
                 self.resize(cols, rows);
@@ -324,6 +354,7 @@ impl Viewer {
             Mode::Normal => return self.normal_key(key),
             Mode::Hints { kind, hints, typed } => self.hint_key(key, kind, hints, typed),
             Mode::Address(prompt) => self.address_key(key, prompt),
+            Mode::Find { prompt, scroll } => self.find_key(key, prompt, scroll),
             Mode::Edit { field, prompt } => self.edit_key(key, field, prompt),
             Mode::Choose(menu) => self.menu_key(key, menu),
             Mode::Question { text, reply } => self.question_key(key, text, reply),
@@ -337,6 +368,7 @@ impl Viewer {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('q') => return Flow::Quit,
+            KeyCode::Esc if self.loading.is_none() && self.export.is_none() => self.find = None,
             KeyCode::Esc => (self.loading, self.export) = (None, None),
             KeyCode::Char('j') | KeyCode::Down => self.scroll_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.scroll_by(-1),
@@ -362,6 +394,17 @@ impl Viewer {
                     .map(|entry| entry.url.to_string());
                 self.mode = Mode::Address(Prompt::new(url.unwrap_or_default()));
             }
+            KeyCode::Char('/') => {
+                if let Some(entry) = self.history.get(self.current) {
+                    self.mode = Mode::Find {
+                        prompt: Prompt::default(),
+                        scroll: entry.scroll,
+                    };
+                    self.find = None;
+                }
+            }
+            KeyCode::Char('n') if !control => self.find_next(false),
+            KeyCode::Char('N') => self.find_next(true),
             KeyCode::Char('f') => self.show_hints(Hint::Action),
             KeyCode::Char('i') => self.show_hints(Hint::Image),
             KeyCode::Tab => self.next_field(None, false),
@@ -580,6 +623,147 @@ impl Viewer {
             _ => prompt.key(key),
         }
         self.mode = Mode::Address(prompt);
+    }
+
+    fn find_key(&mut self, key: KeyEvent, mut prompt: Prompt, scroll: usize) {
+        match key.code {
+            KeyCode::Esc => {
+                self.find = None;
+                self.scroll_to(scroll);
+            }
+            KeyCode::Enter => {
+                if let Some(find) = &self.find {
+                    self.last_find = find.text.clone();
+                    self.check_found();
+                }
+            }
+            _ => {
+                prompt.key(key);
+                self.mode = Mode::Find { prompt, scroll };
+                self.find_typed();
+            }
+        }
+    }
+
+    /// Goes to the first place that has what the user has typed so far, at or after the row where
+    /// the search started.
+    fn find_typed(&mut self) {
+        if let Mode::Find { prompt, scroll } = &self.mode {
+            let (text, scroll) = (prompt.text().to_owned(), *scroll);
+            if self.find.as_ref().map_or("", |find| &find.text) != text {
+                self.scroll_to(scroll);
+                self.start_find(text);
+                self.find_step(false);
+            }
+        }
+    }
+
+    /// Goes to the next place that has what the user has searched for, or to the previous one.
+    fn find_next(&mut self, back: bool) {
+        if self.find.is_none() {
+            if self.last_find.is_empty() {
+                self.message = Some("Press / to search for text on this page".into());
+                return;
+            }
+            self.start_find(self.last_find.clone());
+        }
+        self.find_step(back);
+        self.check_found();
+    }
+
+    fn start_find(&mut self, text: String) {
+        self.find = (!text.trim().is_empty()).then_some(Find {
+            text,
+            found: Vec::new(),
+            current: None,
+            drawing: 0,
+        });
+        self.update_find(0);
+    }
+
+    /// Searches the page again if it has been drawn since. Takes how many rows its content has
+    /// moved down.
+    fn update_find(&mut self, moved: isize) {
+        let Some(page) = self.page() else { return };
+        let page = page.borrow();
+        let Some(find) = self.find.as_mut().filter(|f| f.drawing != page.drawings) else {
+            return;
+        };
+        let found = find::find(&page.painting.grid, &find.text);
+        if found.len() != find.found.len() {
+            // Stay near the one that the user has got to.
+            let row = find.current.map(|current| find.found[current].row());
+            let row = row.map(|row| row.saturating_add_signed(moved));
+            find.current = row.and_then(|row| {
+                let all = found.iter().enumerate();
+                let nearest = all.min_by_key(|(_, found)| found.row().abs_diff(row));
+                nearest.map(|(index, _)| index)
+            });
+        }
+        (find.found, find.drawing) = (found, page.drawings);
+    }
+
+    fn find_step(&mut self, back: bool) {
+        self.update_find(0);
+        let Some(top) = self.history.get(self.current).map(|entry| entry.scroll) else {
+            return;
+        };
+        let shows_found = self.shows_found();
+        let Some(find) = self.find.as_mut().filter(|find| !find.found.is_empty()) else {
+            return;
+        };
+        let (found, count) = (&find.found, find.found.len());
+        // Once the user has scrolled on, the search goes on from there.
+        let current = find.current.filter(|_| shows_found);
+        let next = match (current, back) {
+            (Some(current), false) => (current + 1) % count,
+            (Some(current), true) => (current + count - 1) % count,
+            (None, false) => found.iter().position(|f| f.row() >= top).unwrap_or(0),
+            (None, true) => {
+                let before = found.iter().rposition(|found| found.row() < top);
+                before.unwrap_or(count - 1)
+            }
+        };
+        find.current = Some(next);
+        self.show_found();
+    }
+
+    /// The rows of the place that the search has got to.
+    fn found_rows(&self) -> Option<Range<usize>> {
+        let find = self.find.as_ref()?;
+        let found = &find.found[find.current?];
+        let (last, _) = found.parts.last()?;
+        Some(found.row()..last + 1)
+    }
+
+    /// Whether the place that the search has got to is on screen.
+    fn shows_found(&self) -> bool {
+        let top = self.history.get(self.current).map_or(0, |e| e.scroll);
+        let rows = self.found_rows();
+        rows.is_some_and(|rows| (top..top + self.rows).contains(&rows.start))
+    }
+
+    /// Goes on with the search after the content of the page has moved. Takes the row that was at the
+    /// top of the screen before.
+    fn follow_found(&mut self, before: usize, shows_found: bool) {
+        let now = self.history[self.current].scroll;
+        self.update_find(now as isize - before as isize);
+        if shows_found {
+            self.show_found();
+        }
+    }
+
+    fn show_found(&mut self) {
+        if let Some(rows) = self.found_rows() {
+            self.show_rows(rows);
+        }
+    }
+
+    /// Ends the search if the page does not have what the user searches for.
+    fn check_found(&mut self) {
+        if let Some(find) = self.find.take_if(|find| find.found.is_empty()) {
+            self.message = Some(format!("This page does not have “{}”", find.text.trim()));
+        }
     }
 
     fn show_hints(&mut self, kind: Hint) {
@@ -877,8 +1061,11 @@ impl Viewer {
 
     fn show_view(&mut self, page: &Rc<RefCell<Page>>, view: View) {
         let (focus, handled) = (view.focus, view.handled);
+        let shows_found = view.scroll.is_none() && self.shows_found();
         let entry = &mut self.history[self.current];
-        entry.scroll = page.borrow_mut().show(view, entry.scroll);
+        let before = entry.scroll;
+        entry.scroll = page.borrow_mut().show(view, before);
+        self.follow_found(before, shows_found);
         self.scroll_by(0);
         let told = page.borrow_mut().as_live().map(|live| live.told);
         if told != Some(handled) {
@@ -956,6 +1143,7 @@ impl Viewer {
 
     /// Ends what the user was doing on the page that is about to go off screen.
     fn leave_page(&mut self) {
+        self.find = None;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Address(prompt) => self.mode = Mode::Address(prompt),
             Mode::Edit { field, prompt } => self.keep_text(field, &prompt),
@@ -1104,11 +1292,14 @@ impl Viewer {
     /// Lays the current page out again, keeping the same content at the top of the screen.
     fn refresh(&mut self) {
         let Some(page) = self.page() else { return };
+        let shows_found = self.shows_found();
         let entry = &mut self.history[self.current];
+        let before = entry.scroll;
         match page.borrow_mut().refit(self.cols, self.rows, entry.scroll) {
             Ok(row) => entry.scroll = row,
             Err(message) => self.message = Some(message),
         }
+        self.follow_found(before, shows_found);
         self.scroll_by(0);
         self.show_active();
     }
@@ -1131,7 +1322,16 @@ impl Viewer {
             let page = entry.page.as_ref()?.borrow();
             Some(page.field_area(control)?.rows.clone())
         });
-        let Some(rows) = rows else { return };
+        if let Some(rows) = rows {
+            self.show_rows(rows);
+        }
+    }
+
+    /// Scrolls to some rows if they are not on screen.
+    fn show_rows(&mut self, rows: Range<usize>) {
+        let Some(entry) = self.history.get(self.current) else {
+            return;
+        };
         let is_visible = rows.start >= entry.scroll
             && (rows.end <= entry.scroll + self.rows || rows.start == entry.scroll);
         if !is_visible {
@@ -1189,6 +1389,7 @@ impl Viewer {
                 _ => out.push_str("\x1b[K"),
             }
         }
+        self.write_found(&mut out);
         if let (Mode::Hints { hints, typed, .. }, Some(entry)) = (&self.mode, entry) {
             for (label, spot) in hints.iter().filter(|(label, _)| label.starts_with(typed)) {
                 // Keep labels at the right edge from wrapping onto the next row.
@@ -1210,6 +1411,26 @@ impl Viewer {
             let _ = write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1);
         }
         out
+    }
+
+    /// Marks what the user has searched for.
+    fn write_found(&self, out: &mut String) {
+        let (Some(find), Some(page)) = (&self.find, self.page()) else {
+            return;
+        };
+        let page = page.borrow();
+        let top = self.history[self.current].scroll;
+        for (index, found) in find.found.iter().enumerate() {
+            let is_current = find.current == Some(index);
+            let style = if is_current { FOUND_CURRENT } else { FOUND };
+            for (row, cols) in &found.parts {
+                if (top..top + self.rows).contains(row) {
+                    let text = page.painting.grid.text_in(*row, cols.clone());
+                    let (row, col) = (row - top + 1, cols.start + 1);
+                    let _ = write!(out, "\x1b[{row};{col}H{style}{text}\x1b[0m");
+                }
+            }
+        }
     }
 
     /// Draws the field or menu that the user is working in over the page. Gives the row and column
@@ -1278,8 +1499,15 @@ impl Viewer {
     /// Draws the status bar. Gives the row and column of the cursor if it belongs there.
     fn write_status(&self, out: &mut String) -> Option<(usize, usize)> {
         let question;
+        let count = self.find.as_ref().map(|find| match find.current {
+            _ if find.found.is_empty() => "Not found ".to_owned(),
+            Some(current) => format!("{} of {} ", current + 1, find.found.len()),
+            None => format!("{} found ", find.found.len()),
+        });
+        let count = count.unwrap_or_default();
         let prompt = match &self.mode {
             Mode::Address(prompt) => Some((" Go to: ", prompt, "")),
+            Mode::Find { prompt, .. } => Some((" Find: ", prompt, count.as_str())),
             Mode::Question {
                 text,
                 reply: Some(prompt),
@@ -1301,7 +1529,11 @@ impl Viewer {
             _ => None,
         };
         if let (Some((label, prompt, help)), None) = (prompt, &self.message) {
-            let help = if self.cols >= 80 { help } else { "" };
+            let help = if self.cols >= help.len() + 30 {
+                help
+            } else {
+                ""
+            };
             let space = self.cols.saturating_sub(width(label) + help.len());
             let view = prompt.view(space, 1);
             out.push_str(&fit(label, width(label).min(self.cols)));
@@ -1356,8 +1588,8 @@ impl Viewer {
         // The keys are only worth showing if they leave enough room for the title.
         let is_live = self.page().is_some_and(|page| page.borrow().is_live());
         let scripts = if is_live { " JS" } else { "" };
-        let mut right = format!("{scripts} {position:>4} ");
-        if self.cols >= 100 && self.message.is_none() {
+        let mut right = format!(" {count}{scripts} {position:>4} ");
+        if self.cols >= 110 && self.message.is_none() {
             right.insert_str(0, &format!("  {KEYS} "));
         }
         let space = self.cols.saturating_sub(width(&right));

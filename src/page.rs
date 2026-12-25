@@ -116,6 +116,8 @@ pub struct Page {
     /// What the server said if this page explains why it could not do what was asked.
     pub problem: Option<String>,
     pub painting: Painting,
+    /// How often the page has been drawn.
+    pub drawings: usize,
     source: Source,
 }
 
@@ -147,6 +149,7 @@ impl Page {
             title,
             problem: None,
             painting,
+            drawings: 1,
             source: Source::Still(Box::new(Still {
                 entered,
                 doc,
@@ -163,6 +166,7 @@ impl Page {
             title: String::new(),
             problem: None,
             painting: Painting::empty(cols),
+            drawings: 1,
             source: Source::Live(Box::new(live)),
         }
     }
@@ -211,7 +215,8 @@ impl Page {
             0 => 0,
             _ => self.follow_row(top, &view.painting),
         });
-        (self.title, self.painting) = (view.title, view.painting);
+        self.title = view.title;
+        self.set_painting(view.painting);
         if let Some(live) = self.as_live() {
             live.tell(ToPage::Seen);
         }
@@ -238,15 +243,21 @@ impl Page {
         })?;
         still.used = used;
         let new_top = self.follow_row(top, &painting);
-        self.painting = painting;
+        self.set_painting(painting);
         Ok(new_top)
+    }
+
+    fn set_painting(&mut self, painting: Painting) {
+        self.painting = painting;
+        self.drawings += 1;
     }
 
     /// Draws the page again without changing its layout, to show what the user has entered.
     fn repaint(&mut self) -> Result<(), String> {
         let cols = self.painting.grid.cols;
         if let Source::Still(still) = &self.source {
-            self.painting = guarded(|| paint::paint(&still.doc, &still.entered, None, cols))?;
+            let painting = guarded(|| paint::paint(&still.doc, &still.entered, None, cols))?;
+            self.set_painting(painting);
         }
         Ok(())
     }

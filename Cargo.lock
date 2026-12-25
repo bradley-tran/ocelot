@@ -1705,6 +1705,7 @@ dependencies = [
  "data-url",
  "getrandom 0.4.4",
  "httpdate",
+ "icu_normalizer",
  "image",
  "kurbo",
  "landlock",

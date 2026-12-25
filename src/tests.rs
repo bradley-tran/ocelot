@@ -24,7 +24,7 @@ fn open(html: &str, cols: usize) -> Page {
     .unwrap()
 }
 
-fn render(html: &str, cols: usize) -> Grid {
+pub fn render(html: &str, cols: usize) -> Grid {
     open(html, cols).painting.grid
 }
 

@@ -28,6 +28,16 @@ struct Cell {
     style: Style,
     action: Option<Id>,
     image: Option<Id>,
+    /// Nothing if the cell has no text, or only had it before something covered it.
+    piece: Option<Piece>,
+}
+
+/// Text that belongs together, such as a paragraph.
+#[derive(Clone, Copy, PartialEq, Default, Debug, Serialize, Deserialize)]
+pub struct Piece {
+    pub id: Id,
+    /// Whether this line starts in the middle of a word.
+    pub goes_on: bool,
 }
 
 impl Cell {
@@ -65,6 +75,7 @@ impl Grid {
             style,
             action: None,
             image: None,
+            piece: None,
         };
         Self {
             cols,
@@ -116,6 +127,7 @@ impl Grid {
                     cell.text = " ".into();
                     cell.action = None;
                     cell.image = None;
+                    cell.piece = None;
                     cell.style.underline = false;
                     cell.style.strike = false;
                 }
@@ -161,6 +173,7 @@ impl Grid {
         if let Some((col, row)) = self.index(col, row) {
             let cell = &mut self.rows[row][col];
             cell.text = c.into();
+            cell.piece = None;
             cell.style = Style {
                 fg,
                 bg,
@@ -170,7 +183,15 @@ impl Grid {
     }
 
     /// Draws one character, keeping the background that is already there.
-    pub fn put(&mut self, col: i64, row: i64, c: char, mut style: Style, action: Option<Id>) {
+    pub fn put(
+        &mut self,
+        col: i64,
+        row: i64,
+        c: char,
+        mut style: Style,
+        action: Option<Id>,
+        piece: Piece,
+    ) {
         let width = char_width(c);
         if width == 0 {
             // A combining mark belongs to the character before it.
@@ -205,6 +226,7 @@ impl Grid {
                 style,
                 action,
                 image: None,
+                piece: Some(piece),
             };
         }
         // Non-breaking spaces only matter to layout, and would be a nuisance in copied text.
@@ -214,6 +236,24 @@ impl Grid {
     fn index(&self, col: i64, row: i64) -> Option<(usize, usize)> {
         let (col, row) = (usize::try_from(col).ok()?, usize::try_from(row).ok()?);
         (col < self.cols && row < self.rows.len()).then_some((col, row))
+    }
+
+    /// The row, column and text of each cell that has text, in reading order, with the piece that it
+    /// belongs to.
+    pub fn text_cells(&self) -> impl Iterator<Item = (usize, usize, Piece, &str)> {
+        self.rows.iter().enumerate().flat_map(|(row, cells)| {
+            let cells = cells.iter().enumerate();
+            cells
+                .filter(|(_, cell)| !cell.text.is_empty())
+                .filter_map(move |(col, cell)| Some((row, col, cell.piece?, cell.text.as_str())))
+        })
+    }
+
+    /// What some cells of a row show.
+    pub fn text_in(&self, row: usize, cols: Range<usize>) -> String {
+        let cells = self.rows.get(row).and_then(|cells| cells.get(cols));
+        let cells = cells.unwrap_or_default().iter();
+        cells.map(|cell| cell.text.as_str()).collect()
     }
 
     pub fn to_text(&self) -> String {

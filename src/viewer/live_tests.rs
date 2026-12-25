@@ -5,7 +5,7 @@ use tokio::time::timeout;
 
 use super::*;
 use crate::sockets;
-use crate::tests::{read_request, serve, serve_with, stored};
+use crate::tests::{Dripping, read_request, serve, serve_with, stored};
 
 struct Session {
     runtime: Runtime,
@@ -829,4 +829,33 @@ fn pages_can_listen_to_servers() {
     session.press("H");
     session.until_shown("hello 2");
     assert!(asked().contains("last-event-id: 5"));
+}
+
+#[test]
+fn text_shows_up_while_it_arrives() {
+    let server = Dripping::start(
+        "<p id=p>ready<script>(async () => { const r = await fetch('/parts'); p.textContent = 'start ';
+        for await (const part of r.body.pipeThrough(new TextDecoderStream())) p.append(part); p.append(' over') })()</script>",
+    );
+    let mut session = Session::open(&server.url);
+    session.until_shown("ready");
+    server.say("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+    session.until_shown("start");
+    server.say("one ");
+    session.until_shown("start one");
+    server.say("two");
+    session.until_shown("start one two");
+    server.stop();
+    session.until_shown("start one two over");
+    assert_eq!(server.told(), "GET /parts HTTP/1.1");
+
+    // Nobody is left to read it after the page has crashed.
+    session.press("r");
+    session.until_shown("ready");
+    server.say("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\none");
+    session.until_shown("start one");
+    assert_eq!(server.told(), "GET /parts HTTP/1.1");
+    let page = session.viewer.page().unwrap();
+    page.borrow_mut().as_live().unwrap().crash();
+    assert_eq!(server.told(), "gone");
 }

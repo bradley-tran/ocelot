@@ -187,6 +187,9 @@ process of its own, which cannot open files, connect to servers or start program
 Ocelot, which follows the same rules between sites as other browsers do. A script is stopped after
 10 seconds without a break, and a page can use up to 1 GB of memory for its scripts.
 
+Scripts can read an answer while it is still arriving, which chats with an AI use to show text word by
+word. If they do not keep up, the server has to wait.
+
 Pages can also have connections that stay open (WebSockets and EventSource), which chats and live
 scores use to update themselves. Ocelot checks and blocks them like any other request, and closes them when you go to
 another page. Most pages connect again when you come back.

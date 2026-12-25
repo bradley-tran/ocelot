@@ -822,6 +822,83 @@ pub fn serve_with<A: Into<Vec<u8>>>(
     (Url::parse(&address).unwrap(), requests)
 }
 
+/// A server that shows a page, and that answers everything else bit by bit.
+pub struct Dripping {
+    pub url: Url,
+    /// What to send next, or nothing to close the connection.
+    say: std::sync::mpsc::Sender<Option<Vec<u8>>>,
+    /// The first line of each request, and `gone` whenever the browser has closed a connection.
+    told: Receiver<String>,
+}
+
+impl Dripping {
+    pub fn start(page: &'static str) -> Self {
+        use std::io::{Read, Write};
+        let (say, said) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+        let (tell, told) = std::sync::mpsc::channel();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let request = read_request(&mut stream);
+                let start = request.lines().next().unwrap_or_default().to_owned();
+                if start.starts_with("GET / ") {
+                    let start = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html";
+                    let _ = stream.write_all(format!("{start}\r\n\r\n{page}").as_bytes());
+                    continue;
+                }
+                let _ = tell.send(start);
+                let (mut reader, tell) = (stream.try_clone().unwrap(), tell.clone());
+                let (is_over, over) = std::sync::mpsc::channel::<()>();
+                std::thread::spawn(move || {
+                    let _ = reader.read(&mut [0; 16]);
+                    // Closing it here also ends the wait.
+                    if over.try_recv().is_err() {
+                        let _ = tell.send("gone".into());
+                    }
+                });
+                while let Ok(Some(part)) = said.recv() {
+                    if stream.write_all(&part).is_err() {
+                        break;
+                    }
+                }
+                let _ = is_over.send(());
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        Self {
+            url: Url::parse(&address).unwrap(),
+            say,
+            told,
+        }
+    }
+
+    pub fn say(&self, part: impl Into<Vec<u8>>) {
+        self.say.send(Some(part.into())).unwrap();
+    }
+
+    /// Closes the connection.
+    pub fn stop(&self) {
+        self.say.send(None).unwrap();
+    }
+
+    /// The next request, no matter who has closed the connection of the last one.
+    pub fn asked(&self) -> String {
+        loop {
+            let told = self.told();
+            if told != "gone" {
+                return told;
+            }
+        }
+    }
+
+    pub fn told(&self) -> String {
+        self.told
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+    }
+}
+
 pub fn read_request(from: &mut impl std::io::Read) -> String {
     let mut request = Vec::new();
     loop {

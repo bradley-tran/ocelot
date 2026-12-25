@@ -21,11 +21,13 @@ use url::Url;
 use crate::cell_font::CELL_H;
 use crate::dom::plain_text;
 use crate::page;
-use crate::wire::{self, Focus, FromPage, MOST_UNHEARD, SocketMessage, SocketNews, ToPage, View};
+use crate::wire::{
+    self, Focus, FromPage, MOST_UNHEARD, More, SocketMessage, SocketNews, ToPage, View,
+};
 use document::{Document, Files, text_field};
 use engine::{
     Delivered, Engine, Inbox, Outbox, Progress, Resources, Shared, answer_values, item_values,
-    socket_values,
+    more_values, socket_values,
 };
 
 /// Scripts and layout both call themselves for each level of a page. Memory that they do not use
@@ -156,6 +158,8 @@ impl Running {
             }
             if self.is_shown {
                 self.work()?;
+                // Servers that send a lot have to wait while nobody looks at the page.
+                self.shared.tell_taken();
             }
         }
         Ok(())
@@ -223,6 +227,21 @@ impl Running {
                         });
                     }
                     Delivered::Nobody => {}
+                }
+                return;
+            }
+            ToPage::More { id, more } => {
+                self.last_change = Instant::now();
+                if self.shared.takes(id, &more) {
+                    let tell = |more| {
+                        self.engine
+                            .call::<_, ()>("arriving", |ctx| more_values(ctx, id, more))
+                    };
+                    if tell(more).is_none() {
+                        // Nobody should take an answer with a hole for a good one.
+                        self.shared.cancel(id);
+                        tell(More::Lost("there is no room for it".into()));
+                    }
                 }
                 return;
             }
@@ -380,7 +399,7 @@ impl Running {
 
     /// Whether the page has loaded and stopped changing.
     fn is_settled(&self) -> bool {
-        if self.shared.progress.get() < Progress::Loaded || self.shared.outbox.pending() > 0 {
+        if self.shared.progress.get() < Progress::Loaded || self.shared.is_waiting() {
             return false;
         }
         let next = self.next_timer().unwrap_or(Duration::MAX);

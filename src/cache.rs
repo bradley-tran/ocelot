@@ -27,7 +27,7 @@ use crate::net::lock;
 /// How much all files may take up together.
 const MOST: u64 = 300 << 20;
 /// Larger ones are not worth the space.
-const LARGEST: usize = 16 << 20;
+pub const LARGEST: usize = 16 << 20;
 /// How long at most to use a file when the server does not say for how long it is good.
 const LONGEST_GUESS: u64 = 24 * 60 * 60;
 /// How long to wait for someone else who is getting the same file.

@@ -25,13 +25,15 @@ use url::{Origin, Url};
 use crate::forms;
 use crate::net::{USER_AGENT, lock};
 use crate::page::{Markup, resolve};
-use crate::policy::{Asker, Gate};
+use crate::policy::{Arriving, Asker, Gate};
 use crate::sandbox;
 use crate::script;
-use crate::sockets::Sockets;
+use crate::sockets::{Backlog, Sockets};
 use crate::storage::{Sites, Storage};
 use crate::uploads::Sent;
-use crate::wire::{self, Answer, Fetch, FromPage, Open, Purpose, Reuse, Start, ToPage};
+use crate::wire::{
+    self, Answer, Fetch, FromPage, MOST_UNREAD, More, Open, Purpose, Reuse, Start, ToPage,
+};
 
 /// Tells Ocelot that it is the process of a page.
 pub const PROCESS_FLAG: &str = "--page-process";
@@ -81,9 +83,16 @@ struct Office {
     scripts: Arc<Scripts>,
     asker: Mutex<Asker>,
     to: mpsc::Sender<ToPage>,
-    requests: Mutex<HashMap<u32, AbortHandle>>,
+    requests: Mutex<HashMap<u32, Running>>,
     sockets: Arc<Sockets>,
     runtime: Handle,
+}
+
+/// A request that has no answer yet, or not all of it.
+struct Running {
+    task: AbortHandle,
+    /// How much of the answer the page has not read yet.
+    unread: Arc<Backlog>,
 }
 
 /// A page to run.
@@ -167,6 +176,7 @@ impl Live {
             reader.listen(ours, &sender);
             // There may be nobody left who could talk to the servers.
             reader.sockets.set_shown(false);
+            reader.stop_requests();
         });
         Ok(Self {
             process,
@@ -275,9 +285,7 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        for (_, request) in lock(&self.office.requests).drain() {
-            request.abort();
-        }
+        self.office.stop_requests();
         self.office.sockets.set_shown(false);
         // This only fails if it has ended by itself.
         let _ = self.process.kill();
@@ -300,7 +308,7 @@ impl Office {
                 FromPage::Fetch(fetch) => self.fetch(fetch),
                 FromPage::Cancel(id) => {
                     if let Some(request) = lock(&self.requests).remove(&id) {
-                        request.abort();
+                        request.task.abort();
                     }
                 }
                 FromPage::Connect(wish) => {
@@ -314,7 +322,12 @@ impl Office {
                     self.sockets.listen(gate, asker, wish, &self.runtime);
                 }
                 FromPage::Transmit { id, message } => self.sockets.transmit(id, message),
-                FromPage::Heard { id, bytes } => self.sockets.heard(id, bytes),
+                FromPage::Heard { id, bytes } => {
+                    self.sockets.heard(id, bytes);
+                    if let Some(request) = lock(&self.requests).get(&id) {
+                        request.unread.done(bytes);
+                    }
+                }
                 FromPage::HangUp { id, goodbye } => self.sockets.hang_up(id, goodbye),
                 FromPage::Cookies => self.tell(ToPage::Cookies(jar.for_scripts(&page))),
                 FromPage::SetCookie(cookie) => jar.set_for_script(&page, &cookie),
@@ -350,26 +363,75 @@ impl Office {
         }
         let office = self.clone();
         let asker = lock(&self.asker).clone();
+        let unread = Arc::new(Backlog::new(MOST_UNREAD));
+        let backlog = unread.clone();
         let task = self.runtime.spawn(async move {
-            let result = office.get(&asker, fetch).await;
+            let last = if fetch.in_parts {
+                office.pass_on(&asker, fetch, &backlog).await
+            } else {
+                let result = office.scripts.gate.fetch(&asker, fetch).await;
+                ToPage::Answer { id, result }
+            };
             // Waits until the request is in the list below.
             lock(&office.requests).remove(&id);
-            office.tell(ToPage::Answer { id, result });
+            office.tell(last);
         });
-        requests.insert(id, task.abort_handle());
+        let task = task.abort_handle();
+        requests.insert(id, Running { task, unread });
     }
-}
 
-impl Office {
-    /// Gets something for the page, and tells it from time to time how much has been sent.
-    async fn get(&self, asker: &Asker, fetch: Fetch) -> Result<Answer, String> {
+    fn stop_requests(&self) {
+        for (_, request) in lock(&self.requests).drain() {
+            request.task.abort();
+        }
+    }
+
+    /// Gives the page an answer while it arrives, except for the last message.
+    async fn pass_on(&self, asker: &Asker, fetch: Fetch, unread: &Backlog) -> ToPage {
+        let id = fetch.id;
+        let (answer, arriving) = match self.open(asker, fetch).await {
+            Ok(opened) => opened,
+            Err(error) => {
+                let result = Err(error);
+                return ToPage::Answer { id, result };
+            }
+        };
+        let result = Ok(answer);
+        let Some(mut arriving) = arriving else {
+            return ToPage::Answer { id, result };
+        };
+        self.tell(ToPage::Answer { id, result });
+        loop {
+            unread.room().await;
+            let part = match arriving.next().await {
+                Ok(Some(part)) => part,
+                Ok(None) => {
+                    let more = More::End;
+                    return ToPage::More { id, more };
+                }
+                Err(error) => {
+                    let more = More::Lost(error);
+                    return ToPage::More { id, more };
+                }
+            };
+            unread.add(part.len());
+            let more = More::Part(part.into());
+            self.tell(ToPage::More { id, more });
+        }
+    }
+
+    /// Asks a server for the page, and tells it from time to time how much has been sent.
+    async fn open(
+        &self,
+        asker: &Asker,
+        fetch: Fetch,
+    ) -> Result<(Answer, Option<Arriving>), String> {
         const STEP: Duration = Duration::from_millis(200);
         let id = fetch.id;
         // Other requests do not need the permission of the site that gets them.
         let is_watched = fetch.is_watched && fetch.purpose == Purpose::Data;
         let sent = Sent::default();
-        let gate = &self.scripts.gate;
-        let mut work = pin!(gate.fetch_counting(asker, fetch, sent.clone()));
+        let mut work = pin!(self.scripts.gate.open(asker, fetch, sent.clone()));
         if !is_watched {
             return work.await;
         }

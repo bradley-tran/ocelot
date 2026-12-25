@@ -28,7 +28,8 @@ use crate::net::{decode_data, for_layout};
 use crate::page::guarded;
 use crate::wire::{
     self, Answer, Connect, Credentials, Fetch, FromPage, Goodbye, Kind, Listen, MAX_SENT,
-    MOST_UNSENT, Purpose, Reuse, SocketMessage, SocketNews, Start, Store, ToPage,
+    MOST_UNREAD, MOST_UNSENT, More, Purpose, Reuse, SocketMessage, SocketNews, Start, Store,
+    ToPage,
 };
 
 /// The web's interfaces, which are one program in several files.
@@ -112,11 +113,6 @@ impl Outbox {
         lock(&self.waiting).insert(id, waiting);
         self.send(&FromPage::Fetch(fetch));
         id
-    }
-
-    /// How many answers are still to come.
-    pub fn pending(&self) -> usize {
-        lock(&self.waiting).len()
     }
 }
 
@@ -209,6 +205,8 @@ pub struct Shared {
     pub progress: Cell<Progress>,
     /// The connections that stay open, by their number.
     pub lines: RefCell<HashMap<u32, Line>>,
+    /// The answers that scripts get in parts, by the number of the request.
+    arriving: RefCell<HashMap<u32, Arriving>>,
     /// Functions that the page's process calls, by name.
     web: RefCell<Option<Persistent<Object<'static>>>>,
     pub start: Instant,
@@ -221,6 +219,18 @@ pub struct Line {
     pub heard: usize,
     /// The unfinished message, if only the server can talk.
     pub stream: Option<Stream>,
+}
+
+/// An answer of which only a part has arrived.
+struct Arriving {
+    /// How many bytes no script has taken yet.
+    unread: usize,
+    /// How many bytes scripts have taken since Ocelot was last told.
+    taken: usize,
+    /// Whether scripts can no longer get at it.
+    is_let_go: bool,
+    /// When something of it last arrived.
+    last: Instant,
 }
 
 /// How far the page has come with its scripts.
@@ -252,6 +262,7 @@ impl Shared {
             wants_frame: Cell::new(false),
             progress: Cell::new(Progress::Starting),
             lines: RefCell::default(),
+            arriving: RefCell::default(),
             web: RefCell::new(None),
             start: Instant::now(),
         }
@@ -267,6 +278,67 @@ impl Shared {
         web.get(name).ok()
     }
 
+    /// Whether the page waits for answers. One that has a longer break may never end.
+    pub fn is_waiting(&self) -> bool {
+        const BREAK: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
+        let is_coming = |arriving: &Arriving| arriving.last.elapsed() < BREAK;
+        !lock(&self.outbox.waiting).is_empty() || self.arriving.borrow().values().any(is_coming)
+    }
+
+    /// Notes down that more of an answer is here. Says whether a script still wants it.
+    pub fn takes(&self, id: u32, more: &More) -> bool {
+        let mut all = self.arriving.borrow_mut();
+        let Some(arriving) = all.get_mut(&id) else {
+            return false;
+        };
+        let is_wanted = !arriving.is_let_go;
+        let More::Part(part) = more else {
+            all.remove(&id);
+            return is_wanted;
+        };
+        arriving.last = Instant::now();
+        arriving.unread += part.len();
+        let is_too_much = arriving.unread >= MOST_UNREAD;
+        drop(all);
+        if !is_wanted && is_too_much {
+            self.cancel(id);
+        }
+        is_wanted
+    }
+
+    /// Scripts can no longer get at the rest of an answer. Ocelot can still keep it if it is short.
+    fn let_go(&self, id: u32) {
+        let mut all = self.arriving.borrow_mut();
+        let Some(arriving) = all.get_mut(&id) else {
+            return;
+        };
+        arriving.is_let_go = true;
+        let is_too_much = arriving.unread >= MOST_UNREAD;
+        drop(all);
+        if is_too_much {
+            self.cancel(id);
+        }
+    }
+
+    pub fn cancel(&self, id: u32) {
+        let was_waiting = lock(&self.outbox.waiting).remove(&id).is_some();
+        let was_arriving = self.arriving.borrow_mut().remove(&id).is_some();
+        if was_waiting || was_arriving {
+            self.outbox.send(&FromPage::Cancel(id));
+        }
+    }
+
+    /// Lets servers send more of the answers that scripts have read.
+    pub fn tell_taken(&self) {
+        for (id, arriving) in self.arriving.borrow_mut().iter_mut() {
+            // There is no need to do this for each small part.
+            if arriving.taken >= MOST_UNREAD / 4 {
+                let (id, bytes) = (*id, std::mem::take(&mut arriving.taken));
+                self.outbox.send(&FromPage::Heard { id, bytes });
+            }
+        }
+    }
+
     /// Hands out an answer.
     pub fn answer(&self, id: u32, result: std::result::Result<Answer, String>) -> Delivered {
         let Some(waiting) = lock(&self.outbox.waiting).remove(&id) else {
@@ -280,7 +352,18 @@ impl Shared {
             }
         };
         match waiting {
-            Waiting::Script => Delivered::Script(result),
+            Waiting::Script => {
+                if result.as_ref().is_ok_and(|answer| !answer.is_whole) {
+                    let arriving = Arriving {
+                        unread: 0,
+                        taken: 0,
+                        is_let_go: false,
+                        last: Instant::now(),
+                    };
+                    self.arriving.borrow_mut().insert(id, arriving);
+                }
+                Delivered::Script(result)
+            }
             Waiting::Resource(handler, url) => {
                 let result = result.and_then(refuse_problems);
                 let is_good = result.is_ok();
@@ -330,6 +413,7 @@ impl Shared {
         let fetch = Fetch {
             id: 0,
             is_watched: false,
+            in_parts: false,
             method: "GET".into(),
             url: url.to_owned(),
             headers: Vec::new(),
@@ -735,11 +819,15 @@ fn define_host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, page: &Start) -> Result
             Some(Some(false)) => 3,
         };
 
-        cancel = |it, id: u32| {
-            if lock(&it.outbox.waiting).remove(&id).is_some() {
-                it.outbox.send(&FromPage::Cancel(id));
+        cancel = |it, id: u32| it.cancel(id);
+        // A script has read this much of an answer that is still arriving.
+        taken = |it, id: u32, bytes: usize| {
+            if let Some(arriving) = it.arriving.borrow_mut().get_mut(&id) {
+                arriving.taken += bytes;
+                arriving.unread = arriving.unread.saturating_sub(bytes);
             }
         };
+        let_go = |it, id: u32| it.let_go(id);
         connect = |it, url: Text, protocols: Vec<Text>| {
             let id = it.outbox.next_id();
             it.lines.borrow_mut().insert(id, Line::default());
@@ -1068,6 +1156,7 @@ fn wanted<'js>(ctx: &Ctx<'js>, args: Vec<Value<'js>>) -> Result<Fetch> {
             _ => Reuse::Allowed,
         },
         is_watched: next().as_bool() == Some(true),
+        in_parts: next().as_bool() == Some(true),
     })
 }
 
@@ -1147,8 +1236,21 @@ pub fn item_values<'js>(ctx: &Ctx<'js>, id: u32, item: Item) -> Result<Vec<Value
     Ok(values)
 }
 
+/// What the rest of an answer looks like to the web's interfaces: a part of it, or nothing at the
+/// end. An error comes after that.
+pub fn more_values<'js>(ctx: &Ctx<'js>, id: u32, more: More) -> Result<Vec<Value<'js>>> {
+    let id = id.into_js(ctx)?;
+    let nothing = Value::new_null(ctx.clone());
+    Ok(match more {
+        // Scripts can keep these, so they count as their memory.
+        More::Part(part) => vec![id, ArrayBuffer::new_copy(ctx.clone(), part)?.into_js(ctx)?],
+        More::End => vec![id, nothing],
+        More::Lost(error) => vec![id, nothing, error.into_js(ctx)?],
+    })
+}
+
 /// What an answer looks like to the web's interfaces: an error, or its status, address, headers
-/// and content.
+/// and content, and whether that is all of it.
 pub fn answer_values<'js>(
     ctx: &Ctx<'js>,
     id: u32,
@@ -1167,6 +1269,7 @@ pub fn answer_values<'js>(
                 answer.url.into_js(ctx)?,
                 headers.into_js(ctx)?,
                 ArrayBuffer::new(ctx.clone(), answer.body)?.into_js(ctx)?,
+                answer.is_whole.into_js(ctx)?,
             ])
         }
     }

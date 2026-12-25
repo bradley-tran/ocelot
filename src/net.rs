@@ -160,7 +160,12 @@ impl Body {
 
 /// What all connections have in common.
 pub fn http() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().user_agent(USER_AGENT)
+    /// Answers that no script reads take up to 2 MB of this each. When it is used up, everything else
+    /// from the same server has to wait too.
+    const WINDOW: u32 = 64 << 20;
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .http2_initial_connection_window_size(WINDOW)
 }
 
 impl Client {
@@ -486,6 +491,7 @@ pub fn for_layout(request: Request) -> Option<Fetch> {
     Some(Fetch {
         id: 0,
         is_watched: false,
+        in_parts: false,
         method: request.method.to_string(),
         url: request.url.into(),
         headers,

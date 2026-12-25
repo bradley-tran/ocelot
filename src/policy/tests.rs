@@ -6,7 +6,7 @@ use super::*;
 use crate::files::{self, Temp};
 use crate::net::Jar;
 use crate::storage::Sites;
-use crate::tests::serve_with;
+use crate::tests::{Dripping, serve_with};
 
 /// Several sites on this computer. `localhost` and `127.0.0.1` count as different ones, as do
 /// different ports.
@@ -125,6 +125,7 @@ fn get(url: &str) -> Fetch {
     Fetch {
         id: 1,
         is_watched: false,
+        in_parts: false,
         method: "GET".into(),
         url: url.into(),
         headers: Vec::new(),
@@ -681,4 +682,92 @@ fn trackers_are_not_even_asked() {
         .unwrap();
     assert_eq!(ask(&follow, Purpose::Part, Kind::Script), None);
     assert_eq!(paths(&web), ["get /pixel", "get /follow"]);
+}
+
+#[test]
+fn answers_can_be_read_while_they_arrive() {
+    let temp = Temp::new("policy-parts");
+    let web = Web::with(
+        Cache::open(temp.0.clone()),
+        Blocker::open(None, Sites::open(None)),
+    );
+    let server = Dripping::start("");
+    let asker = Asker {
+        page: server.url.clone(),
+        is_local: true,
+        reuse: Reuse::Allowed,
+    };
+    let at = |path: &str| get(server.url.join(path).unwrap().as_str());
+    let open = |fetch: Fetch| {
+        let opened = web.gate.open(&asker, fetch, Sent::default());
+        web.runtime.block_on(opened)
+    };
+    let next = |arriving: &mut Option<Arriving>| {
+        let part = web.runtime.block_on(arriving.as_mut().unwrap().next());
+        part.map(|part| part.map(|part| String::from_utf8(part.into()).unwrap()))
+    };
+    let part = |text: &str| Ok(Some(text.to_owned()));
+    // It has to say that it closes the connection, or the next request could still use it.
+    let start = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: max-age=600";
+    let head = &*format!("{start}\r\nContent-Length: 6\r\n\r\n");
+
+    // The start is there before the server has said anything else.
+    server.say(head);
+    let (answer, mut arriving) = open(at("/a")).unwrap();
+    assert_eq!((answer.status, &answer.body[..]), (200, &b""[..]));
+    assert!(!answer.is_whole);
+    for text in ["abc", "def"] {
+        server.say(text);
+        assert_eq!(next(&mut arriving), part(text));
+    }
+    assert_eq!(next(&mut arriving), Ok(None));
+    server.stop();
+    // All of it can be used again.
+    let (answer, arriving) = open(at("/a")).unwrap();
+    assert_eq!(&answer.body, b"abcdef");
+    assert!(answer.is_whole && arriving.is_none());
+    assert_eq!(server.asked(), "GET /a HTTP/1.1");
+
+    // A part of it cannot, whether the page wanted it at once or not.
+    for in_parts in [true, false, true] {
+        server.say(format!("{head}abc"));
+        server.stop();
+        if in_parts {
+            let (_, mut arriving) = open(at("/b")).unwrap();
+            assert_eq!(next(&mut arriving), part("abc"));
+            assert!(next(&mut arriving).is_err());
+        } else {
+            let whole = web.gate.fetch(&asker, at("/b"));
+            assert!(web.runtime.block_on(whole).is_err());
+        }
+        assert_eq!(server.asked(), "GET /b HTTP/1.1");
+    }
+
+    // Another site decides whether the page gets anything at all.
+    let port = server.url.port().unwrap();
+    server.say(head);
+    let refused = open(get(&format!("http://localhost:{port}/c"))).err();
+    assert!(refused.unwrap().contains("does not allow"));
+    server.stop();
+    assert_eq!(server.asked(), "GET /c HTTP/1.1");
+
+    // An answer can be larger than what fits in one piece, but then it is not kept.
+    let size = MAX_BODY + 1;
+    for in_parts in [true, false] {
+        server.say(format!("{start}\r\nContent-Length: {size}\r\n\r\n"));
+        server.say(vec![b' '; size]);
+        server.stop();
+        if in_parts {
+            let (_, mut arriving) = open(at("/d")).unwrap();
+            let mut got = 0;
+            while let Some(part) = next(&mut arriving).unwrap() {
+                got += part.len();
+            }
+            assert_eq!(got, size);
+        } else {
+            let whole = web.gate.fetch(&asker, at("/d"));
+            let error = web.runtime.block_on(whole).err().unwrap();
+            assert!(error.contains("too large"), "{error}");
+        }
+    }
 }

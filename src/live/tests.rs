@@ -212,6 +212,7 @@ fn pages_only_get_what_belongs_to_their_site() {
     page.say(&FromPage::Fetch(Fetch {
         id: 7,
         is_watched: false,
+        in_parts: false,
         method: "GET".into(),
         url: "file:///etc/passwd".into(),
         headers: Vec::new(),

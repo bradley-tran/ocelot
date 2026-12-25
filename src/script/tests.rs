@@ -11,7 +11,7 @@ use super::{STACK, run};
 use crate::paint::Action;
 use crate::wire::{
     self, Answer, Connect, Fetch, FileWish, Focus, FromPage, Goodbye, Listen, MOST_UNHEARD,
-    SocketMessage, SocketNews, Start, ToPage, Typed, Upload, View,
+    MOST_UNREAD, More, SocketMessage, SocketNews, Start, ToPage, Typed, Upload, View,
 };
 
 const URL: &str = "https://a.test/dir/page?q=1";
@@ -91,11 +91,23 @@ impl Running {
             });
         }
         let result = match self.files.get(&fetch.url) {
+            // The test itself sends the rest.
+            None if fetch.url.contains("/parts") => Ok(Answer {
+                status: 200,
+                url: fetch.url.clone(),
+                headers: vec![
+                    ("content-type".into(), "text/plain; charset=utf-8".into()),
+                    ("content-length".into(), "6".into()),
+                ],
+                body: Vec::new(),
+                is_whole: false,
+            }),
             Some((kind, content)) => Ok(Answer {
                 status: 200,
                 url: fetch.url.clone(),
                 headers: vec![("content-type".into(), kind.clone())],
                 body: content.clone().into(),
+                is_whole: true,
             }),
             None if fetch.url.ends_with("/echo") => Ok(Answer {
                 status: 201,
@@ -106,6 +118,7 @@ impl Running {
                     .into_iter()
                     .chain(fetch.body.iter().copied())
                     .collect(),
+                is_whole: true,
             }),
             None => Err("not found".into()),
         };
@@ -1409,6 +1422,8 @@ fn wanted(page: &mut Running) -> Vec<String> {
         FromPage::Transmit { id, message } => format!("{id} send {message:?}"),
         FromPage::HangUp { id, goodbye } => format!("{id} end {goodbye:?}"),
         FromPage::Heard { id, bytes } => format!("{id} heard {bytes}"),
+        FromPage::Fetch(fetch) => format!("{} fetch {}", fetch.id, fetch.url),
+        FromPage::Cancel(id) => format!("{id} cancel"),
         _ => "something else".into(),
     });
     said.collect()
@@ -1666,4 +1681,238 @@ fn scripts_give_up_on_servers_that_refuse() {
         log.collect::<Vec<_>>(),
         ["log: /a 2", "log: /b 2", "log: /c 0"]
     );
+}
+
+/// Runs a script that asks for `/parts` first, and tells it these parts of the answer.
+fn with_parts(script: &str, all: Vec<More>) -> Running {
+    let mut page = Running::start(&format!(
+        "<p id=p></p><script>const say = (...all) => console.log(...all);
+        const text = (part) => new TextDecoder().decode(part); (async () => {{ {script} }})()</script>"
+    ));
+    for more in all {
+        page.tell(ToPage::More { id: 1, more });
+        page.catch_up();
+    }
+    page
+}
+
+fn part(text: &str) -> More {
+    More::Part(text.into())
+}
+
+#[test]
+fn scripts_read_answers_while_they_arrive() {
+    let run = |script: &str, all: Vec<More>| {
+        let mut page = with_parts(script, all);
+        let mut log = page.log.clone();
+        for line in &mut log {
+            *line = line.trim_start_matches("log: ").to_owned();
+        }
+        // What the page has asked for is known.
+        let mut said = wanted(&mut page);
+        said.retain(|line| !line.contains("fetch"));
+        log.extend(said);
+        log
+    };
+    let abc = || vec![part("ab"), part("c"), More::End];
+    let read = "const r = await fetch('/parts'); say(r.status, r.bodyUsed);";
+    let each =
+        format!("{read} for await (const part of r.body) say(text(part)); say('end', r.bodyUsed)");
+    assert_eq!(run(&each, Vec::new()), ["200 false"]);
+    assert_eq!(run(&each, vec![part("ab")]), ["200 false", "ab"]);
+    assert_eq!(run(&each, abc()), ["200 false", "ab", "c", "end true"]);
+    // Parts can end in the middle of a letter.
+    let halves = vec![
+        More::Part(vec![b'a', 0xc3]),
+        More::Part(vec![0xa9]),
+        More::End,
+    ];
+    assert_eq!(
+        run("say(await (await fetch('/parts')).text())", halves),
+        ["aé"]
+    );
+    let json = vec![part("[1,"), part("2]"), More::End];
+    assert_eq!(
+        run("say((await (await fetch('/parts')).json())[1])", json),
+        ["2"]
+    );
+    // Whoever comes late gets everything in one piece.
+    let late = "const r = await fetch('/parts'), reader = r.body.getReader(); p.innerHTML = '<button>Read</button>';
+        p.onclick = async () => { for (let i = 0; i < 2; i++) { const { value, done } = await reader.read(); say(value && text(value), done) } }";
+    let mut page = with_parts(late, abc());
+    page.click("Read");
+    assert_eq!(page.log, ["log: abc false", "log: undefined true"]);
+
+    // Both copies can be read, one after the other.
+    let copy = "const r = await fetch('/parts'), s = r.clone(); say(await r.text(), await s.text(), r.bodyUsed);
+        try { r.clone() } catch (e) { say(e.name) }";
+    assert_eq!(run(copy, abc()), ["abc abc true", "TypeError"]);
+    let piped = "for await (const part of (await fetch('/parts')).body.pipeThrough(new TextDecoderStream())
+        .pipeThrough(new TransformStream({ transform(part, out) { for (const letter of part) out.enqueue(letter) }, flush(out) { out.enqueue('.') } }))) say(part)";
+    assert_eq!(run(piped, abc()), ["a", "b", "c", "."]);
+
+    // What was read is good, even if the rest never comes.
+    let broken = || vec![part("ab"), More::Lost("gone".into())];
+    let careful = format!("try {{ {each} }} catch (e) {{ say(e.name, e.message.split(': ')[1]) }}");
+    assert_eq!(
+        run(&careful, broken()),
+        ["200 false", "ab", "TypeError gone"]
+    );
+    let text = "await (await fetch('/parts')).text().catch((e) => say(e.name))";
+    assert_eq!(run(text, broken()), ["TypeError"]);
+}
+
+#[test]
+fn scripts_can_stop_an_answer() {
+    let run = |script: &str| {
+        let mut page = with_parts(script, vec![part("ab"), part("c")]);
+        let mut all = page.log.clone();
+        all.extend(
+            wanted(&mut page)
+                .into_iter()
+                .filter(|line| !line.contains("fetch")),
+        );
+        all
+    };
+    let read = "const stop = new AbortController(); const r = await fetch('/parts', { signal: stop.signal });";
+    assert_eq!(
+        run(&format!(
+            "{read} const reader = r.body.getReader(); say(text((await reader.read()).value)); setTimeout(() => stop.abort()); await reader.read().catch((e) => say(e.name))"
+        )),
+        ["log: ab", "log: AbortError", "1 cancel"]
+    );
+    assert_eq!(
+        run(&format!(
+            "{read} setTimeout(() => stop.abort(), 200); await r.text().catch((e) => say(e.name))"
+        )),
+        ["log: AbortError", "1 cancel"]
+    );
+    assert_eq!(
+        run(&format!(
+            "{read} for await (const part of r.body) {{ say(text(part)); break }}"
+        )),
+        ["log: ab", "1 cancel"]
+    );
+    // This has to get from one end to the other, although nothing arrives any more.
+    let piped = "const reader = r.body.pipeThrough(new TextDecoderStream()).pipeThrough(new TransformStream()).getReader();";
+    assert_eq!(
+        run(&format!(
+            "{read} {piped} say((await reader.read()).value, (await reader.read()).value); reader.read().then(({{ done }}) => say(done)); setTimeout(() => reader.cancel())"
+        )),
+        ["log: ab c", "log: true", "1 cancel"]
+    );
+    assert_eq!(
+        run(
+            "const xhr = new XMLHttpRequest(); xhr.open('GET', '/parts'); xhr.onprogress = () => { say(xhr.responseText); xhr.abort(); say(xhr.readyState) }; xhr.onabort = () => say('stopped', xhr.readyState, xhr.status); xhr.send()"
+        ),
+        ["log: ab", "log: stopped 4 0", "log: 0", "1 cancel"]
+    );
+}
+
+#[test]
+fn requests_of_the_old_kind_also_show_what_has_arrived() {
+    let script = "const xhr = new XMLHttpRequest(); xhr.open('GET', '/parts');
+        for (const type of ['readystatechange', 'progress', 'load', 'error', 'loadend']) xhr.addEventListener(type, (e) =>
+            say(type, xhr.readyState, xhr.status, type.startsWith('l') || type === 'progress' ? `${e.loaded}/${e.total}` : '', JSON.stringify(xhr.response)));
+        xhr.send()";
+    let log = |all: Vec<More>| {
+        let page = with_parts(script, all);
+        let log = page
+            .log
+            .iter()
+            .map(|line| line.trim_start_matches("log: ").to_owned());
+        log.collect::<Vec<_>>()
+    };
+    let start = [
+        r#"readystatechange 2 200  """#,
+        r#"readystatechange 3 200  "ab""#,
+        r#"progress 3 200 2/6 "ab""#,
+    ];
+    assert_eq!(log(vec![part("ab")]), start);
+    let halves = vec![
+        part("ab"),
+        More::Part(vec![0xc3]),
+        More::Part(vec![0xa9]),
+        part("cd"),
+        More::End,
+    ];
+    let all = log(halves);
+    assert_eq!(all[..3], start);
+    // A part of a letter is no letter yet.
+    assert!(all.iter().all(|line| !line.contains('\u{fffd}')), "{all:?}");
+    assert_eq!(
+        all[all.len() - 5..],
+        [
+            r#"readystatechange 3 200  "abécd""#,
+            r#"progress 3 200 6/6 "abécd""#,
+            r#"readystatechange 4 200  "abécd""#,
+            r#"load 4 200 6/6 "abécd""#,
+            r#"loadend 4 200 6/6 "abécd""#,
+        ]
+    );
+    let broken = log(vec![part("ab"), More::Lost("gone".into())]);
+    assert_eq!(
+        broken[3..],
+        [
+            r#"readystatechange 4 0  """#,
+            r#"error 4 0  """#,
+            r#"loadend 4 0 0/0 """#
+        ]
+    );
+}
+
+#[test]
+fn servers_wait_until_scripts_have_read_an_answer() {
+    let quarter = || More::Part(vec![b'x'; MOST_UNREAD / 4]);
+    let heard = |page: &mut Running| {
+        let mut said = wanted(page);
+        said.retain(|line| !line.contains("fetch"));
+        said
+    };
+    let four = || (0..4).map(|_| quarter()).collect::<Vec<_>>();
+    // Nobody has read anything yet.
+    let mut page = with_parts(
+        "window.r = await fetch('/parts'); onkeydown = 0; p.innerHTML = '<button>Read</button>'; p.onclick = async () => { let n = 0; for await (const part of r.body) n += part.length; say(n) }",
+        four(),
+    );
+    assert_eq!(heard(&mut page), [""; 0]);
+    page.click("Read");
+    let all = format!("1 heard {MOST_UNREAD}");
+    assert_eq!(heard(&mut page), [all.as_str()]);
+    // The server also waits while nobody looks at the page.
+    page.tell(ToPage::Shown(false));
+    page.tell(ToPage::More {
+        id: 1,
+        more: quarter(),
+    });
+    page.tell(ToPage::More {
+        id: 1,
+        more: quarter(),
+    });
+    thread::sleep(Duration::from_millis(200));
+    page.tell(ToPage::Shown(true));
+    let half = format!("1 heard {}", MOST_UNREAD / 2);
+    assert_eq!(heard(&mut page), [half.as_str()]);
+    page.tell(ToPage::More {
+        id: 1,
+        more: More::End,
+    });
+    page.catch_up();
+    assert_eq!(page.log, [format!("log: {}", MOST_UNREAD / 2 * 3)]);
+
+    // An answer that nobody can read any more only goes on if it is short.
+    let forget =
+        "say((await fetch('/parts')).status); for (let i = 0; i < 200000; i++) ({ i, own: [i] })";
+    let mut page = with_parts(forget, vec![quarter(), quarter(), More::End]);
+    assert_eq!(heard(&mut page), [""; 0]);
+    let mut page = with_parts(forget, four());
+    assert_eq!(heard(&mut page), ["1 cancel"]);
+    // Someone is waiting for this one, although no script holds on to it.
+    let wait = "const reader = (await fetch('/parts')).body.getReader(); let n = 0;
+        for (;;) { const { value, done } = await reader.read(); for (let i = 0; i < 50000; i++) ({ i, own: [i] }); if (done) break; n += value.length } say(n)";
+    let mut parts = four();
+    parts.push(More::End);
+    let mut page = with_parts(wait, parts);
+    assert_eq!(page.log, [format!("log: {MOST_UNREAD}")]);
+    assert!(heard(&mut page).iter().all(|line| line.contains("heard")));
 }

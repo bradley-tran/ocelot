@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use blitz_traits::net::Bytes;
 use reqwest::cookie::CookieStore as _;
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Response, StatusCode, Upgraded};
@@ -15,7 +16,7 @@ use tokio::time::timeout;
 use url::Url;
 
 use crate::blocker::Blocker;
-use crate::cache::{Cache, Head, Slot};
+use crate::cache::{Cache, Head, LARGEST, Slot};
 use crate::forms::referer;
 use crate::net::{
     Client, MAX_BODY, MAX_REDIRECTS, add_part, cause, comes_from_near, essence, lock, loses_body,
@@ -33,6 +34,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const SCRIPT_PATIENCE: Duration = Duration::from_secs(30);
 /// The same for data. Some servers only answer when there is news.
 const DATA_PATIENCE: Duration = Duration::from_secs(100);
+/// The same for a script that reads the answer while it arrives. Such answers can have long breaks.
+const REST_PATIENCE: Duration = Duration::from_secs(5 * 60);
 /// How long it may take to get an image or stylesheet, which a page can do without.
 const PART_LIMIT: Duration = Duration::from_secs(20);
 /// How long it may take to open a connection that stays open.
@@ -124,6 +127,83 @@ enum Content {
     Coming(Response),
 }
 
+/// The part of an answer that has not arrived yet.
+pub struct Arriving {
+    response: Response,
+    /// How long the server may take for the next part.
+    patience: Duration,
+    /// Where to keep the answer once it is complete, and what is there of it.
+    place: Option<(Slot, Head, Vec<u8>)>,
+    size: usize,
+    note: Option<Note>,
+}
+
+/// What people who write pages get to know about a request.
+struct Note {
+    start: Instant,
+    what: String,
+    how: &'static str,
+    status: u16,
+}
+
+impl Note {
+    /// Says how large the answer was, or what went wrong.
+    fn log(&self, result: Result<usize, &str>) {
+        let Self {
+            what, how, status, ..
+        } = self;
+        let time = self.start.elapsed().as_millis();
+        match result {
+            Ok(size) => eprintln!("net: {time} ms, {status}, {} kB, {how}{what}", size >> 10),
+            Err(error) => eprintln!("net: {time} ms, {error}, {what}"),
+        }
+    }
+}
+
+impl Arriving {
+    /// The next part, or nothing if the answer is complete.
+    pub async fn next(&mut self) -> Result<Option<Bytes>, String> {
+        let part = match timeout(self.patience, self.response.chunk()).await {
+            Ok(part) => part.map_err(|error| cause(&error)),
+            Err(_) => Err("the server took too long".into()),
+        };
+        match &part {
+            Ok(Some(part)) => {
+                self.size += part.len();
+                if self.size > LARGEST {
+                    if let Some((slot, ..)) = self.place.take() {
+                        slot.save(None, Vec::new());
+                    }
+                } else if let Some((.., body)) = &mut self.place {
+                    body.extend_from_slice(part);
+                }
+            }
+            Ok(None) => {
+                if let Some((slot, head, body)) = self.place.take() {
+                    slot.save(Some(head), body);
+                }
+                self.log(Ok(self.size));
+            }
+            Err(error) => self.log(Err(error)),
+        }
+        part
+    }
+
+    async fn all(mut self) -> Result<Vec<u8>, String> {
+        let mut body = Vec::new();
+        while let Some(part) = self.next().await? {
+            add_part(&mut body, &part)?;
+        }
+        Ok(body)
+    }
+
+    fn log(&self, result: Result<usize, &str>) {
+        if let Some(note) = &self.note {
+            note.log(result);
+        }
+    }
+}
+
 /// One request on its way through redirects.
 struct Trip<'a> {
     asker: &'a Asker,
@@ -165,38 +245,75 @@ impl Gate {
 
     /// Gets something for a page, if the page may have it.
     pub async fn fetch(&self, asker: &Asker, fetch: Fetch) -> Result<Answer, String> {
-        self.fetch_counting(asker, fetch, Sent::default()).await
-    }
-
-    /// The same, and tells how much of a large request has been sent.
-    pub async fn fetch_counting(
-        &self,
-        asker: &Asker,
-        fetch: Fetch,
-        sent: Sent,
-    ) -> Result<Answer, String> {
         let limit = match fetch.kind {
             Kind::Image | Kind::Style => PART_LIMIT,
             Kind::Script | Kind::Data | Kind::Notice | Kind::Socket => Duration::MAX,
         };
-        let what = format!("{} {:.150}", fetch.method, fetch.url);
-        let start = Instant::now();
+        let note = self.note(&fetch);
         let mut trip = Trip::new(asker, fetch)?;
-        trip.sent = sent;
-        let result = timeout(limit, self.follow(&mut trip))
+        let work = async {
+            let (mut answer, arriving) = self.follow(&mut trip).await?;
+            if let Some(arriving) = arriving {
+                answer.body = arriving.all().await?;
+                answer.is_whole = true;
+            }
+            Ok::<_, String>(answer)
+        };
+        let result = timeout(limit, work)
             .await
             .unwrap_or_else(|_| Err("the server took too long".into()));
-        if self.shows_log {
-            let (time, how) = (start.elapsed().as_millis(), trip.how);
+        if let Some(mut note) = note {
+            note.how = trip.how;
             match &result {
                 Ok(answer) => {
-                    let (status, size) = (answer.status, answer.body.len() >> 10);
-                    eprintln!("net: {time} ms, {status}, {size} kB, {how}{what}");
+                    note.status = answer.status;
+                    note.log(Ok(answer.body.len()));
                 }
-                Err(error) => eprintln!("net: {time} ms, {error}, {what}"),
+                Err(error) => note.log(Err(error)),
             }
         }
         result
+    }
+
+    /// The same, but does not wait for the whole answer. Also counts how much of a large request has
+    /// been sent.
+    pub async fn open(
+        &self,
+        asker: &Asker,
+        fetch: Fetch,
+        sent: Sent,
+    ) -> Result<(Answer, Option<Arriving>), String> {
+        let note = self.note(&fetch);
+        let mut trip = Trip::new(asker, fetch)?;
+        trip.sent = sent;
+        let mut result = self.follow(&mut trip).await;
+        if let Some(mut note) = note {
+            note.how = trip.how;
+            match &mut result {
+                Ok((answer, arriving)) => {
+                    note.status = answer.status;
+                    match arriving {
+                        Some(arriving) => arriving.note = Some(note),
+                        None => note.log(Ok(answer.body.len())),
+                    }
+                }
+                Err(error) => note.log(Err(error)),
+            }
+        }
+        if let Ok((_, Some(arriving))) = &mut result {
+            arriving.patience = REST_PATIENCE;
+        }
+        result
+    }
+
+    /// Starts to write down how a request goes, if someone wants to know.
+    fn note(&self, fetch: &Fetch) -> Option<Note> {
+        self.shows_log.then(|| Note {
+            start: Instant::now(),
+            what: format!("{} {:.150}", fetch.method, fetch.url),
+            how: "",
+            status: 0,
+        })
     }
 
     /// Opens a connection that stays open, if the page may have it. Also gives the protocol that
@@ -235,6 +352,7 @@ impl Gate {
             Fetch {
                 id: wish.id,
                 is_watched: false,
+                in_parts: false,
                 method: "GET".into(),
                 url: url.into(),
                 headers: Vec::new(),
@@ -310,6 +428,7 @@ impl Gate {
         let fetch = Fetch {
             id: wish.id,
             is_watched: false,
+            in_parts: false,
             method: "GET".into(),
             url: wish.url.clone(),
             headers: vec![("Accept".into(), "text/event-stream".into())],
@@ -370,41 +489,47 @@ impl Gate {
         Ok(Some(reply))
     }
 
-    async fn follow(&self, trip: &mut Trip<'_>) -> Result<Answer, String> {
+    /// Goes where servers send a request, until one of them answers. Also gives the rest of the
+    /// answer if it was not here already.
+    async fn follow(&self, trip: &mut Trip<'_>) -> Result<(Answer, Option<Arriving>), String> {
         for _ in 0..MAX_REDIRECTS {
             if trip.url.scheme() == "file" {
-                return trip.read_file();
+                return Ok((trip.read_file()?, None));
             }
             let Some(reply) = self.step(trip).await? else {
                 continue;
             };
             if trip.purpose == Purpose::Notice && trip.is_foreign {
-                return Ok(Answer {
+                let nothing = Answer {
                     status: 0,
                     url: String::new(),
                     headers: Vec::new(),
                     body: Vec::new(),
-                });
+                    is_whole: true,
+                };
+                return Ok((nothing, None));
             }
-            let body = match reply.content {
-                Content::Kept(body) => body,
-                Content::Coming(mut response) => {
-                    let mut body = Vec::new();
-                    while let Some(part) = trip.wait(response.chunk()).await? {
-                        add_part(&mut body, &part)?;
-                    }
-                    if let Some((slot, head)) = reply.place {
-                        slot.save(Some(head), body.clone());
-                    }
-                    body
+            let (body, arriving) = match reply.content {
+                Content::Kept(body) => (body, None),
+                Content::Coming(response) => {
+                    let arriving = Arriving {
+                        response,
+                        patience: trip.patience(),
+                        place: reply.place.map(|(slot, head)| (slot, head, Vec::new())),
+                        size: 0,
+                        note: None,
+                    };
+                    (Vec::new(), Some(arriving))
                 }
             };
-            return Ok(Answer {
+            let answer = Answer {
                 status: reply.status.as_u16(),
                 url: trip.url.to_string(),
                 headers: trip.visible_headers(&reply.headers),
                 body,
-            });
+                is_whole: arriving.is_none(),
+            };
+            return Ok((answer, arriving));
         }
         Err("the server sends the request in circles".into())
     }
@@ -599,6 +724,7 @@ impl<'a> Trip<'a> {
             reuse,
             is_watched,
             id: _,
+            in_parts: _,
         } = fetch;
         let mut url = Url::parse(&url).map_err(|error| error.to_string())?;
         url.set_fragment(None);
@@ -687,6 +813,7 @@ impl<'a> Trip<'a> {
             url: self.url.to_string(),
             headers: Vec::new(),
             body: std::fs::read(path).map_err(explain)?,
+            is_whole: true,
         })
     }
 
@@ -833,17 +960,22 @@ impl<'a> Trip<'a> {
         self.look_around();
     }
 
-    async fn wait<T>(
-        &self,
-        work: impl Future<Output = Result<T, reqwest::Error>>,
-    ) -> Result<T, String> {
-        let limit = match self.kind {
+    /// How long a server may take to send something.
+    fn patience(&self) -> Duration {
+        let patience = match self.kind {
             Kind::Image | Kind::Style | Kind::Notice => PATIENCE,
             Kind::Script => SCRIPT_PATIENCE,
             Kind::Data | Kind::Socket => DATA_PATIENCE,
         };
         // Before an answer can come, everything has to be sent.
-        match timeout(limit + sending_time(self.body.len()), work).await {
+        patience + sending_time(self.body.len())
+    }
+
+    async fn wait<T>(
+        &self,
+        work: impl Future<Output = Result<T, reqwest::Error>>,
+    ) -> Result<T, String> {
+        match timeout(self.patience(), work).await {
             Ok(result) => result.map_err(|error| cause(&error)),
             Err(_) => Err("the server took too long".into()),
         }

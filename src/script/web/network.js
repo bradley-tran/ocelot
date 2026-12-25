@@ -49,7 +49,7 @@ hide(FileReader, { EMPTY: 0, LOADING: 1, DONE: 2 });
 // === Streams ===
 class ReadableStream {
   constructor(source = {}, strategy = {}) {
-    const state = { source, queue: [], readers: [], isClosed: false, failure: null, isPulling: false, reader: null, limit: strategy.highWaterMark ?? 1 };
+    const state = { source, queue: [], readers: [], isClosed: false, failure: null, isPulling: false, pullsAgain: false, wasRead: false, reader: null, limit: strategy.highWaterMark ?? 1 };
     hide(this, { [STATE]: state });
     state.controller = hide(Object.create((source.type === "bytes" ? ReadableByteStreamController : ReadableStreamDefaultController).prototype), { [STATE]: this });
     state.isPulling = true;
@@ -60,64 +60,85 @@ class ReadableStream {
   cancel(reason) { return this.locked ? Promise.reject(new TypeError("The stream is being read")) : cancelStream(this, reason); }
   pipeThrough({ readable, writable }, options) { this.pipeTo(writable, options).catch(() => {}); return readable; }
   async pipeTo(target, options = {}) {
-    const reader = this.getReader(), writer = target.getWriter();
+    const { signal } = options, reader = this.getReader(), writer = target.getWriter();
+    let problem = null;
+    // This also ends a wait for the next part.
+    const stop = (error) => {
+      problem ??= { error };
+      if (!options.preventCancel) reader.cancel(error).catch(() => {});
+    };
+    const stopAsked = () => stop(signal.reason);
+    writer.closed.catch(stop);
+    signal?.addEventListener("abort", stopAsked, { once: true });
     try {
+      signal?.throwIfAborted();
       for (;;) {
-        options.signal?.throwIfAborted();
         const { value, done } = await reader.read();
+        if (problem) throw problem.error;
         if (done) break;
         await writer.write(value);
       }
       if (!options.preventClose) await writer.close();
     } catch (error) {
-      if (!options.preventAbort) await writer.abort(error);
-      throw error;
+      stop(error);
+      if (!options.preventAbort) await writer.abort(problem.error).catch(() => {});
+      throw problem.error;
     } finally {
+      signal?.removeEventListener("abort", stopAsked);
       reader.releaseLock();
       writer.releaseLock();
     }
   }
   tee() {
     const reader = this.getReader(), controllers = [];
-    const parts = [0, 1].map(() => new ReadableStream({ start(controller) { controllers.push(controller); } }));
-    (async () => {
-      try {
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          for (const controller of controllers) controller.enqueue(value);
-        }
-        for (const controller of controllers) controller.close();
-      } catch (error) {
-        for (const controller of controllers) controller.error(error);
+    let reading = null, left = 2;
+    const share = ({ value, done }) => {
+      reading = null;
+      for (const controller of controllers) {
+        const { isClosed, failure } = controller[STATE][STATE];
+        if (isClosed || failure) continue;
+        if (done) controller.close();
+        else controller.enqueue(value);
       }
-    })();
-    return parts;
+    };
+    const pull = () => (reading ??= reader.read().then(share));
+    const cancel = (reason) => { left -= 1; if (left === 0) return reader.cancel(reason); };
+    return [0, 1].map(() => new ReadableStream({ start(controller) { controllers.push(controller); }, pull, cancel }, { highWaterMark: 0 }));
   }
-  values() { return this[Symbol.asyncIterator](); }
-  async *[Symbol.asyncIterator]() {
-    const reader = this.getReader();
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) return;
-        yield value;
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
+  values(options) { return partsOf(this, options); }
+  [Symbol.asyncIterator]() { return partsOf(this); }
   static from(list) {
     const items = list[Symbol.asyncIterator]?.() ?? list[Symbol.iterator]();
     return new ReadableStream({ async pull(controller) { const { value, done } = await items.next(); if (done) controller.close(); else controller.enqueue(value); } });
   }
 }
+const partsOf = async function* (stream, options) {
+  const reader = stream.getReader();
+  let isOver = false;
+  try {
+    for (;;) {
+      isOver = true;
+      const { value, done } = await reader.read();
+      if (done) return;
+      isOver = false;
+      yield value;
+    }
+  } finally {
+    // Whoever leaves the loop early does not want the rest.
+    if (!isOver && !options?.preventCancel) reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+};
+/** Whether a stream has less than it should have ready. */
+const wantsMore = ({ isClosed, failure, queue, readers, limit }) => !isClosed && !failure && (readers.length > 0 || queue.length < limit);
+/** Asks the source for more if there is a need. The source can also answer that later. */
 const pull = (stream) => {
   const state = stream[STATE];
-  if (state.isPulling || state.isClosed || state.failure || !state.source.pull || (state.queue.length >= state.limit && !state.readers.length)) return;
+  if (!state.source.pull || !wantsMore(state)) return;
+  if (state.isPulling) { state.pullsAgain = true; return; }
   state.isPulling = true;
   Promise.resolve().then(() => state.source.pull(state.controller)).then(
-    () => { state.isPulling = false; if (state.readers.length) pull(stream); },
+    () => { state.isPulling = false; if (state.pullsAgain) { state.pullsAgain = false; pull(stream); } },
     (error) => state.controller.error(error),
   );
 };
@@ -134,6 +155,8 @@ const serve = (stream) => {
 };
 const cancelStream = async (stream, reason) => {
   const state = stream[STATE];
+  state.wasRead = true;
+  if (state.failure) throw state.failure.error;
   if (state.isClosed) return;
   state.isClosed = true;
   state.queue.length = 0;
@@ -148,9 +171,16 @@ class ReadableStreamDefaultController {
     if (state.isClosed || state.failure) throw new TypeError("The stream has ended");
     state.queue.push(chunk);
     serve(this[STATE]);
+    pull(this[STATE]);
   }
   close() { this[STATE][STATE].isClosed = true; serve(this[STATE]); }
-  error(error) { this[STATE][STATE].failure ??= { error }; this[STATE][STATE].queue.length = 0; serve(this[STATE]); }
+  error(error) {
+    const state = this[STATE][STATE];
+    if (state.isClosed && !state.queue.length) return;
+    state.failure ??= { error };
+    state.queue.length = 0;
+    serve(this[STATE]);
+  }
 }
 class ReadableByteStreamController extends ReadableStreamDefaultController { get byobRequest() { return null; } }
 class ReadableStreamDefaultReader {
@@ -167,6 +197,7 @@ class ReadableStreamDefaultReader {
     const { stream } = this[STATE];
     if (!stream) return Promise.reject(new TypeError("The reader was released"));
     const reader = Promise.withResolvers();
+    stream[STATE].wasRead = true;
     stream[STATE].readers.push(reader);
     serve(stream);
     pull(stream);
@@ -190,14 +221,15 @@ class WritableStream {
 const writeTo = (stream, work) => {
   const state = stream[STATE];
   const done = state.last.then(() => { if (state.failure) throw state.failure.error; return work(); });
-  state.last = done.catch((error) => { state.failure ??= { error }; });
+  state.last = done.catch((error) => failWriting(stream, error));
   return done;
 };
+const failWriting = (stream, error) => { stream[STATE].failure ??= { error }; stream[STATE].ended.reject(error); };
 const finishWriting = (stream, how, reason) => {
   const state = stream[STATE];
   if (how === "abort") state.failure = null;
   const done = writeTo(stream, () => state.sink[how]?.(how === "abort" ? reason : undefined));
-  done.then(() => { if (how === "abort") state.failure = { error: reason }; state.ended.resolve(); }, (error) => state.ended.reject(error));
+  done.then(() => { if (how === "abort") failWriting(stream, reason); else state.ended.resolve(); }, (error) => state.ended.reject(error));
   return done;
 };
 class WritableStreamDefaultWriter {
@@ -211,15 +243,36 @@ class WritableStreamDefaultWriter {
   releaseLock() { this[STATE][STATE].isLocked = false; }
 }
 class TransformStream {
-  constructor(transformer = {}) {
-    let controller;
-    this.readable = new ReadableStream({ start(made) { controller = made; }, cancel: (reason) => transformer.cancel?.(reason) }, { highWaterMark: 0 });
-    hide(controller, { terminate() { controller.close(); } });
+  constructor(transformer = {}, _, strategy = {}) {
+    let controller, demand = Promise.withResolvers();
+    /** Waits until someone has read what is there, so that writers are not faster than readers. */
+    const wanted = async () => {
+      for (;;) {
+        const state = controller[STATE][STATE];
+        if (state.isClosed || state.failure || wantsMore(state)) return;
+        demand = Promise.withResolvers();
+        await demand.promise;
+      }
+    };
+    this.readable = new ReadableStream({
+      start(made) { controller = made; },
+      pull() { demand.resolve(); },
+      cancel: (reason) => { failWriting(this.writable, reason); demand.resolve(); return transformer.cancel?.(reason); },
+    }, { highWaterMark: strategy?.highWaterMark ?? 0 });
+    const fail = controller.error.bind(controller);
+    hide(controller, {
+      terminate: () => { controller.close(); failWriting(this.writable, new TypeError("The stream has ended")); demand.resolve(); },
+      error: (error) => { fail(error); failWriting(this.writable, error); demand.resolve(); },
+    });
     this.writable = new WritableStream({
       start: () => transformer.start?.(controller),
-      async write(chunk) { if (transformer.transform) await transformer.transform(chunk, controller); else controller.enqueue(chunk); },
+      async write(chunk) {
+        await wanted();
+        if (transformer.transform) await transformer.transform(chunk, controller);
+        else controller.enqueue(chunk);
+      },
       async close() { await transformer.flush?.(controller); if (!controller[STATE][STATE].isClosed) controller.close(); },
-      abort(reason) { controller.error(reason); },
+      abort(reason) { fail(reason); },
     });
   }
 }
@@ -342,8 +395,10 @@ const readForm = (bytes, type) => {
   return form;
 };
 
+/** How large an answer can be if a script wants it in one piece. */
+const MOST_BODY = 64 << 20;
 class Body {
-  get bodyUsed() { return this[STATE].isUsed; }
+  get bodyUsed() { const { isUsed, stream } = this[STATE]; return isUsed || !!stream?.[STATE].wasRead; }
   get body() {
     const state = this[STATE];
     if (!state.stream && state.bytes) state.stream = streamOf(state.bytes);
@@ -351,11 +406,16 @@ class Body {
   }
   async bytes() {
     const state = this[STATE];
-    if (state.isUsed || state.stream?.locked) throw new TypeError("The body was already read");
+    if (this.bodyUsed || state.stream?.locked) throw new TypeError("The body was already read");
     state.isUsed = state.bytes !== null || !!state.stream;
     if (state.stream) {
       const parts = [];
-      for await (const part of state.stream) parts.push(typeof part === "string" ? host.encode(part) : bytesOf(part));
+      let size = 0;
+      for await (const part of state.stream) {
+        parts.push(typeof part === "string" ? host.encode(part) : bytesOf(part));
+        size += parts.at(-1).length;
+        if (size > state.most) throw new TypeError("The answer is too large");
+      }
       return joinBytes(parts);
     }
     return state.bytes ?? new Uint8Array(0);
@@ -367,7 +427,7 @@ class Body {
   async formData() { return readForm(await this.bytes(), this.headers.get("content-type") ?? ""); }
 }
 const setBody = (target, body) => {
-  const state = { bytes: null, stream: null, isUsed: false };
+  const state = { bytes: null, stream: null, isUsed: false, most: Infinity };
   hide(target, { [STATE]: { ...target[STATE], ...state } });
   if (body === null || body === undefined) return;
   if (body instanceof ReadableStream) { target[STATE].stream = body; return; }
@@ -377,10 +437,10 @@ const setBody = (target, body) => {
 };
 const copyBody = (from, to) => {
   const state = from[STATE];
-  if (state.isUsed) throw new TypeError("The body was already read");
+  if (from.bodyUsed) throw new TypeError("The body was already read");
   let { stream } = state;
   if (stream) [state.stream, stream] = stream.tee();
-  hide(to, { [STATE]: { ...to[STATE], bytes: state.bytes, stream, isUsed: false } });
+  hide(to, { [STATE]: { ...to[STATE], bytes: state.bytes, stream, isUsed: false, most: state.most } });
   return to;
 };
 const STATUS_TEXTS = { 200: "OK", 201: "Created", 202: "Accepted", 204: "No Content", 206: "Partial Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 410: "Gone", 422: "Unprocessable Content", 429: "Too Many Requests", 500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout" };
@@ -429,18 +489,65 @@ expose({ Headers, FormData, Response, Request });
 
 // === Requests ===
 const requests = new Map();
-/** With `sending`, the page is told how many bytes have been sent. */
-const startRequest = (method, url, headers, body, purpose, credentials, cache, answered, sending = null) => {
-  const id = host.fetch(method, url, headers, body, purpose, credentials, cache, sending !== null);
-  requests.set(id, { answered, sending });
+/**
+ * With `sending`, the page is told how many bytes have been sent. With `arriving`, it does not have to
+ * wait for the whole answer: this gets each part of the rest, and in the end nothing or an error.
+ */
+const startRequest = (method, url, headers, body, purpose, credentials, cache, answered, { sending = null, arriving = null } = {}) => {
+  const id = host.fetch(method, url, headers, body, purpose, credentials, cache, sending !== null, arriving !== null);
+  requests.set(id, { answered, sending, arriving });
   return id;
 };
 const forgetRequest = (id) => { if (requests.delete(id)) host.cancel(id); };
 /** Called with what a server has answered, or an error. */
-const answered = (id, error, status, url, headers, buffer) => {
+const answered = (id, error, status, url, headers, buffer, isWhole) => {
   const request = requests.get(id);
-  requests.delete(id);
-  request?.answered(error, { status, url, headers, bytes: buffer ? new Uint8Array(buffer) : new Uint8Array(0) });
+  if (!request) return;
+  const tell = request.answered;
+  // The answer can be let go when nobody but this holds it.
+  request.answered = null;
+  if (error || isWhole) requests.delete(id);
+  tell(error, { status, url, headers, bytes: buffer ? new Uint8Array(buffer) : new Uint8Array(0), isWhole });
+};
+/** Called with the next part of an answer, or with nothing at the end, or an error. */
+const arriving = (id, buffer, error) => {
+  const request = requests.get(id);
+  if (!buffer) requests.delete(id);
+  request?.arriving(buffer && new Uint8Array(buffer), error);
+};
+/** The numbers of requests whose answers nobody can read any more. */
+const unreadable = new FinalizationRegistry((id) => { if (requests.delete(id)) host.let_go(id); });
+/** The content of an answer that is still arriving. The server has to wait if nobody reads it. */
+const arrivingBody = (id) => {
+  const parts = [];
+  let end = null, reading = null;
+  const give = () => {
+    if (!parts.length && !end) return;
+    const controller = reading ?? stream.deref()?.[STATE].controller;
+    if (!parts.length) {
+      if (end.error) controller?.error(end.error);
+      else controller?.close();
+    } else if (reading) {
+      const part = parts.length > 1 ? joinBytes(parts) : parts[0];
+      parts.length = 0;
+      host.taken(id, part.length);
+      controller.enqueue(part);
+    } else return;
+    reading = null;
+  };
+  const made = new ReadableStream({
+    type: "bytes",
+    pull(controller) { reading = controller; give(); },
+    cancel() { parts.length = 0; reading = null; forgetRequest(id); },
+  }, { highWaterMark: 0 });
+  // Requests do not hold on to it unless someone is reading.
+  const stream = new WeakRef(made);
+  unreadable.register(made, id);
+  return {
+    stream: made,
+    take(part, error) { if (part) parts.push(part); else end = { error }; give(); },
+    fail(error) { parts.length = 0; end = { error }; give(); },
+  };
 };
 const sending = (id, bytes) => requests.get(id)?.sending?.(bytes);
 const headersOf = (list) => {
@@ -468,17 +575,21 @@ const fetch = async (input, init) => {
   const body = hasBody ? await request.bytes() : null;
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const headers = [...request.headers].flat();
+    const headers = [...request.headers].flat(), problem = (error) => new TypeError(`Could not load ${url.slice(0, 200)}: ${error}`);
+    let take = null, fail = null;
     const id = startRequest(method, url, headers, body, request.mode === "no-cors" ? "notice" : "data", request.credentials, String(request.cache), (error, answer) => {
-      if (error) return reject(new TypeError(`Could not load ${url.slice(0, 200)}: ${error}`));
+      if (error) return reject(problem(error));
       const isOpaque = request.mode === "no-cors" && answer.status === 0;
       const isRedirect = !isOpaque && answer.url !== url.split("#")[0];
       if (isRedirect && request.redirect === "error") return reject(new TypeError("The server sent the request elsewhere"));
       const isEmpty = [0, 101, 103, 204, 205, 304].includes(answer.status);
-      const response = new Response(isEmpty ? null : answer.bytes, { status: answer.status || 200, statusText: STATUS_TEXTS[answer.status] ?? "", headers: headersOf(answer.headers) });
+      let content = isEmpty ? null : answer.bytes;
+      if (!isEmpty && !answer.isWhole) ({ stream: content, take, fail } = arrivingBody(id));
+      const response = new Response(content, { status: answer.status || 200, statusText: STATUS_TEXTS[answer.status] ?? "", headers: headersOf(answer.headers) });
+      response[STATE].most = MOST_BODY;
       resolve(describeResponse(response, { url: isOpaque ? "" : answer.url, type: isOpaque ? "opaque" : new URL(answer.url).origin === g.origin ? "basic" : "cors", redirected: isRedirect, status: answer.status }));
-    });
-    signal.addEventListener("abort", () => { forgetRequest(id); reject(signal.reason); }, { once: true });
+    }, { arriving: (part, error) => take?.(part, error && problem(error)) });
+    signal.addEventListener("abort", () => { forgetRequest(id); reject(signal.reason); fail?.(signal.reason); }, { once: true });
   });
 };
 expose({ fetch: function (input, init) { return fetch(input, init); } });
@@ -488,10 +599,18 @@ handlers(XMLHttpRequestEventTarget.prototype, ["loadstart", "progress", "abort",
 class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
 const REQUEST = Symbol("request");
 const textOf = ({ bytes, mime, got }) => host.read_text(bytes, mime ?? got.get("content-type") ?? "", "utf-8");
+/** The text of what has arrived so far. */
+const textSoFar = ({ arrival, mime, got }) => {
+  if (!arrival) return "";
+  const charset = /charset\s*=\s*["']?([^\s"';]+)/i.exec(mime ?? got.get("content-type") ?? "")?.[1] ?? "utf-8";
+  arrival.read ??= (host.decoder(charset, false, false) ?? host.decoder("utf-8", false, false))[1];
+  for (; arrival.countRead < arrival.parts.length; arrival.countRead++) arrival.text += arrival.read(arrival.parts[arrival.countRead], false);
+  return arrival.text;
+};
 class XMLHttpRequest extends XMLHttpRequestEventTarget {
   constructor() {
     super();
-    hide(this, { [REQUEST]: { state: 0, id: 0, type: "", bytes: null, response: undefined, status: 0, url: "", got: new Headers(), upload: new XMLHttpRequestUpload(), unsent: null, mime: null } });
+    hide(this, { [REQUEST]: { state: 0, id: 0, type: "", bytes: null, response: undefined, status: 0, url: "", got: new Headers(), arrival: null, upload: new XMLHttpRequestUpload(), unsent: null, mime: null } });
     this.timeout = 0;
     this.withCredentials = false;
   }
@@ -505,7 +624,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   get responseText() {
     const { type, bytes } = this[REQUEST];
     if (type !== "" && type !== "text") throw new DOMException("The answer is not text", "InvalidStateError");
-    return bytes ? (this[REQUEST].text ??= textOf(this[REQUEST])) : "";
+    return bytes ? (this[REQUEST].text ??= textOf(this[REQUEST])) : textSoFar(this[REQUEST]);
   }
   get responseXML() { const { bytes, got, type } = this[REQUEST]; return bytes && (type === "document" || /xml/.test(got.get("content-type") ?? "")) ? new DOMParser().parseFromString(textOf(this[REQUEST]), "text/xml") : null; }
   get response() {
@@ -525,7 +644,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const full = host.parse_link(String(url), document.baseURI)?.[0];
     if (!full) throw new DOMException(`Invalid URL: ${url}`, "SyntaxError");
     forgetRequest(this[REQUEST].id);
-    Object.assign(this[REQUEST], { method: String(method).toUpperCase(), full, isAsync, headers: new Headers(), got: new Headers(), bytes: null, text: undefined, response: undefined, status: 0, isSent: false, unsent: null });
+    Object.assign(this[REQUEST], { method: String(method).toUpperCase(), full, isAsync, headers: new Headers(), got: new Headers(), arrival: null, bytes: null, text: undefined, response: undefined, status: 0, isSent: false, unsent: null });
     changeState(this, 1);
   }
   setRequestHeader(name, value) { if (this.readyState !== 1) throw new DOMException("The request is not open", "InvalidStateError"); this[REQUEST].headers.append(name, value); }
@@ -551,14 +670,14 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const args = [request.method, request.full, [...request.headers].flat(), bytes, "data", this.withCredentials ? "include" : "same-origin", "default"];
     if (/^(blob|data):/.test(request.full)) {
       const file = localFile(request.full);
-      const answer = () => receive(this, file ? null : "there is no such file", { status: 200, url: request.full, headers: ["content-type", file?.type ?? ""], bytes: file?.[BYTES] });
+      const answer = () => receive(this, file ? null : "there is no such file", { status: 200, url: request.full, headers: ["content-type", file?.type ?? ""], bytes: file?.[BYTES], isWhole: true });
       if (request.isAsync) later(answer);
       else answer();
     } else if (!request.isAsync) {
       const answer = host.fetch_now(...args);
       const [error, status, url, headers, buffer] = answer;
       if (error) { finishRequest(this, null); throw new DOMException(error, "NetworkError"); }
-      receive(this, null, { status, url, headers, bytes: new Uint8Array(buffer) });
+      receive(this, null, { status, url, headers, bytes: new Uint8Array(buffer), isWhole: true });
     } else {
       const isWatched = bytes !== null && hasListeners(request.upload);
       request.unsent = bytes?.length ?? null;
@@ -566,7 +685,10 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       if (bytes) tellUpload(this, "loadstart", 0, bytes.length);
       // The page may have changed its mind by now.
       if (request.state !== 1 || !request.isSent) return;
-      request.id = startRequest(...args, (error, answer) => receive(this, error, answer), isWatched ? (sent) => uploaded(this, sent) : null);
+      request.id = startRequest(...args, (error, answer) => receive(this, error, answer), {
+        sending: isWatched ? (sent) => uploaded(this, sent) : null,
+        arriving: (part, error) => { if (part) { host.taken(request.id, part.length); receivePart(this, part); } else receiveEnd(this, error); },
+      });
       if (this.timeout > 0) setTimer((id) => { if (request.id === id && requests.has(id)) { forgetRequest(id); finishRequest(this, "timeout"); } }, this.timeout, false, [request.id]);
     }
   }
@@ -583,7 +705,7 @@ const uploaded = (xhr, sent) => {
 };
 const finishRequest = (xhr, event) => {
   const targets = xhr[REQUEST].unsent === null ? [xhr] : [xhr.upload, xhr];
-  Object.assign(xhr[REQUEST], { isSent: false, bytes: null, status: 0, unsent: null });
+  Object.assign(xhr[REQUEST], { isSent: false, arrival: null, bytes: null, status: 0, unsent: null });
   changeState(xhr, 4);
   if (!event) return;
   for (const target of targets) for (const type of [event, "loadend"]) dispatch(target, new ProgressEvent(type));
@@ -593,14 +715,47 @@ const receive = (xhr, error, answer) => {
   if (error) return finishRequest(xhr, "error");
   uploaded(xhr, Infinity);
   if (!request.isSent) return;
-  Object.assign(request, { status: answer.status, url: answer.url, got: headersOf(answer.headers) });
+  const got = headersOf(answer.headers), total = answer.isWhole ? answer.bytes.length : Number(got.get("content-length")) || 0;
+  const arrival = { parts: [], loaded: 0, total, told: -1, last: -Infinity, timer: 0, read: null, countRead: 0, text: "" };
+  Object.assign(request, { status: answer.status, url: answer.url, got, arrival });
   changeState(xhr, 2);
-  request.bytes = answer.bytes;
-  changeState(xhr, 3);
-  request.isSent = false;
+  // The page may have started something else with it by now.
+  if (request.arrival !== arrival || !answer.isWhole) return;
+  if (total) receivePart(xhr, answer.bytes);
+  if (request.arrival === arrival) receiveEnd(xhr, null);
+};
+const tellArrival = (xhr, type, { loaded, total }) => {
+  const isKnown = total > 0 && loaded <= total;
+  dispatch(xhr, new ProgressEvent(type, { lengthComputable: isKnown, loaded, total: isKnown ? total : 0 }));
+};
+/** Tells the page about the parts that have arrived. That does not have to happen for each of them. */
+const tellParts = (xhr, arrival) => {
+  if (xhr[REQUEST].arrival !== arrival) return;
+  timers.delete(arrival.timer);
+  Object.assign(arrival, { timer: 0, last: host.now(), told: arrival.loaded });
+  if (arrival.loaded) changeState(xhr, 3);
+  if (xhr[REQUEST].arrival === arrival) tellArrival(xhr, "progress", arrival);
+};
+const receivePart = (xhr, part) => {
+  const { arrival, id } = xhr[REQUEST];
+  if (!arrival) return;
+  arrival.parts.push(part);
+  arrival.loaded += part.length;
+  if (arrival.loaded > MOST_BODY) { forgetRequest(id); finishRequest(xhr, "error"); return; }
+  const wait = arrival.last + 50 - host.now();
+  if (wait <= 0) tellParts(xhr, arrival);
+  else arrival.timer ||= setTimer(() => tellParts(xhr, arrival), wait, false, []);
+};
+const receiveEnd = (xhr, error) => {
+  const request = xhr[REQUEST], { arrival } = request;
+  if (!arrival) return;
+  timers.delete(arrival.timer);
+  if (error) return finishRequest(xhr, "error");
+  if (arrival.told !== arrival.loaded) tellParts(xhr, arrival);
+  if (request.arrival !== arrival) return;
+  Object.assign(request, { bytes: joinBytes(arrival.parts), arrival: null, isSent: false });
   changeState(xhr, 4);
-  const size = { lengthComputable: true, loaded: answer.bytes.length, total: answer.bytes.length };
-  for (const type of ["progress", "load", "loadend"]) dispatch(xhr, new ProgressEvent(type, size));
+  for (const type of ["load", "loadend"]) if (request.state === 4) tellArrival(xhr, type, arrival);
 };
 handlers(XMLHttpRequest.prototype, ["readystatechange"]);
 ["UNSENT", "OPENED", "HEADERS_RECEIVED", "LOADING", "DONE"].forEach((name, value) => { hide(XMLHttpRequest, { [name]: value }); hide(XMLHttpRequest.prototype, { [name]: value }); });

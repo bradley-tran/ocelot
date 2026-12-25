@@ -18,6 +18,9 @@ pub const MAX_SENT: usize = 120 << 20;
 pub const MOST_UNSENT: usize = 64 << 20;
 /// How many bytes of a server's messages a page can be behind with. Then the server has to wait.
 pub const MOST_UNHEARD: usize = 512 << 10;
+/// The same for each [`Answer`] that it gets in parts. Most answers are smaller, so that nobody has
+/// to wait if the page does not care for the rest.
+pub const MOST_UNREAD: usize = 4 << 20;
 
 /// What a page is told.
 #[derive(Serialize, Deserialize)]
@@ -33,6 +36,11 @@ pub enum ToPage {
     Answer {
         id: u32,
         result: Result<Answer, String>,
+    },
+    /// What follows an [`Answer`] that was not whole.
+    More {
+        id: u32,
+        more: More,
     },
     /// What has happened to a connection that the page has asked for with [`FromPage::Connect`]
     /// or [`FromPage::Listen`].
@@ -152,6 +160,17 @@ pub struct Answer {
     pub headers: Vec<(String, String)>,
     #[serde(with = "bytes")]
     pub body: Vec<u8>,
+    /// Whether this is all of the body. The rest comes as [`ToPage::More`].
+    pub is_whole: bool,
+}
+
+#[derive(PartialEq, Debug, Serialize, Deserialize)]
+pub enum More {
+    Part(#[serde(with = "bytes")] Vec<u8>),
+    /// That was all.
+    End,
+    /// The rest will not come, for this reason.
+    Lost(String),
 }
 
 impl Answer {
@@ -180,7 +199,8 @@ pub enum FromPage {
         id: u32,
         message: SocketMessage,
     },
-    /// The page has dealt with this many bytes of messages from a server.
+    /// The page has dealt with this many bytes of messages from a server, or of an answer that it
+    /// gets in parts.
     Heard {
         id: u32,
         bytes: usize,
@@ -248,6 +268,8 @@ pub struct Fetch {
     pub id: u32,
     /// Whether the page wants to know how much of it has been sent.
     pub is_watched: bool,
+    /// Whether the page wants to have the answer while it arrives.
+    pub in_parts: bool,
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,

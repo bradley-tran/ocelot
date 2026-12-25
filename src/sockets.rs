@@ -77,27 +77,46 @@ enum Order {
 }
 
 /// How much is waiting at either end of a connection.
-#[derive(Default)]
 struct Load {
     /// What the page has said and the server has not got yet.
     unsent: AtomicUsize,
     /// What the server has said and the page has not dealt with yet.
-    unheard: AtomicUsize,
+    unheard: Backlog,
+}
+
+/// How many bytes from a server a page has not dealt with yet. The server has to wait if this is too
+/// much.
+pub struct Backlog {
+    most: usize,
+    bytes: AtomicUsize,
     has_room: Notify,
 }
 
-impl Load {
+impl Backlog {
+    pub fn new(most: usize) -> Self {
+        Self {
+            most,
+            bytes: AtomicUsize::new(0),
+            has_room: Notify::new(),
+        }
+    }
+
     /// Waits until the page is no longer too far behind.
-    async fn room(&self) {
-        while self.unheard.load(Ordering::Acquire) >= MOST_UNHEARD {
+    pub async fn room(&self) {
+        while self.bytes.load(Ordering::Acquire) >= self.most {
             self.has_room.notified().await;
         }
     }
 
-    fn heard(&self, bytes: usize) {
-        let less = |unheard: usize| Some(unheard.saturating_sub(bytes));
+    pub fn add(&self, bytes: usize) {
+        self.bytes.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    /// The page has dealt with this much.
+    pub fn done(&self, bytes: usize) {
+        let less = |waiting: usize| Some(waiting.saturating_sub(bytes));
         let _ = self
-            .unheard
+            .bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, less);
         self.has_room.notify_one();
     }
@@ -146,7 +165,10 @@ impl Sockets {
         }
         let (sender, orders) = unbounded_channel();
         let (stays, is_gone) = oneshot::channel();
-        let load = Arc::<Load>::default();
+        let load = Arc::new(Load {
+            unsent: AtomicUsize::new(0),
+            unheard: Backlog::new(MOST_UNHEARD),
+        });
         let line = Line {
             orders: sender,
             load: load.clone(),
@@ -176,7 +198,7 @@ impl Sockets {
                 };
                 sockets.tell(id, SocketNews::Open(url.into()));
                 loop {
-                    load.room().await;
+                    load.unheard.room().await;
                     let bytes = match answer.chunk().await {
                         Ok(Some(bytes)) => bytes,
                         Ok(None) => return SocketNews::Closed(Goodbye::default()),
@@ -184,7 +206,7 @@ impl Sockets {
                     };
                     for part in bytes.chunks(HEARD_PART) {
                         let part = SocketMessage::Bytes(part.to_vec());
-                        load.unheard.fetch_add(part.weight(), Ordering::AcqRel);
+                        load.unheard.add(part.weight());
                         sockets.tell(id, SocketNews::Message(part));
                     }
                 }
@@ -268,7 +290,7 @@ impl Sockets {
 
     pub fn heard(&self, id: u32, bytes: usize) {
         if let Some(line) = lock(&self.lines).open.get(&id) {
-            line.load.heard(bytes);
+            line.load.unheard.done(bytes);
         }
     }
 
@@ -314,7 +336,7 @@ async fn talk(
     let (mut sink, mut stream) = socket.split();
     let listen = async {
         loop {
-            load.room().await;
+            load.unheard.room().await;
             let message = match stream.next().await {
                 Some(Ok(Message::Text(text))) => SocketMessage::Text(text.to_string()),
                 Some(Ok(Message::Binary(bytes))) => SocketMessage::Bytes(bytes.into()),
@@ -333,7 +355,7 @@ async fn talk(
                 Some(Err(error)) => return explain(&error),
                 None => return End::lost("the connection was lost"),
             };
-            load.unheard.fetch_add(message.weight(), Ordering::AcqRel);
+            load.unheard.add(message.weight());
             tell(SocketNews::Message(message));
         }
     };

@@ -55,7 +55,7 @@ fn links_open_in_tabs_behind_the_page() {
         assert!(!session.viewer.has_bar());
         // Only what leads to another page can be opened.
         session.press("F");
-        let Mode::Hints { hints, .. } = &session.viewer.mode else {
+        let Mode::Hints(Hints { labels: hints, .. }) = &session.viewer.mode else {
             panic!("no labels");
         };
         assert_eq!(hints.len(), 3);

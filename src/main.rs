@@ -108,10 +108,15 @@ Keys:
   Esc                Stop loading or going on, end the search, or stop saving files
   q Q                Quit. The tabs come back the next time, but Q forgets them
 
+While there are labels:
+  Tab, arrows        Go from one label to the next, and see where it leads
+  Enter              Pick the label that you have gone to
+
 With the mouse:
   Click              Pick a link, field, button, tab, or something that the status bar names
   Middle click       Open a link in a new tab behind the page, or close a tab
   Wheel              Scroll
+  Rest on a link     See in the status bar where it leads
   Shift              Hold it to select text. With \"mouse = off\" in the settings, you do not need it
 
 In the address prompt and in the bookmarks:

@@ -406,7 +406,7 @@ fn clicks_on_labels_pick_what_they_belong_to() {
     );
     press(&mut viewer, "f");
     // The label of the story is to the right of where it starts.
-    let Mode::Hints { hints, .. } = &viewer.mode else {
+    let Mode::Hints(Hints { labels: hints, .. }) = &viewer.mode else {
         panic!("no labels");
     };
     let text = hints[1].text.to_ascii_uppercase();

@@ -106,7 +106,7 @@ impl Session {
     /// The same with another key that labels them.
     pub fn pick_with(&mut self, key: &str, text: &str) {
         self.press(key);
-        let Mode::Hints { hints, .. } = &self.viewer.mode else {
+        let Mode::Hints(Hints { labels: hints, .. }) = &self.viewer.mode else {
             panic!("nothing can be picked:\n{}", screen(&self.viewer))
         };
         let page = self.viewer.page().unwrap();

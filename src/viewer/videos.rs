@@ -14,11 +14,7 @@ impl Viewer {
         let found = self.playable(entry.scroll..entry.scroll + self.rows);
         if found.len() > 1 {
             let spots: Vec<_> = found.iter().map(|(spot, _)| *spot).collect();
-            self.mode = Mode::Hints {
-                kind: Hint::Video,
-                hints: labels::label(&spots, self.cols),
-                typed: String::new(),
-            };
+            self.mode = Mode::Hints(Hints::new(Hint::Video, &spots, self.cols));
             return;
         }
         let video = found.into_iter().next().map(|(_, video)| video);
@@ -30,11 +26,17 @@ impl Viewer {
 
     /// Plays the one with a label from [`Self::play_here`]. The page has not changed since then.
     pub(super) fn play_label(&mut self, spot: Spot) {
-        let scroll = self.tab.history[self.tab.current].scroll;
-        let found = self.playable(scroll..scroll + self.rows);
-        if let Some((_, video)) = found.into_iter().find(|(other, _)| *other == spot) {
+        if let Some(video) = self.playable_at(spot) {
             self.play(&video);
         }
+    }
+
+    /// What there is to play at a label.
+    pub(super) fn playable_at(&self, spot: Spot) -> Option<Video> {
+        let scroll = self.tab.history[self.tab.current].scroll;
+        let found = self.playable(scroll..scroll + self.rows).into_iter();
+        let mut found = found.filter(|(other, _)| *other == spot);
+        found.next().map(|(_, video)| video)
     }
 
     pub(super) fn play_source(&mut self, frame: FrameId, source: &str) {

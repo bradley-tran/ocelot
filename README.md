@@ -51,6 +51,10 @@ A search starts while you type. `Enter` keeps it, and `Esc` goes back to where y
 make no difference, and accents only count if you type them: `ha noi` finds `Hà Nội`, but `hà` does not
 find `ha`. After you open another page, `n` searches there for the same text.
 
+To see where the links lead before you open one, press `Tab` or the arrow keys while there are labels. They
+go from one label to the next, and the status bar shows the address. `Enter` opens it. A link to another
+part of the same page only shows the name of that part, such as `→ #History`.
+
 A label is at the start of what it belongs to. Where links are too close together for that, the labels move
 a little to the side, and they are yellow and cyan in turn if there is no space between them.
 
@@ -84,6 +88,7 @@ cargo run -- --dump --color news.ycombinator.com | less -R
 | Click on the status bar | Change the address, or do what it says there, such as `H:back` or `y: yes` |
 | Click on a suggested page | Open it. A middle click opens it in a new tab behind the page |
 | Wheel | Scroll, or move in a list |
+| Rest on a link | See in the status bar where it leads |
 
 Hold `Shift` to select text with the mouse, as in any program that uses it. If you would rather select text
 without that, turn the mouse off in the [settings](#settings).

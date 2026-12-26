@@ -32,8 +32,12 @@ impl Label {
     }
 
     /// Draws the label. What the user has typed of it already is faint.
-    pub fn write(&self, out: &mut String, typed: &str, scroll: usize) {
-        let color = if self.is_second { 46 } else { 43 };
+    pub fn write(&self, out: &mut String, typed: &str, is_picked: bool, scroll: usize) {
+        let color = match self.is_second {
+            _ if is_picked => 45,
+            true => 46,
+            false => 43,
+        };
         let _ = write!(
             out,
             "\x1b[{};{}H\x1b[0;1;30;{color}m\x1b[2m{}\x1b[22;1m{}\x1b[0m",
@@ -220,7 +224,7 @@ mod tests {
         assert!(labels[5..].iter().all(|label| label.col <= 8));
 
         let mut out = String::new();
-        labels[1].write(&mut out, "s", 2);
+        labels[1].write(&mut out, "s", false, 2);
         assert!(
             out.starts_with("\x1b[2;3H") && out.contains(";46m"),
             "{out:?}"

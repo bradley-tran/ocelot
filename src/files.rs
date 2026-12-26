@@ -227,7 +227,11 @@ pub struct Temp(pub PathBuf);
 #[cfg(test)]
 impl Temp {
     pub fn new(name: &str) -> Self {
-        let dir = format!("ocelot-test-{}-{name}", std::process::id());
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Tests that run at the same time may use the same name.
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let dir = format!("ocelot-test-{}-{count}-{name}", std::process::id());
         Self(std::env::temp_dir().join(dir))
     }
 }

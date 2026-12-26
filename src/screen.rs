@@ -39,11 +39,11 @@ impl Screen {
         Ok(screen)
     }
 
-    /// Lets the user click on things. Terminals only tell where the mouse is while a button is pressed or
-    /// let go, or it would keep Ocelot busy for nothing. To select text, the user has to hold Shift.
+    /// Lets the user click on things, and learns where the mouse is, so that the status bar can say where a
+    /// link leads. To select text, the user has to hold Shift.
     pub fn listen_to_mouse(&self) -> io::Result<()> {
         let mut out = io::stdout().lock();
-        out.write_all(b"\x1b[?1000h\x1b[?1006h")?;
+        out.write_all(b"\x1b[?1000h\x1b[?1003h\x1b[?1006h")?;
         out.flush()
     }
 
@@ -71,7 +71,7 @@ fn copying(text: &str) -> String {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = io::stdout().write_all(b"\x1b[?1006l\x1b[?1000l");
+        let _ = io::stdout().write_all(b"\x1b[?1006l\x1b[?1003l\x1b[?1000l");
         let _ = execute!(
             io::stdout(),
             Show,
@@ -91,6 +91,14 @@ impl Drop for Screen {
 /// has picked can always be seen.
 pub fn first_shown(picked: usize, rows: usize) -> usize {
     (picked + 1).saturating_sub(rows)
+}
+
+/// Cuts off the end of a text that is too long, and shows that.
+pub fn shorten(text: &str, cols: usize) -> String {
+    if width(text) <= cols {
+        return text.to_owned();
+    }
+    format!("{}…", fit(text, cols.saturating_sub(1)).trim_end())
 }
 
 /// Shortens a name in the middle, because the end shows what kind of file it is.

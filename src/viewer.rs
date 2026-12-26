@@ -38,13 +38,14 @@ use crate::picker::{Picker, Row, Step};
 use crate::player::Player;
 use crate::prompt::Prompt;
 use crate::refresh::Next;
-use crate::screen::{Screen, first_shown, fit, shorten_middle, width};
+use crate::screen::{Screen, first_shown, fit, shorten, shorten_middle, width};
 use crate::session::Session;
 use crate::settings::Settings;
 use crate::storage::site_name;
 use crate::visited::Visited;
 use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View, Window};
-use mouse::Press;
+use leads::{Hints, Pointer};
+use mouse::{Place, Press};
 use suggestions::Suggestions;
 use tabs::{Presence, Tab, unseen_loaded};
 use ties::awake_news;
@@ -107,6 +108,7 @@ pub struct Viewer {
     /// When the page on screen came, or when its scripts last gave it another address.
     moved: Instant,
     press: Option<Press>,
+    pointer: Option<Pointer>,
     /// An image on its way to another program.
     export: Option<Work<()>>,
     exports: Rc<RefCell<Exports>>,
@@ -160,11 +162,7 @@ struct Entry {
 
 enum Mode {
     Normal,
-    Hints {
-        kind: Hint,
-        hints: Vec<Label>,
-        typed: String,
-    },
+    Hints(Hints),
     Address {
         prompt: Prompt,
         /// Whether to open it in a new tab.
@@ -362,12 +360,23 @@ async fn browse(
     let mut refresh_at = Instant::now();
     // Since when there has been something that is not written down.
     let mut unsaved: Option<Instant> = None;
+    let mut shown_frame = String::new();
+    // Whether nothing else has happened since then. The mouse mostly moves over nothing new.
+    let mut has_only_moved = false;
     loop {
         viewer.tend_ties();
         viewer.give_news();
         viewer.tell_scroll();
         viewer.go_on_finding();
-        screen.show(&viewer.frame()).map_err(explain)?;
+        let frame = viewer.frame();
+        let news = match has_only_moved {
+            true => viewer.news_in(&frame, &shown_frame),
+            false => &frame,
+        };
+        if !news.is_empty() {
+            screen.show(news).map_err(explain)?;
+        }
+        shown_frame = frame;
         let page = viewer.changing_page();
         let shown = viewer.page();
         let can_listen = page.is_some() && viewer.can_listen();
@@ -380,6 +389,7 @@ async fn browse(
         let is_idle = viewer.is_idle();
         let save_at = unsaved.map(|since| (Instant::now() + CALM).min(since + LONGEST_UNSAVED));
         let mut is_saved = false;
+        has_only_moved = false;
         tokio::select! {
             () = end.notified() => return Ok(()),
             () = sleep_until(save_at.unwrap_or_else(Instant::now)), if save_at.is_some() => {
@@ -390,7 +400,9 @@ async fn browse(
                 // Handle everything that is waiting before drawing again, so that holding a key
                 // or dragging the window's edge does not fall behind.
                 let mut event = Some(event.ok_or("the terminal was closed")?);
+                has_only_moved = true;
                 while let Some(next) = event {
+                    has_only_moved &= mouse::is_move(&next);
                     let flow = viewer.event(next);
                     if let Some(text) = viewer.copied.take() {
                         screen.copy(&text).map_err(explain)?;
@@ -431,6 +443,7 @@ async fn browse(
         }
         unsaved = match is_saved {
             true => None,
+            false if has_only_moved => unsaved,
             false => unsaved.or_else(|| Some(Instant::now())),
         };
     }
@@ -551,6 +564,7 @@ impl Viewer {
             last_key: Instant::now(),
             moved: Instant::now(),
             press: None,
+            pointer: None,
             export: None,
             exports: Rc::default(),
             player: Player::new(Vec::new(), false),
@@ -598,7 +612,7 @@ impl Viewer {
             Event::Resize(cols, rows) => {
                 self.resize(cols, rows);
                 // The labels no longer match what is on screen.
-                if let Mode::Hints { .. } = self.mode {
+                if let Mode::Hints(_) = self.mode {
                     self.mode = Mode::Normal;
                 }
             }
@@ -627,6 +641,7 @@ impl Viewer {
 
     fn key(&mut self, key: KeyEvent) -> Flow {
         self.message = None;
+        self.ignore_pointer();
         self.last_key = Instant::now();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Flow::Quit;
@@ -636,7 +651,7 @@ impl Viewer {
         }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => return self.normal_key(key),
-            Mode::Hints { kind, hints, typed } => self.hint_key(key, kind, hints, typed),
+            Mode::Hints(hints) => self.hint_key(key, hints),
             Mode::Address {
                 prompt,
                 in_tab,
@@ -1394,32 +1409,7 @@ impl Viewer {
             self.message = Some(nothing.into());
             return;
         }
-        let hints = labels::label(&spots, self.cols);
-        self.mode = Mode::Hints {
-            kind,
-            hints,
-            typed: String::new(),
-        };
-    }
-
-    fn hint_key(&mut self, key: KeyEvent, kind: Hint, hints: Vec<Label>, mut typed: String) {
-        match key.code {
-            KeyCode::Esc => return,
-            KeyCode::Backspace => {
-                typed.pop();
-            }
-            KeyCode::Char(c) => {
-                typed.push(c.to_ascii_lowercase());
-                if let Some(label) = hints.iter().find(|label| label.text == typed) {
-                    return self.pick_label(kind, label.spot);
-                }
-                if !hints.iter().any(|label| label.text.starts_with(&typed)) {
-                    typed.pop();
-                }
-            }
-            _ => {}
-        }
-        self.mode = Mode::Hints { kind, hints, typed };
+        self.mode = Mode::Hints(Hints::new(kind, &spots, self.cols));
     }
 
     fn pick_label(&mut self, kind: Hint, spot: Spot) {
@@ -2385,8 +2375,7 @@ impl Viewer {
 
     /// The current page, unless it must stay as it is because its links are labelled.
     fn changing_page(&self) -> Option<Rc<RefCell<Page>>> {
-        self.page()
-            .filter(|_| !matches!(self.mode, Mode::Hints { .. }))
+        self.page().filter(|_| !matches!(self.mode, Mode::Hints(_)))
     }
 
     fn page(&self) -> Option<Rc<RefCell<Page>>> {
@@ -2441,21 +2430,39 @@ impl Viewer {
         }
         self.write_found(&mut out);
         self.write_suggestions(&mut out);
-        if let (Mode::Hints { hints, typed, .. }, Some(entry)) = (&self.mode, entry) {
-            for label in hints.iter().filter(|label| label.text.starts_with(typed)) {
-                label.write(&mut out, typed, entry.scroll);
+        if let (Mode::Hints(hints), Some(entry)) = (&self.mode, entry) {
+            for (index, label) in hints.shown() {
+                let is_picked = hints.picked == Some(index);
+                label.write(&mut out, &hints.typed, is_picked, entry.scroll);
             }
         }
         let field_cursor = self.write_active(&mut out);
         if self.has_bar() {
             let _ = write!(out, "\x1b[{};1H{}", self.rows + 1, self.bar());
         }
-        let _ = write!(out, "\x1b[{};1H\x1b[0;7m", self.status_row() + 1);
+        out.push_str(&self.status_start());
         let cursor = self.write_status(&mut out).or(field_cursor);
         if let Some((row, col)) = cursor {
             let _ = write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1);
         }
         out
+    }
+
+    /// How the status bar starts in a frame.
+    fn status_start(&self) -> String {
+        format!("\x1b[{};1H\x1b[0;7m", self.status_row() + 1)
+    }
+
+    /// The part of a frame to show after another one that is on screen. Often this is only the status bar.
+    fn news_in<'a>(&self, frame: &'a str, before: &str) -> &'a str {
+        if frame == before {
+            return "";
+        }
+        let start = self.status_start();
+        match (frame.rfind(&start), before.rfind(&start)) {
+            (Some(status), Some(other)) if frame[..status] == before[..other] => &frame[status..],
+            _ => frame,
+        }
     }
 
     /// The row of the status bar.
@@ -2691,7 +2698,11 @@ impl Viewer {
             None if self.has_bar() => (TAB_KEYS, 110),
             None => (KEYS, 110),
         };
-        let has_keys = self.cols >= enough && self.message.is_none() && !is_asking;
+        let pointed = self.pointed();
+        // They only do something else while there are labels.
+        let has_room = pointed.is_none() && self.message.is_none();
+        let has_keys =
+            self.cols >= enough && has_room && !is_asking && !matches!(self.mode, Mode::Hints(_));
         let keys = if has_keys { keys } else { "" };
         if has_keys {
             right.insert_str(0, &format!("  {keys} "));
@@ -2701,6 +2712,8 @@ impl Viewer {
             format!("{text}  (y: yes, n: no)")
         } else if let Mode::Confirm(what) = &self.mode {
             self.confirm_text(what, space.saturating_sub(1))
+        } else if let Some(pointed) = pointed {
+            shorten(&pointed, space.saturating_sub(1))
         } else if let Some(message) = &self.message {
             message.clone()
         } else if let Some(loading) = &self.tab.loading {
@@ -2712,15 +2725,8 @@ impl Viewer {
             "Opening the image in another program".into()
         } else if let (Mode::Normal, Some(Some(text))) = (&self.mode, self.next(next_text)) {
             text
-        } else if let Mode::Hints { kind, .. } = self.mode {
-            match kind {
-                Hint::Action => "Type a label to pick it  (Esc to cancel)",
-                Hint::Tab => "Type a label to open it in a new tab  (Esc to cancel)",
-                Hint::Copy => "Type a label to copy its address  (Esc to cancel)",
-                Hint::Image => "Type a label to open its image  (Esc to cancel)",
-                Hint::Video => "Type a label to play it  (Esc to cancel)",
-            }
-            .into()
+        } else if let Mode::Hints(hints) = &self.mode {
+            self.hint_text(hints, space.saturating_sub(1))
         } else if let Mode::Edit { field, .. } = self.mode {
             match self.control(field) {
                 Some(Control::Text {
@@ -2834,6 +2840,7 @@ fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
         .copied()
 }
 
+mod leads;
 mod mouse;
 mod suggestions;
 mod tabs;

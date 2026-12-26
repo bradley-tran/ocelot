@@ -115,7 +115,7 @@ fn hints_follow_links() {
 fn hints_ignore_letters_that_match_nothing() {
     let mut viewer = viewer();
     press(&mut viewer, "fz");
-    assert!(matches!(&viewer.mode, Mode::Hints { typed, .. } if typed.is_empty()));
+    assert!(matches!(&viewer.mode, Mode::Hints(Hints { typed, .. }) if typed.is_empty()));
     press(&mut viewer, "\x1b");
     assert!(matches!(viewer.mode, Mode::Normal));
     assert_eq!(loading(&viewer), None);
@@ -147,7 +147,7 @@ fn all_hints_can_be_read() {
     }
     let rows: Vec<String> = screen.iter().map(|row| row.iter().collect()).collect();
     assert!(rows[0].starts_with("SS.SA....SD."), "{rows:#?}");
-    let Mode::Hints { hints, .. } = &viewer.mode else {
+    let Mode::Hints(Hints { labels: hints, .. }) = &viewer.mode else {
         panic!("no labels");
     };
     assert_eq!(hints.len(), 27);
@@ -200,7 +200,7 @@ fn addresses_can_be_copied() {
          <button>use</button>",
     );
     press(&mut viewer, "C");
-    let Mode::Hints { hints, .. } = &viewer.mode else {
+    let Mode::Hints(Hints { labels: hints, .. }) = &viewer.mode else {
         panic!("no labels");
     };
     assert_eq!(hints.len(), 3);

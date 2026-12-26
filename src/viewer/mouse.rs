@@ -19,9 +19,14 @@ pub struct Press {
 
 /// A cell of the screen.
 #[derive(Clone, Copy, PartialEq)]
-struct Place {
-    row: usize,
-    col: usize,
+pub struct Place {
+    pub row: usize,
+    pub col: usize,
+}
+
+/// Whether the user has only moved the mouse, without pressing anything.
+pub fn is_move(event: &Event) -> bool {
+    matches!(event, Event::Mouse(event) if event.kind == MouseEventKind::Moved)
 }
 
 impl Viewer {
@@ -30,10 +35,15 @@ impl Viewer {
             row: event.row.into(),
             col: event.column.into(),
         };
+        if event.kind == MouseEventKind::Moved {
+            self.hover(place);
+            return Flow::Continue;
+        }
         self.last_key = Instant::now();
+        self.ignore_pointer();
         match event.kind {
-            MouseEventKind::ScrollUp => self.wheel(KeyCode::Up),
-            MouseEventKind::ScrollDown => self.wheel(KeyCode::Down),
+            MouseEventKind::ScrollUp => self.wheel(KeyCode::Up, place),
+            MouseEventKind::ScrollDown => self.wheel(KeyCode::Down, place),
             MouseEventKind::Down(button) => {
                 let action = self.action_at(place);
                 self.press = Some(Press {
@@ -80,7 +90,7 @@ impl Viewer {
         Some((frame, action.clone()))
     }
 
-    fn spot_at(&self, Place { row, col }: Place) -> Option<Spot> {
+    pub(super) fn spot_at(&self, Place { row, col }: Place) -> Option<Spot> {
         if row >= self.rows || matches!(self.mode, Mode::Bookmarks { .. } | Mode::Files(..)) {
             return None;
         }
@@ -89,7 +99,7 @@ impl Viewer {
         Some(Spot { id, col, row })
     }
 
-    fn wheel(&mut self, direction: KeyCode) {
+    fn wheel(&mut self, direction: KeyCode, place: Place) {
         match self.mode {
             Mode::Choose(_) | Mode::Files(..) | Mode::Bookmarks { .. } => {
                 for _ in 0..WHEEL {
@@ -100,13 +110,16 @@ impl Viewer {
             // What the user has been asked stays where they can read it.
             Mode::Question { .. } | Mode::Confirm(_) => {}
             // The labels would no longer be where they belong.
-            Mode::Hints { .. } => self.mode = Mode::Normal,
+            Mode::Hints(_) => self.mode = Mode::Normal,
             _ => self.message = None,
         }
         self.scroll_by(match direction {
             KeyCode::Up => -(WHEEL as isize),
             _ => WHEEL as isize,
         });
+        // Something else has come under the mouse.
+        self.pointer = None;
+        self.hover(place);
     }
 
     fn click(&mut self, place: Place, in_tab: bool) -> Flow {
@@ -128,11 +141,11 @@ impl Viewer {
             Mode::Bookmarks { filter, picked } if place.row < self.rows => {
                 self.click_bookmark(filter, picked, place, in_tab);
             }
-            Mode::Hints { kind, hints, typed } if place.row < self.rows => {
+            Mode::Hints(hints) if place.row < self.rows => {
                 let scroll = self.tab.history[self.tab.current].scroll;
-                let mut shown = hints.iter().filter(|label| label.text.starts_with(&typed));
-                match shown.find(|label| label.covers(scroll + place.row, place.col)) {
-                    Some(label) if !in_tab => self.pick_label(kind, label.spot),
+                let mut shown = hints.shown();
+                match shown.find(|(_, label)| label.covers(scroll + place.row, place.col)) {
+                    Some((_, label)) if !in_tab => self.pick_label(hints.kind, label.spot),
                     _ => self.click_page(place, in_tab),
                 }
             }
@@ -302,6 +315,7 @@ fn key_at(list: &str, separator: &str, col: usize) -> Option<KeyCode> {
     let mut letters = item[..end].chars();
     match &item[..end] {
         "Esc" => Some(KeyCode::Esc),
+        "Enter" => Some(KeyCode::Enter),
         "Tab" => Some(KeyCode::Tab),
         "J K" if place == 2 => Some(KeyCode::Char('K')),
         "J K" => Some(KeyCode::Char('J')),

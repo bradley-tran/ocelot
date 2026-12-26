@@ -60,9 +60,9 @@ fn labels_tell_several_videos_apart() {
     let (mut viewer, stand_in) = player("several", html);
     press(&mut viewer, "v");
     assert_eq!(message(&viewer), "");
-    let status = "Type a label to play it  (Esc to cancel)";
+    let status = "Type a label to play it  (Tab: where they lead, Esc to cancel)";
     assert!(viewer.status().left.contains(status));
-    let Mode::Hints { hints, .. } = &viewer.mode else {
+    let Mode::Hints(Hints { labels: hints, .. }) = &viewer.mode else {
         panic!("there are no labels");
     };
     let places: Vec<_> = (hints.iter())
@@ -81,7 +81,7 @@ fn labels_tell_several_videos_apart() {
     let html = format!("{STYLE}<a href=/a.mp3>A</a><video src=/b.mp4></video>");
     show(&mut viewer, "https://a.test/one", &html);
     press(&mut viewer, "v");
-    let Mode::Hints { hints, .. } = &viewer.mode else {
+    let Mode::Hints(Hints { labels: hints, .. }) = &viewer.mode else {
         panic!("there are no labels");
     };
     let rows: Vec<_> = hints.iter().map(|label| label.spot.row).collect();
@@ -90,7 +90,7 @@ fn labels_tell_several_videos_apart() {
     assert_eq!(stand_in.played(), "https://a.test/a.mp3");
     // Labels are where a video can be seen, even if it starts further up.
     press(&mut viewer, "jv");
-    let Mode::Hints { hints, .. } = &viewer.mode else {
+    let Mode::Hints(Hints { labels: hints, .. }) = &viewer.mode else {
         panic!("there are no labels");
     };
     assert_eq!((hints[0].spot.row, hints[0].spot.col), (1, 0));
@@ -202,7 +202,7 @@ fn videos_can_be_picked_like_links() {
     assert_eq!(viewer.copied.take().unwrap(), "https://a.test/a.mp4");
     // Only the link leads somewhere that can be shown in a tab.
     press(&mut viewer, "F");
-    assert!(matches!(&viewer.mode, Mode::Hints { hints, .. } if hints.len() == 1));
+    assert!(matches!(&viewer.mode, Mode::Hints(Hints { labels: hints, .. }) if hints.len() == 1));
     press(&mut viewer, "\x1bfd");
     assert_eq!(message(&viewer), "Cannot open file: links");
     press(&mut viewer, "fa");

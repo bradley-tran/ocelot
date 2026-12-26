@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use tokio::runtime::Runtime;
 
 use super::*;
@@ -15,6 +17,8 @@ fn response(address: &str, kind: &str, disposition: &str) -> Response {
         disposition: disposition.into(),
         refresh: None,
         ties: crate::policy::Ties::Any,
+        edition: Edition::default(),
+        part: None,
     }
 }
 
@@ -168,7 +172,7 @@ fn files_never_replace_others() {
     let _guard = runtime.enter();
     // The folder does not exist at first.
     let mut all: Vec<_> = (0..3)
-        .map(|_| Download::start(offer("a.txt"), &dir.0).unwrap())
+        .map(|_| Download::start(offer("a.txt"), &dir.0, &Arc::default()).unwrap())
         .collect();
     let started: Vec<_> = all.iter().map(|download| download.name.clone()).collect();
     assert_eq!(started, ["a.txt", "a (1).txt", "a (2).txt"]);
@@ -196,10 +200,13 @@ fn nothing_remains_of_files_that_are_not_complete() {
     let client = crate::net::Client::new(crate::net::Jar::default()).unwrap();
     let request = Request::get(server.join("a.zip").unwrap());
     let response = runtime.block_on(client.open(request, false)).unwrap();
-    let mut all = vec![Download::start(Offer::new(response, None), &dir.0).unwrap()];
-    assert_eq!(all[0].size, Some(9));
+    let mut all =
+        vec![Download::start(Offer::new(response, None), &dir.0, &Arc::default()).unwrap()];
+    assert_eq!(all[0].size(), Some(9));
     let error = runtime.block_on(finished(&mut all)).unwrap_err();
-    assert!(error.starts_with("Could not save a.zip: "), "{error}");
+    let problem = &error.message;
+    assert!(problem.starts_with("Could not save a.zip: "), "{problem}");
+    assert!(!problem.contains("asked for again"), "{problem}");
     assert!(all.is_empty() && names(&dir.0).is_empty());
 
     // A download that the user has stopped does not get its name, however far it is.
@@ -235,11 +242,16 @@ fn servers_do_not_have_to_wait_for_an_answer() {
         };
         let mut offer = Offer::new(response.unwrap(), Some(origin));
         offer.since -= time;
-        let mut all = vec![Download::start(offer, &dir.0).unwrap()];
+        let mut all = vec![Download::start(offer, &dir.0, &Arc::default()).unwrap()];
         let name = runtime.block_on(finished(&mut all)).unwrap();
         fs::read_to_string(dir.0.join(name)).unwrap()
     });
     assert_eq!(saved, ["0", "2"]);
+    // The answer to a form cannot be asked for again.
+    let mut offer = offer("b.txt");
+    offer.since -= FRESH * 2;
+    let mut all = vec![Download::start(offer, &dir.0, &Arc::default()).unwrap()];
+    assert_eq!(runtime.block_on(finished(&mut all)).unwrap(), "b.txt");
 }
 
 #[test]

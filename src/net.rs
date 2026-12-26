@@ -20,6 +20,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 use crate::charset::{self, Charset};
+use crate::downloads::parts::{self, Edition};
 use crate::files;
 use crate::forms::referer;
 use crate::policy::Ties;
@@ -93,6 +94,11 @@ pub struct Response {
     pub refresh: Option<String>,
     /// Which other windows may know the one that shows it.
     pub ties: Ties,
+    /// Which version of the file this is.
+    pub edition: Edition,
+    /// Where this starts in the file, and the size of all of it if the server says so. Nothing if the server
+    /// has sent the whole file.
+    pub part: Option<(u64, Option<u64>)>,
 }
 
 impl Response {
@@ -112,6 +118,8 @@ impl Response {
             disposition: disposition.map(any_text).unwrap_or_default(),
             refresh: refresh.map(any_text),
             ties: ties.map_or(Ties::Any, |ties| Ties::parse(&any_text(ties))),
+            edition: Edition::of(response.headers()),
+            part: parts::range(status, response.headers()),
             body: response.into(),
             url,
         }
@@ -222,6 +230,8 @@ impl Client {
             disposition: String::new(),
             refresh: None,
             ties: Ties::Any,
+            edition: Edition::default(),
+            part: None,
         };
         match url.scheme() {
             "data" => {

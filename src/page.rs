@@ -1037,6 +1037,15 @@ impl Loader {
         .await
     }
 
+    /// How to ask for a file again.
+    pub fn origin(&self, request: Request, packed: bool) -> Origin {
+        Origin {
+            gate: self.gate.clone(),
+            request,
+            packed,
+        }
+    }
+
     /// Asks for something that the user wants to see. Only reads all of it if it can be shown.
     async fn ask(&self, request: Request) -> Result<Sent, String> {
         let mut response = self.gate.client.open(request.clone(), false).await?;
@@ -1071,11 +1080,7 @@ impl Loader {
                 (response, packed) = (raw, true);
             }
         }
-        let origin = can_ask_again.then(|| Origin {
-            gate: self.gate.clone(),
-            request,
-            packed,
-        });
+        let origin = can_ask_again.then(|| self.origin(request, packed));
         Ok(Sent::File(Box::new(Offer::new(response, origin))))
     }
 

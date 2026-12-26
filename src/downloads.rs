@@ -1,11 +1,10 @@
 //! Saves files that are not pages.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::fmt::Display;
+use std::fs::{self, File};
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -21,6 +20,12 @@ use crate::files::KINDS;
 use crate::net::{Body, Response, lock};
 use crate::policy::Gate;
 
+mod job;
+pub mod parts;
+
+use job::{Job, Progress};
+use parts::{About, Edition, Place, Shelf, Unfinished};
+
 /// How long a server may take to send the next part of a file.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// Servers do not wait forever while the user thinks about saving a file. After this long, it is
@@ -28,16 +33,17 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const FRESH: Duration = Duration::from_secs(20);
 /// How many bytes a name can have. Most systems allow 255, and some more may be added to it.
 const LONGEST_NAME: usize = 200;
-/// How many files can have the same name but for a number.
-const MOST_NUMBERS: usize = 1000;
 
 /// A file that the user can save.
 pub struct Offer {
     pub name: String,
+    about: About,
     body: Body,
     since: Instant,
     /// Nothing if it is the answer to a form, which must not be sent again.
     origin: Option<Origin>,
+    /// The start of it, if that is here from an earlier time.
+    pub start: Option<Unfinished>,
 }
 
 /// How to ask for a file again.
@@ -52,25 +58,36 @@ impl Offer {
     pub fn new(response: Response, origin: Option<Origin>) -> Self {
         Self {
             name: file_name(&response),
+            about: About::of(&response),
             body: response.body,
             since: Instant::now(),
             origin,
+            start: None,
         }
     }
 
-    /// A file that is here already.
-    pub fn of(name: String, bytes: Vec<u8>) -> Self {
+    /// A file that is here already, from the page at an address.
+    pub fn of(url: Url, name: String, bytes: Vec<u8>) -> Self {
+        let body = Body::from(bytes);
+        let about = About {
+            url,
+            edition: Edition::default(),
+            size: body.size,
+            kind: String::new(),
+        };
         Self {
             name,
-            body: bytes.into(),
+            about,
+            body,
             since: Instant::now(),
             origin: None,
+            start: None,
         }
     }
 
     /// How many bytes it has, if the server says so.
     pub fn size(&self) -> Option<u64> {
-        self.body.size
+        self.about.size
     }
 
     /// The request that it is the answer to, if that can be sent again.
@@ -78,17 +95,10 @@ impl Offer {
         Some(&self.origin.as_ref()?.request)
     }
 
-    async fn fresh_body(self) -> Result<Body, String> {
-        let Some(origin) = self.origin.filter(|_| self.since.elapsed() > FRESH) else {
-            return Ok(self.body);
-        };
-        let client = &origin.gate.client;
-        let response = client.open(origin.request, origin.packed);
-        let response = in_time(response).await?;
-        match response.problem {
-            Some(status) => Err(format!("the server answered {status}")),
-            None => Ok(response.body),
-        }
+    /// Looks for the start of this file among those that are not complete.
+    pub fn look_for_start(&mut self, shelf: &Shelf) {
+        let origin = self.origin.as_ref();
+        self.start = origin.and_then(|it| shelf.find(&it.request.url, it.packed, &self.about));
     }
 }
 
@@ -97,151 +107,165 @@ async fn in_time<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, 
     result.unwrap_or_else(|_| Err("the server has stopped sending".into()))
 }
 
-/// A file that is being saved. If this is dropped before the end, nothing remains of the file.
+/// A file that is being saved. If this is dropped before the end, nothing remains of the file, unless the rest
+/// can be added later.
 pub struct Download {
     pub name: String,
-    pub size: Option<u64>,
-    saved: Arc<AtomicU64>,
+    progress: Arc<Mutex<Progress>>,
     place: Arc<Place>,
+    shelf: Arc<Shelf>,
     task: JoinHandle<Result<String, String>>,
 }
 
 impl Drop for Download {
     fn drop(&mut self) {
         self.task.abort();
-        self.place.give_up();
+        if self.progress().kept.is_none() {
+            self.place.give_up();
+        }
     }
 }
 
+/// A file that could not be saved.
+#[derive(Debug)]
+pub struct Failure {
+    pub message: String,
+    /// What is here of it, if the rest can be added later.
+    pub start: Option<Box<Unfinished>>,
+}
+
 impl Download {
-    /// Starts to save a file in a folder, beside the ones that are there already.
-    pub fn start(offer: Offer, dir: &Path) -> Result<Self, String> {
-        let explain = |error| format!("Could not save {}: {error}", offer.name);
+    /// Starts to save a file in a folder, beside the ones that are there already. Goes on with it if the start
+    /// is here.
+    pub fn start(mut offer: Offer, dir: &Path, shelf: &Arc<Shelf>) -> Result<Self, String> {
+        if let Some(start) = &offer.start
+            && let Some(origin) = offer.origin.take()
+        {
+            return Self::go_on(start, origin, shelf);
+        }
+        let explain = |error| could_not_save(&offer.name, error);
         fs::create_dir_all(dir).map_err(explain)?;
         let (place, file) = Place::find(dir, &offer.name).map_err(explain)?;
-        let (place, saved) = (Arc::new(place), Arc::new(AtomicU64::new(0)));
-        Ok(Self {
-            name: numbered(&offer.name, place.number),
-            size: offer.size(),
-            saved: saved.clone(),
-            place: place.clone(),
-            task: tokio::spawn(async move {
-                let name = offer.name.clone();
-                let result = receive(offer, file, &saved).await;
-                let result = result.and_then(|()| place.finish().map_err(|e| e.to_string()));
-                result.map_err(|error| {
-                    place.give_up();
-                    format!("Could not save {name}: {error}")
-                })
-            }),
-        })
+        let name = numbered(&offer.name, place.number);
+        // Servers do not wait forever.
+        let is_old = offer.origin.is_some() && offer.since.elapsed() > FRESH;
+        let body = (!is_old).then_some(offer.body);
+        let new = New {
+            name,
+            about: offer.about,
+            origin: offer.origin,
+            place,
+            file,
+        };
+        Ok(new.run(Progress::default(), body, shelf))
+    }
+
+    /// Adds the rest to a file.
+    pub fn go_on(start: &Unfinished, origin: Origin, shelf: &Arc<Shelf>) -> Result<Self, String> {
+        let name = start.name();
+        let (place, file) = shelf
+            .take(start)
+            .map_err(|error| could_not_save(&name, error))?;
+        let progress = Progress {
+            saved: start.saved(),
+            kept: Some(start.clone()),
+            ..Progress::default()
+        };
+        let new = New {
+            name,
+            about: start.about.clone(),
+            origin: Some(origin),
+            place,
+            file,
+        };
+        Ok(new.run(progress, None, shelf))
+    }
+
+    /// Stops to save the file, and throws away what is here.
+    pub fn stop(self) {
+        self.task.abort();
+        self.place.give_up();
+        let kept = self.progress().kept.take();
+        if let Some(kept) = kept {
+            self.shelf.forget(&kept);
+        }
+    }
+
+    fn progress(&self) -> MutexGuard<'_, Progress> {
+        lock(&self.progress)
     }
 
     /// How many bytes have been saved so far.
     pub fn saved(&self) -> u64 {
-        self.saved.load(Ordering::Relaxed)
+        self.progress().saved
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        self.progress().size
+    }
+
+    /// Whether the connection is broken, so that the rest has to wait.
+    pub fn is_waiting(&self) -> bool {
+        self.progress().is_waiting
+    }
+
+    /// Whether the rest can still be added after Ocelot has ended.
+    pub fn is_kept(&self) -> bool {
+        self.progress().kept.is_some()
     }
 }
 
-async fn receive(offer: Offer, mut file: File, saved: &AtomicU64) -> Result<(), String> {
-    let mut body = offer.fresh_body().await?;
-    while let Some(part) = in_time(body.next()).await? {
-        file.write_all(&part).map_err(|error| error.to_string())?;
-        saved.fetch_add(part.len() as u64, Ordering::Relaxed);
+/// A download that has not started yet.
+struct New {
+    name: String,
+    about: About,
+    origin: Option<Origin>,
+    place: Place,
+    file: File,
+}
+
+impl New {
+    fn run(self, mut progress: Progress, body: Option<Body>, shelf: &Arc<Shelf>) -> Download {
+        progress.size = self.about.size;
+        let (place, progress) = (Arc::new(self.place), Arc::new(Mutex::new(progress)));
+        let job = Job {
+            origin: self.origin,
+            about: self.about,
+            file: self.file,
+            place: place.clone(),
+            progress: progress.clone(),
+            shelf: shelf.clone(),
+        };
+        Download {
+            name: self.name,
+            progress,
+            place,
+            shelf: shelf.clone(),
+            task: tokio::spawn(job.run(body)),
+        }
     }
-    // Some disks only say now that they are full, and slow ones need a while for it.
-    let sync = tokio::task::spawn_blocking(move || file.sync_all()).await;
-    let sync = sync.unwrap_or_else(|error| Err(error.into()));
-    sync.map_err(|error| error.to_string())
+}
+
+fn could_not_save(name: &str, error: impl Display) -> String {
+    format!("Could not save {name}: {error}")
 }
 
 /// Waits for the end of any download and takes it out of the list. Gives the name of the new file.
-pub async fn finished(all: &mut Vec<Download>) -> Result<String, String> {
+pub async fn finished(all: &mut Vec<Download>) -> Result<String, Failure> {
     std::future::poll_fn(|cx| {
         for index in 0..all.len() {
             if let Poll::Ready(result) = Pin::new(&mut all[index].task).poll(cx) {
-                let name = all.remove(index).name.clone();
-                let crash = |error| Err(format!("Could not save {name}: {error}"));
-                return Poll::Ready(result.unwrap_or_else(crash));
+                let download = all.remove(index);
+                let result = result.unwrap_or_else(|crash| Err(crash.to_string()));
+                return Poll::Ready(result.map_err(|error| Failure {
+                    message: could_not_save(&download.name, error),
+                    start: download.progress().kept.clone().map(Box::new),
+                }));
             }
         }
         Poll::Pending
     })
     .await
-}
-
-/// Where a file goes. It has another name until it is complete.
-struct Place {
-    dir: PathBuf,
-    name: String,
-    number: usize,
-    part: PathBuf,
-    /// Whether the file is complete, or will never be.
-    is_over: Mutex<bool>,
-}
-
-fn create_new(path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
-}
-
-impl Place {
-    /// Finds a name that no file has yet.
-    fn find(dir: &Path, name: &str) -> io::Result<(Self, File)> {
-        for number in 0..MOST_NUMBERS {
-            let file = numbered(name, number);
-            let part = dir.join(format!("{file}.part"));
-            let output = match create_new(&part) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                output => output?,
-            };
-            // Only from now on, no other download can take the name. This also finds links that lead nowhere.
-            if dir.join(&file).symlink_metadata().is_ok() {
-                let _ = fs::remove_file(&part);
-                continue;
-            }
-            let place = Self {
-                dir: dir.to_owned(),
-                name: name.to_owned(),
-                number,
-                part,
-                is_over: Mutex::new(false),
-            };
-            return Ok((place, output));
-        }
-        Err(io::Error::other("there are too many files with this name"))
-    }
-
-    /// Gives the complete file its name.
-    fn finish(&self) -> io::Result<String> {
-        let mut is_over = lock(&self.is_over);
-        if *is_over {
-            return Err(io::Error::other("it was stopped"));
-        }
-        for number in self.number..MOST_NUMBERS {
-            let name = numbered(&self.name, number);
-            let file = self.dir.join(&name);
-            // Another program may have taken the name by now, and renaming would replace its file.
-            match create_new(&file) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                created => created?,
-            };
-            if let Err(error) = fs::rename(&self.part, &file) {
-                let _ = fs::remove_file(&file);
-                return Err(error);
-            }
-            *is_over = true;
-            return Ok(name);
-        }
-        Err(io::Error::other("there are too many files with this name"))
-    }
-
-    fn give_up(&self) {
-        let mut is_over = lock(&self.is_over);
-        if !*is_over {
-            let _ = fs::remove_file(&self.part);
-            *is_over = true;
-        }
-    }
 }
 
 /// A name with a number, such as `a (1).pdf`, unless that is zero.

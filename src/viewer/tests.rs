@@ -765,6 +765,8 @@ fn offer(viewer: &mut Viewer, name: &str) {
         disposition: String::new(),
         refresh: None,
         ties: crate::policy::Ties::Any,
+        edition: Default::default(),
+        part: None,
     };
     viewer.loaded(Ok(Visit::File(Box::new(Offer::new(response, None)))));
     viewer.give_news();

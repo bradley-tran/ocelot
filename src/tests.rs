@@ -1803,7 +1803,8 @@ fn files_are_told_apart_from_pages() {
     assert_eq!((&*offer.name, requests.try_iter().count()), ("a.tar.gz", 2));
     let folder = crate::files::Temp::new("packed");
     let _guard = runtime.enter();
-    let mut all = vec![crate::downloads::Download::start(*offer, &folder.0).unwrap()];
+    let mut all =
+        vec![crate::downloads::Download::start(*offer, &folder.0, &Default::default()).unwrap()];
     let name = runtime.block_on(crate::downloads::finished(&mut all));
     let saved = std::fs::read(folder.0.join(name.unwrap()));
     assert_eq!(saved.unwrap(), PACKED);

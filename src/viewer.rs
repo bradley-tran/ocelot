@@ -22,7 +22,8 @@ use url::{Position, Url};
 
 use crate::address::{self, Wish};
 use crate::bookmarks::Bookmarks;
-use crate::downloads::{self, Download, Offer, size_text};
+use crate::downloads::parts::{Shelf, Unfinished};
+use crate::downloads::{self, Download, Failure, Offer, size_text};
 use crate::external::{self, Exports};
 use crate::files;
 use crate::find::{self, Found};
@@ -122,6 +123,10 @@ pub struct Viewer {
     /// Files that the user has not been asked about yet.
     offers: VecDeque<Box<Offer>>,
     downloads: Vec<Download>,
+    /// Files of which only the start is here.
+    shelf: Arc<Shelf>,
+    /// Those that the user has not been asked about yet.
+    unfinished: VecDeque<Unfinished>,
     bookmarks: Bookmarks,
     visited: Visited,
     /// Keeps the tabs for the next time.
@@ -205,6 +210,8 @@ enum Mode {
 /// What happens if the user says yes.
 enum Confirm {
     Save(Box<Offer>),
+    /// Goes on with a file of which only the start is here.
+    GoOnSaving(Box<Unfinished>),
     StopSaving,
     /// Forgets which pages the user has been to.
     Forget,
@@ -327,6 +334,9 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     let bookmarks = files::data_dir().ok().map(|dir| dir.join("bookmarks"));
     viewer.bookmarks = Bookmarks::open(bookmarks);
     viewer.folder = files::downloads_dir().ok();
+    let unfinished = files::data_dir().ok().map(|dir| dir.join("downloads"));
+    viewer.shelf = Arc::new(Shelf::open(unfinished));
+    viewer.unfinished = viewer.shelf.free().into();
     viewer.player = Player::open();
     viewer.settings = files::config_dir().ok().map(|dir| dir.join("settings"));
     let settings = Settings::read(viewer.settings.as_deref());
@@ -573,6 +583,8 @@ impl Viewer {
             source: "~/".into(),
             offers: VecDeque::new(),
             downloads: Vec::new(),
+            shelf: Arc::default(),
+            unfinished: VecDeque::new(),
             bookmarks: Bookmarks::open(None),
             visited: Visited::open(None),
             session: Session::default(),
@@ -1531,7 +1543,12 @@ impl Viewer {
     }
 
     fn save_picture(&mut self) {
-        let offer = |picture: &PictureFile| Offer::of(picture.name.clone(), picture.bytes.to_vec());
+        let Some(url) = self.page().map(|page| page.borrow().url.clone()) else {
+            return;
+        };
+        let offer = |picture: &PictureFile| {
+            Offer::of(url.clone(), picture.name.clone(), picture.bytes.to_vec())
+        };
         match self.picture(offer) {
             Some(offer) if self.folder.is_some() => self.save(offer),
             Some(_) => self.message = Some(NO_FOLDER.into()),
@@ -1909,9 +1926,18 @@ impl Viewer {
             self.message = Some(message);
         }
         if let Mode::Normal = self.mode
-            && let Some(offer) = self.offers.pop_front()
+            && let Some(mut offer) = self.offers.pop_front()
         {
+            offer.look_for_start(&self.shelf);
             self.mode = Mode::Confirm(Confirm::Save(offer));
+        }
+        // These have time, so the user can read everything else first.
+        if let Mode::Normal = self.mode
+            && self.message.is_none()
+            && let Some(start) = self.unfinished.pop_front()
+            && self.shelf.is_free(&start)
+        {
+            self.mode = Mode::Confirm(Confirm::GoOnSaving(Box::new(start)));
         }
     }
 
@@ -1923,14 +1949,22 @@ impl Viewer {
             self.play(&video);
             return Flow::Continue;
         }
+        if let Confirm::GoOnSaving(start) = &what
+            && key.code == KeyCode::Char('D')
+        {
+            self.delete_start(start);
+            return Flow::Continue;
+        }
         match (what, yes_or_no(key)) {
             (what, None) => self.mode = Mode::Confirm(what),
             (_, Some(false)) => {}
             (Confirm::Save(offer), _) => self.save(*offer),
+            (Confirm::GoOnSaving(start), _) => self.go_on_saving(&start),
             (Confirm::StopSaving, _) => {
                 if !self.downloads.is_empty() {
-                    self.message = Some(format!("Stopped saving {}", self.unsaved()));
-                    self.downloads.clear();
+                    let cols = saving::LONGEST_NAME;
+                    self.message = Some(format!("Stopped saving {}", self.unsaved(cols)));
+                    self.downloads.drain(..).for_each(Download::stop);
                 }
             }
             (Confirm::Forget, _) => self.forget_visits(),
@@ -1944,74 +1978,20 @@ impl Viewer {
         Flow::Continue
     }
 
-    fn save(&mut self, offer: Offer) {
-        let Some(folder) = &self.folder else { return };
-        match Download::start(offer, folder) {
-            Ok(download) => {
-                self.message = Some(format!("Saving {} {}", download.name, self.in_folder()));
-                self.downloads.push(download);
-            }
-            Err(message) => self.message = Some(message),
-        }
-    }
-
-    /// Tells the user about the end of a download.
-    fn saved(&mut self, result: Result<String, String>) {
-        let message = result.map(|name| format!("Saved {name} {}", self.in_folder()));
-        self.message = Some(message.unwrap_or_else(|error| error));
-    }
-
-    /// Says where files go, such as `in ~/Downloads`.
-    fn in_folder(&self) -> String {
-        let folder = self.folder.as_deref().map(files::readable);
-        format!("in {}", shorten_middle(&folder.unwrap_or_default(), 24))
-    }
-
-    /// Whether files are on their way that would not arrive if the user quits now.
-    fn is_busy(&self) -> bool {
-        !self.downloads.is_empty() || self.loader.uploads().progress().is_some()
-    }
-
-    /// What is being saved.
-    fn unsaved(&self) -> String {
-        match &self.downloads[..] {
-            [download] => shorten_middle(&download.name, 30),
-            several => format!("{} files", several.len()),
-        }
-    }
-
     /// How much of what pages send is on its way, in percent. Nothing if they are not sending.
     fn sent(&self) -> Option<u64> {
         let (sent, size) = self.loader.uploads().progress()?;
         Some(sent * 100 / size)
     }
 
-    /// How far the downloads are, such as `↓ 45%`.
-    fn saved_part(&self) -> String {
-        if self.downloads.is_empty() {
-            return String::new();
-        }
-        let saved: u64 = self.downloads.iter().map(Download::saved).sum();
-        let sizes = self.downloads.iter().map(|download| download.size);
-        let amount = match sizes.sum::<Option<u64>>() {
-            Some(size) if size > 0 => format!("{}%", (saved * 100 / size).min(100)),
-            _ => size_text(saved),
-        };
-        match self.downloads.len() {
-            1 => format!(" ↓ {amount}"),
-            count => format!(" ↓ {amount} of {count} files"),
-        }
-    }
-
     /// What the user is asked in the status bar. Shortens the name of a file if there is too
     /// little room.
     fn confirm_text(&self, what: &Confirm, cols: usize) -> String {
-        /// Names stay recognizable with this many cells.
-        const SHORTEST: usize = 12;
-        const KEYS: &str = "  (y: yes, n: no)";
+        const KEYS: &str = saving::YES_OR_NO;
         let offer = match what {
             Confirm::Save(offer) => offer,
-            Confirm::StopSaving => return format!("Stop saving {}?{KEYS}", self.unsaved()),
+            Confirm::GoOnSaving(start) => return saving::go_on_text(start, cols),
+            Confirm::StopSaving => return self.stop_text(cols),
             Confirm::Forget => {
                 let what = match self.visited.all().len() {
                     1 => "the page".into(),
@@ -2019,33 +1999,16 @@ impl Viewer {
                 };
                 return format!("Forget {what} that you have been to?{KEYS}");
             }
-            Confirm::Quit { forgets } => {
-                let verb = if self.downloads.len() == 1 {
-                    "is"
-                } else {
-                    "are"
-                };
-                let unsaved = format!("{} {verb} not saved yet", self.unsaved());
-                // Either can come to its end while the user thinks about it.
-                let what = match (self.downloads.is_empty(), self.sent()) {
-                    (true, None) if *forgets && !self.others.is_empty() => {
-                        let count = self.others.len() + 1;
-                        return format!("Quit and forget {count} tabs?{KEYS}");
-                    }
-                    (true, None) if let Some(lost) = self.lost_with_tabs() => {
-                        return format!("{lost}. Quit?{KEYS}");
-                    }
-                    (true, None) => return format!("Everything is done now. Quit?{KEYS}"),
-                    (true, Some(percent)) => format!("The upload is at {percent}%"),
-                    (false, None) => unsaved,
-                    (false, Some(percent)) => {
-                        format!("{unsaved}, and the upload is at {percent}%")
-                    }
-                };
-                return format!("{what}. Quit anyway?{KEYS}");
-            }
+            Confirm::Quit { forgets } => return self.quit_text(*forgets, cols),
         };
-        let size = offer.size().map(|size| format!(" ({})", size_text(size)));
+        let here = offer.start.as_ref().map_or(String::new(), |start| {
+            format!(
+                ", {} is here",
+                saving::share_text(start.saved(), offer.size())
+            )
+        });
+        let size = offer.size();
+        let size = size.map(|size| format!(" ({}{here})", size_text(size)));
         let keys = match videos::offered(offer) {
             Some(_) => "  (y: yes, n: no, v: play it)",
             None => KEYS,
@@ -2054,7 +2017,7 @@ impl Viewer {
         let space = cols.saturating_sub(width("Save ") + width(&rest));
         format!(
             "Save {}{rest}",
-            shorten_middle(&offer.name, space.max(SHORTEST))
+            shorten_middle(&offer.name, space.max(saving::SHORTEST_NAME))
         )
     }
 
@@ -2842,6 +2805,7 @@ fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
 
 mod leads;
 mod mouse;
+mod saving;
 mod suggestions;
 mod tabs;
 mod ties;

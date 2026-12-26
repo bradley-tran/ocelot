@@ -205,8 +205,17 @@ and you can go on reading while the status bar shows how much has arrived.
 
 Files go to your downloads folder, which is the one in `~/.config/user-dirs.dirs`, or `~/Downloads` if
 that names none. A file never replaces another one: the second `report.pdf` becomes `report (1).pdf`.
-Until a file is complete, `.part` is added to its name. If you stop or quit before that, or if the
-connection breaks, Ocelot deletes the incomplete file.
+Until a file is complete, `.part` is added to its name. If you stop it with `Esc`, Ocelot deletes what is
+there.
+
+If the connection breaks, the status bar says `waiting`, and Ocelot asks the server for the rest for several
+minutes. After that, or if you quit in between, the incomplete file stays. The next time you start Ocelot, it
+asks whether to go on: `y` gets the rest, `n` asks again another time, and `D` deletes the file. Opening the
+same link again also goes on where it stopped.
+
+This needs a server that can send a part of a file, and that says which version of the file it has. If it
+cannot, or if the file has changed, Ocelot gets the whole file again. Very small files and answers to forms
+are not kept. The addresses of incomplete files are in `~/.local/share/ocelot/downloads`.
 
 ### Videos and sounds
 

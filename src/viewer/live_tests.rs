@@ -302,6 +302,29 @@ fn scripts_and_people_share_the_history() {
 }
 
 #[test]
+fn copying_an_address_does_not_click() {
+    let (server, _) = serve_with(|_| {
+        "200 OK\r\nContent-Type: text/html\r\n\r\n<a id=a href=/there>Link</a><p id=p>unused</p>\
+         <script>a.onclick = () => { p.textContent = 'clicked'; return false };\
+         history.replaceState(null, '', '/now');</script>"
+    });
+    let mut session = Session::open(&server);
+    session.until("the new address", |viewer| {
+        let entry = viewer.tab.history.first();
+        entry.is_some_and(|entry| entry.url.path() == "/now")
+    });
+    session.until_shown("unused");
+    session.press("c");
+    let copied = |viewer: &mut Viewer| viewer.copied.take().unwrap_or_default();
+    assert_eq!(copied(&mut session.viewer), format!("{server}now"));
+    session.pick_with("C", "Link");
+    assert_eq!(copied(&mut session.viewer), format!("{server}there"));
+    session.pick("Link");
+    session.until_shown("clicked");
+    assert_eq!(session.address(), "/now");
+}
+
+#[test]
 fn pages_that_only_lead_to_another_one_are_skipped() {
     let server = serve(&[
         (

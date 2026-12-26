@@ -63,6 +63,8 @@ const FOUND_CURRENT: &str = "\x1b[0;38;2;0;0;0;48;2;255;150;40m";
 const IMAGE_PATIENCE: Duration = Duration::from_millis(500);
 /// How often a page is laid out again while images arrive.
 const REFRESH: Duration = Duration::from_millis(700);
+/// Terminals ignore or cut off what is longer than about 100,000 letters, and it takes four for three bytes.
+const LONGEST_COPY: usize = 64 * 1024;
 const NO_FOLDER: &str = "There is no folder to save this file in";
 /// How often the status bar shows how far downloads are.
 const PROGRESS: Duration = Duration::from_millis(500);
@@ -121,6 +123,8 @@ pub struct Viewer {
     /// Whether the user has pressed Enter in the text field that they are in, and nothing since.
     has_entered: bool,
     message: Option<String>,
+    /// What the user wants to have on the clipboard.
+    copied: Option<String>,
     /// A message that has to wait until the user is done with what they are typing.
     unread: Option<String>,
     /// What the user has been asked since they last did something else than answer.
@@ -279,6 +283,8 @@ enum Hint {
     Action,
     /// Links to open in a new tab.
     Tab,
+    /// Links to copy the address of.
+    Copy,
     Image,
 }
 
@@ -364,7 +370,11 @@ async fn browse(
                 // or dragging the window's edge does not fall behind.
                 let mut event = Some(event.ok_or("the terminal was closed")?);
                 while let Some(next) = event {
-                    if viewer.event(next) == Flow::Quit {
+                    let flow = viewer.event(next);
+                    if let Some(text) = viewer.copied.take() {
+                        screen.copy(&text).map_err(explain)?;
+                    }
+                    if flow == Flow::Quit {
                         return Ok(());
                     }
                     event = events.try_recv().ok();
@@ -507,6 +517,7 @@ impl Viewer {
     fn new(cols: u16, rows: u16, loader: Loader) -> Self {
         let mut viewer = Self {
             message: loader.problem(),
+            copied: None,
             loader,
             tab: Tab::new(),
             others: Vec::new(),
@@ -690,6 +701,11 @@ impl Viewer {
             KeyCode::Char('N') => self.find_next(true),
             KeyCode::Char('f') => self.show_hints(Hint::Action),
             KeyCode::Char('F') => self.show_hints(Hint::Tab),
+            KeyCode::Char('c') => match self.tab.history.get(self.tab.current) {
+                Some(entry) => self.copy(entry.url.to_string()),
+                None => self.message = Some("There is no page to copy the address of".into()),
+            },
+            KeyCode::Char('C') => self.show_hints(Hint::Copy),
             KeyCode::Char('i') if self.picture(|_| ()).is_some() => self.export_picture(),
             KeyCode::Char('i') => self.show_hints(Hint::Image),
             KeyCode::Char('y') if !control => self.save_picture(),
@@ -1344,6 +1360,11 @@ impl Viewer {
                 spots.retain(leads_on);
                 (spots, "No links on this screen")
             }
+            Hint::Copy => {
+                let mut spots = page.borrow().painting.grid.actions_in(rows);
+                spots.retain(|spot| self.portable_link(*spot).is_some());
+                (spots, "No links on this screen")
+            }
             Hint::Action => (
                 page.borrow().painting.grid.actions_in(rows),
                 "No links or fields on this screen",
@@ -1389,20 +1410,48 @@ impl Viewer {
         match kind {
             Hint::Action => self.pick(spot),
             Hint::Tab => self.pick_in_tab(spot),
+            Hint::Copy => {
+                if let Some(text) = self.portable_link(spot) {
+                    self.copy(text);
+                }
+            }
             Hint::Image => self.show_image(spot),
         }
     }
 
-    /// The request for the page that a link leads to. Gives nothing if this is not a link.
-    fn link(&self, spot: Spot) -> Option<Result<Request, String>> {
+    /// Looks at the address of a link, as the page that has it wrote it. Gives nothing if this is not a link.
+    fn look_at_link<T>(&self, spot: Spot, look: impl FnOnce(&Page, &str) -> T) -> Option<T> {
         let page = self.page()?;
         let page = page.borrow();
         let (frame, action) = page.painting.action(spot.id)?;
         let address = action.address()?;
         // A frame without a page can still say what belongs there.
-        let part = page.part(frame).unwrap_or(&page);
-        let target = part.resolve(address);
-        Some(target.map(|url| forms::follow(&part.url, url)))
+        Some(look(page.part(frame).unwrap_or(&page), address))
+    }
+
+    /// The request for the page that a link leads to.
+    fn link(&self, spot: Spot) -> Option<Result<Request, String>> {
+        self.look_at_link(spot, |page, address| {
+            let target = page.resolve(address);
+            target.map(|url| forms::follow(&page.url, url))
+        })
+    }
+
+    /// What to copy for a link. It does not matter whether Ocelot can open it.
+    fn portable_link(&self, spot: Spot) -> Option<String> {
+        self.look_at_link(spot, |page, address| {
+            address::portable(&page.complete(address).ok()?)
+        })?
+    }
+
+    fn copy(&mut self, text: String) {
+        if text.len() > LONGEST_COPY {
+            self.message = Some("This address is too long to copy".into());
+            return;
+        }
+        let shown = Url::parse(&text).map_or_else(|_| text.clone(), |url| address::readable(&url));
+        self.message = Some(format!("Copied {shown}"));
+        self.copied = Some(text);
     }
 
     /// Opens a link in a tab for later.
@@ -2627,6 +2676,7 @@ impl Viewer {
             match kind {
                 Hint::Action => "Type a label to pick it  (Esc to cancel)",
                 Hint::Tab => "Type a label to open it in a new tab  (Esc to cancel)",
+                Hint::Copy => "Type a label to copy its address  (Esc to cancel)",
                 Hint::Image => "Type a label to open its image  (Esc to cancel)",
             }
             .into()

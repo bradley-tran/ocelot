@@ -4,6 +4,8 @@ use std::io::{self, Write};
 use std::panic;
 use std::sync::Mutex;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
@@ -53,6 +55,18 @@ impl Screen {
         out.write_all(b"\x1b[?2026l")?;
         out.flush()
     }
+
+    /// Asks the terminal to put a text on the clipboard. It does not say whether it has done so.
+    pub fn copy(&self, text: &str) -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        out.write_all(copying(text).as_bytes())?;
+        out.flush()
+    }
+}
+
+/// What tells a terminal to copy a text. The text is coded, so nothing in it can end this early.
+fn copying(text: &str) -> String {
+    format!("\x1b]52;c;{}\x07", BASE64.encode(text))
 }
 
 impl Drop for Screen {
@@ -117,4 +131,16 @@ pub fn fit(text: &str, cols: usize) -> String {
 
 pub fn width(text: &str) -> usize {
     text.chars().map(char_width).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_texts_cannot_give_commands() {
+        assert_eq!(copying("a"), "\x1b]52;c;YQ==\x07");
+        let sequence = copying("\x07\x1b[2J;à\n");
+        assert_eq!(sequence.matches(['\x07', '\x1b', '\n']).count(), 2);
+    }
 }

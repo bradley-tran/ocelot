@@ -157,6 +157,73 @@ fn links_the_browser_cannot_open_say_so() {
 }
 
 #[test]
+fn addresses_can_be_copied() {
+    let mut viewer = Viewer::new(80, 10, Loader::forgetful());
+    press(&mut viewer, "c");
+    let message = Some("There is no page to copy the address of");
+    assert_eq!(
+        (viewer.message.as_deref(), &viewer.copied),
+        (message, &None)
+    );
+    show(
+        &mut viewer,
+        "https://a.test/H%C3%A0?a=b%20c#d",
+        "<input><a href='javascript:x()'>script</a> <a href='mèo?q=1&amp;r=2'>cat</a> \
+         <a href='mailto:me@a.test?subject=Hi'>mail</a> <a href='ftp://a.test/file'>file</a> \
+         <button>use</button>",
+    );
+    press(&mut viewer, "C");
+    let Mode::Hints { hints, .. } = &viewer.mode else {
+        panic!("no labels");
+    };
+    assert_eq!(hints.len(), 3);
+    assert!(viewer.status().left.contains("copy its address"));
+    assert_eq!(viewer.copied, None);
+    press(&mut viewer, "\x1b");
+    for (keys, copied, message) in [
+        (
+            "c",
+            "https://a.test/H%C3%A0?a=b%20c#d",
+            "Copied https://a.test/Hà?a=b%20c#d",
+        ),
+        (
+            "Cs",
+            "https://a.test/m%C3%A8o?q=1&r=2",
+            "Copied https://a.test/mèo?q=1&r=2",
+        ),
+        ("Ca", "me@a.test", "Copied me@a.test"),
+        ("Cd", "ftp://a.test/file", "Copied ftp://a.test/file"),
+    ] {
+        press(&mut viewer, keys);
+        assert_eq!(viewer.copied.take().as_deref(), Some(copied));
+        assert_eq!(viewer.message.as_deref(), Some(message));
+        assert!(matches!(viewer.mode, Mode::Normal));
+        assert_eq!((loading(&viewer), viewer.others.len()), (None, 0));
+    }
+    show(&mut viewer, "https://a.test/", "<button>use</button>");
+    press(&mut viewer, "C");
+    assert_eq!(viewer.message.as_deref(), Some("No links on this screen"));
+}
+
+#[test]
+fn very_long_addresses_are_not_copied() {
+    let mut viewer = viewer();
+    let start = "https://a.test/";
+    let mut copy = |len: usize| {
+        let address = format!("{start}{}", "x".repeat(len - start.len()));
+        show(&mut viewer, &address, "text");
+        press(&mut viewer, "c");
+        (viewer.copied.take(), viewer.message.take().unwrap())
+    };
+    assert_eq!(
+        copy(LONGEST_COPY).0.map(|text| text.len()),
+        Some(LONGEST_COPY)
+    );
+    let message = "This address is too long to copy".to_owned();
+    assert_eq!(copy(LONGEST_COPY + 1), (None, message));
+}
+
+#[test]
 fn going_back_restores_the_page_and_place() {
     let mut viewer = viewer();
     press(&mut viewer, "jjj");

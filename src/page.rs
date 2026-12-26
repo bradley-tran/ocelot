@@ -757,12 +757,13 @@ impl Page {
     /// The full address of a link on this page, if it is one the browser can open.
     pub fn resolve(&self, href: &str) -> Result<Url, String> {
         let base = self.base();
-        let place = Place {
-            page: &self.url,
-            base: &base,
-            charset: self.charset,
-        };
-        place.resolve(href)
+        self.place(&base).resolve(href)
+    }
+
+    /// The complete address of a link, even if Ocelot cannot open it.
+    pub fn complete(&self, href: &str) -> Result<Url, String> {
+        let base = self.base();
+        self.place(&base).complete(href)
     }
 
     /// What the addresses on this page are relative to.
@@ -770,6 +771,14 @@ impl Page {
         let base = self.painting.base.as_deref();
         let base = base.and_then(|base| Url::parse(base).ok());
         base.map_or(Cow::Borrowed(&self.url), Cow::Owned)
+    }
+
+    fn place<'a>(&'a self, base: &'a Url) -> Place<'a> {
+        Place {
+            page: &self.url,
+            base,
+            charset: self.charset,
+        }
     }
 }
 
@@ -794,17 +803,21 @@ impl<'a> Place<'a> {
 
     /// The full address of a link or form.
     pub fn resolve(self, href: &str) -> Result<Url, String> {
-        let url = Url::options()
-            .base_url(Some(self.base))
-            .encoding_override(Some(&|query| charset::encode_query(query, self.charset)))
-            .parse(href.trim())
-            .map_err(|_| format!("Not a valid link: {href}"))?;
+        let url = self.complete(href)?;
         match url.scheme() {
             "http" | "https" => Ok(url),
             // A page from the web has no business opening local files.
             "file" if self.page.scheme() == "file" => Ok(url),
             scheme => Err(format!("Cannot open {scheme}: links")),
         }
+    }
+
+    fn complete(self, href: &str) -> Result<Url, String> {
+        Url::options()
+            .base_url(Some(self.base))
+            .encoding_override(Some(&|query| charset::encode_query(query, self.charset)))
+            .parse(href.trim())
+            .map_err(|_| format!("Not a valid link: {href}"))
     }
 }
 

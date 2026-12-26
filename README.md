@@ -25,6 +25,8 @@ cargo run -- news.ycombinator.com
 | `f` | Label the links, fields and buttons on screen, then type a label to pick one |
 | `Tab` | Type in the next text field |
 | `i` | Label the images on screen, then type a label to open one in another program |
+| `c` | Copy the address of the page |
+| `C` | Label the links, then type a label to copy the address of one |
 | `y` | Save the picture that you have opened by itself |
 | `H` `L` | Go back or forward |
 | `F` | Label the links, then type a label to open one in a new tab behind the page |
@@ -49,6 +51,10 @@ find `ha`. After you open another page, `n` searches there for the same text.
 
 A label is at the start of what it belongs to. Where links are too close together for that, the labels move
 a little to the side, and they are yellow and cyan in turn if there is no space between them.
+
+Ocelot asks the terminal to put what you copy on the clipboard. Alacritty does that. Other terminals may
+have to be told to allow it (OSC 52), and `tmux` needs `set -g set-clipboard on`. For a link that writes a
+mail or calls somebody, only the mail address or the number is copied.
 
 While you type in a field, `Enter` sends the form, `Tab` and `Shift+Tab` go to the next or previous
 field, and `Esc` goes back to the page and keeps the text. In a menu, type to search, use the arrows

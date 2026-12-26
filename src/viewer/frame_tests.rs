@@ -847,3 +847,22 @@ fn pages_that_say_something_get_their_messages() {
     // The picture never arrives, so the page in the frame only counts as loaded after 6 seconds.
     assert!(start.elapsed() < Duration::from_secs(5));
 }
+
+#[test]
+fn links_in_frames_can_be_copied() {
+    let server = serve_pages(&[
+        ("/", "<p>Page</p><iframe src=FAR/in/frame></iframe>"),
+        ("/in/frame", "<a href=other>Other</a>"),
+    ]);
+    let mut session = open_plain(&server);
+    session.until("the frame", |viewer| {
+        is_quiet(viewer) && has_all(viewer, &["Page", "Other"])
+    });
+    let port = server.port().unwrap();
+    session.pick_with("C", "Other");
+    let link = format!("http://localhost:{port}/in/other");
+    assert_eq!(session.viewer.copied.take(), Some(link));
+    // The page is the one that the user has opened.
+    session.press("c");
+    assert_eq!(session.viewer.copied.take(), Some(server.to_string()));
+}

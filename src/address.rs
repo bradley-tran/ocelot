@@ -182,6 +182,16 @@ pub fn editable(url: &Url) -> String {
     }
 }
 
+/// What to paste somewhere else for a link: its address, or only who it is that gets a mail or a call.
+/// Gives nothing if it only works on its own page.
+pub fn portable(url: &Url) -> Option<String> {
+    match url.scheme() {
+        "javascript" | "blob" => None,
+        "mailto" | "tel" if !url.path().is_empty() => Some(url.path().to_owned()),
+        _ => Some(url.to_string()),
+    }
+}
+
 /// Text with the bytes that its codes stand for.
 pub fn percent_decode(text: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -343,6 +353,28 @@ mod tests {
             shown("https://a.test/%C3%A0%20%C3%A0%2F%C3"),
             "https://a.test/à%20à%2F%C3"
         );
+    }
+
+    #[test]
+    fn links_are_copied_as_people_need_them() {
+        for (address, expected) in [
+            (
+                "https://a.test/à b?c=d#e",
+                Some("https://a.test/%C3%A0%20b?c=d#e"),
+            ),
+            ("mailto:me@a.test?subject=Hi", Some("me@a.test")),
+            // Links that let people choose who to write to have no address.
+            ("mailto:?body=x", Some("mailto:?body=x")),
+            ("tel:+49-30-1234", Some("+49-30-1234")),
+            ("magnet:?xt=urn:x", Some("magnet:?xt=urn:x")),
+            // A real end of the line would run a command as soon as somebody pastes it into a terminal.
+            ("mailto:a%0Als", Some("a%0Als")),
+            ("javascript:void(0)", None),
+            ("blob:https://a.test/1", None),
+        ] {
+            let url = Url::parse(address).unwrap();
+            assert_eq!(portable(&url).as_deref(), expected);
+        }
     }
 
     #[test]

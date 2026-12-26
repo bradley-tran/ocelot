@@ -1,6 +1,6 @@
 //! Runs JavaScript.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -220,7 +220,9 @@ pub struct Shared {
     modules: RefCell<HashMap<String, Source>>,
     /// Short names for modules, from the page's import maps.
     pub imports: RefCell<Vec<(String, String)>>,
-    pub base: RefCell<Url>,
+    url: Url,
+    /// Tells what addresses in scripts inside the page are relative to, if that is not just `url`.
+    pub find_base: OnceCell<Box<dyn Fn() -> String>>,
     /// The site that the scripts belong to.
     pub origin: Origin,
     /// The memory of canvases and the like.
@@ -263,7 +265,7 @@ enum Source {
 
 impl Shared {
     pub fn new(
-        base: Url,
+        url: Url,
         charset: Charset,
         patience: Option<Duration>,
         outbox: Outbox,
@@ -278,8 +280,9 @@ impl Shared {
             was_stopped: Cell::new(false),
             modules: RefCell::default(),
             imports: RefCell::default(),
-            origin: base.origin(),
-            base: RefCell::new(base),
+            origin: url.origin(),
+            url,
+            find_base: OnceCell::new(),
             drawings: Memory::default(),
             lines: RefCell::default(),
             arriving: RefCell::default(),
@@ -287,6 +290,11 @@ impl Shared {
             programs: Programs::default(),
             start: Instant::now(),
         }
+    }
+
+    fn base(&self) -> String {
+        let find = self.find_base.get();
+        find.map_or_else(|| self.url.to_string(), |find| find())
     }
 
     /// Lets a script run for as long as it may.
@@ -621,11 +629,12 @@ impl Resolver for Modules {
         name: &str,
         _: Option<ImportAttributes<'js>>,
     ) -> Result<String> {
-        let page = self.0.base.borrow();
+        let page;
         let base = if Url::parse(base).is_ok() {
             base
         } else {
-            page.as_str()
+            page = self.0.base();
+            &page
         };
         self.0
             .resolve(base, name)
@@ -814,7 +823,9 @@ macro_rules! host_steps {
                 let $it = &*shared;
                 $body
             };
-            $host.set(stringify!($name), Function::new($ctx.clone(), step)?)?;
+            let name = stringify!($name);
+            debug_assert!(!$host.contains_key(name)?, "there are two {name}");
+            $host.set(name, Function::new($ctx.clone(), step)?)?;
         })*
     };
 }
@@ -882,7 +893,7 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
         is_ready = |it, url: Text| it.is_ready(&url.0);
         // Loads what a module inside the page imports.
         load_imports = |it, code: Text| {
-            let base = it.base.borrow().to_string();
+            let base = it.base();
             let urls = imported(&code.0).filter_map(|name| it.resolve(&base, name));
             let urls: Vec<_> = urls.collect();
             for url in &urls {
@@ -1098,11 +1109,12 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
     set(
         "run_module",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, code: Text| {
-            let mut name = it.base.borrow().clone();
+            let base = it.base();
             count.set(count.get() + 1);
-            name.set_fragment(Some(&format!("script-{}", count.get())));
-            let module = Module::declare(ctx, name.as_str(), code.0)?;
-            module.meta()?.set("url", it.base.borrow().as_str())?;
+            let start = base.split('#').next().unwrap_or_default();
+            let name = format!("{start}#script-{}", count.get());
+            let module = Module::declare(ctx, name, code.0)?;
+            module.meta()?.set("url", base)?;
             module.eval().map(|(_, promise)| promise)
         })?,
     )?;

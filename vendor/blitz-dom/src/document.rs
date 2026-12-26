@@ -263,8 +263,11 @@ pub struct BaseDocument {
     id: usize,
 
     // Config
-    /// Base url for resolving linked resources (stylesheets, images, fonts, etc)
+    /// Base url for resolving linked resources (stylesheets, images, fonts, etc). The first
+    /// `<base>` element with an `href` can set this to something else than `own_url`.
     pub(crate) url: DocumentUrl,
+    /// The url of the document itself
+    pub(crate) own_url: DocumentUrl,
     // Devtool settings. Currently used to render debug overlays
     pub(crate) devtool_settings: DevtoolSettings,
     // Viewport details such as the dimensions, HiDPI scale, and zoom factor,
@@ -580,6 +583,7 @@ impl BaseDocument {
             frame_time: config.time_origin,
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
+            own_url: base_url.clone(),
             url: base_url,
             nodes_to_stylesheet: BTreeMap::new(),
             stylesheet_generation: 0,
@@ -714,9 +718,34 @@ impl BaseDocument {
         self.html_parser_provider = html_parser_provider;
     }
 
-    /// Set base url for resolving linked resources (stylesheets, images, fonts, etc)
+    /// Set the url of the document, which is also the base url for resolving linked resources
+    /// (stylesheets, images, fonts, etc) unless there is a `<base>` element
     pub fn set_base_url(&mut self, url: &str) {
-        self.url = DocumentUrl::from(Url::parse(url).unwrap());
+        self.own_url = DocumentUrl::from(Url::parse(url).unwrap());
+        self.update_base_url();
+    }
+
+    /// The url of the document itself, whatever its `<base>` elements say
+    pub fn own_url(&self) -> &Url {
+        &self.own_url
+    }
+
+    /// Find the first `<base>` element with an `href`, and resolve linked resources against it.
+    ///
+    /// <https://html.spec.whatwg.org/#document-base-url>
+    pub(crate) fn update_base_url(&mut self) {
+        let href = TreeTraverser::new(self).find_map(|node_id| {
+            let node = &self.nodes[node_id];
+            let element = node.element_data()?;
+            let is_base = element.name.expanded() == nsname!(html:"base");
+            (is_base && node.flags.is_in_document())
+                .then(|| element.attr(local_name!("href")))
+                .flatten()
+        });
+        let base_url = href
+            .and_then(|href| self.own_url.resolve_relative(href))
+            .filter(|url| !matches!(url.scheme(), "data" | "javascript"));
+        self.url = base_url.map_or_else(|| self.own_url.clone(), DocumentUrl::from);
     }
 
     /// The base url used for resolving linked resources (stylesheets, images, fonts, etc)

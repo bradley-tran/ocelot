@@ -2,7 +2,8 @@ use super::*;
 use crate::page;
 
 fn page(url: &str, html: &str, cols: usize) -> Page {
-    let mut doc = page::parse(&html.to_owned().into(), cols, 9, None, None, "");
+    let base = Some(url.to_owned());
+    let mut doc = page::parse(&html.to_owned().into(), cols, 9, base, None, "");
     doc.resolve_at_time_origin();
     Page::new(Url::parse(url).unwrap(), doc, cols).unwrap()
 }

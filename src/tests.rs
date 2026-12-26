@@ -18,14 +18,10 @@ mod wide;
 
 fn open(html: &str, cols: usize) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
-    let mut doc = page::parse(&html.into(), cols, 40, None, None, "");
+    let url = Url::parse("https://example.com/dir/page").unwrap();
+    let mut doc = page::parse(&html.into(), cols, 40, Some(url.to_string()), None, "");
     doc.resolve_at_time_origin();
-    Page::new(
-        Url::parse("https://example.com/dir/page").unwrap(),
-        doc,
-        cols,
-    )
-    .unwrap()
+    Page::new(url, doc, cols).unwrap()
 }
 
 pub fn render(html: &str, cols: usize) -> Grid {
@@ -826,6 +822,60 @@ fn anchors_know_their_row() {
         (Some(0), Some(1), Some(3))
     );
     assert_eq!(row("missing"), None);
+}
+
+#[test]
+fn pages_can_say_what_their_links_are_relative_to() {
+    let next = |html: &str| open(html, 20).resolve("next").map(String::from);
+    let plain = "https://example.com/dir/next";
+    for (html, expected) in [
+        ("<base href=/app/>", "https://example.com/app/next"),
+        ("<base href=https://b.test/x/y>", "https://b.test/x/next"),
+        // Only the first one with an address counts.
+        (
+            "<base target=_blank><base href=a/><base href=b/>",
+            "https://example.com/dir/a/next",
+        ),
+        ("<template><base href=/app/></template>", plain),
+        ("<svg><base href=/app/></svg>", plain),
+        ("<base href=https://:x/>", plain),
+        ("<base href=data:text/html,x>", plain),
+        ("<base href=javascript:x>", plain),
+    ] {
+        assert_eq!(next(html).as_deref(), Ok(expected), "{html}");
+    }
+    // This is no way to local files.
+    assert!(next("<base href=file:///etc/>").is_err());
+    let page = open("<base href=/app/>", 20);
+    let picture = page.resolve_image("a.png").unwrap();
+    assert_eq!(picture.as_str(), "https://example.com/app/a.png");
+}
+
+#[test]
+fn pages_load_their_files_from_where_they_say() {
+    let page = "200 OK\r\n\r\n<link rel=stylesheet href=before.css><base href=/app/>\
+        <link rel=stylesheet href=after.css><style>p { background: url(back.png) }</style>\
+        <p style='border-image: url(border.png) 1'>text<img src=a.png><img src=/b.png>";
+    let (server, requests) = serve_with(move |request| {
+        if request.starts_with("GET /deep/page ") {
+            page
+        } else {
+            "404 Not Found\r\n\r\nno such file"
+        }
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let request = Request::get(server.join("/deep/page").unwrap());
+    let loader = page::Loader::forgetful();
+    let page = runtime.block_on(loader.load(request, manner(40))).unwrap();
+    assert_eq!(page.resolve("x").unwrap(), server.join("/app/x").unwrap());
+    let mut paths: Vec<_> = requests
+        .try_iter()
+        .map(|request| request.split(' ').nth(1).unwrap().to_owned())
+        .collect();
+    paths.sort();
+    let expected = ["/app/a.png", "/app/after.css", "/app/back.png", "/b.png"];
+    assert_eq!(paths[..4], expected);
+    assert_eq!(paths[4..], ["/deep/before.css", "/deep/page"]);
 }
 
 #[test]

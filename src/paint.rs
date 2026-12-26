@@ -54,6 +54,8 @@ pub struct Painting {
     pub actions: Vec<Action>,
     /// Image addresses as the page wrote them, which cells refer to in the same way.
     pub images: Vec<String>,
+    /// What these addresses are relative to, if that is not the page itself.
+    pub base: Option<String>,
     /// The text fields and menus that can be seen, in page order.
     pub fields: Vec<Field>,
     /// The row where each element with an `id` starts.
@@ -69,6 +71,7 @@ impl Painting {
             grid: Grid::new(cols, 0, WHITE),
             actions: Vec::new(),
             images: Vec::new(),
+            base: None,
             fields: Vec::new(),
             anchors: HashMap::new(),
             rows: Vec::new(),
@@ -182,6 +185,7 @@ pub fn paint(
         grid: painter.grid,
         actions: painter.actions,
         images: painter.images,
+        base: (doc.base_url() != doc.own_url()).then(|| doc.base_url().to_string()),
         fields: painter.fields,
         anchors: painter.anchors,
         rows: painter.rows,

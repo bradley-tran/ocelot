@@ -52,6 +52,7 @@ pub enum AppendTextErr {
 /// Operations that happen almost immediately, but are deferred within a
 /// function for borrow-checker reasons.
 enum SpecialOp {
+    UpdateBaseUrl,
     LoadImage(NodeId),
     LoadIframe(NodeId),
     LoadStylesheet(NodeId),
@@ -453,7 +454,9 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        if (tag, attr) == tag_and_attr!("input", "checked") {
+        if (tag, attr) == tag_and_attr!("base", "href") {
+            self.doc.update_base_url();
+        } else if (tag, attr) == tag_and_attr!("input", "checked") {
             set_input_checked_state(element, value.to_string());
         } else if (tag, attr) == tag_and_attr!("img", "src")
             || (cfg!(feature = "svg")
@@ -591,6 +594,8 @@ impl DocumentMutator<'_> {
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
         } else if (tag, attr) == tag_and_attr!("input", "checked") {
             element.set_checkbox_input_checked(false);
+        } else if (tag, attr) == tag_and_attr!("base", "href") {
+            self.doc.update_base_url();
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.recompute_is_animating = true;
         } else if (tag, attr) == tag_and_attr!("link", "href") {
@@ -1225,6 +1230,7 @@ impl<'doc> DocumentMutator<'doc> {
         let mut ops = mem::take(&mut self.eager_op_queue);
         for op in ops.drain(0..) {
             match op {
+                SpecialOp::UpdateBaseUrl => self.doc.update_base_url(),
                 SpecialOp::LoadImage(node_id) => self.load_image(node_id),
                 SpecialOp::LoadIframe(node_id) => self.load_iframe(node_id),
                 SpecialOp::LoadStylesheet(node_id) => self.load_linked_stylesheet(node_id),
@@ -1270,6 +1276,8 @@ impl<'doc> DocumentMutator<'doc> {
                 "style" => {
                     self.style_nodes.insert(node_id);
                 }
+                // Only what comes after it is loaded from there
+                "base" => self.eager_op_queue.push(SpecialOp::UpdateBaseUrl),
                 _ if has_custom_widget => {}
                 "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
                 "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
@@ -1337,6 +1345,10 @@ impl<'doc> DocumentMutator<'doc> {
             let NodeData::Element(ref mut element) = node.data else {
                 return;
             };
+
+            if element.name.local == local_name!("base") {
+                self.eager_op_queue.push(SpecialOp::UpdateBaseUrl);
+            }
 
             match &element.special_data {
                 SpecialElementData::SubDocument(_) => {

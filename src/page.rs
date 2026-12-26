@@ -1,5 +1,6 @@
 //! Fetches a page and lays it out so that its text falls on terminal cells.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::io::Cursor;
@@ -600,7 +601,7 @@ impl Page {
 
     /// The full address of an image on this page.
     pub fn resolve_image(&self, source: &str) -> Result<Url, String> {
-        match self.url.join(source.trim()) {
+        match self.base().join(source.trim()) {
             Ok(url) if url.scheme() == "data" => Ok(url),
             _ => self.resolve(source),
         }
@@ -608,22 +609,55 @@ impl Page {
 
     /// The full address of a link on this page, if it is one the browser can open.
     pub fn resolve(&self, href: &str) -> Result<Url, String> {
-        resolve((&self.url, self.charset), href)
+        let base = self.base();
+        let place = Place {
+            page: &self.url,
+            base: &base,
+            charset: self.charset,
+        };
+        place.resolve(href)
+    }
+
+    /// What the addresses on this page are relative to.
+    fn base(&self) -> Cow<'_, Url> {
+        let base = self.painting.base.as_deref();
+        let base = base.and_then(|base| Url::parse(base).ok());
+        base.map_or(Cow::Borrowed(&self.url), Cow::Owned)
     }
 }
 
-/// The full address of a link or form on the page with the given address and character set.
-pub fn resolve((page, charset): (&Url, Charset), href: &str) -> Result<Url, String> {
-    let url = Url::options()
-        .base_url(Some(page))
-        .encoding_override(Some(&|query| charset::encode_query(query, charset)))
-        .parse(href.trim())
-        .map_err(|_| format!("Not a valid link: {href}"))?;
-    match url.scheme() {
-        "http" | "https" => Ok(url),
-        // A page from the web has no business opening local files.
-        "file" if page.scheme() == "file" => Ok(url),
-        scheme => Err(format!("Cannot open {scheme}: links")),
+/// What the addresses on a page depend on.
+#[derive(Clone, Copy)]
+pub struct Place<'a> {
+    pub page: &'a Url,
+    /// What they are relative to. Pages choose this freely, so it says nothing about what they may do.
+    pub base: &'a Url,
+    pub charset: Charset,
+}
+
+impl<'a> Place<'a> {
+    /// The page itself, for addresses that are complete.
+    pub fn of(page: &'a Url) -> Self {
+        Self {
+            page,
+            base: page,
+            charset: UTF_8,
+        }
+    }
+
+    /// The full address of a link or form.
+    pub fn resolve(self, href: &str) -> Result<Url, String> {
+        let url = Url::options()
+            .base_url(Some(self.base))
+            .encoding_override(Some(&|query| charset::encode_query(query, self.charset)))
+            .parse(href.trim())
+            .map_err(|_| format!("Not a valid link: {href}"))?;
+        match url.scheme() {
+            "http" | "https" => Ok(url),
+            // A page from the web has no business opening local files.
+            "file" if self.page.scheme() == "file" => Ok(url),
+            scheme => Err(format!("Cannot open {scheme}: links")),
+        }
     }
 }
 

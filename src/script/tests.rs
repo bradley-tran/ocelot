@@ -923,6 +923,78 @@ fn the_address_can_change_without_loading() {
 }
 
 #[test]
+fn scripts_follow_the_base_of_the_page() {
+    let files = [
+        (
+            "https://a.test/app/lib.js",
+            "text/javascript",
+            "export const name = 'lib'; console.log(import.meta.url);",
+        ),
+        (
+            "https://a.test/app/red.svg",
+            "image/svg+xml",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='16'/>",
+        ),
+        (
+            "https://a.test/app/style.css",
+            "text/css",
+            "p { color: red }",
+        ),
+    ];
+    let mut page = Running::with_files(
+        "<base href=/app/><link rel=stylesheet href=style.css>
+        <p id=p>Text<img id=i src=red.svg onload='console.log(i.src, i.naturalWidth)'></p><a href=next>Next</a>
+        <script type=module>
+            import { name } from './lib.js';
+            console.log(name, import.meta.url, getComputedStyle(p).color, document.baseURI);
+        </script>
+        <script>
+            addEventListener('load', async () => {
+                const base = document.querySelector('base'), link = document.querySelector('a');
+                console.log((await import('./lib.js')).name, new Request('x').url);
+                history.pushState(null, '', '/deep/page');
+                console.log(document.baseURI);
+                base.href = 'here/';
+                console.log(link.href);
+                base.remove();
+                console.log(document.baseURI, link.href, document.createElement('form').action);
+                const other = document.createElement('base'); other.href = 'https://b.test/x/';
+                console.log(link.href);
+                document.head.append(other);
+                console.log(link.href);
+            });
+        </script>",
+        &files,
+    );
+    let mut log: Vec<_> = page.log.iter().map(|line| &line[5..]).collect();
+    // The picture may come before or after the module.
+    let picture = "https://a.test/app/red.svg 32";
+    let at = log.iter().position(|line| *line == picture);
+    log.remove(at.unwrap_or_else(|| panic!("{log:?}")));
+    assert_eq!(
+        log,
+        [
+            "https://a.test/app/lib.js",
+            "lib https://a.test/app/ rgb(255, 0, 0) https://a.test/app/",
+            "lib https://a.test/app/x",
+            "https://a.test/app/",
+            "https://a.test/deep/here/next",
+            "https://a.test/deep/page https://a.test/deep/next https://a.test/deep/page",
+            "https://a.test/deep/next",
+            "https://b.test/x/next",
+        ]
+    );
+    let base = page.view().painting.base.as_deref();
+    assert_eq!(base, Some("https://b.test/x/"));
+    page.click("Next");
+    let opened = page.said.iter().find_map(|said| match said {
+        FromPage::Open(open) => Some(open.url.as_str()),
+        _ => None,
+    });
+    assert_eq!(opened, Some("https://b.test/x/next"));
+}
+
+#[test]
 fn things_can_be_stored() {
     let page = Running::start(
         "<script>

@@ -239,6 +239,13 @@ impl Document {
         !self.doc.has_pending_critical_resources()
     }
 
+    /// Gives the page another address, without loading anything.
+    pub fn change_address(&mut self, url: &str) {
+        if Url::parse(url).is_ok() {
+            self.doc.set_base_url(url);
+        }
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.doc.set_viewport(viewport(cols, rows));
         self.touch();

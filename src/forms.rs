@@ -11,7 +11,7 @@ use url::{Url, form_urlencoded};
 
 use crate::charset::Charset;
 use crate::dom::{around, attr, inside, plain_text, tag};
-use crate::page::resolve;
+use crate::page::Place;
 use crate::wire::{FileWish, Upload};
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -398,7 +398,19 @@ impl Entered {
         let charset = wanted.find_map(|name| Encoding::for_label(name.as_bytes()));
         let charset = charset.unwrap_or(page.1).output_encoding();
         let pairs = self.pairs(doc, form.id, button.map(|button| button.id), charset);
-        let mut url = resolve(page, setting("formaction", "action"))?;
+        let mut url = match setting("formaction", "action") {
+            "" => {
+                let mut url = page.0.clone();
+                url.set_fragment(None);
+                url
+            }
+            action => Place {
+                page: page.0,
+                base: doc.base_url(),
+                charset: page.1,
+            }
+            .resolve(action)?,
+        };
         let method = setting("formmethod", "method").to_ascii_lowercase();
         if method == "dialog" {
             return Err("This button only works with JavaScript".into());

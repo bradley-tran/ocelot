@@ -104,6 +104,9 @@ pub fn run(
         shared.clone(),
         Document::new(doc, charset, shared.drawings.clone()),
     ));
+    let page = Rc::downgrade(&stage);
+    let find_base = move || page.upgrade().map(|stage| stage.base()).unwrap_or_default();
+    let _ = shared.find_base.set(Box::new(find_base));
     let engine = Engine::new(shared.clone(), stage::WEB, &LIMITS, |ctx, host| {
         stage::define(ctx, host, &stage, &start)
     })?;

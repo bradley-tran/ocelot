@@ -35,6 +35,8 @@ What is different from the original:
 - `stop_waiting_for_critical_resources` in `src/document.rs` ends the time in which nothing is laid out
   because stylesheets are missing. The original also waits for those that scripts add later, and until
   then everything is 0 pixels wide for scripts. Other browsers only wait for the ones of the page itself.
+- `update_base_url` in `src/document.rs` follows the `<base>` of a page, which says what its addresses are
+  relative to. The original looked for the stylesheets and pictures of such pages in the wrong places.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a
 new copy with the same changes, unless it does this itself. These tests fail without them:
@@ -44,5 +46,7 @@ new copy with the same changes, unless it does this itself. These tests fail wit
 `what_boxes_cut_off_does_not_make_pages_longer`,
 `the_height_of_a_page_follows_what_boxes_cut_off`, `rows_do_not_need_a_table`,
 `scripts_can_change_rows_without_a_table`, `wide_tables_are_split_like_on_paper`,
-`split_tables_keep_cells_that_span_others`, `scripts_can_change_tables_that_are_too_wide` and
-`areas_stay_open_while_scripts_add_styles`.
+`split_tables_keep_cells_that_span_others`, `scripts_can_change_tables_that_are_too_wide`,
+`areas_stay_open_while_scripts_add_styles`, `pages_can_say_what_their_links_are_relative_to`,
+`pages_load_their_files_from_where_they_say`, `forms_go_where_the_page_says` and
+`scripts_follow_the_base_of_the_page`.

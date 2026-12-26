@@ -4,9 +4,9 @@ use crate::paint::Action;
 
 fn open(html: &str) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
-    let mut doc = page::parse(&html.into(), 60, 40, None, None, "");
-    doc.resolve_at_time_origin();
     let url = Url::parse("https://user:pw@a.test/dir/page?old=1#part").unwrap();
+    let mut doc = page::parse(&html.into(), 60, 40, Some(url.to_string()), None, "");
+    doc.resolve_at_time_origin();
     Page::new(url, doc, 60).unwrap()
 }
 
@@ -387,6 +387,24 @@ fn web_pages_cannot_send_forms_to_local_files() {
         let page = open(&format!("<form action='{action}'><input name=q>"));
         assert!(page.submit(controls(&page)[0]).is_err());
     }
+}
+
+#[test]
+fn forms_go_where_the_page_says() {
+    let sent = |form: &str| {
+        let page = open(&format!(
+            "<base href=https://b.test/app/>{form}<input name=q value=1>"
+        ));
+        submit(&page).0
+    };
+    assert_eq!(sent("<form action=find>"), "https://b.test/app/find?q=1");
+    // Without an address, a form goes back to the page itself.
+    for form in ["<form>", "<form action>", "<form action=' '>"] {
+        let url = sent(form);
+        assert!(url.contains("a.test/dir/page?q=1"), "{url}");
+    }
+    let page = open("<base href=file:///etc/><form action=passwd><input name=q>");
+    assert!(page.submit(controls(&page)[0]).is_err());
 }
 
 #[test]

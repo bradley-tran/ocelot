@@ -5,7 +5,6 @@ use std::rc::Rc;
 
 use blitz_traits::net::Body;
 use rquickjs::{Ctx, Function, Object, Result};
-use url::Url;
 
 use super::crew::lock;
 use super::document::{self, Document, Id, Text};
@@ -60,6 +59,11 @@ impl Stage {
             wants_frame: Cell::new(false),
             progress: Cell::new(Progress::Starting),
         }
+    }
+
+    /// What addresses in the page are relative to.
+    pub fn base(&self) -> String {
+        self.page.borrow().doc.base_url().to_string()
     }
 }
 
@@ -142,18 +146,14 @@ pub fn define<'js>(
             }
         };
         add_entry = |it, entry: u32, url: Text, is_replacement: bool| {
-            if let Ok(url) = Url::parse(&url.0) {
-                *it.shared.base.borrow_mut() = url;
-            }
+            it.page.borrow_mut().change_address(&url.0);
             let url = url.0;
             it.shared.outbox.send(&FromPage::Entry { entry, url, is_replacement });
         };
         go = |it, steps: i32| it.shared.outbox.send(&FromPage::Go(steps));
-        set_base = |it, url: Text| {
-            if let Ok(url) = Url::parse(&url.0) {
-                *it.shared.base.borrow_mut() = url;
-            }
-        };
+        // The user has gone to an entry that is already there.
+        change_address = |it, url: Text| it.page.borrow_mut().change_address(&url.0);
+        base_url = |it| it.base();
         // What a canvas of the page shows.
         canvas = |it, id: Id, width: f64, height: f64, is_solid: bool| {
             let sheet = it.shared.sheet(width, height, is_solid);

@@ -41,10 +41,7 @@ class Document extends Node {
   set location(url) { location.href = url; }
   get URL() { return this === document ? here.href : "about:blank"; }
   get documentURI() { return this.URL; }
-  get baseURI() {
-    const base = host.find(document[ID], "base[href]");
-    return (base && host.parse_url(host.attr(base, "href") ?? "", here.href)?.[0]) || here.href;
-  }
+  get baseURI() { return host.base_url(); }
   get domain() { return here.hostname; }
   set domain(_) {}
   get referrer() { return this === document ? host.referrer : ""; }
@@ -293,6 +290,7 @@ const changeAddress = (state, url, isReplacement) => {
 const visit = (number, url) => {
   const old = here;
   here = new URL(url);
+  host.change_address(here.href);
   entry = number;
   hashChanged(old, entries.get(number)?.state ?? null);
 };

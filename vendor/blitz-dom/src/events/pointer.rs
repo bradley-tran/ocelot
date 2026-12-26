@@ -784,7 +784,7 @@ pub(crate) fn handle_click(
                             // full navigation.
                             if target == NavigationTarget::Self_
                                 && url.fragment().is_some()
-                                && doc.url.is_same_document(&url)
+                                && doc.own_url.is_same_document(&url)
                             {
                                 doc.scroll_to_fragment(url.fragment().unwrap_or_default());
                             } else {

@@ -996,6 +996,13 @@ impl Page {
         pages.find_map(|(it, page)| page.part(if it.id == frame { 0 } else { frame }))
     }
 
+    /// Puts back what the page in a frame has said, for someone who can do something with it.
+    pub fn keep(&mut self, frame: FrameId, message: FromPage) {
+        if let Some(live) = self.part_mut(frame).and_then(Self::as_live) {
+            live.keep([message]);
+        }
+    }
+
     /// Tells the scripts of the page in a frame something.
     pub fn tell(&mut self, frame: FrameId, message: ToPage) {
         if let Some(live) = self.part_mut(frame).and_then(Self::as_live) {

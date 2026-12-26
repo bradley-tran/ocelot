@@ -255,7 +255,7 @@ impl Running {
         spots.retain(|spot| spot.col <= col);
         let action = spots.pop().map(|spot| &painting.actions[spot.id as usize]);
         match action {
-            Some(Action::Click(node) | Action::Use(node)) => *node,
+            Some(Action::Click { node, .. } | Action::Use(node)) => *node,
             other => panic!("{text:?} does {other:?} in {all}"),
         }
     }

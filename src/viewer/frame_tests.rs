@@ -23,6 +23,9 @@ pub fn serve_pages(pages: &'static [(&str, &str)]) -> Url {
         let Some((_, page)) = page else {
             return "404 Not Found\r\n\r\n".into();
         };
+        if path.ends_with(".js") {
+            return format!("200 OK\r\nContent-Type: text/javascript\r\n\r\n{page}");
+        }
         let host = request.lines().find_map(|line| line.strip_prefix("host: "));
         let (_, port) = host.unwrap().split_once(':').unwrap();
         let page = page.replace("NEAR", &format!("http://127.0.0.1:{port}"));
@@ -43,7 +46,7 @@ pub fn open_plain(server: &Url) -> Session {
 /// Whether nothing is on its way anymore.
 pub fn is_quiet(viewer: &Viewer) -> bool {
     let page = viewer.page();
-    viewer.loading.is_none()
+    viewer.tab.loading.is_none()
         && page.is_some_and(|page| page.borrow().is_finished() && !page.borrow().is_stale())
 }
 
@@ -92,7 +95,7 @@ fn people_use_frames_like_the_rest_of_the_page() {
         session.until_shown("an answer");
         assert!(screen(&session.viewer).contains("Lead"));
         assert_eq!(session.address(), "/");
-        assert_eq!(session.viewer.history.len(), 2);
+        assert_eq!(session.viewer.tab.history.len(), 2);
         session.press("H");
         session.until_shown("Whole");
         session.pick("Next");
@@ -101,7 +104,7 @@ fn people_use_frames_like_the_rest_of_the_page() {
         session.until_shown("Whole");
         session.press("HH");
         session.until("the start", |viewer| {
-            viewer.current == 0 && screen(viewer).contains("Whole") && is_quiet(viewer)
+            viewer.tab.current == 0 && screen(viewer).contains("Whole") && is_quiet(viewer)
         });
         session.press("L");
         session.until_shown("there");
@@ -234,7 +237,7 @@ fn frames_of_other_sites_cannot_take_over() {
     let shown = screen(&session.viewer);
     assert!(shown.contains("mine") && !shown.contains("won"), "{shown}");
     assert!(matches!(session.viewer.mode, Mode::Normal));
-    assert_eq!(session.viewer.history.len(), 1);
+    assert_eq!(session.viewer.tab.history.len(), 1);
     // A process that breaks the rules of its scripts gets nowhere either.
     let page = session.viewer.page().unwrap();
     let frame = page.borrow().frame_places()[0].0;
@@ -744,7 +747,7 @@ fn searches_wait_for_frames() {
     session.until_shown("This page does not have “needle”");
     // The page can still be making room for it when it has arrived.
     assert!(start.elapsed() >= SETTLING);
-    assert!(session.viewer.find.is_none());
+    assert!(session.viewer.tab.find.is_none());
 }
 
 #[test]

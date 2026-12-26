@@ -36,7 +36,7 @@ impl Session {
         let viewer = &mut self.viewer;
         let run = async {
             loop {
-                viewer.offer_file();
+                viewer.give_news();
                 if is_true(viewer) {
                     break;
                 }
@@ -46,9 +46,12 @@ impl Session {
                 let shown = viewer.page();
                 let can_listen = page.is_some() && viewer.can_listen();
                 let is_idle = viewer.is_idle();
-                let loading = viewer.loading.as_mut().map(|loading| &mut loading.page);
+                let loading = viewer.tab.loading.as_mut().map(|loading| &mut loading.page);
                 tokio::select! {
                     result = finished(loading) => viewer.loaded(result),
+                    (index, result) = unseen_loaded(&mut viewer.others, viewer.last_key) => {
+                        viewer.loaded_unseen(index, result);
+                    }
                     result = downloads::finished(&mut viewer.downloads) => viewer.saved(result),
                     () = sleep(PROGRESS) => {}
                     (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
@@ -91,7 +94,12 @@ impl Session {
 
     /// Picks the link or control that a text belongs to.
     pub fn pick(&mut self, text: &str) {
-        self.press("f");
+        self.pick_with("f", text);
+    }
+
+    /// The same with another key that labels them.
+    pub fn pick_with(&mut self, key: &str, text: &str) {
+        self.press(key);
         let Mode::Hints { hints, .. } = &self.viewer.mode else {
             panic!("nothing can be picked:\n{}", screen(&self.viewer))
         };
@@ -112,7 +120,7 @@ impl Session {
     }
 
     pub fn address(&self) -> &str {
-        self.viewer.history[self.viewer.current].url.path()
+        self.viewer.tab.history[self.viewer.tab.current].url.path()
     }
 }
 
@@ -155,7 +163,7 @@ fn scripts_only_run_where_the_user_wants_them() {
     assert!(!screen(&session.viewer).contains(" JS "));
     session.press("s");
     session.until_shown("made by a script");
-    assert_eq!(session.viewer.history.len(), 1);
+    assert_eq!(session.viewer.tab.history.len(), 1);
 }
 
 #[test]
@@ -266,7 +274,7 @@ fn scripts_and_people_share_the_history() {
     session.pick("Next");
     session.until_shown("page 2");
     assert_eq!(
-        (session.address(), session.viewer.history.len()),
+        (session.address(), session.viewer.tab.history.len()),
         ("/page/2", 3)
     );
     session.press("H");
@@ -277,7 +285,7 @@ fn scripts_and_people_share_the_history() {
     session.pick("Leave");
     session.until_shown("elsewhere!");
     assert_eq!(
-        (session.address(), session.viewer.history.len()),
+        (session.address(), session.viewer.tab.history.len()),
         ("/other", 4)
     );
     // The page is still as it was, and goes on from there.
@@ -285,7 +293,7 @@ fn scripts_and_people_share_the_history() {
     assert!(screen(&session.viewer).contains("page 2 again"));
     session.pick("Home");
     session.until_shown("page 0 again");
-    assert_eq!((session.address(), session.viewer.current), ("/", 0));
+    assert_eq!((session.address(), session.viewer.tab.current), ("/", 0));
 }
 
 #[test]
@@ -311,7 +319,7 @@ fn pages_that_only_lead_to_another_one_are_skipped() {
     let mut session = Session::open(&server);
     session.until_shown("arrived");
     assert_eq!(
-        (session.address(), session.viewer.history.len()),
+        (session.address(), session.viewer.tab.history.len()),
         ("/two", 1)
     );
     session.viewer.open(server.join("/loop").unwrap());
@@ -357,7 +365,7 @@ fn a_page_that_crashes_takes_nothing_else_with_it() {
     assert!(screen(&session.viewer).contains("alive"));
     session.press("jfH");
     session.press("r");
-    session.until("loading", |viewer| viewer.loading.is_none());
+    session.until("loading", |viewer| viewer.tab.loading.is_none());
     assert!(!Rc::ptr_eq(&page, &session.viewer.page().unwrap()));
 }
 
@@ -395,7 +403,7 @@ fn the_user_can_have_everything_new() {
     };
     assert_eq!(asked(), ["/ ", "/a.js ", "/default "]);
     session.press("R");
-    session.until("a new page", |viewer| viewer.loading.is_none());
+    session.until("a new page", |viewer| viewer.tab.loading.is_none());
     session.until_shown("done");
     assert_eq!(
         asked(),
@@ -422,7 +430,7 @@ fn the_user_decides_about_trackers() {
     let server = serve(&[("/", "200 OK\r\nContent-Type: text/html\r\n\r\n<p>page")]);
     let mut session = Session::open(&server);
     session.until_shown("page");
-    let label = |session: &Session| session.viewer.loading.as_ref().unwrap().label;
+    let label = |session: &Session| session.viewer.tab.loading.as_ref().unwrap().label;
     let is_allowed =
         |session: &Session| lock(session.viewer.loader.tracker_sites()).contains(&server);
     for (allowed, text) in [
@@ -431,7 +439,7 @@ fn the_user_decides_about_trackers() {
     ] {
         session.press("t");
         assert_eq!((is_allowed(&session), label(&session)), (allowed, text));
-        session.until("a new page", |viewer| viewer.loading.is_none());
+        session.until("a new page", |viewer| viewer.tab.loading.is_none());
     }
 }
 
@@ -451,7 +459,7 @@ fn a_search_follows_what_scripts_change() {
     session.press("/word\nn");
     assert!(screen(&session.viewer).contains("Second word"));
     let find = |viewer: &Viewer| {
-        let find = viewer.find.as_ref().unwrap();
+        let find = viewer.tab.find.as_ref().unwrap();
         (find.found.len(), find.current)
     };
     assert_eq!(find(&session.viewer), (2, Some(1)));
@@ -556,7 +564,10 @@ fn files_can_be_saved() {
     session.until_shown("Saved ");
     assert_eq!(std::fs::read(folder.0.join("a.pdf")).unwrap(), b"%PDF-1.7");
     // The page has stayed.
-    assert_eq!((session.address(), session.viewer.history.len()), ("/", 1));
+    assert_eq!(
+        (session.address(), session.viewer.tab.history.len()),
+        ("/", 1)
+    );
 }
 
 #[test]

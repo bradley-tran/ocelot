@@ -460,7 +460,7 @@ impl Page {
     }
 
     /// Whether the user has entered something.
-    fn is_used(&self) -> bool {
+    pub fn is_used(&self) -> bool {
         match &self.source {
             Source::Still(still) => !still.entered.is_empty(),
             Source::Live(live) => live.is_used,

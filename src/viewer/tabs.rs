@@ -1,0 +1,585 @@
+//! Keeps several pages open. The user looks at one of them, and the others are a key away.
+//!
+//! What is in the others stands still, but they go on loading. That happens on the same thread as
+//! everything else, so it waits while the user is busy.
+
+use std::cmp::Reverse;
+use std::future::{pending, ready};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use tokio::sync::Notify;
+use tokio::time::timeout;
+
+use super::*;
+use crate::page::MAX_FORWARDS;
+
+/// How many tabs beside the one that the user sees keep pages with scripts, each of which needs a
+/// process of its own. The others load them again.
+const KEPT_TABS: usize = if cfg!(test) { 3 } else { 8 };
+/// How many closed tabs can be brought back.
+const MOST_CLOSED: usize = 10;
+/// How long a page that nobody has seen yet can go on loading. Some never end.
+const UNSEEN_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
+/// How often to look for pictures that have arrived in there.
+const LATE_PARTS: Duration = Duration::from_millis(50);
+/// Loading in the background goes on when the user has not pressed a key for this long.
+const QUIET: Duration = Duration::from_millis(300);
+/// After this much work, somebody else gets a turn.
+const TURN: Duration = Duration::from_millis(10);
+
+/// How many cells a tab has in the bar, depending on how many there are.
+const LEAST_COLS: usize = 14;
+const MOST_COLS: usize = 30;
+
+pub type TabId = u32;
+
+/// A page that is open, with those that the user has seen there before.
+pub struct Tab {
+    id: TabId,
+    pub history: Vec<Entry>,
+    /// Position in the history, which is empty until the first page has loaded.
+    pub current: usize,
+    pub loading: Option<Loading>,
+    pub find: Option<Find>,
+    /// When something last arrived in a frame.
+    pub frame_came: Option<Instant>,
+    /// When the current page came, if it is still loading other things.
+    pub came: Option<Instant>,
+    /// The title of the current page, if that has been given up.
+    title: String,
+    /// What to tell the user when they come here.
+    note: Option<String>,
+    /// Where the user came from, so that they get back there when they close this one.
+    opener: Option<TabId>,
+    /// When the user was here, or when it was opened.
+    seen: Instant,
+}
+
+impl Tab {
+    pub fn new() -> Self {
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        Self {
+            id: LAST.fetch_add(1, Ordering::Relaxed),
+            history: Vec::new(),
+            current: 0,
+            loading: None,
+            find: None,
+            frame_came: None,
+            came: None,
+            title: String::new(),
+            note: None,
+            opener: None,
+            seen: Instant::now(),
+        }
+    }
+
+    pub fn page(&self) -> Option<Rc<RefCell<Page>>> {
+        self.history.get(self.current)?.page.clone()
+    }
+
+    /// Whether there is nothing in it, and nothing on its way.
+    fn is_empty(&self) -> bool {
+        self.history.is_empty() && self.loading.is_none()
+    }
+
+    /// Notes where the frames of the current page are, so that the user can come back to that.
+    pub fn note_frames(&mut self) {
+        if let Some(page) = self.page() {
+            self.history[self.current].frames = page.borrow().frame_places();
+        }
+    }
+
+    /// Puts a page that has loaded into the history.
+    pub fn take_in(&mut self, page: Page, target: Target, is_shown: bool) {
+        let came = (is_shown && !page.is_finished()).then(Instant::now);
+        let (url, is_answer) = (page.url.clone(), page.is_answer);
+        let row = fragment_row(&page, &url).unwrap_or(0);
+        let mut entry = Entry {
+            url,
+            page: Some(Rc::new(RefCell::new(page))),
+            scroll: row,
+            is_answer,
+            state: 0,
+            frames: Vec::new(),
+        };
+        match target {
+            Target::Back => {
+                self.history[self.current].page = entry.page;
+                self.visit(self.current, is_shown);
+            }
+            Target::Existing(index) if index < self.history.len() => {
+                let old = &self.history[index];
+                if old.url == entry.url {
+                    entry.scroll = old.scroll;
+                }
+                self.history[index] = entry;
+                self.visit(index, is_shown);
+            }
+            _ => self.push(entry, is_shown),
+        }
+        self.came = came;
+    }
+
+    /// Lets what is still loading go on while the user is somewhere else.
+    fn load_on(&mut self, loader: &Loader, manner: Manner) {
+        if self.loading.is_none() {
+            self.loading = self.unfinished();
+        }
+        if let Some(loading) = &mut self.loading {
+            let wanted = Rc::new(Notify::new());
+            loading.wanted = Some(wanted.clone());
+            let page = std::mem::replace(&mut loading.page, Box::pin(pending()));
+            let is_new = loading.target != Target::Back;
+            let page = load_unseen(loader.clone(), page, is_new, manner, wanted);
+            loading.page = Box::pin(page);
+        }
+    }
+
+    /// Takes the current page away if it has not loaded completely.
+    fn unfinished(&mut self) -> Option<Loading> {
+        let is_recent = self.came.take()?.elapsed() < UNSEEN_PATIENCE;
+        let title = self.title();
+        let entry = self.history.get_mut(self.current)?;
+        let page = entry
+            .page
+            .take_if(|page| is_recent && !page.borrow().is_used())?;
+        match Rc::try_unwrap(page) {
+            Ok(page) => {
+                self.title = title;
+                Some(Loading {
+                    url: entry.url.clone(),
+                    label: "Loading",
+                    target: Target::Back,
+                    page: Box::pin(ready(Ok(Visit::Page(Box::new(page.into_inner()))))),
+                    wanted: None,
+                })
+            }
+            Err(page) => {
+                // Other entries show it as well.
+                entry.page = Some(page);
+                None
+            }
+        }
+    }
+
+    /// Adds an entry after the current one, replacing everything that came after it.
+    pub fn push(&mut self, entry: Entry, is_shown: bool) {
+        self.note_frames();
+        self.history.truncate(self.current + 1);
+        self.history.push(entry);
+        self.visit(self.history.len() - 1, is_shown);
+    }
+
+    /// Goes to an entry. If nobody sees the tab, it only keeps the page of this one.
+    pub fn visit(&mut self, index: usize, is_shown: bool) {
+        self.current = index;
+        let current = self.page();
+        let mut kept = Vec::new();
+        for (other, entry) in self.history.iter().enumerate() {
+            let Some(page) = &entry.page else { continue };
+            let is_current = current.as_ref().is_some_and(|c| Rc::ptr_eq(c, page));
+            page.borrow_mut().set_shown(is_current && is_shown);
+            let distance = match page.borrow().is_live() {
+                _ if !is_shown => 0,
+                true => KEPT_LIVE,
+                false => KEPT_PAGES,
+            };
+            // The answer to a form could only be loaded again by sending the form again.
+            if other.abs_diff(index) <= distance || entry.is_answer {
+                kept.push(page.clone());
+            }
+        }
+        for entry in &mut self.history {
+            // All entries of a page have to stay, or going back to one would start it again.
+            entry
+                .page
+                .take_if(|page| !kept.iter().any(|kept| Rc::ptr_eq(kept, page)));
+        }
+    }
+
+    /// Gives up the pages that can be loaded again without losing anything.
+    fn forget_pages(&mut self) {
+        self.title = self.title();
+        for entry in &mut self.history {
+            let is_answer = entry.is_answer;
+            entry
+                .page
+                .take_if(|page| !is_answer && !page.borrow().is_used());
+        }
+    }
+
+    fn title(&self) -> String {
+        let page = self.page();
+        page.map_or_else(|| self.title.clone(), |page| page.borrow().title.clone())
+    }
+
+    /// What to call it, and whether it is about to show something else.
+    fn name(&self) -> (String, bool) {
+        let title = Some(self.title()).filter(|title| !title.trim().is_empty());
+        let loading = self.loading.as_ref().map(|loading| &loading.url);
+        let entry = self.history.get(self.current).map(|entry| &entry.url);
+        let address = || {
+            let address = address::readable(entry.or(loading)?);
+            let start = address.find("://").map_or(0, |scheme| scheme + 3);
+            let short = address[start..].trim_start_matches("www.");
+            Some(short.trim_end_matches('/').to_owned())
+        };
+        let name = title.or_else(address).unwrap_or_default();
+        (name, loading.is_some())
+    }
+}
+
+/// Works on what is on its way in the tabs that the user does not see. Gives the place of one that has
+/// it, and what that is.
+pub async fn unseen_loaded(
+    others: &mut [Tab],
+    last_key: Instant,
+) -> (usize, Result<Visit, String>) {
+    sleep_until(last_key + QUIET).await;
+    poll_fn(|cx| {
+        let start = Instant::now();
+        for (index, tab) in others.iter_mut().enumerate() {
+            let Some(loading) = &mut tab.loading else {
+                continue;
+            };
+            if let Poll::Ready(result) = loading.page.as_mut().poll(cx) {
+                return Poll::Ready((index, result));
+            }
+            if start.elapsed() > TURN {
+                // The user may have pressed a key in the meantime.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Waits for a page that nobody sees, and for everything that belongs to it. If the user goes there
+/// before that, they get what there is. If the page is new to them, it can go to another one by itself.
+async fn load_unseen(
+    loader: Loader,
+    mut visit: Work<Visit>,
+    is_new: bool,
+    manner: Manner,
+    wanted: Rc<Notify>,
+) -> Result<Visit, String> {
+    for _ in 0..MAX_FORWARDS {
+        let mut page = match visit.await? {
+            Visit::Page(page) => page,
+            file => return Ok(file),
+        };
+        let mut unheard = Vec::new();
+        let next = tokio::select! {
+            biased;
+            () = wanted.notified() => None,
+            next = complete(&mut page, is_new, manner.rows, &mut unheard) => next,
+            () = sleep(UNSEEN_PATIENCE) => None,
+        };
+        match next {
+            Some(next) => visit = Box::pin(loader.clone().visit(next, manner)),
+            None => {
+                for (frame, message) in unheard {
+                    page.keep(frame, message);
+                }
+                return Ok(Visit::Page(page));
+            }
+        }
+    }
+    Err("The pages keep sending each other on".into())
+}
+
+/// Waits until a page has loaded. Gives a request if it goes to another one instead, and keeps the
+/// messages that are for the user.
+async fn complete(
+    page: &mut Page,
+    is_new: bool,
+    rows: usize,
+    unheard: &mut Vec<(FrameId, FromPage)>,
+) -> Option<Request> {
+    loop {
+        page.look(0, rows);
+        if page.is_finished() && !page.is_waiting() {
+            if page.is_stale() {
+                let cols = page.painting.grid.cols;
+                page.refit(cols, rows, 0).ok()?;
+                continue;
+            }
+            return None;
+        }
+        let news = timeout(LATE_PARTS, poll_fn(|cx| page.poll_news(cx)));
+        let Ok((frame, news)) = news.await else {
+            continue;
+        };
+        match page.take_news(frame, news) {
+            Some(News::Message(FromPage::View(view))) => {
+                page.show_in(frame, *view, 0);
+            }
+            Some(News::Message(FromPage::Open(open))) if is_new => match page.goal(frame, open) {
+                Ok(Some((0, request))) => return Some(request),
+                Ok(Some((to, request))) => page.send_frame(frame, to, request, false),
+                _ => {}
+            },
+            Some(News::Message(message)) => {
+                // Nothing more happens until the user comes, because its scripts wait for the answer.
+                let is_last = matches!(message, FromPage::Ask { .. } | FromPage::Open(_));
+                unheard.push((frame, message));
+                if is_last {
+                    return None;
+                }
+            }
+            Some(News::Crashed) => {
+                page.problem =
+                    Some("This page has stopped working. Press r to load it again".into());
+                return None;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Viewer {
+    /// How many tabs there are, and which one comes first.
+    fn count(&self) -> usize {
+        self.others.len() + 1
+    }
+
+    /// Whether the user sees a list of the tabs. It is above the status bar, so that nothing on the page
+    /// moves when they open the second one.
+    pub(super) fn has_bar(&self) -> bool {
+        /// With less than this, the page needs the row more.
+        const LEAST_ROWS: usize = 4;
+        !self.others.is_empty() && self.height >= LEAST_ROWS
+    }
+
+    /// Finds out how many rows are left for the page.
+    pub(super) fn fit_rows(&mut self) {
+        let below = 1 + usize::from(self.has_bar());
+        self.rows = self.height.saturating_sub(below).max(1);
+    }
+
+    /// Opens a page in a new tab, next to the current one and behind those that were opened from it
+    /// before.
+    pub(super) fn open_tab(&mut self, request: Request, is_shown: bool) {
+        if is_shown && self.tab.is_empty() {
+            return self.load(request, Target::New, Reuse::Allowed);
+        }
+        let wanted = Rc::new(Notify::new());
+        let url = request.url.clone();
+        let manner = self.manner(Reuse::Allowed);
+        let page = Box::pin(self.loader.clone().visit(request, manner));
+        let page = load_unseen(self.loader.clone(), page, true, manner, wanted.clone());
+        let mut tab = Tab::new();
+        tab.opener = is_shown.then_some(self.tab.id);
+        tab.loading = Some(Loading {
+            url,
+            label: "Loading",
+            target: Target::New,
+            page: Box::pin(page),
+            wanted: Some(wanted),
+        });
+        self.opened += 1;
+        let place = self.place + self.opened;
+        self.others.insert(place - 1, tab);
+        if is_shown {
+            self.show_tab(place);
+        } else {
+            self.fit_rows();
+            self.fit_page();
+        }
+    }
+
+    /// Goes to another tab because the user wants to be there.
+    pub(super) fn switch_tab(&mut self, place: usize) {
+        if place >= self.count() {
+            self.message = Some(match self.count() {
+                1 => "There are no other tabs. Press F to open a link in one".into(),
+                count => format!("There are only {count} tabs"),
+            });
+        } else if place != self.place {
+            self.tab.opener = None;
+            self.show_tab(place);
+        }
+    }
+
+    /// Goes to the next tab, or to the previous one. After the last one comes the first.
+    pub(super) fn step_tab(&mut self, back: bool) {
+        let count = self.count();
+        let step = if back { count - 1 } else { 1 };
+        self.switch_tab(match count {
+            1 => 1,
+            _ => (self.place + step) % count,
+        });
+    }
+
+    fn show_tab(&mut self, place: usize) {
+        self.tab.load_on(&self.loader, self.manner(Reuse::Allowed));
+        self.tab.visit(self.tab.current, false);
+        let index = if place > self.place { place - 1 } else { place };
+        let tab = self.others.remove(index);
+        let old = std::mem::replace(&mut self.tab, tab);
+        let index = if place < self.place {
+            self.place - 1
+        } else {
+            self.place
+        };
+        self.others.insert(index, old);
+        self.place = place;
+        self.arrive();
+    }
+
+    /// Shows the tab that the user has come to.
+    fn arrive(&mut self) {
+        self.opened = 0;
+        self.fit_rows();
+        self.tab.seen = Instant::now();
+        if let Some(note) = self.tab.note.take() {
+            self.message = Some(note);
+        }
+        if let Some(loading) = &mut self.tab.loading {
+            if let Some(wanted) = loading.wanted.take() {
+                wanted.notify_one();
+            }
+            // What there is should come at once, or the screen would be empty for a moment.
+            let mut cx = Context::from_waker(Waker::noop());
+            if let Poll::Ready(result) = loading.page.as_mut().poll(&mut cx) {
+                self.loaded(result);
+            }
+        } else if self.tab.page().is_none() {
+            self.load_entry(self.tab.current);
+        }
+        self.visit(self.tab.current);
+        if self.page().is_some_and(|page| page.borrow().is_stale()) {
+            // Pictures have arrived since.
+            self.refresh();
+        }
+        self.save_memory();
+    }
+
+    /// Closes the current tab. The user gets to where they have come from, or else to the next one.
+    pub(super) fn close_tab(&mut self) {
+        if self.others.is_empty() {
+            self.message = Some("This is the only tab. Press q to quit".into());
+            return;
+        }
+        let opener = self.tab.opener;
+        let mut tabs = self.others.iter();
+        let index = tabs.position(|tab| Some(tab.id) == opener);
+        let index = index.unwrap_or(self.place.min(self.others.len() - 1));
+        let next = self.others.remove(index);
+        let mut tab = std::mem::replace(&mut self.tab, next);
+        if !tab.history.is_empty() {
+            tab.visit(tab.current, false);
+            tab.forget_pages();
+            (tab.loading, tab.find, tab.opener) = (None, None, None);
+            self.closed.push((self.place, tab));
+            let extra = self.closed.len().saturating_sub(MOST_CLOSED);
+            self.closed.drain(..extra);
+        }
+        self.place = index;
+        self.arrive();
+    }
+
+    /// Brings back the tab that the user has closed last.
+    pub(super) fn reopen_tab(&mut self) {
+        let Some((place, tab)) = self.closed.pop() else {
+            self.message = Some("There is no closed tab to bring back".into());
+            return;
+        };
+        let place = place.min(self.count());
+        if place <= self.place {
+            self.others.insert(place, tab);
+            self.place += 1;
+        } else {
+            self.others.insert(place - 1, tab);
+        }
+        self.show_tab(place);
+    }
+
+    /// Closes a tab if nothing has come of what the user wanted to have there.
+    pub(super) fn drop_empty_tab(&mut self) {
+        if !self.others.is_empty() && self.tab.is_empty() {
+            self.close_tab();
+        }
+    }
+
+    /// Takes in what has loaded in a tab that the user does not see.
+    pub(super) fn loaded_unseen(&mut self, index: usize, result: Result<Visit, String>) {
+        let Some(loading) = self.others[index].loading.take() else {
+            return;
+        };
+        match result {
+            Ok(Visit::Page(page)) => {
+                let note = self.about(&page);
+                let tab = &mut self.others[index];
+                tab.take_in(*page, loading.target, false);
+                tab.note = note;
+                self.save_memory();
+            }
+            Ok(Visit::File(offer)) => self.offers.push_back(offer),
+            Err(message) => self.unread = Some(message),
+        }
+        if self.others[index].is_empty() {
+            self.others.remove(index);
+            if index < self.place {
+                self.place -= 1;
+            } else if index < self.place + self.opened {
+                self.opened -= 1;
+            }
+            self.fit_rows();
+        }
+    }
+
+    /// Ends the pages with scripts in tabs where the user has not been for a long time.
+    fn save_memory(&mut self) {
+        let is_live = |tab: &&mut Tab| tab.page().is_some_and(|page| page.borrow().is_live());
+        let mut tabs: Vec<_> = self.others.iter_mut().filter(is_live).collect();
+        tabs.sort_by_key(|tab| Reverse(tab.seen));
+        for tab in tabs.into_iter().skip(KEPT_TABS) {
+            tab.forget_pages();
+        }
+    }
+
+    /// The names of the tabs, as far as there is room for them.
+    pub(super) fn bar(&self) -> String {
+        let count = self.count();
+        let size = (self.cols / count).clamp(LEAST_COLS, MOST_COLS);
+        // The arrows at both ends say that there are more.
+        let fitting = match self.cols / size {
+            all if all >= count => count,
+            _ => (self.cols.saturating_sub(2) / size).max(1),
+        };
+        let first = self.place.saturating_sub(fitting / 2).min(count - fitting);
+        let mut out = String::from("\x1b[0m");
+        let edge = |has_more: bool, arrow: &'static str| match has_more {
+            _ if fitting == count => "",
+            true => arrow,
+            false => " ",
+        };
+        out.push_str(edge(first > 0, "‹"));
+        let (before, after) = self.others.split_at(self.place);
+        let tabs = before.iter().chain([&self.tab]).chain(after);
+        for (place, tab) in tabs.enumerate().skip(first).take(fitting) {
+            let (name, is_loading) = tab.name();
+            let mark = if is_loading { "… " } else { "" };
+            let start = format!(" {} {mark}", place + 1);
+            let space = size.saturating_sub(width(&start) + 1);
+            let name = fit(&icons::shorten(&one_line(&name), space), space);
+            let style = if place == self.place {
+                "\x1b[0;7m"
+            } else {
+                "\x1b[0m"
+            };
+            let text = fit(&format!("{start}{name} "), size.min(self.cols));
+            let _ = write!(out, "{style}{text}");
+        }
+        out.push_str("\x1b[0m");
+        out.push_str(edge(first + fitting < count, "›"));
+        out.push_str("\x1b[K");
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests;

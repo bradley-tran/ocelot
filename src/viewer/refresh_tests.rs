@@ -69,7 +69,7 @@ fn pages_that_have_moved_do_not_show() {
             screen(viewer).contains("the new page")
         });
         assert_eq!(session.address(), "/new");
-        assert_eq!(session.viewer.history.len(), 2);
+        assert_eq!(session.viewer.tab.history.len(), 2);
         // Going back does not lead to the pages in between, which would only send the user on again.
         session.press("H");
         session.until_shown("start");
@@ -100,7 +100,7 @@ fn pages_can_be_read_until_they_go_on() {
         session.until_shown("in 1 s");
         session.until_shown("the new page");
         assert_eq!(session.address(), "/new");
-        assert_eq!(session.viewer.history.len(), 2);
+        assert_eq!(session.viewer.tab.history.len(), 2);
         session.press("H");
         session.until_shown("start");
 
@@ -121,7 +121,7 @@ fn pages_can_be_read_until_they_go_on() {
         session.press("H");
         session.until_shown("in 2 s");
         session.until_shown("the new page");
-        assert_eq!(session.viewer.history.len(), 3);
+        assert_eq!(session.viewer.tab.history.len(), 3);
     }
 }
 
@@ -165,7 +165,7 @@ fn pages_can_load_themselves_again() {
         session.press("G");
         session.until_shown("end 3");
         assert!(!screen(&session.viewer).contains("turn"));
-        assert_eq!(session.viewer.history.len(), 1);
+        assert_eq!(session.viewer.tab.history.len(), 1);
         session.until("the end", |viewer| viewer.next(|_| ()).is_some());
         session.press("\x1b");
         session.until_shown("no longer loads itself again");
@@ -261,7 +261,7 @@ fn sites_that_need_scripts_can_lead_others_elsewhere() {
     session.press("s");
     session.until_shown("made by a script");
     assert_eq!(session.address(), "/");
-    assert_eq!(session.viewer.history.len(), 1);
+    assert_eq!(session.viewer.tab.history.len(), 1);
 }
 
 #[test]
@@ -306,7 +306,7 @@ fn scripts_can_send_people_on_like_this() {
     assert_eq!(session.address(), "/dir/third");
     session.until_shown("Goes on in ");
     session.until_shown("the new page");
-    assert_eq!(session.viewer.history.len(), 1);
+    assert_eq!(session.viewer.tab.history.len(), 1);
 }
 
 #[test]
@@ -338,7 +338,7 @@ fn forms_can_be_sent_and_their_answers_go_on() {
         // This is not the answer to the form anymore.
         session.press("r");
         assert!(session.viewer.message.is_none());
-        session.until("the page again", |viewer| viewer.loading.is_none());
+        session.until("the page again", |viewer| viewer.tab.loading.is_none());
     }
 }
 
@@ -353,7 +353,7 @@ fn only_the_answers_of_forms_are_not_loaded_again() {
             _ => format!("{HEAD}<form method=post action={path}t><input name=q></form>"),
         }
     });
-    let is_there = |viewer: &Viewer| viewer.loading.is_none() && is_quiet(viewer);
+    let is_there = |viewer: &Viewer| viewer.tab.loading.is_none() && is_quiet(viewer);
     for (form, text, is_answer) in [("/kep", "the answer", true), ("/sen", "a page", false)] {
         for mut session in both(&server.join(form).unwrap()) {
             session.until("the form", is_there);
@@ -362,7 +362,7 @@ fn only_the_answers_of_forms_are_not_loaded_again() {
             session.press("r");
             let message = session.viewer.message.clone().unwrap_or_default();
             assert_eq!(message.contains("answers a form"), is_answer, "{text}");
-            assert_eq!(session.viewer.loading.is_none(), is_answer);
+            assert_eq!(session.viewer.tab.loading.is_none(), is_answer);
         }
     }
 }
@@ -404,6 +404,6 @@ fn frames_go_on_by_themselves() {
         ];
         session.until("the other page", |viewer| has_all(viewer, &end));
         assert_eq!(session.address(), "/");
-        assert_eq!(session.viewer.history.len(), 1);
+        assert_eq!(session.viewer.tab.history.len(), 1);
     }
 }

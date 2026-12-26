@@ -51,11 +51,12 @@ fn press(viewer: &mut Viewer, keys: &str) {
 }
 
 fn scroll(viewer: &Viewer) -> usize {
-    viewer.history[viewer.current].scroll
+    viewer.tab.history[viewer.tab.current].scroll
 }
 
 fn loading(viewer: &Viewer) -> Option<(&str, Target)> {
     viewer
+        .tab
         .loading
         .as_ref()
         .map(|loading| (loading.url.as_str(), loading.target))
@@ -114,7 +115,7 @@ fn links_within_the_page_scroll_and_can_be_undone() {
     press(&mut viewer, "gfa");
     assert_eq!(loading(&viewer), None);
     // Row 47 has the target, but the page can only scroll to 41.
-    assert_eq!((scroll(&viewer), viewer.history.len()), (41, 2));
+    assert_eq!((scroll(&viewer), viewer.tab.history.len()), (41, 2));
     press(&mut viewer, "H");
     assert_eq!(scroll(&viewer), 0);
     press(&mut viewer, "L");
@@ -136,12 +137,13 @@ fn going_back_restores_the_page_and_place() {
     show(&mut viewer, "https://a.test/two", "short");
     assert_eq!(scroll(&viewer), 0);
     press(&mut viewer, "\x08");
-    assert_eq!((viewer.current, scroll(&viewer)), (0, 3));
+    assert_eq!((viewer.tab.current, scroll(&viewer)), (0, 3));
     press(&mut viewer, "H");
     assert_eq!(viewer.message.as_deref(), Some("No page to go back to"));
     // A new page replaces the ones ahead.
     show(&mut viewer, "https://a.test/three", "short");
     let urls: Vec<_> = viewer
+        .tab
         .history
         .iter()
         .map(|entry| entry.url.path())
@@ -166,7 +168,7 @@ fn distant_pages_are_loaded_again() {
         Some(("https://a.test/one", Target::Existing(0)))
     );
     arrive(&mut viewer, page("https://a.test/one", &long_page(), 80));
-    assert_eq!((viewer.current, scroll(&viewer)), (0, 2));
+    assert_eq!((viewer.tab.current, scroll(&viewer)), (0, 2));
 }
 
 #[test]
@@ -176,7 +178,7 @@ fn a_failed_load_keeps_the_current_page() {
     press(&mut viewer, "gfs");
     viewer.loaded(Err("it broke".into()));
     assert_eq!(
-        (viewer.history.len(), viewer.message.as_deref()),
+        (viewer.tab.history.len(), viewer.message.as_deref()),
         (1, Some("it broke"))
     );
     assert!(viewer.frame().contains("it broke"));
@@ -207,7 +209,7 @@ fn addresses_can_be_typed_and_pasted() {
     press(&mut viewer, "oftp://x\n");
     assert!(viewer.message.is_some());
     assert!(
-        matches!(viewer.mode, Mode::Address(_)),
+        matches!(viewer.mode, Mode::Address { .. }),
         "the text stays for correction"
     );
 }
@@ -364,7 +366,12 @@ fn posted_forms_are_not_sent_again_unasked() {
     for number in 0..KEPT_PAGES + 2 {
         show(&mut viewer, &format!("https://a.test/{number}"), "short");
     }
-    let kept: Vec<_> = viewer.history.iter().map(|e| e.page.is_some()).collect();
+    let kept: Vec<_> = viewer
+        .tab
+        .history
+        .iter()
+        .map(|e| e.page.is_some())
+        .collect();
     assert_eq!(kept[..4], [false, true, true, false]);
 }
 
@@ -405,7 +412,7 @@ fn marked(viewer: &Viewer) -> Vec<String> {
 }
 
 fn current(viewer: &Viewer) -> Option<usize> {
-    viewer.find.as_ref()?.current
+    viewer.tab.find.as_ref()?.current
 }
 
 #[test]
@@ -417,7 +424,7 @@ fn text_is_searched_while_the_user_types() {
     assert_eq!(marked(&viewer), ["*row 2"]);
     assert!(viewer.frame().contains("1 of 11"), "{}", viewer.frame());
     press(&mut viewer, "5");
-    assert_eq!(viewer.find.as_ref().unwrap().found.len(), 1);
+    assert_eq!(viewer.tab.find.as_ref().unwrap().found.len(), 1);
     assert!((scroll(&viewer)..scroll(&viewer) + 9).contains(&26));
     press(&mut viewer, "\x08");
     assert_eq!((scroll(&viewer), current(&viewer)), (2, Some(0)));
@@ -639,7 +646,7 @@ fn offer(viewer: &mut Viewer, name: &str) {
         refresh: None,
     };
     viewer.loaded(Ok(Visit::File(Box::new(Offer::new(response, None)))));
-    viewer.offer_file();
+    viewer.give_news();
 }
 
 #[test]
@@ -651,7 +658,7 @@ fn files_wait_until_the_user_has_time_for_them() {
     press(&mut viewer, "b.test");
     assert!(rows(&viewer, 10).last().unwrap().contains("Go to: b.test"));
     press(&mut viewer, "\x1b");
-    viewer.offer_file();
+    viewer.give_news();
     let question = " Save a.pdf (2.3 MB) in /home/me/Files?  (y: yes, n: no)";
     assert!(rows(&viewer, 10).last().unwrap().starts_with(question));
     // The end of a long name shows what it is.
@@ -751,7 +758,7 @@ fn words_can_be_searched_on_the_web() {
         message.ends_with("there is no such setting in line 1"),
         "{message}"
     );
-    assert!(matches!(&viewer.mode, Mode::Address(prompt) if prompt.text() == "margay"));
+    assert!(matches!(&viewer.mode, Mode::Address { prompt, .. } if prompt.text() == "margay"));
     press(&mut viewer, "\x1bob.test\n");
     assert_eq!(loading(&viewer), Some(("https://b.test/", Target::New)));
 }

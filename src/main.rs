@@ -82,6 +82,11 @@ Keys:
   i                  Label the images on screen, then type a label to open one in another program
   y                  Save the picture that you have opened by itself
   H L                Go back or forward
+  F                  Label the links, then type a label to open one in a new tab behind the page
+  T                  Open an address or search the web in a new tab
+  J K                Go to the next or previous tab
+  1 to 9             Go to the tab with this number
+  x X                Close the tab, or bring back the one that you closed last
   o O                Open an address or search the web, or edit the current address
   r R                Load the page again, or load everything again without reusing any files
   s                  Turn scripts on or off for this site, and load the page again
@@ -90,6 +95,9 @@ Keys:
   M                  Show the bookmarks: type to search, Enter to open, Delete to remove
   Esc                Stop loading or going on, end the search, or stop saving files
   q                  Quit
+
+In the address prompt and in the bookmarks:
+  Alt+Enter          Open the page in a new tab
 
 In a text field:
   Enter              Send the form, or start a new line in a large field

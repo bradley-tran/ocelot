@@ -27,6 +27,11 @@ cargo run -- news.ycombinator.com
 | `i` | Label the images on screen, then type a label to open one in another program |
 | `y` | Save the picture that you have opened by itself |
 | `H` `L` | Go back or forward |
+| `F` | Label the links, then type a label to open one in a new tab behind the page |
+| `T` | Open an address or search the web in a new tab |
+| `J` `K` | Go to the next or previous tab |
+| `1` to `9` | Go to the tab with this number |
+| `x` `X` | Close the tab, or bring back the one that you closed last |
 | `o` `O` | Open an address or search the web, or edit the current address |
 | `r` | Load the page again |
 | `R` | Load the page and all of its files again, without reusing any |
@@ -53,6 +58,24 @@ To print a page as colored text instead, with `--js` to run its scripts first:
 ```sh
 cargo run -- --dump --color news.ycombinator.com | less -R
 ```
+
+### Tabs
+
+Press `F` instead of `f` to open a link in a tab of its own, while you stay where you are. That way you can
+pick several links from a list and then read one after the other with `J`. As soon as there are two tabs, a
+bar above the status bar shows their names. `…` means that a page is still loading.
+
+`T` asks for an address and opens it in a new tab in front of you. In the address prompt and in the
+bookmarks, `Alt+Enter` does the same. When you close such a tab with `x`, you get back to where you came
+from. `X` brings back up to ten closed tabs, one after the other, each with the pages that you can go back
+to.
+
+Pages in the other tabs load while you read, and pause for a moment whenever you press a key. When they have
+loaded, they stand still until you go there. If more than eight tabs that you do not see have pages with
+scripts, Ocelot ends the one that you have not visited for the longest time, and loads it again when you go
+there. It never does that to a page where you have entered something.
+
+`q` asks before it closes several tabs, and `Ctrl+C` quits at once.
 
 ### Searching the web
 

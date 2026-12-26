@@ -335,7 +335,23 @@ pub enum Action {
     /// Use a form control.
     Use(#[serde(with = "crate::dom::id")] NodeId),
     /// Let the page's scripts decide what a click does.
-    Click(#[serde(with = "crate::dom::id")] NodeId),
+    Click {
+        #[serde(with = "crate::dom::id")]
+        node: NodeId,
+        /// Where it leads as the page wrote it, if it is a link.
+        address: Option<String>,
+    },
+}
+
+impl Action {
+    /// Where a link leads.
+    pub fn address(&self) -> Option<&str> {
+        match self {
+            Self::Open { address, .. } => Some(address),
+            Self::Click { address, .. } => address.as_deref(),
+            Self::Use(_) => None,
+        }
+    }
 }
 
 /// A part of the grid. It is at least one cell large, except for something in a frame that is out of
@@ -1627,8 +1643,15 @@ impl<'a> Painter<'a> {
                 if href.is_none() && control.is_none() && !(scripted.is_clickable)(node) {
                     return None;
                 }
-                let action = if is_field { Action::Use } else { Action::Click };
-                (node.id, action(node.id))
+                let action = if is_field {
+                    Action::Use(node.id)
+                } else {
+                    Action::Click {
+                        node: node.id,
+                        address: href.map(str::to_owned),
+                    }
+                };
+                (node.id, action)
             }
             (Some(href), _) => {
                 let action = Action::Open {

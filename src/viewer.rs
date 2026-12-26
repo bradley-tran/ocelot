@@ -1,6 +1,7 @@
 //! The interactive browser.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt::Write;
 use std::future::poll_fn;
 use std::io;
@@ -8,11 +9,12 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use blitz_traits::net::{Method, Request};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::{Instant, sleep, sleep_until};
 use url::{Position, Url};
@@ -37,8 +39,11 @@ use crate::screen::{Screen, fit, shorten_middle, width};
 use crate::settings::Settings;
 use crate::storage::site_name;
 use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View, Window};
+use tabs::{Tab, unseen_loaded};
 
-const KEYS: &str = "f:pick  Tab:type  /:find  i:image  o:open  s:scripts  H:back  q:quit";
+const KEYS: &str = "f:pick  F:in tab  Tab:type  /:find  o:open  s:scripts  H:back  q:quit";
+/// The same if there are several tabs.
+const TAB_KEYS: &str = "f:pick  F:in tab  J K:switch  x:close  /:find  o:open  H:back  q:quit";
 /// The same for a picture that the user has opened by itself.
 const PICTURE_KEYS: &str = "y:save  i:image viewer  H:back  q:quit";
 /// Black on light yellow, for the field or menu that the user is working in.
@@ -72,16 +77,21 @@ const MAX_QUESTIONS: usize = 5;
 
 pub struct Viewer {
     loader: Loader,
-    history: Vec<Entry>,
-    /// Position in the history. The history is empty until the first page has loaded.
-    current: usize,
+    /// The tab that the user sees.
+    tab: Tab,
+    /// The tabs before and after it.
+    others: Vec<Tab>,
+    /// How many of these come before it.
+    place: usize,
+    /// How many tabs the user has opened from this one since they came here.
+    opened: usize,
+    /// The tabs that can be brought back, and where they were.
+    closed: Vec<(usize, Tab)>,
     mode: Mode,
-    find: Option<Find>,
     /// What the user has searched for last, maybe on another page.
     last_find: String,
-    /// When something last arrived in a frame.
-    frame_came: Option<Instant>,
-    loading: Option<Loading>,
+    /// When the user last pressed a key.
+    last_key: Instant,
     /// An image on its way to another program.
     export: Option<Work<()>>,
     exports: Rc<RefCell<Exports>>,
@@ -91,15 +101,19 @@ pub struct Viewer {
     settings: Option<PathBuf>,
     /// The folder where the user has last chosen a file for a page, as they would type it.
     source: String,
-    /// A file that the user has not been asked about yet.
-    offer: Option<Box<Offer>>,
+    /// Files that the user has not been asked about yet.
+    offers: VecDeque<Box<Offer>>,
     downloads: Vec<Download>,
     bookmarks: Bookmarks,
     message: Option<String>,
+    /// A message that has to wait until the user is done with what they are typing.
+    unread: Option<String>,
     /// What the user has been asked since they last did something else than answer.
     questions: usize,
     cols: usize,
-    /// Rows for the page. The status bar takes one more.
+    /// All rows of the terminal.
+    height: usize,
+    /// Rows for the page. The status bar takes one more, and so does the bar with the tabs.
     rows: usize,
 }
 
@@ -123,7 +137,11 @@ enum Mode {
         hints: Vec<(String, Spot)>,
         typed: String,
     },
-    Address(Prompt),
+    Address {
+        prompt: Prompt,
+        /// Whether to open it in a new tab.
+        in_tab: bool,
+    },
     /// Typing what to search for on the page.
     Find {
         prompt: Prompt,
@@ -204,6 +222,8 @@ struct Loading {
     label: &'static str,
     target: Target,
     page: Work<Visit>,
+    /// Ends the loading early if the user wants to see what there is.
+    wanted: Option<Rc<Notify>>,
 }
 
 type Work<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
@@ -212,6 +232,8 @@ type Work<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hint {
     Action,
+    /// Links to open in a new tab.
+    Tab,
     Image,
 }
 
@@ -220,6 +242,8 @@ enum Hint {
 enum Target {
     New,
     Existing(usize),
+    /// Back to the current entry, where the user has seen it already.
+    Back,
 }
 
 #[derive(PartialEq, Debug)]
@@ -242,11 +266,11 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     viewer.settings = files::config_dir().ok().map(|dir| dir.join("settings"));
     match url {
         Some(url) => viewer.load(Request::get(url), Target::New, Reuse::Allowed),
-        None => viewer.mode = Mode::Address(Prompt::default()),
+        None => viewer.ask_address(Prompt::default(), false),
     }
     let mut refresh_at = Instant::now();
     loop {
-        viewer.offer_file();
+        viewer.give_news();
         viewer.tell_scroll();
         viewer.go_on_finding();
         screen.show(&viewer.frame()).map_err(explain)?;
@@ -272,9 +296,12 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
                 }
                 viewer.fit_page();
             }
-            result = finished(viewer.loading.as_mut().map(|loading| &mut loading.page)) => {
+            result = finished(viewer.tab.loading.as_mut().map(|loading| &mut loading.page)) => {
                 viewer.loaded(result);
                 refresh_at = Instant::now() + REFRESH;
+            }
+            (index, result) = unseen_loaded(&mut viewer.others, viewer.last_key) => {
+                viewer.loaded_unseen(index, result);
             }
             result = finished(viewer.export.as_mut()) => {
                 viewer.export = None;
@@ -371,23 +398,26 @@ impl Viewer {
         let mut viewer = Self {
             message: loader.problem(),
             loader,
-            history: Vec::new(),
-            current: 0,
+            tab: Tab::new(),
+            others: Vec::new(),
+            place: 0,
+            opened: 0,
+            closed: Vec::new(),
             mode: Mode::Normal,
-            find: None,
             last_find: String::new(),
-            frame_came: None,
-            loading: None,
+            last_key: Instant::now(),
             export: None,
             exports: Rc::default(),
             folder: None,
             settings: None,
             source: "~/".into(),
-            offer: None,
+            offers: VecDeque::new(),
             downloads: Vec::new(),
             bookmarks: Bookmarks::open(None),
+            unread: None,
             questions: 0,
             cols: 0,
+            height: 0,
             rows: 0,
         };
         viewer.resize(cols, rows);
@@ -396,7 +426,8 @@ impl Viewer {
 
     fn resize(&mut self, cols: u16, rows: u16) {
         self.cols = usize::from(cols).max(1);
-        self.rows = usize::from(rows).saturating_sub(1).max(1);
+        self.height = usize::from(rows);
+        self.fit_rows();
     }
 
     fn event(&mut self, event: Event) -> Flow {
@@ -406,7 +437,7 @@ impl Viewer {
                 let before = self.typed_text();
                 if let Mode::Files(_, picker) = &mut self.mode {
                     picker.paste(&text);
-                } else if let Mode::Address(prompt)
+                } else if let Mode::Address { prompt, .. }
                 | Mode::Find { prompt, .. }
                 | Mode::Bookmarks { filter: prompt, .. }
                 | Mode::Edit { prompt, .. }
@@ -435,6 +466,7 @@ impl Viewer {
 
     fn key(&mut self, key: KeyEvent) -> Flow {
         self.message = None;
+        self.last_key = Instant::now();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Flow::Quit;
         }
@@ -444,7 +476,7 @@ impl Viewer {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => return self.normal_key(key),
             Mode::Hints { kind, hints, typed } => self.hint_key(key, kind, hints, typed),
-            Mode::Address(prompt) => self.address_key(key, prompt),
+            Mode::Address { prompt, in_tab } => self.address_key(key, prompt, in_tab),
             Mode::Find { prompt, scroll } => self.find_key(key, prompt, scroll),
             Mode::Edit { field, prompt } => self.edit_key(key, field, prompt),
             Mode::Choose(menu) => self.menu_key(key, menu),
@@ -461,21 +493,22 @@ impl Viewer {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('q') if !self.is_busy() => return Flow::Quit,
+            KeyCode::Char('q') if !self.is_busy() && self.others.is_empty() => return Flow::Quit,
             KeyCode::Char('q') => self.mode = Mode::Confirm(Confirm::Quit),
-            KeyCode::Esc if self.loading.is_some() || self.export.is_some() => {
-                (self.loading, self.export) = (None, None);
+            KeyCode::Esc if self.tab.loading.is_some() || self.export.is_some() => {
+                (self.tab.loading, self.export) = (None, None);
+                self.drop_empty_tab();
             }
             KeyCode::Esc if self.frame_on_its_way().is_some() => {
                 if let Some(page) = self.page() {
                     page.borrow_mut().stop_frames();
                 }
             }
-            KeyCode::Esc if self.find.is_none() && self.next(|_| ()).is_some() => self.stay(),
-            KeyCode::Esc if self.find.is_none() && !self.downloads.is_empty() => {
+            KeyCode::Esc if self.tab.find.is_none() && self.next(|_| ()).is_some() => self.stay(),
+            KeyCode::Esc if self.tab.find.is_none() && !self.downloads.is_empty() => {
                 self.mode = Mode::Confirm(Confirm::StopSaving);
             }
-            KeyCode::Esc => self.find = None,
+            KeyCode::Esc => self.tab.find = None,
             KeyCode::Char('j') | KeyCode::Down => self.scroll_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.scroll_by(-1),
             KeyCode::Char('d') => self.scroll_by(self.rows as isize / 2),
@@ -492,29 +525,37 @@ impl Viewer {
             KeyCode::Char('R') => self.reload(Reuse::Renewed),
             KeyCode::Char('s') if !control => self.toggle(Switch::Scripts),
             KeyCode::Char('t') if !control => self.toggle(Switch::Trackers),
-            KeyCode::Char('o') => self.mode = Mode::Address(Prompt::default()),
+            KeyCode::Char('o') => self.ask_address(Prompt::default(), false),
+            KeyCode::Char('T') => self.ask_address(Prompt::default(), true),
+            KeyCode::Char('J') => self.step_tab(false),
+            KeyCode::Char('K') => self.step_tab(true),
+            KeyCode::Char(number @ '1'..='9') => self.switch_tab(number as usize - '1' as usize),
+            KeyCode::Char('x') if !control => self.close_tab(),
+            KeyCode::Char('X') => self.reopen_tab(),
             KeyCode::Char('O') => {
                 let url = self
+                    .tab
                     .history
-                    .get(self.current)
+                    .get(self.tab.current)
                     .map(|entry| address::editable(&entry.url));
-                self.mode = Mode::Address(Prompt::new(url.unwrap_or_default()));
+                self.ask_address(Prompt::new(url.unwrap_or_default()), false);
             }
             KeyCode::Char('m') if !control => self.toggle_bookmark(),
             KeyCode::Char('M') => self.show_bookmarks(),
             KeyCode::Char('/') => {
-                if let Some(entry) = self.history.get(self.current) {
+                if let Some(entry) = self.tab.history.get(self.tab.current) {
                     self.mode = Mode::Find {
                         prompt: Prompt::default(),
                         scroll: entry.scroll,
                     };
-                    self.find = None;
+                    self.tab.find = None;
                     self.load_all_frames();
                 }
             }
             KeyCode::Char('n') if !control => self.find_next(false),
             KeyCode::Char('N') => self.find_next(true),
             KeyCode::Char('f') => self.show_hints(Hint::Action),
+            KeyCode::Char('F') => self.show_hints(Hint::Tab),
             KeyCode::Char('i') if self.picture(|_| ()).is_some() => self.export_picture(),
             KeyCode::Char('i') => self.show_hints(Hint::Image),
             KeyCode::Char('y') if !control => self.save_picture(),
@@ -608,7 +649,7 @@ impl Viewer {
     /// Starts typing in the text field after or before the given one. Without one, it starts with
     /// the first that is not above the screen.
     fn next_field(&mut self, from: Option<Element>, back: bool) {
-        let Some(entry) = self.history.get(self.current) else {
+        let Some(entry) = self.tab.history.get(self.tab.current) else {
             return;
         };
         let Some(page) = &entry.page else { return };
@@ -717,7 +758,7 @@ impl Viewer {
     /// Goes to another page in a frame. The user can come back from there.
     fn go_in_frame(&mut self, from: FrameId, frame: FrameId, request: Request) {
         let Some(page) = self.page() else { return };
-        let entry = &self.history[self.current];
+        let entry = &self.tab.history[self.tab.current];
         let mut scroll = entry.scroll;
         let entry = |scroll| Entry {
             url: entry.url.clone(),
@@ -855,7 +896,8 @@ impl Viewer {
     }
 
     fn toggle_bookmark(&mut self) {
-        let (Some(entry), Some(page)) = (self.history.get(self.current), self.page()) else {
+        let (Some(entry), Some(page)) = (self.tab.history.get(self.tab.current), self.page())
+        else {
             return;
         };
         let result = self.bookmarks.toggle(&entry.url, &page.borrow().title);
@@ -884,7 +926,9 @@ impl Viewer {
         let (count, url) = (shown.len(), shown.get(picked).map(|mark| mark.url.clone()));
         match (key.code, url) {
             (KeyCode::Esc, _) => return,
-            (KeyCode::Enter, Some(url)) => return self.open(url),
+            (KeyCode::Enter, Some(url)) => {
+                return self.open_in(url, key.modifiers.contains(KeyModifiers::ALT));
+            }
             (KeyCode::Delete, Some(url)) => {
                 let result = self.bookmarks.remove(&url);
                 self.report(result);
@@ -913,26 +957,32 @@ impl Viewer {
         }
     }
 
-    fn address_key(&mut self, key: KeyEvent, mut prompt: Prompt) {
+    fn ask_address(&mut self, prompt: Prompt, in_tab: bool) {
+        self.mode = Mode::Address { prompt, in_tab };
+    }
+
+    fn address_key(&mut self, key: KeyEvent, mut prompt: Prompt, in_tab: bool) {
         match key.code {
             KeyCode::Esc => return,
             KeyCode::Enter => match self.wanted(prompt.text()) {
-                Ok(url) => return self.open(url),
+                Ok(url) => {
+                    return self.open_in(url, in_tab || key.modifiers.contains(KeyModifiers::ALT));
+                }
                 Err(message) => self.message = Some(message),
             },
             _ => prompt.key(key),
         }
-        self.mode = Mode::Address(prompt);
+        self.ask_address(prompt, in_tab);
     }
 
     fn find_key(&mut self, key: KeyEvent, mut prompt: Prompt, scroll: usize) {
         match key.code {
             KeyCode::Esc => {
-                self.find = None;
+                self.tab.find = None;
                 self.scroll_to(scroll);
             }
             KeyCode::Enter => {
-                if let Some(find) = &self.find {
+                if let Some(find) = &self.tab.find {
                     self.last_find = find.text.clone();
                     self.check_found();
                 }
@@ -950,7 +1000,7 @@ impl Viewer {
     fn find_typed(&mut self) {
         if let Mode::Find { prompt, scroll } = &self.mode {
             let (text, scroll) = (prompt.text().to_owned(), *scroll);
-            if self.find.as_ref().map_or("", |find| &find.text) != text {
+            if self.tab.find.as_ref().map_or("", |find| &find.text) != text {
                 self.scroll_to(scroll);
                 self.start_find(text);
                 self.find_step(false);
@@ -960,7 +1010,7 @@ impl Viewer {
 
     /// Goes to the next place that has what the user has searched for, or to the previous one.
     fn find_next(&mut self, back: bool) {
-        if self.find.is_none() {
+        if self.tab.find.is_none() {
             if self.last_find.is_empty() {
                 self.message = Some("Press / to search for text on this page".into());
                 return;
@@ -973,8 +1023,8 @@ impl Viewer {
 
     fn start_find(&mut self, text: String) {
         self.load_all_frames();
-        let entry = self.history.get(self.current);
-        self.find = (!text.trim().is_empty()).then_some(Find {
+        let entry = self.tab.history.get(self.tab.current);
+        self.tab.find = (!text.trim().is_empty()).then_some(Find {
             text,
             found: Vec::new(),
             current: None,
@@ -998,13 +1048,14 @@ impl Viewer {
         let is_coming = page.is_some_and(|page| page.borrow().has_frames_on_their_way());
         is_coming
             || self
+                .tab
                 .frame_came
                 .is_some_and(|when| when.elapsed() < SETTLING)
     }
 
     /// Whether the user waits for a search that depends on frames.
     fn is_searching_frames(&self) -> bool {
-        let find = self.find.as_ref();
+        let find = self.tab.find.as_ref();
         find.is_some_and(|find| find.is_awaited && find.found.is_empty())
     }
 
@@ -1012,8 +1063,12 @@ impl Viewer {
     fn go_on_finding(&mut self) {
         self.update_find(0);
         let is_loading = self.is_loading_frames();
-        let scroll = self.history.get(self.current).map(|entry| entry.scroll);
-        let Some(find) = &self.find else { return };
+        let scroll = self
+            .tab
+            .history
+            .get(self.tab.current)
+            .map(|entry| entry.scroll);
+        let Some(find) = &self.tab.find else { return };
         if find.found.is_empty() {
             if find.is_awaited && !is_loading {
                 self.check_found();
@@ -1028,7 +1083,12 @@ impl Viewer {
     fn update_find(&mut self, moved: isize) {
         let Some(page) = self.page() else { return };
         let page = page.borrow();
-        let Some(find) = self.find.as_mut().filter(|f| f.drawing != page.drawings) else {
+        let Some(find) = self
+            .tab
+            .find
+            .as_mut()
+            .filter(|f| f.drawing != page.drawings)
+        else {
             return;
         };
         let found = find::find(&page.painting.grid, &find.text);
@@ -1047,11 +1107,16 @@ impl Viewer {
 
     fn find_step(&mut self, back: bool) {
         self.update_find(0);
-        let Some(top) = self.history.get(self.current).map(|entry| entry.scroll) else {
+        let Some(top) = self
+            .tab
+            .history
+            .get(self.tab.current)
+            .map(|entry| entry.scroll)
+        else {
             return;
         };
         let shows_found = self.shows_found();
-        let Some(find) = self.find.as_mut().filter(|find| !find.found.is_empty()) else {
+        let Some(find) = self.tab.find.as_mut().filter(|find| !find.found.is_empty()) else {
             return;
         };
         let (found, count) = (&find.found, find.found.len());
@@ -1072,7 +1137,7 @@ impl Viewer {
 
     /// The rows of the place that the search has got to.
     fn found_rows(&self) -> Option<Range<usize>> {
-        let find = self.find.as_ref()?;
+        let find = self.tab.find.as_ref()?;
         let found = &find.found[find.current?];
         let (last, _) = found.parts.last()?;
         Some(found.row()..last + 1)
@@ -1080,7 +1145,11 @@ impl Viewer {
 
     /// Whether the place that the search has got to is on screen.
     fn shows_found(&self) -> bool {
-        let top = self.history.get(self.current).map_or(0, |e| e.scroll);
+        let top = self
+            .tab
+            .history
+            .get(self.tab.current)
+            .map_or(0, |e| e.scroll);
         let rows = self.found_rows();
         rows.is_some_and(|rows| (top..top + self.rows).contains(&rows.start))
     }
@@ -1088,7 +1157,7 @@ impl Viewer {
     /// Goes on with the search after the content of the page has moved. Takes the row that was at the
     /// top of the screen before.
     fn follow_found(&mut self, before: usize, shows_found: bool) {
-        let now = self.history[self.current].scroll;
+        let now = self.tab.history[self.tab.current].scroll;
         self.update_find(now as isize - before as isize);
         if shows_found {
             self.show_found();
@@ -1104,22 +1173,28 @@ impl Viewer {
     /// Ends the search if the page does not have what the user searches for.
     fn check_found(&mut self) {
         let is_loading = self.is_loading_frames();
-        if let Some(find) = self.find.as_mut().filter(|_| is_loading) {
+        if let Some(find) = self.tab.find.as_mut().filter(|_| is_loading) {
             find.is_awaited = true;
             return;
         }
-        if let Some(find) = self.find.take_if(|find| find.found.is_empty()) {
+        if let Some(find) = self.tab.find.take_if(|find| find.found.is_empty()) {
             self.message = Some(format!("This page does not have “{}”", find.text.trim()));
         }
     }
 
     fn show_hints(&mut self, kind: Hint) {
-        let Some(entry) = self.history.get(self.current) else {
+        let Some(entry) = self.tab.history.get(self.tab.current) else {
             return;
         };
         let Some(page) = &entry.page else { return };
         let rows = entry.scroll..entry.scroll + self.rows;
+        let leads_on = |spot: &Spot| matches!(self.link(*spot), Some(Ok(_)));
         let (spots, nothing) = match kind {
+            Hint::Tab => {
+                let mut spots = page.borrow().painting.grid.actions_in(rows);
+                spots.retain(leads_on);
+                (spots, "No links on this screen")
+            }
             Hint::Action => (
                 page.borrow().painting.grid.actions_in(rows),
                 "No links or fields on this screen",
@@ -1158,6 +1233,7 @@ impl Viewer {
                 if let Some((_, spot)) = hints.iter().find(|(label, _)| *label == typed) {
                     return match kind {
                         Hint::Action => self.pick(*spot),
+                        Hint::Tab => self.pick_in_tab(*spot),
                         Hint::Image => self.show_image(*spot),
                     };
                 }
@@ -1170,6 +1246,27 @@ impl Viewer {
         self.mode = Mode::Hints { kind, hints, typed };
     }
 
+    /// The request for the page that a link leads to. Gives nothing if this is not a link.
+    fn link(&self, spot: Spot) -> Option<Result<Request, String>> {
+        let page = self.page()?;
+        let page = page.borrow();
+        let (frame, action) = page.painting.action(spot.id)?;
+        let address = action.address()?;
+        // A frame without a page can still say what belongs there.
+        let part = page.part(frame).unwrap_or(&page);
+        let target = part.resolve(address);
+        Some(target.map(|url| forms::follow(&part.url, url)))
+    }
+
+    /// Opens a link in a tab for later.
+    fn pick_in_tab(&mut self, spot: Spot) {
+        match self.link(spot) {
+            Some(Ok(request)) => self.open_tab(request, false),
+            Some(Err(message)) => self.message = Some(message),
+            None => {}
+        }
+    }
+
     /// Follows a link or uses a control.
     fn pick(&mut self, spot: Spot) {
         let Some(page) = self.page() else { return };
@@ -1178,22 +1275,16 @@ impl Viewer {
             None => return,
         };
         match action {
-            Action::Open { address, window } => {
-                let request = {
-                    let page = page.borrow();
-                    // A frame without a page can still say what belongs there.
-                    let part = page.part(frame).unwrap_or(&page);
-                    let target = part.resolve(&address);
-                    target.map(|url| forms::follow(&part.url, url))
-                };
-                match (request, self.frame_named(frame, &window)) {
-                    (Ok(request), Some(to)) => self.go_in_frame(frame, to, request),
-                    (Ok(request), None) => self.go_to(request),
-                    (Err(message), _) => self.message = Some(message),
+            Action::Open { window, .. } => {
+                match (self.link(spot), self.frame_named(frame, &window)) {
+                    (Some(Ok(request)), Some(to)) => self.go_in_frame(frame, to, request),
+                    (Some(Ok(request)), None) => self.go_to(request),
+                    (Some(Err(message)), _) => self.message = Some(message),
+                    (None, _) => {}
                 }
             }
             Action::Use(node) => self.use_control(Element { frame, node }),
-            Action::Click(node) => page.borrow_mut().tell(frame, ToPage::Click(node)),
+            Action::Click { node, .. } => page.borrow_mut().tell(frame, ToPage::Click(node)),
         }
     }
 
@@ -1243,6 +1334,15 @@ impl Viewer {
         }
     }
 
+    /// Goes to an address here or in a new tab.
+    fn open_in(&mut self, url: Url, in_tab: bool) {
+        if in_tab {
+            self.open_tab(Request::get(url), true);
+        } else {
+            self.open(url);
+        }
+    }
+
     /// Goes to an address, without loading anything if it is a part of the current page.
     fn open(&mut self, url: Url) {
         self.go_to(Request::get(url));
@@ -1253,7 +1353,7 @@ impl Viewer {
         let url = request.url.clone();
         // Pages with scripts can do anything with their address, so they start again.
         let is_still = |page: &Rc<RefCell<Page>>| !page.borrow().is_live();
-        let same_page = self.history.get(self.current).filter(|entry| {
+        let same_page = self.tab.history.get(self.tab.current).filter(|entry| {
             entry.page.as_ref().is_some_and(is_still)
                 && url.fragment().is_some()
                 && entry.url[..Position::AfterQuery] == url[..Position::AfterQuery]
@@ -1283,15 +1383,19 @@ impl Viewer {
         }
     }
 
-    fn load(&mut self, request: Request, target: Target, reuse: Reuse) {
-        let manner = Manner {
+    fn manner(&self, reuse: Reuse) -> Manner {
+        Manner {
             cols: self.cols,
             rows: self.rows,
             patience: IMAGE_PATIENCE,
             scripts: Allow::Chosen,
             reuse,
-        };
-        self.loading = Some(Loading {
+        }
+    }
+
+    fn load(&mut self, request: Request, target: Target, reuse: Reuse) {
+        let manner = self.manner(reuse);
+        self.tab.loading = Some(Loading {
             url: request.url.clone(),
             label: if request.method == Method::POST {
                 "Sending the form to"
@@ -1300,19 +1404,20 @@ impl Viewer {
             },
             target,
             page: Box::pin(self.loader.clone().visit(request, manner)),
+            wanted: None,
         });
     }
 
     /// Loads the current page again.
     fn reload(&mut self, reuse: Reuse) {
-        match self.history.get(self.current) {
+        match self.tab.history.get(self.tab.current) {
             Some(entry) if entry.is_answer => {
                 self.message =
                     Some("This page answers a form. Go back to send the form again".into());
             }
             Some(entry) => {
                 let request = Request::get(entry.url.clone());
-                self.load(request, Target::Existing(self.current), reuse);
+                self.load(request, Target::Existing(self.tab.current), reuse);
             }
             None => {}
         }
@@ -1320,7 +1425,7 @@ impl Viewer {
 
     /// Turns something on or off for the site of the current page, and loads it again.
     fn toggle(&mut self, switch: Switch) {
-        let Some(entry) = self.history.get(self.current) else {
+        let Some(entry) = self.tab.history.get(self.tab.current) else {
             return;
         };
         let (mut url, mut is_answer) = (entry.url.clone(), entry.is_answer);
@@ -1355,9 +1460,9 @@ impl Viewer {
             ));
             return;
         }
-        let target = Target::Existing(self.current);
+        let target = Target::Existing(self.tab.current);
         self.load(Request::get(url), target, Reuse::Allowed);
-        if let Some(loading) = &mut self.loading {
+        if let Some(loading) = &mut self.tab.loading {
             loading.label = match (switch, is_on) {
                 (Switch::Scripts, true) => "Loading with scripts:",
                 (Switch::Scripts, false) => "Loading without scripts:",
@@ -1372,7 +1477,7 @@ impl Viewer {
         let Some(page) = self.page() else { return };
         let is_other = matches!(news, News::Arrived | News::Crashed);
         if matches!(news, News::Arrived) {
-            self.frame_came = Some(Instant::now());
+            self.tab.frame_came = Some(Instant::now());
         }
         let rest = page.borrow_mut().take_news(frame, news);
         if is_other && self.active().is_some_and(|field| field.frame == frame) {
@@ -1389,6 +1494,9 @@ impl Viewer {
                     Some("This page has stopped working. Press r to load it again".into());
             }
             Some(News::Arrived | News::Next(_)) | None => self.scroll_by(0),
+        }
+        if page.borrow().is_finished() {
+            self.tab.came = None;
         }
     }
 
@@ -1416,7 +1524,7 @@ impl Viewer {
                 let state = page.borrow_mut().live_state(frame);
                 let is_touched = state.is_some_and(|(is_touched, _)| is_touched);
                 let target = if is_replacement {
-                    Target::Existing(self.current)
+                    Target::Existing(self.tab.current)
                 } else {
                     Target::New
                 };
@@ -1438,15 +1546,15 @@ impl Viewer {
             } => {
                 let Ok(url) = Url::parse(&url) else { return };
                 page.borrow_mut().url = url.clone();
-                let own = self.history.iter().filter(|entry| {
+                let own = self.tab.history.iter().filter(|entry| {
                     let other = entry.page.as_ref();
                     other.is_some_and(|other| Rc::ptr_eq(other, &page))
                 });
                 if is_replacement || own.count() >= MAX_ENTRIES {
-                    let entry = &mut self.history[self.current];
+                    let entry = &mut self.tab.history[self.tab.current];
                     (entry.url, entry.state) = (url, state);
                 } else {
-                    let scroll = self.history[self.current].scroll;
+                    let scroll = self.tab.history[self.tab.current].scroll;
                     self.push(Entry {
                         url,
                         page: Some(page),
@@ -1458,8 +1566,8 @@ impl Viewer {
                 }
             }
             FromPage::Go(steps) => {
-                let target = self.current.checked_add_signed(steps as isize);
-                if target.is_some_and(|target| target < self.history.len()) {
+                let target = self.tab.current.checked_add_signed(steps as isize);
+                if target.is_some_and(|target| target < self.tab.history.len()) {
                     self.go(steps as isize);
                 }
             }
@@ -1494,7 +1602,7 @@ impl Viewer {
     fn show_view(&mut self, page: &Rc<RefCell<Page>>, frame: FrameId, view: View) {
         let (focus, handled) = (view.focus, view.handled);
         let shows_found = (view.scroll.is_none() || frame != 0) && self.shows_found();
-        let entry = &mut self.history[self.current];
+        let entry = &mut self.tab.history[self.tab.current];
         let before = entry.scroll;
         entry.scroll = page.borrow_mut().show_in(frame, view, before);
         self.follow_found(before, shows_found);
@@ -1580,10 +1688,17 @@ impl Viewer {
         self.mode = Mode::Question { frame, text, reply };
     }
 
-    /// Asks whether to save the file that the user has come to, once they have time for it.
-    fn offer_file(&mut self) {
+    /// Tells the user what has happened, and asks whether to save the files that they have come to, once
+    /// they have time for it.
+    fn give_news(&mut self) {
+        if self.can_notice()
+            && self.message.is_none()
+            && let Some(message) = self.unread.take()
+        {
+            self.message = Some(message);
+        }
         if let Mode::Normal = self.mode
-            && let Some(offer) = self.offer.take()
+            && let Some(offer) = self.offers.pop_front()
         {
             self.mode = Mode::Confirm(Confirm::Save(offer));
         }
@@ -1682,6 +1797,10 @@ impl Viewer {
                 let unsaved = format!("{} {verb} not saved yet", self.unsaved());
                 // Either can come to its end while the user thinks about it.
                 let what = match (self.downloads.is_empty(), self.sent()) {
+                    (true, None) if !self.others.is_empty() => {
+                        let count = self.others.len() + 1;
+                        return format!("{count} tabs are open. Quit?{KEYS}");
+                    }
                     (true, None) => return format!("Everything is done now. Quit?{KEYS}"),
                     (true, Some(percent)) => format!("The upload is at {percent}%"),
                     (false, None) => unsaved,
@@ -1708,7 +1827,7 @@ impl Viewer {
 
     /// Whether the user is only reading, so that the page may go to another one by itself.
     fn is_idle(&self) -> bool {
-        matches!(self.mode, Mode::Normal) && self.find.is_none() && self.loading.is_none()
+        matches!(self.mode, Mode::Normal) && self.tab.find.is_none() && self.tab.loading.is_none()
     }
 
     /// Looks at where the current page goes by itself.
@@ -1719,7 +1838,7 @@ impl Viewer {
     /// Goes where the current page wants to go by itself. Going back leads to the page before it, because
     /// this one would only send the user on again.
     fn go_on(&mut self, request: Request) {
-        self.load(request, Target::Existing(self.current), Reuse::Allowed);
+        self.load(request, Target::Existing(self.tab.current), Reuse::Allowed);
     }
 
     /// Stops the current page from going anywhere by itself.
@@ -1740,7 +1859,7 @@ impl Viewer {
 
     /// Tells a page with scripts what is on screen.
     fn tell_scroll(&mut self) {
-        if let Some(entry) = self.history.get(self.current)
+        if let Some(entry) = self.tab.history.get(self.tab.current)
             && let Some(page) = &entry.page
         {
             page.borrow_mut().look(entry.scroll, self.rows);
@@ -1749,9 +1868,9 @@ impl Viewer {
 
     /// Ends what the user was doing on the page that is about to go off screen.
     fn leave_page(&mut self) {
-        self.find = None;
+        self.tab.find = None;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
-            mode @ (Mode::Address(_) | Mode::Bookmarks { .. } | Mode::Confirm(_)) => {
+            mode @ (Mode::Address { .. } | Mode::Bookmarks { .. } | Mode::Confirm(_)) => {
                 self.mode = mode;
             }
             Mode::Edit { field, prompt } => self.keep_text(field, &prompt),
@@ -1761,22 +1880,38 @@ impl Viewer {
     }
 
     fn loaded(&mut self, result: Result<Visit, String>) {
-        let Some(loading) = self.loading.take() else {
+        let Some(loading) = self.tab.loading.take() else {
             return;
         };
         let page = match result {
             Ok(Visit::Page(page)) => *page,
-            Ok(Visit::File(offer)) => return self.offer_from_page(offer),
+            Ok(Visit::File(offer)) => {
+                self.offer_from_page(offer);
+                return self.drop_empty_tab();
+            }
             Err(message) => {
                 self.message = Some(message);
-                return;
+                return self.drop_empty_tab();
             }
         };
+        if loading.target == Target::Back {
+            self.tab.take_in(page, loading.target, true);
+            return self.fit_page();
+        }
         self.leave_page();
         self.questions = 0;
+        if let Some(note) = self.about(&page) {
+            self.message = Some(note);
+        }
+        self.tab.take_in(page, loading.target, true);
+        self.fit_page();
+    }
+
+    /// What the user should know about a page that has loaded.
+    fn about(&self, page: &Page) -> Option<String> {
         let problem = page.problem.clone();
         if let Some(problem) = problem.or_else(|| self.loader.problem()) {
-            self.message = Some(problem);
+            Some(problem)
         } else if page.needs_scripts() || page.with_scripts.is_some() {
             // What a site has for browsers without scripts can be a poor copy.
             let about = if page.needs_scripts() {
@@ -1785,37 +1920,10 @@ impl Viewer {
                 "For browsers without scripts"
             };
             let site = site_name(page.with_scripts.as_ref().unwrap_or(&page.url));
-            self.message = Some(format!("{about}. Press s to turn them on for {site}"));
+            Some(format!("{about}. Press s to turn them on for {site}"))
+        } else {
+            None
         }
-        let (url, is_answer) = (page.url.clone(), page.is_answer);
-        let row = fragment_row(&page, &url).unwrap_or(0);
-        let page = Some(Rc::new(RefCell::new(page)));
-        match loading.target {
-            Target::Existing(index) if index < self.history.len() => {
-                let entry = &mut self.history[index];
-                if entry.url != url {
-                    entry.scroll = row;
-                }
-                *entry = Entry {
-                    url,
-                    page,
-                    scroll: entry.scroll,
-                    is_answer,
-                    state: 0,
-                    frames: Vec::new(),
-                };
-                self.visit(index);
-            }
-            _ => self.push(Entry {
-                url,
-                page,
-                scroll: row,
-                is_answer,
-                state: 0,
-                frames: Vec::new(),
-            }),
-        }
-        self.fit_page();
     }
 
     fn offer_from_page(&mut self, offer: Box<Offer>) {
@@ -1826,30 +1934,21 @@ impl Viewer {
             let message = "This page keeps offering files, so the answer is no";
             self.message = Some(message.into());
         } else {
-            self.offer = Some(offer);
+            self.offers.push_back(offer);
         }
     }
 
-    /// Notes where the frames of the current page are, so that the user can come back to that.
-    fn note_frames(&mut self) {
-        if let Some(page) = self.page() {
-            self.history[self.current].frames = page.borrow().frame_places();
-        }
-    }
-
-    /// Adds an entry after the current one, replacing everything that came after it.
     fn push(&mut self, entry: Entry) {
-        self.note_frames();
-        self.history.truncate(self.current + 1);
-        self.history.push(entry);
-        self.visit(self.history.len() - 1);
+        self.tab.push(entry, true);
+        self.fit_page();
     }
 
     fn go(&mut self, by: isize) {
         let target = self
+            .tab
             .current
             .checked_add_signed(by)
-            .filter(|i| *i < self.history.len());
+            .filter(|i| *i < self.tab.history.len());
         let Some(index) = target else {
             self.message = Some(
                 if by < 0 {
@@ -1861,14 +1960,14 @@ impl Viewer {
             );
             return;
         };
-        self.loading = None;
-        if let Some(page) = self.history[index].page.clone() {
+        self.tab.loading = None;
+        if let Some(page) = self.tab.history[index].page.clone() {
             let is_same = self.page().is_some_and(|other| Rc::ptr_eq(&page, &other));
             if !is_same {
                 self.leave_page();
             }
-            self.note_frames();
-            let entry = &self.history[index];
+            self.tab.note_frames();
+            let entry = &self.tab.history[index];
             let mut page = page.borrow_mut();
             if page.url != entry.url
                 && let Some(live) = page.as_live()
@@ -1883,34 +1982,21 @@ impl Viewer {
                 page.borrow_mut().restore_places(&places);
             }
         } else {
-            let request = Request::get(self.history[index].url.clone());
-            self.load(request, Target::Existing(index), Reuse::Allowed);
+            self.load_entry(index);
         }
     }
 
     fn visit(&mut self, index: usize) {
-        self.current = index;
-        let current = self.page();
-        let mut kept = Vec::new();
-        for (other, entry) in self.history.iter().enumerate() {
-            let Some(page) = &entry.page else { continue };
-            let is_current = current.as_ref().is_some_and(|c| Rc::ptr_eq(c, page));
-            page.borrow_mut().set_shown(is_current);
-            let is_live = page.borrow().is_live();
-            let distance = if is_live { KEPT_LIVE } else { KEPT_PAGES };
-            // The answer to a form could only be loaded again by sending the form again.
-            if other.abs_diff(index) <= distance || entry.is_answer {
-                kept.push(page.clone());
-            }
-        }
-        for entry in &mut self.history {
-            // All entries of a page have to stay, or going back to one would start it again.
-            entry
-                .page
-                .take_if(|page| !kept.iter().any(|kept| Rc::ptr_eq(kept, page)));
-        }
+        self.tab.visit(index, true);
         self.fit_page();
-        self.scroll_by(0);
+    }
+
+    /// Loads the page of an entry again.
+    fn load_entry(&mut self, index: usize) {
+        if let Some(entry) = self.tab.history.get(index) {
+            let request = Request::get(entry.url.clone());
+            self.load(request, Target::Existing(index), Reuse::Allowed);
+        }
     }
 
     /// Lays the current page out again if the terminal's size has changed.
@@ -1929,7 +2015,7 @@ impl Viewer {
     fn refresh(&mut self) {
         let Some(page) = self.page() else { return };
         let shows_found = self.shows_found();
-        let entry = &mut self.history[self.current];
+        let entry = &mut self.tab.history[self.tab.current];
         let before = entry.scroll;
         match page.borrow_mut().refit(self.cols, self.rows, entry.scroll) {
             Ok(row) => entry.scroll = row,
@@ -1965,7 +2051,7 @@ impl Viewer {
 
     /// Scrolls to the field or menu that the user is working in, if it is not on screen.
     fn show_active(&mut self) {
-        let Some(entry) = self.history.get(self.current) else {
+        let Some(entry) = self.tab.history.get(self.tab.current) else {
             return;
         };
         let rows = self.active().and_then(|control| {
@@ -1979,7 +2065,7 @@ impl Viewer {
 
     /// Scrolls to some rows if they are not on screen.
     fn show_rows(&mut self, rows: Range<usize>) {
-        let Some(entry) = self.history.get(self.current) else {
+        let Some(entry) = self.tab.history.get(self.tab.current) else {
             return;
         };
         let is_visible = rows.start >= entry.scroll
@@ -1998,7 +2084,7 @@ impl Viewer {
     }
 
     fn page(&self) -> Option<Rc<RefCell<Page>>> {
-        self.history.get(self.current)?.page.clone()
+        self.tab.page()
     }
 
     fn last_scroll(&self) -> usize {
@@ -2012,7 +2098,7 @@ impl Viewer {
     }
 
     fn scroll_by(&mut self, rows: isize) {
-        if let Some(entry) = self.history.get(self.current) {
+        if let Some(entry) = self.tab.history.get(self.tab.current) {
             self.scroll_to(entry.scroll.saturating_add_signed(rows));
         }
     }
@@ -2023,7 +2109,7 @@ impl Viewer {
             return;
         }
         let last = self.last_scroll();
-        if let Some(entry) = self.history.get_mut(self.current) {
+        if let Some(entry) = self.tab.history.get_mut(self.tab.current) {
             entry.scroll = row.min(last);
         }
     }
@@ -2031,7 +2117,7 @@ impl Viewer {
     /// Everything on screen, as text and terminal commands.
     fn frame(&self) -> String {
         let mut out = String::from("\x1b[?25l\x1b[0m");
-        let entry = self.history.get(self.current);
+        let entry = self.tab.history.get(self.tab.current);
         let page = self.page();
         let list = self.bookmark_rows().or_else(|| self.file_rows());
         for row in 0..self.rows {
@@ -2063,12 +2149,20 @@ impl Viewer {
             }
         }
         let field_cursor = self.write_active(&mut out);
-        let _ = write!(out, "\x1b[{};1H\x1b[0;7m", self.rows + 1);
+        if self.has_bar() {
+            let _ = write!(out, "\x1b[{};1H{}", self.rows + 1, self.bar());
+        }
+        let _ = write!(out, "\x1b[{};1H\x1b[0;7m", self.status_row() + 1);
         let cursor = self.write_status(&mut out).or(field_cursor);
         if let Some((row, col)) = cursor {
             let _ = write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1);
         }
         out
+    }
+
+    /// The row of the status bar.
+    fn status_row(&self) -> usize {
+        self.rows + usize::from(self.has_bar())
     }
 
     /// The part of the list of bookmarks that is on screen, if the user is looking at it.
@@ -2120,14 +2214,14 @@ impl Viewer {
 
     /// Marks what the user has searched for.
     fn write_found(&self, out: &mut String) {
-        let (Some(find), Some(page)) = (&self.find, self.page()) else {
+        let (Some(find), Some(page)) = (&self.tab.find, self.page()) else {
             return;
         };
         if let Mode::Bookmarks { .. } | Mode::Files(..) = self.mode {
             return;
         }
         let page = page.borrow();
-        let top = self.history[self.current].scroll;
+        let top = self.tab.history[self.tab.current].scroll;
         for (index, found) in find.found.iter().enumerate() {
             let is_current = find.current == Some(index);
             let style = if is_current { FOUND_CURRENT } else { FOUND };
@@ -2146,7 +2240,7 @@ impl Viewer {
     fn write_active(&self, out: &mut String) -> Option<(usize, usize)> {
         let page = self.page()?;
         let page = page.borrow();
-        let top = self.history.get(self.current)?.scroll;
+        let top = self.tab.history.get(self.tab.current)?.scroll;
         let area = page.field_area(self.active()?)?;
         let rows = area.rows.start.max(top)..area.rows.end.min(top + self.rows);
         if rows.is_empty() || area.cols.is_empty() {
@@ -2208,7 +2302,7 @@ impl Viewer {
     /// Draws the status bar. Gives the row and column of the cursor if it belongs there.
     fn write_status(&self, out: &mut String) -> Option<(usize, usize)> {
         let question;
-        let count = self.find.as_ref().map(|find| match find.current {
+        let count = self.tab.find.as_ref().map(|find| match find.current {
             _ if find.found.is_empty() && self.is_loading_frames() => "Still loading ".to_owned(),
             _ if find.found.is_empty() => "Not found ".to_owned(),
             Some(current) => format!("{} of {} ", current + 1, find.found.len()),
@@ -2216,8 +2310,13 @@ impl Viewer {
         });
         let count = count.unwrap_or_default();
         let prompt = match &self.mode {
-            Mode::Address(prompt) => {
-                Some((" Go to: ", prompt, "An address, or words to search for "))
+            Mode::Address { prompt, in_tab } => {
+                let label = if *in_tab {
+                    " In a new tab: "
+                } else {
+                    " Go to: "
+                };
+                Some((label, prompt, "An address, or words to search for "))
             }
             Mode::Find { prompt, .. } => Some((" Find: ", prompt, count.as_str())),
             Mode::Question {
@@ -2266,9 +2365,9 @@ impl Viewer {
             out.push_str(help);
             out.push_str("\x1b[0m");
             let col = width(label) + view.cursor.1;
-            return Some((self.rows, col.min(self.cols - 1)));
+            return Some((self.status_row(), col.min(self.cols - 1)));
         }
-        let entry = self.history.get(self.current);
+        let entry = self.tab.history.get(self.tab.current);
         let position = match (entry, self.last_scroll()) {
             (None, _) => String::new(),
             (_, 0) => "All".into(),
@@ -2283,6 +2382,7 @@ impl Viewer {
         let is_asking = matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_));
         let (keys, enough) = match self.picture(|_| ()) {
             Some(()) => (PICTURE_KEYS, 80),
+            None if self.has_bar() => (TAB_KEYS, 110),
             None => (KEYS, 110),
         };
         if self.cols >= enough && self.message.is_none() && !is_asking {
@@ -2295,7 +2395,7 @@ impl Viewer {
             self.confirm_text(what, space.saturating_sub(1))
         } else if let Some(message) = &self.message {
             message.clone()
-        } else if let Some(loading) = &self.loading {
+        } else if let Some(loading) = &self.tab.loading {
             let address = address::readable(&loading.url);
             format!("{} {address}  (Esc to stop)", loading.label)
         } else if let Some(url) = self.frame_on_its_way() {
@@ -2307,6 +2407,7 @@ impl Viewer {
         } else if let Mode::Hints { kind, .. } = self.mode {
             match kind {
                 Hint::Action => "Type a label to pick it  (Esc to cancel)",
+                Hint::Tab => "Type a label to open it in a new tab  (Esc to cancel)",
                 Hint::Image => "Type a label to open its image  (Esc to cancel)",
             }
             .into()
@@ -2412,6 +2513,8 @@ fn hint_labels(count: usize) -> Vec<String> {
         })
         .collect()
 }
+
+mod tabs;
 
 #[cfg(test)]
 mod frame_tests;

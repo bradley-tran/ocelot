@@ -120,6 +120,7 @@ pub struct Source {
     pub markup: Markup,
     /// The stylesheet that hides ads.
     pub hiding: String,
+    pub has_pictures: bool,
     /// The page as others know it.
     pub asker: Asker,
     /// What the pages of the tab have stored.
@@ -138,6 +139,7 @@ impl Live {
         let Source {
             markup,
             hiding,
+            has_pictures,
             asker,
             session,
             ground,
@@ -179,6 +181,7 @@ impl Live {
             url: page.to_string(),
             markup,
             hiding,
+            has_pictures,
             referrer,
             cols,
             rows,

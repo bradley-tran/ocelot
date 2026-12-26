@@ -245,6 +245,7 @@ pub struct Start {
     pub markup: Markup,
     /// The stylesheet that hides ads.
     pub hiding: String,
+    pub has_pictures: bool,
     pub referrer: String,
     pub cols: usize,
     pub rows: usize,

@@ -111,7 +111,7 @@ pub fn run(
     let is_framed = start.framing.is_some();
     let stage = Rc::new(Stage::new(
         shared.clone(),
-        Document::new(doc, charset, shared.drawings.clone()),
+        Document::new(doc, charset, shared.drawings.clone(), start.has_pictures),
     ));
     let page = Rc::downgrade(&stage);
     let find_base = move || page.upgrade().map(|stage| stage.base()).unwrap_or_default();

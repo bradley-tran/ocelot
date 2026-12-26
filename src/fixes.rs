@@ -15,19 +15,23 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside, Overflow};
 use crate::cell_font::CELL_W;
 use crate::dom::{attr, inside, tag};
 use crate::forms::{self, Control};
+use crate::formulas;
 use crate::screen::width;
 
 /// Marks names that are written from top to bottom. The styles in `page.rs` use it.
 const UPRIGHT: &str = "ocelot-upright";
 /// Marks what stays too narrow for its content, however wide it is.
 const SPILLING: &str = "ocelot-spilling";
+/// Marks pictures and formulas that text says instead. The styles in `page.rs` use it.
+const SAID: &str = "ocelot-said";
 
 /// The text that was added to a page to correct it. The page's scripts must not see it.
-#[derive(Default)]
 pub struct Fixes {
-    /// Spaces beside inline elements, with whether they are before the element or after it.
+    has_pictures: bool,
+    /// Spaces beside inline elements and text for pictures, with whether they are before the element or
+    /// after it.
     spaces: HashMap<(NodeId, bool), Added>,
-    /// What gives form controls their size.
+    /// What gives form controls their size, and what formulas say.
     labels: HashMap<NodeId, Added>,
     nodes: HashSet<NodeId>,
 }
@@ -38,11 +42,25 @@ struct Added {
 }
 
 impl Fixes {
+    /// Takes whether the page shows pictures and not only text.
+    pub fn new(has_pictures: bool) -> Self {
+        Self {
+            has_pictures,
+            spaces: HashMap::new(),
+            labels: HashMap::new(),
+            nodes: HashSet::new(),
+        }
+    }
+
     /// Applies every correction. The page must have been laid out before, because the corrections
     /// depend on its computed styles. This can be repeated after the page has changed.
     pub fn apply(&mut self, doc: &mut BaseDocument) {
-        self.fill_controls(doc);
-        self.space_inline_elements(doc);
+        let (formulas, pictures) = said(doc, self.has_pictures);
+        mark_said(doc, |id| {
+            formulas.contains_key(&id) || pictures.contains_key(&id)
+        });
+        self.fill_controls(doc, formulas);
+        self.space_inline_elements(doc, pictures);
         reserve_image_space(doc);
         size_fields(doc);
         stand_up_sideways_names(doc);
@@ -125,6 +143,57 @@ fn mark(doc: &mut BaseDocument, node: NodeId, name: &str) {
     doc.mutate().set_attribute(node, name, "");
 }
 
+/// The text for the formulas of a page, and for its pictures that say something in the middle of a text.
+/// Most small pictures only repeat what is beside them, as flags do, so these stay as they are.
+fn said(
+    doc: &BaseDocument,
+    has_pictures: bool,
+) -> (HashMap<NodeId, String>, HashMap<NodeId, String>) {
+    let (mut formulas, mut pictures) = (HashMap::new(), HashMap::new());
+    for node in inside(doc, doc.root_node().id) {
+        if tag(node) == "math" {
+            let text = formulas::written(doc, node);
+            if !text.is_empty() {
+                formulas.insert(node.id, text);
+            }
+        } else if tag(node) == "mjx-container" {
+            if let Some(text) = formulas::drawn(doc, node) {
+                formulas.insert(node.id, text.to_owned());
+            }
+        } else if tag(node) == "img" {
+            // Where there are pictures, one that stands for a sign is drawn or has its text in the same place.
+            let sign = attr(node, "alt").map(str::trim).filter(|text| {
+                !has_pictures && !text.is_empty() && !text.contains(char::is_alphanumeric)
+            });
+            let is_hidden = node
+                .primary_styles()
+                .is_none_or(|style| style.clone_display().is_none());
+            if let Some(text) = formulas::pictured(node).or(sign)
+                && (!is_hidden || !has_pictures || attr(node, SAID).is_some())
+            {
+                pictures.insert(node.id, text.to_owned());
+            }
+        }
+    }
+    (formulas, pictures)
+}
+
+/// Marks what text says instead, and nothing else.
+fn mark_said(doc: &mut BaseDocument, is_said: impl Fn(NodeId) -> bool) {
+    let nodes = inside(doc, doc.root_node().id)
+        .filter(|node| matches!(tag(node), "img" | "math" | "mjx-container"));
+    let wrong = nodes.filter(|node| is_said(node.id) != attr(node, SAID).is_some());
+    let wrong: Vec<_> = wrong.map(|node| node.id).collect();
+    for node in wrong {
+        if is_said(node) {
+            mark(doc, node, SAID);
+        } else {
+            let name = QualName::new(None, ns!(), LocalName::from(SAID));
+            doc.mutate().clear_attribute(node, name);
+        }
+    }
+}
+
 /// Something that affects the space between two pieces of text, in page order.
 enum Item {
     Text {
@@ -198,8 +267,11 @@ impl Fixes {
     /// Turns horizontal margins and padding on inline elements into spaces, because Blitz's text
     /// layout leaves them out. Without this, words that a page separates only with a margin run
     /// together.
-    fn space_inline_elements(&mut self, doc: &mut BaseDocument) {
+    /// Also puts the text for pictures before them.
+    fn space_inline_elements(&mut self, doc: &mut BaseDocument, pictures: HashMap<NodeId, String>) {
         let mut needed = spaces(doc, self);
+        let pictures = pictures.into_iter();
+        needed.extend(pictures.map(|(image, text)| ((image, true), text)));
         // Leave alone what is still right, so that a small change does not lay out everything.
         let is_in_place = |(element, is_before): (NodeId, bool), space: NodeId| {
             let parent = doc.get_node(element)?.parent?;
@@ -295,9 +367,10 @@ fn inline_edges(style: &ComputedValues) -> (f64, f64) {
 
 impl Fixes {
     /// Gives form controls a label, or empty space for the value that is drawn over it, where Blitz
-    /// would leave them without a size.
-    fn fill_controls(&mut self, doc: &mut BaseDocument) {
-        let (kinds, needed) = control_labels(doc, self);
+    /// would leave them without a size. Formulas get their text in the same way.
+    fn fill_controls(&mut self, doc: &mut BaseDocument, formulas: HashMap<NodeId, String>) {
+        let (kinds, mut needed) = control_labels(doc, self);
+        needed.extend(formulas);
         for (control, kind) in kinds {
             doc.mutate()
                 .set_attribute(control, qual_name!("type"), &kind);

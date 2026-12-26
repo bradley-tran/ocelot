@@ -183,6 +183,28 @@ audio[controls] {
     word-break: break-all !important;
     line-break: anywhere !important;
 }
+/* Text says what these show. It is before a picture, and in a formula. See `fixes.rs`. */
+img[ocelot-said], math[ocelot-said] > *, mjx-container[ocelot-said] > * {
+    display: none !important;
+}
+math {
+    white-space: pre-line !important;
+}
+math[display="block"] {
+    display: block;
+    text-align: center;
+}
+/* Libraries for formulas have them once for the eye and once for programs that read them out. */
+.katex-mathml, mjx-assistive-mml {
+    display: inline !important;
+    position: static !important;
+    width: auto !important;
+    height: auto !important;
+}
+.katex-mathml ~ .katex-html,
+mjx-container:has(> mjx-assistive-mml) > :not(mjx-assistive-mml) {
+    display: none !important;
+}
 /* Areas that scroll are as tall as all that is in them, and what is around them grows along. See
    `unfold.rs`. */
 [ocelot-full] {
@@ -411,16 +433,21 @@ struct Still {
 impl Page {
     #[cfg(test)]
     pub fn new(url: Url, doc: BaseDocument, cols: usize) -> Result<Self, String> {
-        Self::still_on(Ground::white(cols), url, doc)
+        Self::still_on(Ground::white(cols), url, doc, true)
     }
 
     /// A page that does not run scripts.
-    fn still_on(ground: Ground, url: Url, mut doc: BaseDocument) -> Result<Self, String> {
+    fn still_on(
+        ground: Ground,
+        url: Url,
+        mut doc: BaseDocument,
+        has_pictures: bool,
+    ) -> Result<Self, String> {
         let title = doc.find_title_node().map(plain_text).unwrap_or_default();
         let entered = Entered::default();
         let mut unfolded = Unfolded::default();
         let painting = guarded(|| {
-            Fixes::default().apply(&mut doc);
+            Fixes::new(has_pictures).apply(&mut doc);
             unfolded = Unfolded::new(&mut doc, &FrameRows::default());
             paint::paint(&doc, &entered, None, &unfolded, ground)
         })?;
@@ -1406,6 +1433,7 @@ impl Loader {
         let source = live::Source {
             markup: html.markup.clone(),
             hiding: manner.hiding(html.hiding.clone()),
+            has_pictures: manner.has_pictures,
             asker: html.asker.clone(),
             session: self.session.clone(),
             ground,
@@ -1526,7 +1554,7 @@ impl Loader {
             let (started, used) = (counts.started(), counts.finished());
             guarded(|| doc.resolve_at_time_origin())?;
             if counts.started() == started || out_of_time {
-                let mut page = Page::still_on(ground, url, doc)?;
+                let mut page = Page::still_on(ground, url, doc, manner.has_pictures)?;
                 (page.problem, page.charset) = (problem, markup.charset);
                 page.picture = picture;
                 if let Source::Still(still) = &mut page.source {
@@ -1894,10 +1922,9 @@ pub static NO_TRANSITIONS: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
     UserAgentStylesheet::parse("*, *::before, *::after, *::marker { transition: none !important }")
 });
 
-/// Leaves the text of a page. Emoji are a part of that, and their description is the emoji itself. Captions
-/// are often as wide as their picture, or lie on top of it, so they need a place of their own.
+/// Leaves the text of a page. Captions are often as wide as their picture, or lie on top of it, so they need a place of their own.
 const NO_PICTURES: &str = "
-    img:not(.emoji, .wp-smiley), svg, video, canvas { display: none !important }
+    img, svg, video, canvas { display: none !important }
     figure, figcaption {
         float: none !important; margin: 1em 0 !important; padding: 0 !important;
         width: 100% !important; max-width: none !important; height: auto !important;

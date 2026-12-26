@@ -14,6 +14,7 @@ mod find;
 mod fit;
 mod fixes;
 mod forms;
+mod formulas;
 mod grid;
 mod hiding;
 mod icons;

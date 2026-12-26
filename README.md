@@ -223,6 +223,23 @@ history = off
 
 Another search engine is used at once. The rest changes the next time you start Ocelot.
 
+### Formulas
+
+Formulas are a line of text, because fractions and roots cannot be drawn with letters. Parentheses show
+what belongs together:
+
+| Text | Meaning |
+|---|---|
+| `(a + b)/2` | A fraction with `a + b` above the line and 2 below it |
+| `x^2`, `e^(iπ)` | Powers |
+| `x_1`, `a_(i,j)` | Indices |
+| `√(x + 1)`, `∛x` | Roots |
+| `∑_(n=1)^∞ 1/n^2` | A sum with `n=1` below the sign and `∞` above it |
+| `(n; k)`, `(1 0; 0 1)` | Things above each other, as in a matrix. `;` starts the next row |
+
+Some sites only have pictures of their formulas. Then you see the text that the site has for the picture,
+which often is TeX, such as `\frac{a}{b}`.
+
 ### Pictures and other files
 
 A link to a picture shows it as large as the screen allows. The status bar says how large it really is.

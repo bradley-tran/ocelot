@@ -99,6 +99,7 @@ impl Running {
             url: URL.into(),
             markup: html.to_owned().into(),
             hiding: ".an-ad{display:none!important}".into(),
+            has_pictures: true,
             referrer: String::new(),
             cols: 60,
             rows: 20,
@@ -1162,6 +1163,68 @@ fn styles_and_places_can_be_read_and_changed() {
             "true",
         ]
     );
+}
+
+#[test]
+fn rules_inside_of_others_can_be_read() {
+    let out = js(r#"
+        const style = document.createElement('style'); document.head.append(style);
+        style.textContent = `@media (min-width: 1px) { #p::before { content: "}" } @supports (display: grid) { b { color: red } i { top: 1px } } a { color: blue } }`;
+        const [media] = style.sheet.cssRules, [text, supports, link] = media.cssRules;
+        console.log(media.cssRules.length, text.selectorText, text.style.content, link.selectorText, link.style.color, link.constructor.name);
+        console.log(supports.constructor.name, supports.cssRules.length, supports.cssRules[1].style.top, link.parentStyleSheet === style.sheet);
+        link.style.setProperty('color', 'red');
+    "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            r##"3 #p::before "}" a blue CSSStyleRule"##,
+            "CSSSupportsRule 2 1px true",
+        ]
+    );
+}
+
+#[test]
+fn scripts_do_not_see_the_text_for_formulas() {
+    let mut page = Running::start(
+        r#"<p id=p>So <img class=latex alt="x^2" width=32> and <math><mfrac><mn>1</mn><mn>2</mn></mfrac></math>.</p>
+        <button onclick="change()">Go</button>
+        <script>
+            const p = document.getElementById('p'), [image, formula] = [p.children[0], p.children[1]];
+            const steps = [
+                () => { image.alt = 'y^2'; formula.querySelector('mn').textContent = '3'; },
+                () => { image.className = ''; formula.replaceChildren(); },
+                () => { image.className = 'latex'; },
+                () => { image.remove(); },
+            ];
+            const change = () => { steps.shift()(); console.log(p.innerHTML, '|', p.textContent, '|', p.childNodes.length, image.offsetWidth); };
+        </script>"#,
+    );
+    let line = |page: &Running| {
+        let text = page.text();
+        let line = text.lines().find(|line| line.contains("So")).unwrap();
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(line(&page), "So x^2 and 1/2.");
+    for (text, log) in [
+        (
+            "So y^2 and 3/2.",
+            r#"So <img class="latex" alt="y^2" width="32"> and <math><mfrac><mn>3</mn><mn>2</mn></mfrac></math>. | So  and 32. | 5 0"#,
+        ),
+        (
+            "So and .",
+            r#"So <img class="" alt="y^2" width="32"> and <math></math>. | So  and . | 5 0"#,
+        ),
+        (
+            "So y^2 and .",
+            r#"So <img class="latex" alt="y^2" width="32"> and <math></math>. | So  and . | 5 32"#,
+        ),
+        ("So and .", "So  and <math></math>. | So  and . | 4 0"),
+    ] {
+        page.click("Go");
+        assert_eq!(line(&page), text);
+        assert_eq!(page.log.last().unwrap(), &format!("log: {log}"));
+    }
 }
 
 #[test]

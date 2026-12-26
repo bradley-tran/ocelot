@@ -219,7 +219,12 @@ pub struct Document {
 }
 
 impl Document {
-    pub fn new(mut doc: BaseDocument, charset: Charset, memory: Memory) -> Self {
+    pub fn new(
+        mut doc: BaseDocument,
+        charset: Charset,
+        memory: Memory,
+        has_pictures: bool,
+    ) -> Self {
         // Scripts often measure something after each change, which is only bearable if that does
         // not lay out the whole page again.
         doc.set_incremental_layout(true);
@@ -228,7 +233,7 @@ impl Document {
             doc,
             charset,
             entered: Entered::default(),
-            fixes: Fixes::default(),
+            fixes: Fixes::new(has_pictures),
             hidden: HashSet::new(),
             checks: HashMap::new(),
             listening: HashSet::new(),

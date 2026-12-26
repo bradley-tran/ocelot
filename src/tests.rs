@@ -455,7 +455,8 @@ fn pages_can_do_without_pictures() {
         "<!doctype html><link rel=stylesheet href=/style.css>\
         <div class=beside>{picture}</div><p>One two three four five six seven</p>\
         <figure class=thumb>{picture}<figcaption>A small cat in a tree</figcaption></figure>\
-        <p>Eight <img class=emoji alt=\u{1f408} src=/emoji.png style='width:1em;height:1em'> nine</p>\
+        <p>Eight <img class=emoji alt=\u{1f408} src=/emoji.png style='width:1em;height:1em'> nine
+        <img alt=7 src=/7.png width=8 height=16> <img alt=Cat src=/icon.png width=8 height=16></p>\
         <figure class=wide>{picture}<figcaption class=over>A cat from the side</figcaption></figure>\
         <figure class=hidden><figcaption>Nobody sees this</figcaption></figure>\
         <p>Ten <svg width=80 height=80><text y=20>drawn</text></svg><video width=80></video>\
@@ -499,7 +500,17 @@ fn pages_can_do_without_pictures() {
     assert_eq!(paths, ["/", "/style.css"]);
     let (text, paths) = show(true);
     assert!(!text.contains("One two three four five"), "{text}");
-    assert_eq!(paths, ["/", "/cat.png", "/emoji.png", "/style.css"]);
+    assert_eq!(
+        paths,
+        [
+            "/",
+            "/7.png",
+            "/cat.png",
+            "/emoji.png",
+            "/icon.png",
+            "/style.css"
+        ]
+    );
 }
 
 #[test]

@@ -59,7 +59,24 @@ class CSSStyleRule extends CSSRule {
     return styleOf(el);
   }
 }
-class CSSGroupingRule extends CSSRule { get cssRules() { return []; } }
+class CSSGroupingRule extends CSSRule {
+  /** Copies of the rules inside. Changes to them do nothing. */
+  get cssRules() {
+    const { sheet, text } = this[STATE], rules = [];
+    let start = text.indexOf("{") + 1, depth = 0;
+    for (const { 0: brace, index } of text.slice(0, text.lastIndexOf("}")).matchAll(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{}]/g)) {
+      if (index < start || brace.length > 1) continue;
+      depth += brace === "{" ? 1 : -1;
+      if (depth) continue;
+      const rule = text.slice(start, index + 1).trim();
+      const kind = rule.startsWith("@") ? kindsOfRules.find(([name]) => rule.startsWith(name))?.[1] : "CSSStyleRule";
+      rules.push(hide(Object.create((ruleClasses[kind] ?? CSSRule).prototype), { [STATE]: { sheet, text: rule } }));
+      start = index + 1;
+    }
+    return rules;
+  }
+}
+const kindsOfRules = [["@media", "CSSMediaRule"], ["@supports", "CSSSupportsRule"], ["@container", "CSSContainerRule"], ["@layer", "CSSLayerBlockRule"]];
 class CSSMediaRule extends CSSGroupingRule { get conditionText() { return this.cssText.replace(/^@media\s*/, "").split("{")[0].trim(); } }
 const ruleClasses = { CSSStyleRule, CSSMediaRule };
 for (const name of ["CSSImportRule", "CSSFontFaceRule", "CSSKeyframesRule", "CSSKeyframeRule", "CSSSupportsRule", "CSSLayerBlockRule", "CSSLayerStatementRule", "CSSContainerRule", "CSSPropertyRule", "CSSNamespaceRule", "CSSPageRule"]) ruleClasses[name] = { [name]: class extends CSSGroupingRule {} }[name];

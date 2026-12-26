@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for mpv in tests. Writes down what it is told to play beside the link that it was started
+# with, and ends as the file `code` there says.
+here=${0%/*}
+printf '%s\n' "$@" > "$here/told.part"
+mv "$here/told.part" "$here/told"
+[ ! -f "$here/code" ] || exit "$(cat "$here/code")"

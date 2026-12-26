@@ -13,6 +13,7 @@ use blitz_traits::net::Request;
 use encoding_rs::Encoding;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
+use url::Url;
 
 use crate::address::percent_decode;
 use crate::cell_font::{char_width, is_mark};
@@ -70,6 +71,11 @@ impl Offer {
     /// How many bytes it has, if the server says so.
     pub fn size(&self) -> Option<u64> {
         self.body.size
+    }
+
+    /// The request that it is the answer to, if that can be sent again.
+    pub fn request(&self) -> Option<&Request> {
+        Some(&self.origin.as_ref()?.request)
     }
 
     async fn fresh_body(self) -> Result<Body, String> {
@@ -285,15 +291,17 @@ pub fn file_name(response: &Response) -> String {
     if let Some(name) = given.filter(|name| !name.is_empty()) {
         return with_ending(&name, &response.kind, false);
     }
-    let last = response
-        .url
-        .path_segments()
-        .and_then(|mut all| all.next_back());
-    let last = last.unwrap_or_default();
+    let name = name_in(&response.url);
+    let name = name.as_deref().unwrap_or("download");
+    with_ending(name, &response.kind, true)
+}
+
+/// The name of the file at an address.
+pub fn name_in(url: &Url) -> Option<String> {
+    let last = url.path_segments()?.next_back()?;
     let name = String::from_utf8(percent_decode(last)).unwrap_or_else(|_| last.to_owned());
     let name = clean_name(&name);
-    let name = if name.is_empty() { "download" } else { &name };
-    with_ending(name, &response.kind, true)
+    (!name.is_empty()).then_some(name)
 }
 
 /// Adds the usual ending for a type of file if there is none, or if it is the one of a program

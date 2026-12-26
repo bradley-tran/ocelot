@@ -25,8 +25,9 @@ cargo run -- news.ycombinator.com
 | `f` | Label the links, fields and buttons on screen, then type a label to pick one |
 | `Tab` | Type in the next text field |
 | `i` | Label the images on screen, then type a label to open one in another program |
+| `v` | Play the video or sound on screen in `mpv`. If there are several, type a label |
 | `c` | Copy the address of the page |
-| `C` | Label the links, then type a label to copy the address of one |
+| `C` | Label the links and videos, then type a label to copy the address of one |
 | `y` | Save the picture that you have opened by itself |
 | `H` `L` | Go back or forward |
 | `F` | Label the links, then type a label to open one in a new tab behind the page |
@@ -202,6 +203,23 @@ that names none. A file never replaces another one: the second `report.pdf` beco
 Until a file is complete, `.part` is added to its name. If you stop or quit before that, or if the
 connection breaks, Ocelot deletes the incomplete file.
 
+### Videos and sounds
+
+A video shows its preview picture and `▶ Video`, and a sound `▶ Audio`. Press `v` to play what is on screen
+in a window of its own. This needs [mpv](https://mpv.io). A click on the player does the same, unless it is
+part of a link. The window stays open when you go on browsing or quit Ocelot.
+
+If nothing on screen can be played, `v` takes the only video of the page, or the one that the page tells
+search engines about. This also works for many sites whose own players need scripts. When a link leads to a
+video, the question whether to save it has `v` as a third answer.
+
+Some sites, such as YouTube, only give their videos to their own scripts. If you have
+[yt-dlp](https://github.com/yt-dlp/yt-dlp), `v` hands the address of the page to `mpv`, which can then find
+the video on most of them. A page can never start `mpv` itself. If you press its play button, the status bar
+tells you to press `v`.
+
+`mpv` does not get your logins, so it cannot play videos that a site only shows to its members.
+
 ### Uploading files
 
 Pick a file field, or a button that a page has for this, to see a list of your files. Type to search the
@@ -283,8 +301,9 @@ Many pages show another page in a part of themselves, such as the result of an e
 boxes of older documentation. You can read, search and use these like everything else. When you pick a link
 that changes something further away, the screen moves there, and `H` goes back.
 
-Some frames have nothing to show in a terminal, such as videos and most maps, and some sites do not allow
-others to show their pages. You then see a link with a title and an address, which opens the page by itself.
+Some frames have nothing to show in a terminal, such as the players of video sites and most maps, and some
+sites do not allow others to show their pages. You then see a link with a title and an address, which opens
+the page by itself.
 
 A frame is loaded when it is less than two screens away. Until then there is an empty space. When you
 search, the others are loaded as well. The status bar says `Still loading` as long as one of them can have
@@ -422,4 +441,5 @@ a page saves its drawing as a file.
 Scripts can open a page in a new tab, but only once each time that you click or type something, so pages
 cannot flood you with ads.
 
-What scripts cannot use yet includes video.
+Scripts cannot play videos and sounds themselves. Ocelot tells them which formats `mpv` knows, so that their
+players choose a file that `v` can play.

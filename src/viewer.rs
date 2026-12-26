@@ -1,7 +1,7 @@
 //! The interactive browser.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write;
 use std::future::poll_fn;
 use std::io;
@@ -27,7 +27,7 @@ use crate::external::{self, Exports};
 use crate::files;
 use crate::find::{self, Found};
 use crate::forms::{self, Choice, Control};
-use crate::grid::Spot;
+use crate::grid::{Id, Spot};
 use crate::icons;
 use crate::labels::{self, Label};
 use crate::net::lock;
@@ -35,6 +35,7 @@ use crate::page::frames::{Element, FrameId, FramePlace, Goal, News};
 use crate::page::{Allow, Caller, Loader, Manner, Page, PictureFile, Visit};
 use crate::paint::{Action, Area};
 use crate::picker::{Picker, Row, Step};
+use crate::player::Player;
 use crate::prompt::Prompt;
 use crate::refresh::Next;
 use crate::screen::{Screen, first_shown, fit, shorten_middle, width};
@@ -109,6 +110,7 @@ pub struct Viewer {
     /// An image on its way to another program.
     export: Option<Work<()>>,
     exports: Rc<RefCell<Exports>>,
+    player: Player,
     /// Where files go that the user saves.
     folder: Option<PathBuf>,
     /// The file with what the user has decided on.
@@ -296,6 +298,8 @@ enum Hint {
     /// Links to copy the address of.
     Copy,
     Image,
+    /// Videos and sounds.
+    Video,
 }
 
 /// Where a page goes in the history once it has loaded.
@@ -325,6 +329,7 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     let bookmarks = files::data_dir().ok().map(|dir| dir.join("bookmarks"));
     viewer.bookmarks = Bookmarks::open(bookmarks);
     viewer.folder = files::downloads_dir().ok();
+    viewer.player = Player::open();
     viewer.settings = files::config_dir().ok().map(|dir| dir.join("settings"));
     let settings = Settings::read(viewer.settings.as_deref());
     if !settings.as_ref().is_ok_and(|settings| !settings.mouse) {
@@ -411,6 +416,7 @@ async fn browse(
             result = downloads::finished(&mut viewer.downloads), if can_notice => {
                 viewer.saved(result);
             }
+            problem = viewer.player.problem(), if can_notice => viewer.message = Some(problem),
             () = sleep(PROGRESS), if has_progress => {}
             () = uploads.started() => {}
             (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
@@ -547,6 +553,7 @@ impl Viewer {
             press: None,
             export: None,
             exports: Rc::default(),
+            player: Player::new(Vec::new(), false),
             folder: None,
             settings: None,
             source: "~/".into(),
@@ -732,6 +739,7 @@ impl Viewer {
             KeyCode::Char('C') => self.show_hints(Hint::Copy),
             KeyCode::Char('i') if self.picture(|_| ()).is_some() => self.export_picture(),
             KeyCode::Char('i') => self.show_hints(Hint::Image),
+            KeyCode::Char('v') if !control => self.play_here(),
             KeyCode::Char('y') if !control => self.save_picture(),
             KeyCode::Tab => self.next_field(None, false),
             KeyCode::BackTab => self.next_field(None, true),
@@ -1380,6 +1388,7 @@ impl Viewer {
                 page.borrow().painting.grid.images_in(rows),
                 "No images on this screen",
             ),
+            Hint::Video => return self.play_here(),
         };
         if spots.is_empty() {
             self.message = Some(nothing.into());
@@ -1423,31 +1432,31 @@ impl Viewer {
                 }
             }
             Hint::Image => self.show_image(spot),
+            Hint::Video => self.play_label(spot),
         }
     }
 
-    /// Looks at the address of a link, as the page that has it wrote it. Gives nothing if this is not a link.
-    fn look_at_link<T>(&self, spot: Spot, look: impl FnOnce(&Page, &str) -> T) -> Option<T> {
+    /// Looks at what is at a spot, together with the page that has it.
+    fn look_at<T>(&self, spot: Spot, look: impl FnOnce(&Page, &Action) -> T) -> Option<T> {
         let page = self.page()?;
         let page = page.borrow();
         let (frame, action) = page.painting.action(spot.id)?;
-        let address = action.address()?;
         // A frame without a page can still say what belongs there.
-        Some(look(page.part(frame).unwrap_or(&page), address))
+        Some(look(page.part(frame).unwrap_or(&page), action))
     }
 
     /// The request for the page that a link leads to.
     fn link(&self, spot: Spot) -> Option<Result<Request, String>> {
-        self.look_at_link(spot, |page, address| {
-            let target = page.resolve(address);
-            target.map(|url| forms::follow(&page.url, url))
-        })
+        self.look_at(spot, |page, action| {
+            let target = page.resolve(action.address()?);
+            Some(target.map(|url| forms::follow(&page.url, url)))
+        })?
     }
 
-    /// What to copy for a link. It does not matter whether Ocelot can open it.
+    /// What to copy for a link or video. It does not matter whether Ocelot can open it.
     fn portable_link(&self, spot: Spot) -> Option<String> {
-        self.look_at_link(spot, |page, address| {
-            address::portable(&page.complete(address).ok()?)
+        self.look_at(spot, |page, action| {
+            address::portable(&page.complete(action.file()?).ok()?)
         })?
     }
 
@@ -1490,6 +1499,7 @@ impl Viewer {
             },
             Action::Use(node) => self.use_control(Element { frame, node }),
             Action::Click { node, .. } => page.borrow_mut().tell(frame, ToPage::Click(node)),
+            Action::Play(source) => self.play_source(frame, &source),
         }
     }
 
@@ -1788,6 +1798,7 @@ impl Viewer {
                     self.pick_files(frame, wish);
                 }
             }
+            FromPage::Play => self.offer_to_play(frame),
             FromPage::Ask { .. } if can_ask != Some(true) => self.reply(frame, None),
             FromPage::Ask {
                 question,
@@ -1915,6 +1926,13 @@ impl Viewer {
     }
 
     fn confirm_key(&mut self, key: KeyEvent, what: Confirm) -> Flow {
+        if let Confirm::Save(offer) = &what
+            && key.code == KeyCode::Char('v')
+            && let Some(video) = videos::offered(offer)
+        {
+            self.play(&video);
+            return Flow::Continue;
+        }
         match (what, yes_or_no(key)) {
             (what, None) => self.mode = Mode::Confirm(what),
             (_, Some(false)) => {}
@@ -2038,7 +2056,11 @@ impl Viewer {
             }
         };
         let size = offer.size().map(|size| format!(" ({})", size_text(size)));
-        let rest = format!("{} {}?{KEYS}", size.unwrap_or_default(), self.in_folder());
+        let keys = match videos::offered(offer) {
+            Some(_) => "  (y: yes, n: no, v: play it)",
+            None => KEYS,
+        };
+        let rest = format!("{} {}?{keys}", size.unwrap_or_default(), self.in_folder());
         let space = cols.saturating_sub(width("Save ") + width(&rest));
         format!(
             "Save {}{rest}",
@@ -2696,6 +2718,7 @@ impl Viewer {
                 Hint::Tab => "Type a label to open it in a new tab  (Esc to cancel)",
                 Hint::Copy => "Type a label to copy its address  (Esc to cancel)",
                 Hint::Image => "Type a label to open its image  (Esc to cancel)",
+                Hint::Video => "Type a label to play it  (Esc to cancel)",
             }
             .into()
         } else if let Mode::Edit { field, .. } = self.mode {
@@ -2815,6 +2838,7 @@ mod mouse;
 mod suggestions;
 mod tabs;
 mod ties;
+mod videos;
 
 #[cfg(test)]
 mod frame_tests;

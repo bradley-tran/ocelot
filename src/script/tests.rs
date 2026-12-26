@@ -2440,3 +2440,40 @@ fn servers_wait_until_scripts_have_read_an_answer() {
     assert_eq!(page.log, [format!("log: {MOST_UNREAD}")]);
     assert!(heard(&mut page).iter().all(|line| line.contains("heard")));
 }
+
+#[test]
+fn scripts_know_what_can_be_played() {
+    let code = "const v = document.createElement('video'), a = new Audio('/s.mp3');\
+        const can = (type) => v.canPlayType(type) || 'no';\
+        console.log(can('video/mp4'), can('Video/WebM; codecs=\"vp9, opus\"'), can('application/vnd.apple.mpegurl'),\
+            can(' audio/mpeg ;codecs=mp3'), can('application/dash+xml'), can('video/x-flv'), can('video/mp4x'), can(''), can(null));\
+        console.log(a.currentSrc, `[${v.currentSrc}]`, v.paused, v.error);\
+        v.innerHTML = '<source type=video/mp4><source src=one.mp4><source src=two.mp4>'; console.log(v.currentSrc);\
+        v.src = '/three.mp4'; console.log(v.currentSrc);\
+        v.play().catch((e) => console.log(e.name));";
+    assert_eq!(
+        js(code),
+        "maybe probably maybe probably maybe no no no no\n\
+         https://a.test/s.mp3 [] true null\n\
+         https://a.test/dir/one.mp4\n\
+         https://a.test/three.mp4\n\
+         NotAllowedError"
+    );
+}
+
+#[test]
+fn only_players_with_sound_ask_to_be_played() {
+    let wants = |code: &str| {
+        let html = format!("<video id=v src=a.mp4></video><script>{code}</script>");
+        let page = Running::start(&html);
+        assert_eq!(page.log, [""; 0], "{code}");
+        let wishes = page.said.iter();
+        wishes.filter(|it| matches!(it, FromPage::Play)).count()
+    };
+    let play = "v.play().catch(() => {});";
+    assert_eq!(wants(play), 1);
+    assert_eq!(wants(&format!("v.muted = true; {play}")), 0);
+    assert_eq!(wants(&format!("v.setAttribute('muted', ''); {play}")), 0);
+    let removed = "const w = v; w.remove(); w.play().catch(() => {});";
+    assert_eq!(wants(removed), 0);
+}

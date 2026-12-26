@@ -19,12 +19,14 @@ mod hiding;
 mod icons;
 mod labels;
 mod live;
+mod media;
 mod net;
 mod page;
 mod paint;
 mod peers;
 mod picker;
 mod picture;
+mod player;
 mod policy;
 mod prompt;
 mod reach;
@@ -86,6 +88,9 @@ Keys:
   f                  Label the links, fields and buttons on screen, then type a label to pick one
   Tab                Type in the next text field
   i                  Label the images on screen, then type a label to open one in another program
+  v                  Play the video or sound on screen in mpv. If there are several, type a label
+  c                  Copy the address of the page
+  C                  Label the links and videos, then type a label to copy the address of one
   y                  Save the picture that you have opened by itself
   H L                Go back or forward
   F                  Label the links, then type a label to open one in a new tab behind the page
@@ -99,6 +104,7 @@ Keys:
   t                  Allow or block ads and trackers on this site, and load the page again
   m                  Save the page as a bookmark, or remove its bookmark
   M                  Show the bookmarks: type to search, Enter to open, Delete to remove
+  D                  Forget which pages you have been to
   Esc                Stop loading or going on, end the search, or stop saving files
   q Q                Quit. The tabs come back the next time, but Q forgets them
 

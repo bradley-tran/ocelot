@@ -380,6 +380,8 @@ pub enum FromPage {
     },
     /// Lets the user choose files of their own.
     Pick(FileWish),
+    /// Wants to play a video or sound.
+    Play,
     /// Something went wrong in a script. Only people who write pages want to know.
     Report(String),
 }

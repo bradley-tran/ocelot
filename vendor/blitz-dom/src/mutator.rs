@@ -459,6 +459,7 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("input", "checked") {
             set_input_checked_state(element, value.to_string());
         } else if (tag, attr) == tag_and_attr!("img", "src")
+            || (tag, attr) == tag_and_attr!("video", "poster")
             || (cfg!(feature = "svg")
                 && matches!(
                     element.name.expanded(),
@@ -603,7 +604,10 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("iframe", "srcdoc") && node_is_in_document {
             // Fall back to loading from the `src` attribute (if any)
             self.load_iframe(node_id);
-        } else if (tag, attr) == tag_and_attr!("img", "src") && node_is_in_document {
+        } else if ((tag, attr) == tag_and_attr!("img", "src")
+            || (tag, attr) == tag_and_attr!("video", "poster"))
+            && node_is_in_document
+        {
             self.doc.remove_pending_image_waiter(node_id);
             self.doc.nodes[node_id].clear_image_data();
         }
@@ -1280,7 +1284,7 @@ impl<'doc> DocumentMutator<'doc> {
                 "base" => self.eager_op_queue.push(SpecialOp::UpdateBaseUrl),
                 _ if has_custom_widget => {}
                 "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
-                "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
+                "img" | "video" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
                 "image" | "feImage" if cfg!(feature = "svg") && element.name.ns == ns!(svg) => {
                     self.eager_op_queue.push(SpecialOp::LoadImage(node_id))
                 }

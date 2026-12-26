@@ -28,6 +28,7 @@ use crate::drawing::{self, Drawings, Placed, Spot, readable, scale_in};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::grid::{Grid, Id, Piece, Rgb, Shift, Style, blend};
 use crate::icons;
+use crate::media::{self, Media, is_media};
 use crate::page::frames::FrameId;
 use crate::picture::{Look, Picture, Placement};
 use crate::prompt::{mask, wrap};
@@ -37,6 +38,9 @@ use crate::vector;
 
 pub const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
+/// What a video looks like without a picture, and what is behind its name.
+const MEDIA_COLOR: [f32; 4] = [0.2, 0.2, 0.2, 1.0];
+const LABEL_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// How much of its text color a field's background gets. Borders are not drawn, so an empty field
 /// would be invisible without this.
 const FIELD_SHADE: f32 = 0.1;
@@ -69,6 +73,8 @@ pub struct Painting {
     pub base: Option<String>,
     /// The text fields and menus that can be seen, in page order.
     pub fields: Vec<Field>,
+    /// What the user can play in another program.
+    pub media: Vec<Media>,
     /// The row where each element with an `id` starts.
     pub anchors: HashMap<String, usize>,
     /// The row where every element starts, in the order they were drawn.
@@ -123,6 +129,7 @@ struct Part {
     actions: usize,
     images: usize,
     fields: usize,
+    media: usize,
 }
 
 /// How many things in a [`Painting`] do not belong to a frame.
@@ -131,6 +138,7 @@ struct Own {
     actions: usize,
     images: usize,
     fields: usize,
+    media: usize,
     pieces: Id,
 }
 
@@ -148,6 +156,7 @@ impl Painting {
             images: Vec::new(),
             base: None,
             fields: Vec::new(),
+            media: Vec::new(),
             anchors: HashMap::new(),
             rows: Vec::new(),
             openings: Vec::new(),
@@ -163,12 +172,14 @@ impl Painting {
             actions: self.actions.len(),
             images: self.images.len(),
             fields: self.fields.len(),
+            media: self.media.len(),
             pieces: self.grid.last_piece(),
         });
         self.parts.clear();
         self.actions.truncate(own.actions);
         self.images.truncate(own.images);
         self.fields.truncate(own.fields);
+        self.media.truncate(own.media);
         let mut pieces = own.pieces;
         for (index, opening) in self.openings.iter().enumerate() {
             let Area { cols, rows } = &opening.area;
@@ -178,15 +189,19 @@ impl Painting {
             let Some(opening) = self.openings.get(index) else {
                 continue;
             };
-            let start = |frame, inner: [usize; 3]| Part {
+            let start = |frame, inner: [usize; 4]| Part {
                 frame,
                 actions: self.actions.len() + inner[0],
                 images: self.images.len() + inner[1],
                 fields: self.fields.len() + inner[2],
+                media: self.media.len() + inner[3],
             };
             let inner = content.parts.iter();
-            let inner = inner.map(|part| (part.frame, [part.actions, part.images, part.fields]));
-            let parts: Vec<_> = std::iter::once((frame, [0; 3]))
+            let inner = inner.map(|part| {
+                let starts = [part.actions, part.images, part.fields, part.media];
+                (part.frame, starts)
+            });
+            let parts: Vec<_> = std::iter::once((frame, [0; 4]))
                 .chain(inner)
                 .map(|(frame, inner)| start(frame, inner))
                 .collect();
@@ -204,6 +219,15 @@ impl Painting {
                 ..field.clone()
             });
             self.fields.extend(fields);
+            let media = content.media.iter().map(|media| {
+                let place = media.area.as_ref();
+                let place = place.map(|it| it.seen_through(*corner, area));
+                Media {
+                    area: place.filter(|area| !area.is_empty()),
+                    ..media.clone()
+                }
+            });
+            self.media.extend(media);
             self.actions.extend(content.actions.iter().cloned());
             self.images.extend(content.images.iter().cloned());
             self.parts.extend(parts);
@@ -232,6 +256,12 @@ impl Painting {
         Some((self.owner(index, |part| part.images), image))
     }
 
+    /// Everything to play, with the frame that it is in.
+    pub fn all_media(&self) -> impl Iterator<Item = (FrameId, &Media)> {
+        let media = self.media.iter().enumerate();
+        media.map(|(index, media)| (self.owner(index, |part| part.media), media))
+    }
+
     /// All text fields and menus that can be seen, with the frame that they are in.
     pub fn all_fields(&self) -> impl Iterator<Item = (FrameId, &Field)> {
         let fields = self.fields.iter().enumerate();
@@ -258,6 +288,10 @@ impl Painting {
             && self.anchors.values().all(|row| *row <= height)
             && self.fields.iter().all(|field| {
                 fits(&field.area.cols, self.grid.cols) && fits(&field.area.rows, height)
+            })
+            && self.media.iter().all(|media| {
+                let area = media.area.as_ref();
+                area.is_none_or(|it| fits(&it.cols, self.grid.cols) && fits(&it.rows, height))
             })
             && self.openings.len() <= MOST_OPENINGS
             && self.grid.has_frames(self.openings.len())
@@ -341,6 +375,8 @@ pub enum Action {
         /// Where it leads as the page wrote it, if it is a link.
         address: Option<String>,
     },
+    /// Play a video or sound, with an address as the page wrote it.
+    Play(String),
 }
 
 impl Action {
@@ -349,7 +385,15 @@ impl Action {
         match self {
             Self::Open { address, .. } => Some(address),
             Self::Click { address, .. } => address.as_deref(),
-            Self::Use(_) => None,
+            Self::Use(_) | Self::Play(_) => None,
+        }
+    }
+
+    /// The address of a link, or of something to play.
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Self::Play(source) => Some(source),
+            _ => self.address(),
         }
     }
 }
@@ -402,6 +446,8 @@ pub fn paint(
         action_nodes: HashMap::new(),
         images: Vec::new(),
         fields: Vec::new(),
+        media: HashMap::new(),
+        media_names: Vec::new(),
         boxes: Vec::new(),
         replaced: Vec::new(),
         shown: HashSet::new(),
@@ -418,6 +464,7 @@ pub fn paint(
             canvas_color(doc, root).map_or(ground.color, |color| blend(color, ground.color));
         painter.grid = Grid::new(ground.cols, rows, color);
         painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, f64::MAX));
+        painter.name_media();
         painter.replaced_boxes();
         painter.name_icons();
     }
@@ -427,6 +474,7 @@ pub fn paint(
         images: painter.images,
         base: (doc.base_url() != doc.own_url()).then(|| doc.base_url().to_string()),
         fields: painter.fields,
+        media: media::find(doc, painter.media),
         anchors: painter.anchors,
         rows: painter.rows,
         openings: painter.openings,
@@ -636,6 +684,10 @@ struct Painter<'a> {
     action_nodes: HashMap<NodeId, Id>,
     images: Vec<String>,
     fields: Vec<Field>,
+    /// Where videos and sounds can be seen.
+    media: HashMap<NodeId, Vec<Area>>,
+    /// The names to write on them at the end, with the row and columns and what is there now.
+    media_names: Vec<(&'static str, Range<i64>, i64, Vec<String>)>,
     /// The part of each link and button that can be seen. One can have several.
     boxes: Vec<(NodeId, Rect)>,
     /// Invisible check boxes and radio buttons, with the part of the page where they may show.
@@ -748,6 +800,8 @@ impl<'a> Painter<'a> {
                 self.drawing(node, content_box, clip, &style);
             } else if is_frame(node) {
                 self.frame(node, content_box, clip);
+            } else if is_media(node) {
+                self.media(node, content_box, clip, &style);
             } else {
                 self.image(node, content_box, clip, &style);
             }
@@ -758,6 +812,10 @@ impl<'a> Painter<'a> {
             Some(Control::Text { .. } | Control::Select | Control::File)
         ) {
             // All that is inside is the space that was reserved for the value.
+            return;
+        }
+        if is_media(node) {
+            // What is inside is for browsers that do not know these elements.
             return;
         }
         let waiting = self.markers.len();
@@ -1315,6 +1373,84 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Shows where a video or sound is, and lets the user play it.
+    fn media(&mut self, node: &Node, content: Rect, clip: Rect, computed: &ComputedValues) {
+        let seen = content.intersect(clip);
+        let (cols, rows) = cells(seen);
+        if cols.is_empty() || rows.is_empty() {
+            return;
+        }
+        let is_sound = tag(node) == "audio";
+        if !is_sound {
+            self.fill(seen, MEDIA_COLOR);
+            self.image(node, content, clip, computed);
+        }
+
+        let own = media::source(self.doc, node).map(Action::Play);
+        let around = self.action_of(node);
+        // A player without controls of its own does what the page wants it to.
+        let action = match (own, around) {
+            (Some(own), around) if attr(node, "controls").is_some() || around.is_none() => {
+                self.actions.push(own);
+                Some(self.actions.len() as Id - 1)
+            }
+            (_, around) => around,
+        };
+        if let Some(action) = action {
+            self.grid.set_action(cols.clone(), rows.clone(), action);
+        }
+
+        let width = cols.end - cols.start;
+        let name = match is_sound {
+            _ if width < 9 => "▶",
+            true => " ▶ Audio ",
+            false => " ▶ Video ",
+        };
+        let length = name.chars().count() as i64;
+        let start = match is_sound {
+            // There is nothing else to see of it, and many are as wide as the page.
+            true => cols.start,
+            false => cols.start + (width - length) / 2,
+        };
+        let cols_of_name = start..start + length;
+        let row = rows.start + (rows.end - rows.start - 1) / 2;
+        let before = self.grid.mark(cols_of_name.clone(), row);
+        self.media_names.push((name, cols_of_name, row, before));
+
+        let place = |range: &Range<i64>| {
+            let place = |cell: i64| usize::try_from(cell).unwrap_or(0);
+            place(range.start)..place(range.end)
+        };
+        let area = Area {
+            cols: place(&cols),
+            rows: place(&rows),
+        };
+        self.media.entry(node.id).or_default().push(area);
+    }
+
+    /// Writes on videos what they are. Some only make a background for what the page has to say.
+    fn name_media(&mut self) {
+        let style = Style {
+            fg: WHITE,
+            bg: [0; 3],
+            bold: true,
+            italic: false,
+            underline: false,
+            strike: false,
+        };
+        for (name, cols, row, before) in std::mem::take(&mut self.media_names) {
+            if !self.grid.unmark(cols.clone(), row, before) {
+                continue;
+            }
+            self.grid.color(cols.clone(), row..row + 1, LABEL_COLOR);
+            self.start_piece();
+            for (col, letter) in cols.zip(name.chars()) {
+                let action = self.grid.action_at(row as usize, col as usize);
+                self.write(col, row, letter, style, action);
+            }
+        }
+    }
+
     /// The vector picture to draw in an area, and where all of it goes. That can be more than what is
     /// shown there, or less.
     fn vector(&self, node: &Node, svg: &SvgImageData, view: Rect) -> (SvgImageData, Rect) {
@@ -1763,6 +1899,9 @@ fn cells_of(texts: &[Placed<'_>]) -> HashSet<(i64, i64)> {
 
 /// The address of the largest version of an image that the page offers.
 fn largest_source(node: &Node) -> Option<String> {
+    if tag(node) == "video" {
+        return attr(node, "poster").map(str::to_owned);
+    }
     let mut best = (1.0, attr(node, "src").map(str::to_owned));
     // Each version is an address and then a width such as `500w` or a density such as `2x`.
     let mut words = attr(node, "srcset").unwrap_or_default().split_whitespace();

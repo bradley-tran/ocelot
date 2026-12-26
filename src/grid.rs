@@ -42,6 +42,9 @@ pub struct Piece {
     pub goes_on: bool,
 }
 
+/// What [`Grid::mark`] puts in cells. No page can have this as text.
+const MARK: char = '\0';
+
 impl Cell {
     fn is_wide(&self) -> bool {
         // Most cells have a simple letter or a space.
@@ -50,7 +53,7 @@ impl Cell {
 
     fn is_text(&self) -> bool {
         // The blocks that pictures are made of are not text.
-        let is_blank = |c| matches!(c, ' ' | '▌' | '\u{1FB00}'..='\u{1FB3B}');
+        let is_blank = |c| matches!(c, ' ' | MARK | '▌' | '\u{1FB00}'..='\u{1FB3B}');
         !self.text.chars().all(is_blank)
     }
 }
@@ -187,6 +190,32 @@ impl Grid {
                 self.rows[row as usize][col as usize].action = Some(action);
             }
         }
+    }
+
+    /// Marks cells that should get something later if nothing covers them until then. Gives back their
+    /// text, for [`Self::unmark`].
+    pub fn mark(&mut self, cols: Range<i64>, row: i64) -> Vec<String> {
+        let mark = |col| {
+            let (col, row) = self.index(col, row)?;
+            Some(std::mem::replace(
+                &mut self.rows[row][col].text,
+                MARK.into(),
+            ))
+        };
+        cols.map(mark).map(Option::unwrap_or_default).collect()
+    }
+
+    /// Puts the text back where nothing has covered the marks, and says whether that is everywhere.
+    pub fn unmark(&mut self, cols: Range<i64>, row: i64, texts: Vec<String>) -> bool {
+        let mut is_free = true;
+        for (col, text) in cols.zip(texts) {
+            let cell = self.index(col, row).map(|(c, r)| &mut self.rows[r][c]);
+            match cell.filter(|cell| cell.text.contains(MARK)) {
+                Some(cell) => cell.text = text,
+                None => is_free = false,
+            }
+        }
+        is_free
     }
 
     pub fn has_text(&self, col: i64, row: i64) -> bool {

@@ -55,6 +55,7 @@ impl Session {
                         viewer.loaded_unseen(index, result);
                     }
                     result = downloads::finished(&mut viewer.downloads) => viewer.saved(result),
+                    problem = viewer.player.problem() => viewer.message = Some(problem),
                     () = sleep(PROGRESS) => {}
                     (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
                     (tab, frame, news) = awake_news(awake) => {

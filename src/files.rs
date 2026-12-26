@@ -20,7 +20,8 @@ pub fn cache_dir() -> Result<PathBuf, String> {
 }
 
 /// Types of files and how their names end. The first ending of a type is the usual one.
-pub const KINDS: [(&str, &str); 50] = [
+pub const KINDS: [(&str, &str); 57] = [
+    ("application/dash+xml", "mpd"),
     ("application/epub+zip", "epub"),
     ("application/gzip", "gz"),
     ("application/gzip", "tgz"),
@@ -28,6 +29,7 @@ pub const KINDS: [(&str, &str); 50] = [
     ("application/msword", "doc"),
     ("application/pdf", "pdf"),
     ("application/rtf", "rtf"),
+    ("application/vnd.apple.mpegurl", "m3u8"),
     ("application/vnd.ms-excel", "xls"),
     ("application/vnd.ms-powerpoint", "ppt"),
     ("application/vnd.oasis.opendocument.presentation", "odp"),
@@ -50,10 +52,13 @@ pub const KINDS: [(&str, &str); 50] = [
     ("application/x-tar", "tar"),
     ("application/x-zip-compressed", "zip"),
     ("application/zip", "zip"),
+    ("audio/aac", "aac"),
     ("audio/flac", "flac"),
     ("audio/mp4", "m4a"),
     ("audio/mpeg", "mp3"),
     ("audio/ogg", "ogg"),
+    ("audio/ogg", "oga"),
+    ("audio/ogg", "opus"),
     ("audio/wav", "wav"),
     ("image/avif", "avif"),
     ("image/bmp", "bmp"),
@@ -77,6 +82,8 @@ pub const KINDS: [(&str, &str); 50] = [
     ("text/plain", "txt"),
     ("text/xml", "xml"),
     ("video/mp4", "mp4"),
+    ("video/mp4", "m4v"),
+    ("video/ogg", "ogv"),
     ("video/quicktime", "mov"),
     ("video/webm", "webm"),
     ("video/x-matroska", "mkv"),

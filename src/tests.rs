@@ -15,6 +15,7 @@ use crate::storage::Sites;
 use crate::unfold::{FrameRows, Unfolded};
 
 mod frames;
+mod media;
 mod vector;
 mod wide;
 

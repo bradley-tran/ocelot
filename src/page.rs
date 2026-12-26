@@ -145,6 +145,12 @@ input[type="checkbox"], input[type="radio"] {
     height: 16px;
     margin: 0;
 }
+audio[controls] {
+    display: inline-block;
+    width: 72px;
+    height: 16px;
+    overflow: hidden;
+}
 /* This is so long to win against the rule of Blitz that hides them. */
 [popover][ocelot-open][ocelot-open][ocelot-open] {
     display: block;

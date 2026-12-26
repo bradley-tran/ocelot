@@ -47,6 +47,8 @@ What is different from the original:
   `src/document.rs`. Before, it was stretched.
 - `SvgImageData::zoom` in `src/node/svg.rs` makes an `<img>` larger than its file says. Ocelot decides how
   much with `svg_zoom` in `DocumentConfig`, so that the words in badges have room.
+- A `<video>` loads the picture in its `poster` like an `<img>` the one in its `src`. `image_source_attr` in
+  `src/node/element.rs` and three places in `src/mutator.rs` do this. The original shows nothing.
 - `svg_matrix`, `svg_text_lines` and `view_transform` tell scripts where the parts of a picture are.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a
@@ -63,4 +65,5 @@ new copy with the same changes, unless it does this itself. These tests fail wit
 `scripts_follow_the_base_of_the_page`, `the_styles_of_a_page_change_its_pictures`,
 `texts_are_as_large_as_pictures_say`, `changes_of_styles_show_in_pictures`,
 `html_in_pictures_can_be_read`, `pictures_fit_the_place_that_they_have`, `badges_can_be_read`,
-`shapes_have_sizes`, `texts_in_pictures_have_sizes` and `scripts_find_their_way_in_pictures`.
+`shapes_have_sizes`, `texts_in_pictures_have_sizes`, `scripts_find_their_way_in_pictures`,
+`videos_show_their_preview_pictures` and `scripts_can_change_the_preview_picture`.

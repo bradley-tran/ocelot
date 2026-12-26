@@ -617,11 +617,23 @@ reflect(HTMLMediaElement, "text", "preload");
 reflect(HTMLMediaElement, "maybe", "crossOrigin");
 reflect(HTMLMediaElement, "flag", "autoplay controls loop defaultMuted=muted");
 hide(HTMLMediaElement.prototype, {
-  play() { return Promise.reject(new DOMException("There is no sound or video", "NotSupportedError")); },
-  pause() {}, load() {}, canPlayType() { return ""; }, fastSeek() {}, addTextTrack() { return Object.assign(new EventTarget(), { cues: [], addCue() {}, removeCue() {} }); },
-  get paused() { return true; }, get ended() { return false; }, get seeking() { return false; }, get duration() { return NaN; }, get error() { return null; }, get readyState() { return 0; }, get networkState() { return 0; }, get currentSrc() { return ""; },
+  /** Another program plays it, but only the user can start that. */
+  play() {
+    // Without sound it is often only there to look nice.
+    if (!this.muted && !this.defaultMuted && host.is_shown(this[ID])) host.play();
+    return Promise.reject(new DOMException("Only the user can play this", "NotAllowedError"));
+  },
+  canPlayType(type) {
+    const [, kind, parameters] = /^\s*([^\s;]*)\s*(.*)$/.exec(String(type).toLowerCase());
+    return playable.test(kind) ? (/codecs\s*=/.test(parameters) ? "probably" : "maybe") : "";
+  },
+  pause() {}, load() {}, fastSeek() {}, addTextTrack() { return Object.assign(new EventTarget(), { cues: [], addCue() {}, removeCue() {} }); },
+  get paused() { return true; }, get ended() { return false; }, get seeking() { return false; }, get duration() { return NaN; }, get error() { return null; }, get readyState() { return 0; }, get networkState() { return 0; },
+  get currentSrc() { return this.src || this.querySelector("source[src]")?.src || ""; },
   get buffered() { return emptyRanges; }, get seekable() { return emptyRanges; }, get played() { return emptyRanges; }, get textTracks() { return Object.assign(new EventTarget(), { length: 0 }); },
 });
+/** What other programs can play. Pages offer nothing to browsers that know none of these. */
+const playable = /^((audio|video)\/(aac|flac|mp4|mpeg|ogg|wav|wave|webm|x-flac|x-m4a|x-m4v|x-matroska|x-wav|quicktime|x-mpegurl|mpegurl)|application\/(dash\+xml|ogg|vnd\.apple\.mpegurl|x-mpegurl))$/;
 const emptyRanges = { length: 0, start() { throw new DOMException("There is nothing", "IndexSizeError"); }, end() { throw new DOMException("There is nothing", "IndexSizeError"); } };
 for (const [name, value] of Object.entries({ volume: 1, currentTime: 0, playbackRate: 1, defaultPlaybackRate: 1, muted: false, srcObject: null })) {
   Object.defineProperty(HTMLMediaElement.prototype, name, { configurable: true, enumerable: true, get() { return this[KEPT]?.[name] ?? value; }, set(changed) { keep(this, name, () => changed); this[KEPT][name] = changed; } });

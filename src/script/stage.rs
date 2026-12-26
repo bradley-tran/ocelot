@@ -220,6 +220,7 @@ pub fn define<'js>(
                 it.shared.outbox.send(&FromPage::Pick(wish));
             }
         };
+        play = |it| it.shared.outbox.send(&FromPage::Play);
         refresh = |it, content: Text| {
             let page = it.page.borrow();
             let place = Place {

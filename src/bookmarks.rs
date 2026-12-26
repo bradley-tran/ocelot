@@ -113,7 +113,7 @@ fn is_for(line: &str, url: &Url) -> bool {
 }
 
 /// Text from a page without line breaks and other characters that do not belong in a title.
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     let words = text.split(|c: char| c.is_whitespace() || c.is_control());
     let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
     words.join(" ")

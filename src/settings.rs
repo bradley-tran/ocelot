@@ -17,6 +17,8 @@ pub struct Settings {
     search: String,
     /// Whether the user can click on things. If not, the terminal selects text with the mouse.
     pub mouse: bool,
+    /// Whether the tabs come back the next time.
+    pub remember: bool,
 }
 
 impl Settings {
@@ -36,6 +38,7 @@ impl Settings {
         let mut settings = Self {
             search: SEARCH.into(),
             mouse: true,
+            remember: true,
         };
         for (index, line) in content.lines().enumerate() {
             let line = line.trim();
@@ -51,6 +54,9 @@ impl Settings {
                 ("mouse", "on") => settings.mouse = true,
                 ("mouse", "off") => settings.mouse = false,
                 ("mouse", _) => return Err(explain("mouse can be on or off")),
+                ("remember", "on") => settings.remember = true,
+                ("remember", "off") => settings.remember = false,
+                ("remember", _) => return Err(explain("remember can be on or off")),
                 _ => return Err(explain("there is no such setting")),
             }
             if settings.search_for("x").is_err() || !settings.search.contains("%s") {
@@ -117,13 +123,23 @@ mod tests {
     }
 
     #[test]
-    fn the_mouse_can_be_left_alone() {
+    fn things_can_be_turned_off() {
         let mouse = |content| Settings::parse(content).map(|settings| settings.mouse);
         assert_eq!(mouse(""), Ok(true));
         assert_eq!(mouse("mouse = off"), Ok(false));
         assert_eq!(mouse("mouse=off\nmouse=on"), Ok(true));
         let problem = "mouse can be on or off in line 2".to_owned();
         assert_eq!(mouse("#\nmouse = no"), Err(problem));
+        let remember = |content| Settings::parse(content).map(|settings| settings.remember);
+        assert_eq!(
+            (remember(""), remember("remember = off")),
+            (Ok(true), Ok(false))
+        );
+        assert!(
+            remember("remember = no")
+                .unwrap_err()
+                .starts_with("remember can be")
+        );
     }
 
     #[test]

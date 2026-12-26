@@ -31,6 +31,7 @@ mod refresh;
 mod sandbox;
 mod screen;
 mod script;
+mod session;
 mod settings;
 mod sockets;
 mod storage;
@@ -70,7 +71,8 @@ const USAGE: &str = "\
 Usage: ocelot [URL or file]
        ocelot --dump [OPTIONS] <URL or file>
 
-Browses the web in the terminal. With --dump, prints one page as colored text instead.
+Browses the web in the terminal. Without an address, it starts with the tabs from the last time.
+With --dump, prints one page as colored text instead.
 
 Keys:
   j k, arrows        Scroll by a line
@@ -95,7 +97,7 @@ Keys:
   m                  Save the page as a bookmark, or remove its bookmark
   M                  Show the bookmarks: type to search, Enter to open, Delete to remove
   Esc                Stop loading or going on, end the search, or stop saving files
-  q                  Quit
+  q Q                Quit. The tabs come back the next time, but Q forgets them
 
 With the mouse:
   Click              Pick a link, field, button, tab, or something that the status bar names

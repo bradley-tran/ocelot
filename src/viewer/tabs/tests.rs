@@ -472,6 +472,244 @@ fn quitting_asks_if_there_are_several_tabs() {
     assert_eq!(session.viewer.event(key), Flow::Quit);
 }
 
+/// Starts Ocelot the way it starts for a user, who has their files in a folder.
+fn start(dir: &std::path::Path, url: Option<Url>, has_scripts: bool) -> Session {
+    let mut viewer = Viewer::new(80, 12, Loader::forgetful());
+    if has_scripts {
+        let any = Url::parse("http://127.0.0.1/").unwrap();
+        lock(&viewer.loader.scripts.sites).set(&any, true).unwrap();
+    }
+    crate::session::wait_for_locks(dir);
+    viewer.session = crate::session::Session::new(Some(dir.to_owned()));
+    viewer.start(url);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    Session { runtime, viewer }
+}
+
+fn quit(mut session: Session, key: char) {
+    let _guard = session.runtime.enter();
+    let flow = session.viewer.event(Event::Key(KeyCode::Char(key).into()));
+    assert_eq!(flow, Flow::Quit);
+    session.viewer.remember();
+}
+
+const LONG: &[(&str, &str)] = &[
+    (
+        "/",
+        "<title>Front</title><p>front page <a href=/long>Long</a> <a href=/two>Second</a>",
+    ),
+    (
+        "/long",
+        "<title>Long</title><style>* { margin: 0 }</style><p>start <a href=/more>More</a>\
+         <p style='height: 200em'></p><p id=x>far down</p><p style='height: 200em'></p><p>end",
+    ),
+    ("/two", "<title>Two</title><p>story two <input name=q>"),
+    ("/more", "<title>More</title><p>more of it"),
+];
+
+#[test]
+fn tabs_come_back_the_next_time() {
+    let server = serve_pages(LONG);
+    for has_scripts in [false, true] {
+        let temp = files::Temp::new(&format!("tabs-{has_scripts}"));
+        let mut session = start(&temp.0, None, has_scripts);
+        assert!(matches!(session.viewer.mode, Mode::Address { .. }));
+        session.press(server.as_str());
+        session.press("\n");
+        session.until_shown("front page");
+        session.pick_with("F", "Long");
+        session.pick_with("F", "Second");
+        load(&mut session);
+        session.press("J");
+        session.pick("More");
+        session.until_shown("more of it");
+        session.press("H");
+        session.until_shown("start");
+        session.press("ddddd");
+        let row = session.viewer.tab.history[0].scroll;
+        assert_eq!(row, 25);
+        quit(session, 'q');
+
+        let mut session = start(&temp.0, None, has_scripts);
+        assert!(screen(&session.viewer).contains("3 tabs are from last time"));
+        let names = bar(&session.viewer);
+        let names: Vec<_> = names.split_whitespace().collect();
+        assert_eq!(names, ["1", "Front", "2", "…", "Long", "3", "Two"]);
+        // Scrolling before the page is there does not lose the place.
+        assert!(session.viewer.page().is_none());
+        session.viewer.scroll_by(1);
+        session.until("the page", |viewer| {
+            viewer.page().is_some_and(|page| page.borrow().has_view())
+        });
+        load(&mut session);
+        assert_eq!(session.viewer.tab.history[0].scroll, row);
+        // The others wait until the user goes there.
+        let is_there = |tab: &Tab| tab.page().is_some() || tab.loading.is_some();
+        assert!(!session.viewer.others.iter().any(is_there));
+        session.press("L");
+        session.until_shown("more of it");
+        session.press("J");
+        session.until_shown("story two");
+        session.press("x");
+        // Closing the terminal is a way to quit, too.
+        session.viewer.remember();
+        drop(session);
+
+        let mut session = start(&temp.0, None, has_scripts);
+        session.until_shown("more of it");
+        assert_eq!((session.viewer.others.len(), session.viewer.place), (1, 1));
+        session.press("H");
+        session.until("the way back", |viewer| {
+            viewer.tab.current == 0 && viewer.tab.loading.is_none()
+        });
+        assert_eq!(session.viewer.tab.history[0].scroll, row);
+    }
+}
+
+#[test]
+fn problems_are_shown_before_the_note_about_the_tabs() {
+    let server = serve_pages(LONG);
+    let temp = files::Temp::new("tabs-problem");
+    let mut session = start(&temp.0, None, false);
+    session.press(server.as_str());
+    session.press("\n");
+    session.until_shown("front page");
+    quit(session, 'q');
+
+    crate::session::wait_for_locks(&temp.0);
+    let mut viewer = Viewer::new(80, 12, Loader::forgetful());
+    viewer.session = crate::session::Session::new(Some(temp.0.clone()));
+    viewer.unread = Some("There is a typo".into());
+    viewer.start(None);
+    viewer.give_news();
+    assert_eq!(viewer.tab.history.len(), 1);
+    assert_eq!(viewer.message.as_deref(), Some("There is a typo"));
+}
+
+#[test]
+fn a_quick_look_is_not_remembered() {
+    let server = serve_pages(LONG);
+    let temp = files::Temp::new("tabs-quick");
+    let count = || std::fs::read_dir(&temp.0).map_or(0, Iterator::count);
+    let mut session = start(&temp.0, Some(server.clone()), false);
+    session.until_shown("front page");
+    session.viewer.remember();
+    assert_eq!(count(), 0);
+    // This would be a loss.
+    session.pick_with("F", "Second");
+    session.viewer.remember();
+    assert_eq!(count(), 2);
+    // Its address is enough, even if it has not loaded.
+    quit(session, 'q');
+    let mut session = start(&temp.0, Some(server.join("/more").unwrap()), false);
+    session.until_shown("more of it");
+    quit(session, 'q');
+    let mut session = start(&temp.0, None, false);
+    assert_eq!(session.viewer.count(), 2);
+    session.press("J");
+    session.until_shown("story two");
+    session.press("x");
+    session.until_shown("front page");
+    quit(session, 'q');
+    let session = start(&temp.0, None, false);
+    assert_eq!(session.viewer.count(), 1);
+    assert!(screen(&session.viewer).contains("This page is from last time"));
+    quit(session, 'Q');
+    assert_eq!(count(), 0);
+}
+
+#[test]
+fn quitting_only_asks_if_something_is_lost() {
+    let server = serve_pages(LONG);
+    let temp = files::Temp::new("tabs-quit");
+    let mut session = start(&temp.0, Some(server.clone()), false);
+    session.until_shown("front page");
+    session.pick_with("F", "Second");
+    load(&mut session);
+    session.press("J\tmilk\x1bK");
+    session.press("q");
+    assert!(
+        screen(&session.viewer).contains("What you have entered on a page will be lost. Quit?")
+    );
+    session.press("n");
+    session.press("Q");
+    assert!(screen(&session.viewer).contains("Quit and forget 2 tabs?"));
+    session.press("n");
+    session.viewer.remember();
+    assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 2);
+    session.press("Q");
+    quit(session, 'y');
+    assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 0);
+    assert!(matches!(
+        start(&temp.0, None, false).viewer.mode,
+        Mode::Address { .. }
+    ));
+}
+
+#[test]
+fn only_what_can_be_loaded_again_is_remembered() {
+    let entry = |path: &str, scroll| Entry {
+        url: Url::parse("https://a.test/").unwrap().join(path).unwrap(),
+        page: None,
+        scroll,
+        is_answer: false,
+        state: 0,
+        frames: Vec::new(),
+    };
+    let saved = |history: Vec<Entry>, current| {
+        let tab = Tab {
+            history,
+            current,
+            title: "Title".into(),
+            ..Tab::new()
+        };
+        let saved = tab.to_saved()?;
+        let places = saved.places.iter();
+        let places: Vec<_> = places
+            .map(|(row, url)| format!("{row}{}", url.path()))
+            .collect();
+        Some((saved.title, places.join(" "), saved.current))
+    };
+    let expect =
+        |title: &str, places: &str, current| Some((title.to_owned(), places.to_owned(), current));
+    assert_eq!(saved(vec![], 0), None);
+    // The answer to a form would need the form.
+    let answer = || Entry {
+        is_answer: true,
+        ..entry("answer", 0)
+    };
+    assert_eq!(saved(vec![answer()], 0), None);
+    let history = || vec![entry("a", 1), answer(), entry("b", 2)];
+    assert_eq!(saved(history(), 1), expect("", "1/a 2/b", 0));
+    assert_eq!(saved(history(), 2), expect("Title", "1/a 2/b", 1));
+    // These only differ in what was in a frame.
+    let history = || vec![entry("a", 1), entry("a", 2), entry("a", 3), entry("b", 4)];
+    assert_eq!(saved(history(), 1), expect("Title", "2/a 4/b", 0));
+    assert_eq!(saved(history(), 3), expect("Title", "3/a 4/b", 1));
+    let long = "x".repeat(LONGEST_ADDRESS);
+    assert_eq!(
+        saved(vec![entry("a", 1), entry(&long, 2)], 1),
+        expect("", "1/a", 0)
+    );
+    let many = || {
+        (0..100)
+            .map(|number| entry(&format!("{number}"), number))
+            .collect()
+    };
+    let (_, places, current) = saved(many(), 70).unwrap();
+    assert!(
+        places.starts_with("31/31 ") && places.ends_with(" 80/80"),
+        "{places}"
+    );
+    assert_eq!((places.split(' ').count(), current), (MOST_PLACES, 39));
+    let (_, places, current) = saved(many(), 3).unwrap();
+    assert!(
+        places.starts_with("0/0 ") && places.ends_with(" 13/13"),
+        "{places}"
+    );
+    assert_eq!(current, 3);
+}
+
 /// A viewer with tabs that have these titles.
 fn with_titles(cols: u16, rows: u16, titles: &[&str]) -> Viewer {
     let mut viewer = Viewer::new(cols, rows, Loader::forgetful());

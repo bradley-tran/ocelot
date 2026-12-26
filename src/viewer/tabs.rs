@@ -12,12 +12,19 @@ use tokio::time::timeout;
 
 use super::*;
 use crate::page::MAX_FORWARDS;
+use crate::session::{Saved, SavedTab};
 
 /// How many tabs beside the one that the user sees keep pages with scripts, each of which needs a
 /// process of its own. The others load them again.
 const KEPT_TABS: usize = if cfg!(test) { 3 } else { 8 };
 /// How many closed tabs can be brought back.
 const MOST_CLOSED: usize = 10;
+/// How many places of a tab are written down for the next time, and how many of these can come after the
+/// current one.
+const MOST_PLACES: usize = 50;
+const MOST_AFTER: usize = 10;
+/// Longer addresses hold whole files.
+const LONGEST_ADDRESS: usize = 10_000;
 /// How long a page that nobody has seen yet can go on loading. Some never end.
 const UNSEEN_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 /// How often to look for pictures that have arrived in there.
@@ -71,6 +78,71 @@ impl Tab {
             opener: None,
             seen: Instant::now(),
         }
+    }
+
+    /// A tab that the user had open the last time. Its page is loaded when they go there.
+    fn from_saved(saved: SavedTab) -> Self {
+        let places = saved.places.into_iter();
+        let history = places.map(|(scroll, url)| Entry {
+            url,
+            page: None,
+            scroll,
+            is_answer: false,
+            state: 0,
+            frames: Vec::new(),
+        });
+        Self {
+            history: history.collect(),
+            current: saved.current,
+            title: saved.title,
+            ..Self::new()
+        }
+    }
+
+    /// What is needed to load the pages again. Gives nothing if there is nothing to load.
+    fn to_saved(&self) -> Option<SavedTab> {
+        let mut places: Vec<(usize, Url)> = Vec::new();
+        let mut current = 0;
+        for (index, entry) in self.history.iter().enumerate() {
+            // Nobody wants to send a form again by accident.
+            if entry.is_answer || entry.url.as_str().len() > LONGEST_ADDRESS {
+                continue;
+            }
+            // Something has changed in a frame there.
+            let is_same = places.last().is_some_and(|(_, url)| *url == entry.url);
+            if is_same && index <= self.current {
+                places.pop();
+            } else if is_same || places.len() > current + MOST_AFTER {
+                continue;
+            }
+            if index <= self.current {
+                current = places.len();
+            }
+            places.push((entry.scroll, entry.url.clone()));
+        }
+        let extra = places.len().saturating_sub(MOST_PLACES);
+        places.drain(..extra);
+        current = current.saturating_sub(extra);
+        if self.history.is_empty()
+            && let Some(loading) = &self.loading
+        {
+            places.push((0, loading.url.clone()));
+        }
+        let entry = self.history.get(self.current);
+        let is_current = entry.is_some_and(|entry| {
+            places
+                .get(current)
+                .is_some_and(|(_, url)| *url == entry.url)
+        });
+        (!places.is_empty()).then(|| SavedTab {
+            title: if is_current {
+                self.title()
+            } else {
+                String::new()
+            },
+            places,
+            current,
+        })
     }
 
     pub fn page(&self) -> Option<Rc<RefCell<Page>>> {
@@ -366,6 +438,64 @@ async fn complete(
 }
 
 impl Viewer {
+    /// Goes to an address, or to the tabs from the last time.
+    pub(super) fn start(&mut self, url: Option<Url>) {
+        self.is_quick = url.is_some();
+        if let Some(url) = url {
+            return self.load(Request::get(url), Target::New, Reuse::Allowed);
+        }
+        let saved = self.session.take().unwrap_or_else(|problem| {
+            self.unread = Some(problem);
+            Saved::default()
+        });
+        let count = saved.tabs.len();
+        self.others = saved.tabs.into_iter().map(Tab::from_saved).collect();
+        if self.others.is_empty() {
+            return self.ask_address(Prompt::default(), false);
+        }
+        self.place = saved.front;
+        self.tab = self.others.remove(self.place);
+        self.fit_rows();
+        self.load_entry(self.tab.current);
+        // Problems are more important, and the user sees the tabs anyway.
+        if self.message.is_none() && self.unread.is_none() {
+            self.message = Some(match count {
+                1 => "This page is from last time. Press o to go to another one".into(),
+                _ => format!("{count} tabs are from last time. Q quits and forgets them"),
+            });
+        }
+    }
+
+    /// Writes down the tabs, so that the user finds them again the next time.
+    pub(super) fn remember(&mut self) {
+        let mut saved = Saved::default();
+        if !self.is_quick || !self.others.is_empty() {
+            let (before, after) = self.others.split_at(self.place);
+            let before: Vec<_> = before.iter().filter_map(Tab::to_saved).collect();
+            saved.front = before.len();
+            saved.tabs = before;
+            let rest = [&self.tab].into_iter().chain(after);
+            saved.tabs.extend(rest.filter_map(Tab::to_saved));
+        }
+        if let Err(problem) = self.session.save(&saved) {
+            self.unread = Some(problem);
+        }
+    }
+
+    /// Tells the user what is gone if they quit now, although the pages may come back. A single page is
+    /// not worth a question.
+    pub(super) fn lost_with_tabs(&self) -> Option<String> {
+        let is_used = |tab: &Tab| tab.page().is_some_and(|page| page.borrow().is_used());
+        match self.count() {
+            1 => None,
+            count if !self.session.is_kept() => Some(format!("{count} tabs are open")),
+            _ if is_used(&self.tab) || self.others.iter().any(is_used) => {
+                Some("What you have entered on a page will be lost".into())
+            }
+            _ => None,
+        }
+    }
+
     /// How many tabs there are, and which one comes first.
     fn count(&self) -> usize {
         self.others.len() + 1

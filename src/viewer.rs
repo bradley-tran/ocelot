@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -37,6 +38,7 @@ use crate::picker::{Picker, Row, Step};
 use crate::prompt::Prompt;
 use crate::refresh::Next;
 use crate::screen::{Screen, first_shown, fit, shorten_middle, width};
+use crate::session::Session;
 use crate::settings::Settings;
 use crate::storage::site_name;
 use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View, Window};
@@ -63,6 +65,10 @@ const REFRESH: Duration = Duration::from_millis(700);
 const NO_FOLDER: &str = "There is no folder to save this file in";
 /// How often the status bar shows how far downloads are.
 const PROGRESS: Duration = Duration::from_millis(500);
+/// The tabs are written down when nothing has happened for this long.
+const CALM: Duration = Duration::from_secs(1);
+/// If something happens all the time, they are written down after this long.
+const LONGEST_UNSAVED: Duration = Duration::from_secs(10);
 /// How long it takes at most until the page around a frame has made room for what has arrived in there.
 const SETTLING: Duration = Duration::from_secs(1);
 /// Pages further than this from the current one in the history are loaded again when visited,
@@ -106,6 +112,11 @@ pub struct Viewer {
     offers: VecDeque<Box<Offer>>,
     downloads: Vec<Download>,
     bookmarks: Bookmarks,
+    /// Keeps the tabs for the next time.
+    session: Session,
+    /// Whether the user has started Ocelot for a look at one page. That is only worth keeping if there are
+    /// more tabs.
+    is_quick: bool,
     message: Option<String>,
     /// A message that has to wait until the user is done with what they are typing.
     unread: Option<String>,
@@ -180,7 +191,10 @@ enum Mode {
 enum Confirm {
     Save(Box<Offer>),
     StopSaving,
-    Quit,
+    Quit {
+        /// Whether to forget the tabs.
+        forgets: bool,
+    },
 }
 
 /// A search on the current page.
@@ -278,7 +292,8 @@ enum Flow {
     Quit,
 }
 
-/// Runs the browser until the user quits. Without an address it starts by asking for one.
+/// Runs the browser until the user quits. Without an address it starts with the tabs from the last time,
+/// or by asking for an address.
 pub async fn run(url: Option<Url>) -> Result<(), String> {
     let loader = Loader::open(false)?;
     let explain = |error: io::Error| format!("the terminal is not usable: {error}");
@@ -290,18 +305,31 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     viewer.bookmarks = Bookmarks::open(bookmarks);
     viewer.folder = files::downloads_dir().ok();
     viewer.settings = files::config_dir().ok().map(|dir| dir.join("settings"));
-    match Settings::read(viewer.settings.as_deref()) {
-        Ok(settings) if !settings.mouse => {}
-        settings => {
-            screen.listen_to_mouse().map_err(explain)?;
-            viewer.unread = settings.err();
-        }
+    let settings = Settings::read(viewer.settings.as_deref());
+    if !settings.as_ref().is_ok_and(|settings| !settings.mouse) {
+        screen.listen_to_mouse().map_err(explain)?;
     }
-    match url {
-        Some(url) => viewer.load(Request::get(url), Target::New, Reuse::Allowed),
-        None => viewer.ask_address(Prompt::default(), false),
+    if !settings.as_ref().is_ok_and(|settings| !settings.remember) {
+        let dir = files::data_dir().ok().map(|dir| dir.join("tabs"));
+        viewer.session = Session::new(dir);
     }
+    viewer.unread = settings.err();
+    viewer.start(url);
+    let result = browse(&mut viewer, &screen, &mut events).await;
+    viewer.remember();
+    result
+}
+
+async fn browse(
+    viewer: &mut Viewer,
+    screen: &Screen,
+    events: &mut UnboundedReceiver<Event>,
+) -> Result<(), String> {
+    let explain = |error: io::Error| format!("the terminal is not usable: {error}");
+    let end = told_to_end();
     let mut refresh_at = Instant::now();
+    // Since when there has been something that is not written down.
+    let mut unsaved: Option<Instant> = None;
     loop {
         viewer.give_news();
         viewer.tell_scroll();
@@ -316,7 +344,14 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
             || viewer.is_searching_frames()
             || viewer.next(|next| next.is_same) == Some(false);
         let is_idle = viewer.is_idle();
+        let save_at = unsaved.map(|since| (Instant::now() + CALM).min(since + LONGEST_UNSAVED));
+        let mut is_saved = false;
         tokio::select! {
+            () = end.notified() => return Ok(()),
+            () = sleep_until(save_at.unwrap_or_else(Instant::now)), if save_at.is_some() => {
+                viewer.remember();
+                is_saved = true;
+            }
             event = events.recv() => {
                 // Handle everything that is waiting before drawing again, so that holding a key
                 // or dragging the window's edge does not fall behind.
@@ -352,7 +387,39 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
                 refresh_at = Instant::now() + REFRESH;
             }
         }
+        unsaved = match is_saved {
+            true => None,
+            false => unsaved.or_else(|| Some(Instant::now())),
+        };
     }
+}
+
+/// Says when the terminal is closed or the computer shuts down.
+fn told_to_end() -> Arc<Notify> {
+    let end = Arc::new(Notify::new());
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        /// Somebody who closes a window does not want to wait for a page.
+        const PATIENCE: Duration = Duration::from_secs(3);
+        let end = end.clone();
+        let signals = (
+            signal(SignalKind::hangup()),
+            signal(SignalKind::terminate()),
+        );
+        if let (Ok(mut hangup), Ok(mut terminate)) = signals {
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = hangup.recv() => {}
+                    _ = terminate.recv() => {}
+                }
+                end.notify_one();
+                sleep(PATIENCE).await;
+                std::process::exit(1);
+            });
+        }
+    }
+    end
 }
 
 /// Waits for something to finish, or forever if there is nothing.
@@ -448,6 +515,8 @@ impl Viewer {
             offers: VecDeque::new(),
             downloads: Vec::new(),
             bookmarks: Bookmarks::open(None),
+            session: Session::default(),
+            is_quick: false,
             unread: None,
             questions: 0,
             cols: 0,
@@ -536,8 +605,18 @@ impl Viewer {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('q') if !self.is_busy() && self.others.is_empty() => return Flow::Quit,
-            KeyCode::Char('q') => self.mode = Mode::Confirm(Confirm::Quit),
+            KeyCode::Char('q') if !control => {
+                self.remember();
+                if !self.is_busy() && self.lost_with_tabs().is_none() {
+                    return Flow::Quit;
+                }
+                self.mode = Mode::Confirm(Confirm::Quit { forgets: false });
+            }
+            KeyCode::Char('Q') if !self.is_busy() && self.others.is_empty() => {
+                self.session.forget();
+                return Flow::Quit;
+            }
+            KeyCode::Char('Q') => self.mode = Mode::Confirm(Confirm::Quit { forgets: true }),
             KeyCode::Esc if self.tab.loading.is_some() || self.export.is_some() => {
                 (self.tab.loading, self.export) = (None, None);
                 self.drop_empty_tab();
@@ -1768,7 +1847,12 @@ impl Viewer {
                     self.downloads.clear();
                 }
             }
-            (Confirm::Quit, _) => return Flow::Quit,
+            (Confirm::Quit { forgets }, _) => {
+                if forgets {
+                    self.session.forget();
+                }
+                return Flow::Quit;
+            }
         }
         Flow::Continue
     }
@@ -1841,7 +1925,7 @@ impl Viewer {
         let offer = match what {
             Confirm::Save(offer) => offer,
             Confirm::StopSaving => return format!("Stop saving {}?{KEYS}", self.unsaved()),
-            Confirm::Quit => {
+            Confirm::Quit { forgets } => {
                 let verb = if self.downloads.len() == 1 {
                     "is"
                 } else {
@@ -1850,9 +1934,12 @@ impl Viewer {
                 let unsaved = format!("{} {verb} not saved yet", self.unsaved());
                 // Either can come to its end while the user thinks about it.
                 let what = match (self.downloads.is_empty(), self.sent()) {
-                    (true, None) if !self.others.is_empty() => {
+                    (true, None) if *forgets && !self.others.is_empty() => {
                         let count = self.others.len() + 1;
-                        return format!("{count} tabs are open. Quit?{KEYS}");
+                        return format!("Quit and forget {count} tabs?{KEYS}");
+                    }
+                    (true, None) if let Some(lost) = self.lost_with_tabs() => {
+                        return format!("{lost}. Quit?{KEYS}");
                     }
                     (true, None) => return format!("Everything is done now. Quit?{KEYS}"),
                     (true, Some(percent)) => format!("The upload is at {percent}%"),
@@ -2207,8 +2294,8 @@ impl Viewer {
     }
 
     fn scroll_to(&mut self, row: usize) {
-        if self.page().is_some_and(|page| !page.borrow().has_view()) {
-            // This is where the user was when the page loaded itself again.
+        if self.page().is_none_or(|page| !page.borrow().has_view()) {
+            // This is where the user was when the page was here the last time.
             return;
         }
         let last = self.last_scroll();

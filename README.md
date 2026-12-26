@@ -40,7 +40,8 @@ cargo run -- news.ycombinator.com
 | `m` | Save the page as a bookmark, or remove its bookmark |
 | `M` | Show the bookmarks |
 | `Esc` | Stop loading, stay on a page that wants to go on by itself, end the search, or stop saving files |
-| `q` | Quit |
+| `q` | Quit. Your tabs come back the next time |
+| `Q` | Quit and forget the tabs |
 
 A search starts while you type. `Enter` keeps it, and `Esc` goes back to where you were. Capital letters
 make no difference, and accents only count if you type them: `ha noi` finds `Hà Nội`, but `hà` does not
@@ -91,7 +92,25 @@ loaded, they stand still until you go there. If more than eight tabs that you do
 scripts, Ocelot ends the one that you have not visited for the longest time, and loads it again when you go
 there. It never does that to a page where you have entered something.
 
-`q` asks before it closes several tabs, and `Ctrl+C` quits at once.
+### Your tabs the next time
+
+When you start Ocelot without an address, your tabs from the last time are back, each with the pages that you
+can go back to and the place where you were reading. Ocelot loads a page when you go to its tab, so many tabs
+do not cost anything. It does not matter how the last time ended: you can also just close the terminal.
+
+```sh
+cargo run
+```
+
+`Q` quits and forgets the tabs of this window. To forget only some of them, close them with `x`. What you have
+typed on a page does not come back, so `q` asks if there is any in one of several tabs. The answer to a form
+does not come back either, because Ocelot would have to send the form again.
+
+If you start Ocelot with an address, that is a quick look: it leaves your other tabs alone, and it is only
+remembered while it has more than one tab. If several windows are open, each remembers its own tabs. The next
+one that you start without an address gets the tabs of all windows that are closed by then.
+
+To turn all of this off, write `remember = off` into the [settings](#settings).
 
 ### Searching the web
 
@@ -117,9 +136,12 @@ search = https://search.brave.com/search?q=%s
 
 # Leaves the mouse to the terminal.
 mouse = off
+
+# Forgets the tabs when you quit.
+remember = off
 ```
 
-Another search engine is used at once, and the mouse changes the next time you start Ocelot.
+Another search engine is used at once. The rest changes the next time you start Ocelot.
 
 ### Pictures and other files
 
@@ -217,6 +239,7 @@ you can read them, and you can delete them at any time while Ocelot is not runni
 | `script-sites` | The sites where scripts are on, one per line |
 | `tracker-sites` | The sites where ads and trackers are allowed, one per line |
 | `storage/` | What the scripts of each site have stored |
+| `tabs/` | The tabs of each window: titles, addresses, and how far you have scrolled |
 
 What Ocelot can get again is in `~/.cache/ocelot`, or in `$XDG_CACHE_HOME/ocelot`:
 

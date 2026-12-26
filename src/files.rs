@@ -178,13 +178,18 @@ pub fn update(
     guard.lock().map_err(explain)?;
 
     if let Some(content) = change(read(file)?)? {
-        let new = file.with_extension("new");
-        let mut output = create(&new).map_err(explain)?;
-        output.write_all(&content).map_err(explain)?;
-        output.sync_all().map_err(explain)?;
-        fs::rename(new, file).map_err(explain)?;
+        replace(file, &content).map_err(explain)?;
     }
     Ok(())
+}
+
+/// Gives a file new content in one step, so that a crash cannot leave half of it.
+pub fn replace(file: &Path, content: &[u8]) -> io::Result<()> {
+    let new = file.with_extension("new");
+    let mut output = create(&new)?;
+    output.write_all(content)?;
+    output.sync_all()?;
+    fs::rename(new, file)
 }
 
 /// Makes a folder that nobody else can look into, unless it is there already.

@@ -12,8 +12,9 @@ use crate::grid::Grid;
 use crate::page::{self, Page};
 use crate::paint::Action;
 use crate::storage::Sites;
-use crate::unfold::Unfolded;
+use crate::unfold::{FrameRows, Unfolded};
 
+mod frames;
 mod vector;
 mod wide;
 
@@ -318,7 +319,7 @@ fn areas_stay_as_they_are_if_opening_them_would_not_help() {
     let html = app("", "<pre style='overflow: auto'>one\ntwo\n\n</pre>");
     let mut page = page::parse(&html.into(), 20, 40, None, None, "");
     page.resolve_at_time_origin();
-    assert!(Unfolded::new(&mut page).areas.is_empty());
+    assert!(Unfolded::new(&mut page, &FrameRows::new()).areas.is_empty());
     for (css, body, expected) in [
         // Nobody could read what is in there.
         (
@@ -776,7 +777,7 @@ fn link_spots(page: &Page) -> Vec<(String, usize, usize)> {
     spots
         .iter()
         .map(|spot| match &page.painting.actions[spot.id as usize] {
-            Action::Open(href) => (href.clone(), spot.col, spot.row),
+            Action::Open { address, .. } => (address.clone(), spot.col, spot.row),
             _ => panic!("not a link"),
         })
         .collect()
@@ -1238,6 +1239,11 @@ impl Dripping {
                 return told;
             }
         }
+    }
+
+    /// Whether something new was told, and that this is it.
+    pub fn has_told(&self, what: &str) -> bool {
+        self.told.try_recv().is_ok_and(|told| told == what)
     }
 
     pub fn told(&self) -> String {
@@ -1994,4 +2000,17 @@ fn only_the_same_site_learns_which_link_was_clicked() {
     assert_eq!((referer(&requests), referer(&at_other)), (list, None));
     follow(other);
     assert_eq!(referer(&at_other), None);
+}
+
+#[test]
+fn half_covered_wide_characters_disappear() {
+    let page = |left: i32| {
+        format!(
+            "<style>body, p {{ margin: 0 }} i {{ position: absolute; top: 0; left: {left}px; width: 8px; \
+             height: 16px; background: red }}</style><p>\u{65e5}\u{672c}\u{8a9e}</p><i>x</i>"
+        )
+    };
+    assert_eq!(lines(&page(8), 10), [" x\u{672c}\u{8a9e}"]);
+    assert_eq!(lines(&page(16), 10), ["\u{65e5}x \u{8a9e}"]);
+    assert_eq!(lines(&page(48), 10), ["\u{65e5}\u{672c}\u{8a9e}x"]);
 }

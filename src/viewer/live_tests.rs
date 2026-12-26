@@ -10,18 +10,18 @@ use crate::sockets;
 use crate::storage::Sites;
 use crate::tests::{Dripping, read_request, serve, serve_with, stored};
 
-struct Session {
-    runtime: Runtime,
-    viewer: Viewer,
+pub struct Session {
+    pub runtime: Runtime,
+    pub viewer: Viewer,
 }
 
 impl Session {
     /// Opens a page of a server where scripts are on.
-    fn open(url: &Url) -> Self {
+    pub fn open(url: &Url) -> Self {
         Self::with(Loader::forgetful(), url)
     }
 
-    fn with(loader: Loader, url: &Url) -> Self {
+    pub fn with(loader: Loader, url: &Url) -> Self {
         let viewer = Viewer::new(80, 12, loader);
         let runtime = Runtime::new().unwrap();
         let mut session = Self { runtime, viewer };
@@ -32,7 +32,7 @@ impl Session {
     }
 
     /// Runs the browser until something is true.
-    fn until(&mut self, what: &str, is_true: impl Fn(&Viewer) -> bool) {
+    pub fn until(&mut self, what: &str, is_true: impl Fn(&Viewer) -> bool) {
         let viewer = &mut self.viewer;
         let run = async {
             loop {
@@ -41,13 +41,16 @@ impl Session {
                     break;
                 }
                 viewer.tell_scroll();
-                let live = viewer.changing_page().filter(|_| viewer.can_listen());
+                let page = viewer.changing_page();
+                let shown = viewer.page();
+                let can_listen = page.is_some() && viewer.can_listen();
                 let loading = viewer.loading.as_mut().map(|loading| &mut loading.page);
                 tokio::select! {
                     result = finished(loading) => viewer.loaded(result),
                     result = downloads::finished(&mut viewer.downloads) => viewer.saved(result),
                     () = sleep(PROGRESS) => {}
-                    message = live_message(live) => viewer.message_from_page(message),
+                    (frame, news) = page_news(shown, can_listen) => viewer.take_news(frame, news),
+                    () = late_images(page, Instant::now()) => viewer.refresh(),
                 }
             }
         };
@@ -55,16 +58,21 @@ impl Session {
         let result = self.runtime.block_on(async { timeout(limit, run).await });
         assert!(
             result.is_ok(),
-            "{what} did not happen:\n{}",
-            screen(&self.viewer)
+            "{what} did not happen:\n{}\n\n{}",
+            screen(&self.viewer),
+            (self.viewer.page()).map_or(String::new(), |page| page
+                .borrow()
+                .painting
+                .grid
+                .to_text())
         );
     }
 
-    fn until_shown(&mut self, text: &str) {
+    pub fn until_shown(&mut self, text: &str) {
         self.until(text, |viewer| screen(viewer).contains(text));
     }
 
-    fn press(&mut self, keys: &str) {
+    pub fn press(&mut self, keys: &str) {
         let _guard = self.runtime.enter();
         for c in keys.chars() {
             let code = match c {
@@ -79,7 +87,7 @@ impl Session {
     }
 
     /// Picks the link or control that a text belongs to.
-    fn pick(&mut self, text: &str) {
+    pub fn pick(&mut self, text: &str) {
         self.press("f");
         let Mode::Hints { hints, .. } = &self.viewer.mode else {
             panic!("nothing can be picked:\n{}", screen(&self.viewer))
@@ -90,7 +98,7 @@ impl Session {
             .lines()
             .enumerate()
             .find(|(_, line)| line.contains(text))
-            .unwrap();
+            .unwrap_or_else(|| panic!("no {text} in:\n{lines}"));
         let col = width(&line[..line.find(text).unwrap()]);
         let label = hints
             .iter()
@@ -100,13 +108,13 @@ impl Session {
         self.press(&label.unwrap());
     }
 
-    fn address(&self) -> &str {
+    pub fn address(&self) -> &str {
         self.viewer.history[self.viewer.current].url.path()
     }
 }
 
 /// What is on screen, without colors.
-fn screen(viewer: &Viewer) -> String {
+pub fn screen(viewer: &Viewer) -> String {
     let frame = viewer.frame();
     let mut text = String::new();
     let mut parts = frame.split("\x1b[");

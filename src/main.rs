@@ -48,14 +48,20 @@ use std::time::{Duration, Instant};
 
 use blitz_traits::net::Request;
 use tokio::runtime::Runtime;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use url::Url;
 
+use page::frames::News;
 use page::{Allow, Manner, Page};
 use wire::{FromPage, Reuse, ToPage};
 
 /// Some pages never stop changing, so they are printed as they are after this time.
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// How often to look for pictures that arrive late.
+const LATE_PARTS: Duration = Duration::from_millis(50);
+/// How many rows a page believes to be on screen when it is printed.
+const PAGE_ROWS: usize = 40;
 
 const USAGE: &str = "\
 Usage: ocelot [URL or file]
@@ -195,7 +201,7 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
     let loader = page::Loader::open(args.stats)?;
     let manner = Manner {
         cols: args.cols,
-        rows: 40,
+        rows: PAGE_ROWS,
         patience: page::RESOURCE_TIMEOUT,
         scripts: if args.js { Allow::All } else { Allow::None },
         reuse: Reuse::Allowed,
@@ -246,21 +252,39 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Waits until a page with scripts has stopped changing. Gives a request if it goes to another
-/// page instead.
+/// Waits until a page and everything in its frames has stopped changing. Gives a request if it goes to
+/// another page instead.
 async fn finish(page: &mut Page) -> Result<Option<Request>, String> {
-    while let Some(live) = page.as_live() {
-        let message = poll_fn(|cx| live.poll_message(cx)).await;
-        match message.ok_or("the page has crashed")? {
-            FromPage::View(view) => {
-                page.show(*view, 0);
+    loop {
+        if page.is_finished() && !page.is_waiting() {
+            if !page.is_stale() {
+                return Ok(None);
             }
-            FromPage::Settled => return Ok(None),
-            FromPage::Open(open) => return live::request(&page.url, open).map(Some),
-            FromPage::Ask { .. } => live.tell(ToPage::Reply(None)),
-            FromPage::Say(message) | FromPage::Report(message) => eprintln!("js: {message}"),
+            // Frames take as much room as they need.
+            let (cols, rows) = (page.painting.grid.cols, PAGE_ROWS);
+            page.refit(cols, rows, 0)?;
+            continue;
+        }
+        let news = timeout(LATE_PARTS, poll_fn(|cx| page.poll_news(cx)));
+        let Ok((frame, news)) = news.await else {
+            continue;
+        };
+        match page.take_news(frame, news) {
+            Some(News::Message(message)) => match message {
+                FromPage::View(view) => {
+                    page.show_in(frame, *view, 0);
+                }
+                FromPage::Open(open) => match page.goal(frame, open)? {
+                    Some((0, request)) => return Ok(Some(request)),
+                    Some((to, request)) => page.send_frame(frame, to, request, false),
+                    None => {}
+                },
+                FromPage::Ask { .. } => page.tell(frame, ToPage::Reply(None)),
+                FromPage::Say(message) | FromPage::Report(message) => eprintln!("js: {message}"),
+                _ => {}
+            },
+            Some(News::Crashed) => return Err("the page has crashed".into()),
             _ => {}
         }
     }
-    Ok(None)
 }

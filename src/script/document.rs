@@ -31,8 +31,8 @@ use crate::drawing::{Drawings, Memory, scale_in};
 use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
 use crate::page::{guarded, lay_out, viewport};
-use crate::paint::{self, Painting, Scripted};
-use crate::unfold::Unfolded;
+use crate::paint::{self, Ground, Painting, Scripted};
+use crate::unfold::{FrameRows, Unfolded};
 use crate::wire::{FileWish, Upload};
 
 use super::canvas::Sheet;
@@ -185,6 +185,10 @@ pub struct Document {
     has_scrolled: bool,
     /// The areas that are open in the last drawing.
     areas: Areas,
+    /// How tall the content of its frames is.
+    pub frame_rows: FrameRows,
+    /// The pages that scripts have put in frames.
+    frame_pages: HashMap<NodeId, String>,
 }
 
 impl Document {
@@ -215,6 +219,8 @@ impl Document {
             scroll: 0.0,
             has_scrolled: false,
             areas: Areas::default(),
+            frame_rows: FrameRows::default(),
+            frame_pages: HashMap::new(),
         }
     }
 
@@ -238,6 +244,23 @@ impl Document {
     /// Whether the page has the styles that it cannot be shown without.
     pub fn has_styles(&self) -> bool {
         !self.doc.has_pending_critical_resources()
+    }
+
+    /// Puts a page in a frame that scripts have made, or takes it out again.
+    pub fn fill_frame(&mut self, frame: Id, page: Option<String>) {
+        let has_changed = match page {
+            Some(page) => self.frame_pages.insert(frame.0, page.clone()) != Some(page),
+            None => self.frame_pages.remove(&frame.0).is_some(),
+        };
+        self.has_changed |= has_changed;
+    }
+
+    /// Learns how tall the content of its frames is.
+    pub fn fit_frames(&mut self, rows: FrameRows) {
+        if self.frame_rows != rows {
+            self.frame_rows = rows;
+            self.has_changed = true;
+        }
     }
 
     /// Gives the page another address, without loading anything.
@@ -322,7 +345,10 @@ impl Document {
 
     /// Draws the page. The drawing also has the corrections that pages without scripts get. Tells
     /// which row scripts want at the top of the screen, if they have scrolled.
-    pub fn paint(&mut self, cols: usize) -> std::result::Result<(Painting, Option<usize>), String> {
+    pub fn paint(
+        &mut self,
+        ground: Ground,
+    ) -> std::result::Result<(Painting, Option<usize>), String> {
         let page = self;
         guarded(move || {
             page.restyle();
@@ -335,7 +361,7 @@ impl Document {
             for drawing in page.drawings.values() {
                 drawing.borrow_mut().is_new = false;
             }
-            let mut unfolded = Unfolded::new(&mut page.doc);
+            let mut unfolded = Unfolded::new(&mut page.doc, &page.frame_rows);
             let mut clickable = HashSet::new();
             if let Some(root) = page.doc.try_root_element() {
                 page.find_clickable(root, false, &mut clickable);
@@ -344,8 +370,10 @@ impl Document {
             let scripted = Scripted {
                 is_clickable: &is_clickable,
                 drawings: &page.drawings,
+                frames: &page.frame_pages,
             };
-            let painting = paint::paint(&page.doc, &page.entered, Some(scripted), cols);
+            let (doc, entered) = (&page.doc, &page.entered);
+            let painting = paint::paint(doc, entered, Some(scripted), &unfolded, ground);
             unfolded.undo(&mut page.doc);
             let row = page.find_row(unfolded, painting.grid.height());
             (painting, row)
@@ -355,13 +383,7 @@ impl Document {
     /// Which row of a new drawing scripts want at the top of the screen, if they have scrolled.
     fn find_row(&mut self, unfolded: Unfolded, rows: usize) -> Option<usize> {
         let window = f64::from(self.doc.viewport().window_size.1);
-        let height = (unfolded.height / CELL_H).ceil() * CELL_H;
-        let areas = Areas {
-            list: unfolded.areas,
-            moved: unfolded.moved,
-            grown: (rows as f64 * CELL_H - height).max(0.0),
-            last: unfolded.height - window,
-        };
+        let areas = Areas::new(unfolded, rows as f64 * CELL_H, window);
         let last = std::mem::replace(&mut self.areas, areas);
         let has_scrolled = std::mem::take(&mut self.has_scrolled);
         let top = self.row as f64 * CELL_H;
@@ -1184,7 +1206,7 @@ fn find_attr<'a>(node: &'a Node, name: &str) -> Option<&'a Attribute> {
 
 /// The number of a node, or 0 for none.
 #[derive(Clone, Copy)]
-pub struct Id(NodeId);
+pub struct Id(pub NodeId);
 
 impl<'js> FromJs<'js> for Id {
     fn from_js(_: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
@@ -1352,7 +1374,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         // What needs attention when it becomes part of the page.
         special = |it, id: Id| {
             let is_special = |node: &&Node| {
-                matches!(tag(node), "script" | "link" | "img" | "iframe" | "style")
+                matches!(tag(node), "script" | "link" | "img" | "iframe" | "frame" | "style")
                     || tag(node).contains('-')
             };
             Ids(inside(&it.doc, id.0).filter(is_special).map(|node| node.id).collect())

@@ -321,7 +321,7 @@ fn menus_can_be_searched() {
     assert!(matches!(viewer.mode, Mode::Normal));
     let page = viewer.page().unwrap();
     let page = page.borrow();
-    assert_eq!(page.chosen(select), [page.choices(select)[2].id]);
+    assert_eq!(page.chosen(select.node), [page.choices(select.node)[2].id]);
 }
 
 #[test]

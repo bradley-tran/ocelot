@@ -242,7 +242,7 @@ const go = (url, isReplacement = false) => {
     return;
   }
   const isInside = next.href.includes("#") && next.href.split("#")[0] === here.href.split("#")[0];
-  if (!isInside) return host.open(next.href, isReplacement);
+  if (!isInside) return host.open(next.href, isReplacement, "own", "");
   const old = here;
   if (next.href !== here.href) {
     enter(next, null, isReplacement);
@@ -255,10 +255,10 @@ class Location {
   get href() { return here.href; }
   set href(url) { go(url); }
   get origin() { return here.origin; }
-  get ancestorOrigins() { return { length: 0, item: () => null, contains: () => false }; }
+  get ancestorOrigins() { const sites = [...(host.around ?? [])]; return hide(sites, { item: (index) => sites[index] ?? null, contains: (site) => sites.includes(site) }); }
   assign(url) { go(url); }
   replace(url) { go(url, true); }
-  reload() { host.open(here.href, true); }
+  reload() { host.open(here.href, true, "own", ""); }
   toString() { return here.href; }
 }
 for (const part of ["protocol", "host", "hostname", "port", "pathname", "search", "hash"]) {
@@ -546,19 +546,19 @@ const visualViewport = sized({ width: () => g.innerWidth, height: () => g.innerH
 const bar = Object.freeze({ visible: true });
 expose({
   Window, screen, Screen: emptyClass("Screen"), visualViewport, VisualViewport: emptyClass("VisualViewport"), devicePixelRatio: 1, opener: null, frameElement: null, closed: false, name: "", status: "",
-  origin: here.origin, isSecureContext: here.protocol === "https:" || here.hostname === "localhost" || here.protocol === "file:", crossOriginIsolated: false,
+  origin: host.is_nobody ? "null" : here.origin, isSecureContext: here.protocol === "https:" || here.hostname === "localhost" || here.protocol === "file:", crossOriginIsolated: false,
   locationbar: bar, menubar: bar, toolbar: bar, statusbar: bar, scrollbars: bar, personalbar: bar,
   alert: function alert(message = "") { host.say(String(message)); },
   confirm: function confirm(message = "") { return host.ask(String(message), undefined) !== undefined; },
   prompt: function prompt(message = "", suggestion = "") { return host.ask(String(message), String(suggestion ?? "")) ?? null; },
   print() {}, stop() {}, focus() {}, blur() {}, close() {}, moveTo() {}, moveBy() {}, resizeTo() {}, resizeBy() {},
   // There are no tabs, so a page that a click should open in a new one replaces this one.
-  open: function open(url) { if (isTrusting && url) go(url); return null; },
+  open: function open(url, name) { return openWindow(url, name); },
   postMessage: function postMessage(data, options) {
     const copy = copyValue(data), target = typeof options === "string" ? options : options?.targetOrigin ?? "/";
     if (target !== "*" && target !== "/" && !URL.canParse(target)) throw new DOMException(`Invalid target: ${target}`, "SyntaxError");
-    if (target !== "*" && target !== "/" && new URL(target).origin !== here.origin) return;
-    later(() => dispatch(g, new MessageEvent("message", { data: copy, origin: here.origin, source: g })));
+    if (target !== "*" && target !== "/" && new URL(target).origin !== g.origin) return;
+    later(() => dispatch(g, new MessageEvent("message", { data: copy, origin: g.origin, source: g })));
   },
   getSelection: function getSelection() { return selection; },
   find: () => false,
@@ -566,6 +566,5 @@ expose({
   scrollBy: function (...args) { const { top } = scrollPlace(args); if (top) scrollTo(g.scrollY + top); },
   HTMLAllCollection: emptyClass("HTMLAllCollection"), External: emptyClass("External"),
 });
-Object.defineProperty(g, "length", { value: 0, writable: true, configurable: true });
 expose({ scroll: g.scrollTo });
 hide(g, { [Symbol.toStringTag]: "Window" });

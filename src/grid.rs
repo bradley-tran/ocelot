@@ -28,6 +28,8 @@ struct Cell {
     style: Style,
     action: Option<Id>,
     image: Option<Id>,
+    /// The frame that is seen here.
+    frame: Option<Id>,
     /// Nothing if the cell has no text, or only had it before something covered it.
     piece: Option<Piece>,
 }
@@ -41,6 +43,11 @@ pub struct Piece {
 }
 
 impl Cell {
+    fn is_wide(&self) -> bool {
+        // Most cells have a simple letter or a space.
+        self.text.len() > 1 && width(&self.text) > 1
+    }
+
     fn is_text(&self) -> bool {
         // The blocks that pictures are made of are not text.
         let is_blank = |c| matches!(c, ' ' | '▌' | '\u{1FB00}'..='\u{1FB3B}');
@@ -48,8 +55,16 @@ impl Cell {
     }
 }
 
-/// Identifies an action or image by its position in the page's list of them.
+/// Identifies an action, image or frame by its position in the page's list of them.
 pub type Id = u32;
+
+/// How much to add to the numbers in a frame, because the page around it has numbers of its own.
+#[derive(Clone, Copy)]
+pub struct Shift {
+    pub action: Id,
+    pub image: Id,
+    pub piece: Id,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Grid {
@@ -75,6 +90,7 @@ impl Grid {
             style,
             action: None,
             image: None,
+            frame: None,
             piece: None,
         };
         Self {
@@ -122,16 +138,35 @@ impl Grid {
         self.color(cols.clone(), rows.clone(), color);
         if color[3] > 0.5 {
             for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
+                self.cut(cols.clone(), row as usize);
                 for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
                     let cell = &mut self.rows[row as usize][col as usize];
                     cell.text = " ".into();
                     cell.action = None;
                     cell.image = None;
+                    cell.frame = None;
                     cell.piece = None;
                     cell.style.underline = false;
                     cell.style.strike = false;
                 }
             }
+        }
+    }
+
+    /// Removes the wide characters of a row that are only partly in the given columns, which are about
+    /// to get something else.
+    fn cut(&mut self, cols: Range<i64>, row: usize) {
+        let cells = &mut self.rows[row];
+        let end = cols.end.clamp(0, cells.len() as i64) as usize;
+        let start = cols.start.max(0) as usize;
+        if start >= end {
+            return;
+        }
+        if start > 0 && cells[start].text.is_empty() {
+            cells[start - 1].text = " ".into();
+        }
+        if let Some(rest) = cells.get_mut(end).filter(|cell| cell.text.is_empty()) {
+            rest.text = " ".into();
         }
     }
 
@@ -183,11 +218,86 @@ impl Grid {
         }
     }
 
+    /// Leaves room for a frame.
+    pub fn set_frame(&mut self, cols: Range<usize>, rows: Range<usize>, frame: Id) {
+        for row in rows {
+            self.cut(cols.start as i64..cols.end as i64, row);
+            for cell in &mut self.rows[row][cols.clone()] {
+                *cell = Cell {
+                    frame: Some(frame),
+                    ..self.blank.clone()
+                };
+            }
+        }
+    }
+
+    /// Draws what a frame shows where the page has left room for it. The frame starts at the given
+    /// column and row, which can be outside of what can be seen of it.
+    pub fn fill_frame(
+        &mut self,
+        frame: Id,
+        (cols, rows): (&Range<usize>, &Range<usize>),
+        (left, top): (i64, i64),
+        content: &Self,
+        shift: Shift,
+    ) {
+        for row in rows.clone() {
+            let from = usize::try_from(row as i64 - top).ok();
+            let from = from.and_then(|row| content.rows.get(row));
+            let Some(cells) = self.rows.get_mut(row) else {
+                break;
+            };
+            let end = cols.end.min(cells.len());
+            for (col, place) in cells.iter_mut().enumerate().take(end).skip(cols.start) {
+                if place.frame != Some(frame) {
+                    continue;
+                }
+                let cell = usize::try_from(col as i64 - left).ok();
+                let cell = cell.and_then(|col| from?.get(col));
+                let mut cell = cell.unwrap_or(&content.blank).clone();
+                cell.action = cell.action.map(|id| id + shift.action);
+                cell.image = cell.image.map(|id| id + shift.image);
+                if let Some(piece) = &mut cell.piece {
+                    piece.id += shift.piece;
+                }
+                cell.frame = Some(frame);
+                *place = cell;
+            }
+            // Something can cover a half of a wide character.
+            for col in cols.start..end {
+                let is_ours = |cell: &Cell| cell.frame == Some(frame);
+                let next = cells.get(col + 1).filter(|cell| is_ours(cell));
+                let has_rest = next.is_some_and(|cell| cell.text.is_empty());
+                let before = col.checked_sub(1).map(|before| &cells[before]);
+                let is_rest = before.is_some_and(|cell| is_ours(cell) && cell.is_wide());
+                let cell = &cells[col];
+                let is_half = (cell.is_wide() && !has_rest) || (cell.text.is_empty() && !is_rest);
+                if is_ours(cell) && is_half {
+                    cells[col].text = " ".into();
+                }
+            }
+        }
+    }
+
+    /// The largest number that a piece of text has.
+    pub fn last_piece(&self) -> Id {
+        let pieces = self.rows.iter().flatten().filter_map(|cell| cell.piece);
+        pieces.map(|piece| piece.id).max().unwrap_or(0)
+    }
+
+    /// Whether cells only refer to this many frames.
+    pub fn has_frames(&self, count: usize) -> bool {
+        let mut frames = self.rows.iter().flatten().filter_map(|cell| cell.frame);
+        frames.all(|frame| (frame as usize) < count)
+    }
+
     /// Draws one cell of a picture.
     pub fn put_picture(&mut self, col: i64, row: i64, c: char, fg: Rgb, bg: Rgb) {
         if let Some((col, row)) = self.index(col, row) {
+            self.cut(col as i64..col as i64 + 1, row);
             let cell = &mut self.rows[row][col];
             cell.text = c.into();
+            cell.frame = None;
             cell.piece = None;
             cell.style = Style {
                 fg,
@@ -230,6 +340,7 @@ impl Grid {
         if col + width > self.cols {
             return;
         }
+        self.cut(col as i64..(col + width) as i64, row);
         let cells = &mut self.rows[row][col..col + width];
         if !c.is_whitespace() && cells.iter().any(Cell::is_text) {
             self.collisions += 1;
@@ -241,6 +352,7 @@ impl Grid {
                 style,
                 action,
                 image: None,
+                frame: None,
                 piece: Some(piece),
             };
         }

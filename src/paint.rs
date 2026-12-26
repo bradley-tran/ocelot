@@ -23,17 +23,19 @@ use style::values::specified::box_::{AlignmentBaseline, DisplayOutside};
 use style::values::specified::text::TextAlignKeyword;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
-use crate::dom::{attr, is_picture, tag};
+use crate::dom::{attr, is_frame, is_picture, tag};
 use crate::drawing::{self, Drawings, Placed, Spot, readable, scale_in};
 use crate::forms::{self, Choice, Control, Entered};
-use crate::grid::{Grid, Id, Piece, Rgb, Style, blend};
+use crate::grid::{Grid, Id, Piece, Rgb, Shift, Style, blend};
 use crate::icons;
+use crate::page::frames::FrameId;
 use crate::picture::{Look, Picture, Placement};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
+use crate::unfold::Unfolded;
 use crate::vector;
 
-const WHITE: Rgb = [255; 3];
+pub const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
 /// How much of its text color a field's background gets. Borders are not drawn, so an empty field
 /// would be invisible without this.
@@ -49,6 +51,12 @@ const LARGEST_LABEL: (f64, f64) = (30.0, 3.0);
 const LABEL_REACH: (i64, i64) = (10, 2);
 /// Stops a broken layout from asking for an enormous grid.
 const MAX_ROWS: f64 = 50_000.0;
+/// Frames smaller than this, in pixels, are not there to be seen.
+const SMALLEST_FRAME: (f64, f64) = (4.0 * CELL_W, CELL_H);
+/// How many cells a frame can have in each direction. No window is larger.
+const LARGEST_FRAME: usize = 1000;
+/// How many frames a page can have. Only a few of them are loaded, see `page/frames.rs`.
+const MOST_OPENINGS: usize = 200;
 
 #[derive(Serialize, Deserialize)]
 pub struct Painting {
@@ -65,24 +73,175 @@ pub struct Painting {
     pub anchors: HashMap<String, usize>,
     /// The row where every element starts, in the order they were drawn.
     pub rows: Vec<Start>,
+    /// Where the page has left room for frames. Cells refer to these by position.
+    pub openings: Vec<Opening>,
+    /// The frames that have been drawn in there, with those that are in other frames.
+    #[serde(skip)]
+    parts: Vec<Part>,
+    /// What was there before that.
+    #[serde(skip)]
+    own: Option<Own>,
+}
+
+/// Where a page wants to show another page.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Opening {
+    #[serde(with = "crate::dom::id")]
+    pub node: NodeId,
+    /// The column and row where it starts, which can be out of sight.
+    pub corner: (i64, i64),
+    /// The cells where it can be seen.
+    pub area: Area,
+    /// How many columns and rows the page wants it to have.
+    pub size: (usize, usize),
+    /// What is behind it.
+    pub background: Rgb,
+    pub content: Content,
+    /// What links and scripts know it by. Empty if it has no name.
+    pub name: String,
+    /// What the page says about it. Empty if it says nothing.
+    pub title: String,
+    /// What the page allows it to do, or nothing if there is no limit.
+    pub sandbox: Option<String>,
+}
+
+/// What is in a frame at first.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Content {
+    /// Nothing, but links and scripts can still show a page there.
+    Nothing,
+    /// The page at an address as the page around it wrote it.
+    Address(String),
+    /// A page that is a part of the page around it.
+    Markup(String),
+}
+
+/// Where the things of a frame start in the lists of a [`Painting`].
+#[derive(Clone, Copy)]
+struct Part {
+    frame: FrameId,
+    actions: usize,
+    images: usize,
+    fields: usize,
+}
+
+/// How many things in a [`Painting`] do not belong to a frame.
+#[derive(Clone, Copy)]
+struct Own {
+    actions: usize,
+    images: usize,
+    fields: usize,
+    pieces: Id,
 }
 
 impl Painting {
     /// What a page looks like that has not drawn anything.
     pub fn empty(cols: usize) -> Self {
+        Self::plain(Grid::new(cols, 0, WHITE))
+    }
+
+    /// A drawing with nothing in it that the user can use.
+    pub fn plain(grid: Grid) -> Self {
         Self {
-            grid: Grid::new(cols, 0, WHITE),
+            grid,
             actions: Vec::new(),
             images: Vec::new(),
             base: None,
             fields: Vec::new(),
             anchors: HashMap::new(),
             rows: Vec::new(),
+            openings: Vec::new(),
+            parts: Vec::new(),
+            own: None,
         }
     }
 
+    /// Draws what frames show, each in the opening with the given position. This takes the place of
+    /// what they have shown before.
+    pub fn fill<'a>(&mut self, frames: impl Iterator<Item = (usize, FrameId, &'a Self)>) {
+        let own = *self.own.get_or_insert_with(|| Own {
+            actions: self.actions.len(),
+            images: self.images.len(),
+            fields: self.fields.len(),
+            pieces: self.grid.last_piece(),
+        });
+        self.parts.clear();
+        self.actions.truncate(own.actions);
+        self.images.truncate(own.images);
+        self.fields.truncate(own.fields);
+        let mut pieces = own.pieces;
+        for (index, frame, content) in frames {
+            let Some(opening) = self.openings.get(index) else {
+                continue;
+            };
+            let start = |frame, inner: [usize; 3]| Part {
+                frame,
+                actions: self.actions.len() + inner[0],
+                images: self.images.len() + inner[1],
+                fields: self.fields.len() + inner[2],
+            };
+            let inner = content.parts.iter();
+            let inner = inner.map(|part| (part.frame, [part.actions, part.images, part.fields]));
+            let parts: Vec<_> = std::iter::once((frame, [0; 3]))
+                .chain(inner)
+                .map(|(frame, inner)| start(frame, inner))
+                .collect();
+            let shift = Shift {
+                action: self.actions.len() as Id,
+                image: self.images.len() as Id,
+                piece: pieces,
+            };
+            let Opening { corner, area, .. } = opening;
+            let place = (&area.cols, &area.rows);
+            self.grid
+                .fill_frame(index as Id, place, *corner, &content.grid, shift);
+            let fields = content.fields.iter().map(|field| Field {
+                area: field.area.seen_through(*corner, area),
+                ..field.clone()
+            });
+            self.fields.extend(fields);
+            self.actions.extend(content.actions.iter().cloned());
+            self.images.extend(content.images.iter().cloned());
+            self.parts.extend(parts);
+            pieces += content.grid.last_piece();
+        }
+    }
+
+    /// The frame that something in one of the lists belongs to, or zero if it is the page's own.
+    fn owner(&self, index: usize, start: impl Fn(&Part) -> usize) -> FrameId {
+        let later = self.parts.partition_point(|part| start(part) <= index);
+        let part = later.checked_sub(1).map(|last| &self.parts[last]);
+        part.map_or(0, |part| part.frame)
+    }
+
+    /// What a cell does, and the frame that it is in.
+    pub fn action(&self, id: Id) -> Option<(FrameId, &Action)> {
+        let index = id as usize;
+        let action = self.actions.get(index)?;
+        Some((self.owner(index, |part| part.actions), action))
+    }
+
+    /// The address of an image, and the frame that it is in.
+    pub fn image(&self, id: Id) -> Option<(FrameId, &str)> {
+        let index = id as usize;
+        let image = self.images.get(index)?;
+        Some((self.owner(index, |part| part.images), image))
+    }
+
+    /// All text fields and menus that can be seen, with the frame that they are in.
+    pub fn all_fields(&self) -> impl Iterator<Item = (FrameId, &Field)> {
+        let fields = self.fields.iter().enumerate();
+        fields.map(|(index, field)| (self.owner(index, |part| part.fields), field))
+    }
+
+    /// The fields that do not belong to frames.
+    pub fn own_fields(&self) -> impl Iterator<Item = &Field> {
+        let count = self.own.map_or(self.fields.len(), |own| own.fields);
+        self.fields[..count].iter()
+    }
+
     pub fn text_of(&self, field: NodeId) -> Option<&String> {
-        let field = self.fields.iter().find(|other| other.id == field);
+        let field = self.own_fields().find(|other| other.id == field);
         field.map(|field| &field.text)
     }
 
@@ -95,6 +254,17 @@ impl Painting {
             && self.anchors.values().all(|row| *row <= height)
             && self.fields.iter().all(|field| {
                 fits(&field.area.cols, self.grid.cols) && fits(&field.area.rows, height)
+            })
+            && self.openings.len() <= MOST_OPENINGS
+            && self.grid.has_frames(self.openings.len())
+            && self.openings.iter().all(|opening| {
+                let (cols, rows) = opening.size;
+                fits(&opening.area.cols, self.grid.cols)
+                    && fits(&opening.area.rows, height)
+                    && [cols, rows].iter().all(|size| *size <= LARGEST_FRAME)
+                    && [opening.corner.0, opening.corner.1]
+                        .iter()
+                        .all(|place| place.unsigned_abs() <= u64::from(u32::MAX))
             })
     }
 }
@@ -131,37 +301,82 @@ pub struct Scripted<'a> {
     /// Tells whether scripts do something when an element is picked.
     pub is_clickable: &'a dyn Fn(&Node) -> bool,
     pub drawings: &'a Drawings,
+    /// What scripts have put in frames.
+    pub frames: &'a HashMap<NodeId, String>,
+}
+
+/// What a page is drawn on.
+#[derive(Clone, Copy)]
+pub struct Ground {
+    pub cols: usize,
+    /// What can be seen where the page itself has no color.
+    pub color: Rgb,
+}
+
+impl Ground {
+    pub fn white(cols: usize) -> Self {
+        Self { cols, color: WHITE }
+    }
 }
 
 /// What happens when the user picks something on the page.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Action {
     /// Follow a link, to an address as the page wrote it.
-    Open(String),
+    Open {
+        address: String,
+        /// The name of the window that shows it. Empty if it is the one that the link is in.
+        window: String,
+    },
     /// Use a form control.
     Use(#[serde(with = "crate::dom::id")] NodeId),
     /// Let the page's scripts decide what a click does.
     Click(#[serde(with = "crate::dom::id")] NodeId),
 }
 
-/// A part of the grid that is at least one cell large.
+/// A part of the grid. It is at least one cell large, except for something in a frame that is out of
+/// sight, or for the frame itself.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Area {
     pub cols: Range<usize>,
     pub rows: Range<usize>,
 }
 
+impl Area {
+    /// Where this part of a frame is on the page around it, which can only be seen in `window`.
+    fn seen_through(&self, (left, top): (i64, i64), window: &Self) -> Self {
+        let place = |range: &Range<usize>, start: i64, window: &Range<usize>| {
+            let place = |cell: usize| {
+                let cell = usize::try_from(cell as i64 + start).unwrap_or(0);
+                cell.clamp(window.start, window.end)
+            };
+            place(range.start)..place(range.end)
+        };
+        Self {
+            cols: place(&self.cols, left, &window.cols),
+            rows: place(&self.rows, top, &window.rows),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cols.is_empty() || self.rows.is_empty()
+    }
+}
+
 pub fn paint(
     doc: &BaseDocument,
     entered: &Entered,
     scripted: Option<Scripted<'_>>,
-    cols: usize,
+    unfolded: &Unfolded,
+    ground: Ground,
 ) -> Painting {
     let mut painter = Painter {
         doc,
         entered,
         scripted,
-        grid: Grid::new(cols, 0, WHITE),
+        unfolded,
+        grid: Grid::new(ground.cols, 0, ground.color),
+        openings: Vec::new(),
         markers: Vec::new(),
         actions: Vec::new(),
         action_nodes: HashMap::new(),
@@ -179,7 +394,9 @@ pub fn paint(
     };
     if let Some(root) = doc.try_root_element() {
         let rows = (height(doc) / CELL_H).ceil().clamp(0.0, MAX_ROWS) as usize;
-        painter.grid = Grid::new(cols, rows, canvas_color(doc, root));
+        let color =
+            canvas_color(doc, root).map_or(ground.color, |color| blend(color, ground.color));
+        painter.grid = Grid::new(ground.cols, rows, color);
         painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, f64::MAX));
         painter.replaced_boxes();
         painter.name_icons();
@@ -192,6 +409,9 @@ pub fn paint(
         fields: painter.fields,
         anchors: painter.anchors,
         rows: painter.rows,
+        openings: painter.openings,
+        parts: Vec::new(),
+        own: None,
     }
 }
 
@@ -251,7 +471,7 @@ fn look_at(
     if style.get_inherited_box().visibility == Visibility::Visible {
         see(node, Sight::Box { place, clip });
         let text = text_place(node).map(|text| (text + place.origin().to_vec2()).intersect(inside));
-        let is_thing = is_picture(node) || Control::of(node).is_some();
+        let is_thing = is_picture(node) || is_frame(node) || Control::of(node).is_some();
         let thing = is_thing.then(|| place.intersect(clip));
         for seen in [text, thing].into_iter().flatten() {
             if seen.width() >= SMALLEST_ICON && seen.height() >= SMALLEST_ICON {
@@ -369,7 +589,7 @@ fn origin_of_child(doc: &BaseDocument, node: &Node, painter: &Node, mut origin: 
 }
 
 /// The page background comes from the root element, or from the body if the root has none.
-fn canvas_color(doc: &BaseDocument, root: &Node) -> Rgb {
+fn canvas_color(doc: &BaseDocument, root: &Node) -> Option<[f32; 4]> {
     let body = root
         .children
         .iter()
@@ -380,14 +600,15 @@ fn canvas_color(doc: &BaseDocument, root: &Node) -> Rgb {
         .flatten()
         .filter_map(|node| Some(background_color(&**node.primary_styles()?)))
         .find(|color| color[3] > 0.0)
-        .map_or(WHITE, |color| blend(color, WHITE))
 }
 
 struct Painter<'a> {
     doc: &'a BaseDocument,
     entered: &'a Entered,
     scripted: Option<Scripted<'a>>,
+    unfolded: &'a Unfolded,
     grid: Grid,
+    openings: Vec<Opening>,
     /// List markers waiting for the first line of text in their item, which sets their row.
     markers: Vec<ListMarker>,
     actions: Vec<Action>,
@@ -505,6 +726,8 @@ impl<'a> Painter<'a> {
             );
             if tag(node) == "canvas" {
                 self.drawing(node, content_box, clip, &style);
+            } else if is_frame(node) {
+                self.frame(node, content_box, clip);
             } else {
                 self.image(node, content_box, clip, &style);
             }
@@ -1177,6 +1400,81 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Leaves room for another page.
+    fn frame(&mut self, node: &Node, content: Rect, clip: Rect) {
+        // How tall it is now depends on what is in it, but not whether the page wants to show it.
+        let before = self.unfolded.frame_height(node.id);
+        let height = before.unwrap_or(content.height());
+        let is_seen = content.width() >= SMALLEST_FRAME.0 && height >= SMALLEST_FRAME.1;
+        if !is_seen {
+            return;
+        }
+        let (cols, rows) = cells(content);
+        let corner = (cols.start, rows.start);
+        let size = |cells: i64| usize::try_from(cells).unwrap_or(0).clamp(1, LARGEST_FRAME);
+        let size = (
+            size(cols.end - cols.start),
+            size((height / CELL_H).round() as i64),
+        );
+        let area = match self.visible_cells(cols, rows, clip) {
+            Some(area) => area,
+            // It has nothing to show, or it would have some cells.
+            None if before.is_some() => Area {
+                cols: 0..0,
+                rows: 0..0,
+            },
+            None => return,
+        };
+        if self.openings.len() == MOST_OPENINGS {
+            return;
+        }
+        let text = |name| attr(node, name).unwrap_or_default().trim().to_owned();
+        let title = text("title");
+        let inside = self.frame_content(node);
+        // What is behind an empty frame can be seen, until there is something in it.
+        let is_clear = inside == Content::Nothing && before.is_none();
+        let id = self.openings.len() as Id;
+        self.openings.push(Opening {
+            node: node.id,
+            corner,
+            size,
+            background: self
+                .grid
+                .background(area.cols.start as i64, area.rows.start as i64),
+            content: inside,
+            name: text("name"),
+            title: if title.is_empty() {
+                text("aria-label")
+            } else {
+                title
+            },
+            sandbox: attr(node, "sandbox").map(str::to_owned),
+            area: area.clone(),
+        });
+        if !is_clear {
+            self.grid.set_frame(area.cols, area.rows, id);
+        }
+    }
+
+    /// What is in a frame.
+    fn frame_content(&self, node: &Node) -> Content {
+        let made = self.scripted.and_then(|it| it.frames.get(&node.id));
+        let markup = made.map(String::as_str).or(attr(node, "srcdoc"));
+        if let Some(markup) = markup.filter(|_| made.is_some() || tag(node) == "iframe") {
+            return Content::Markup(markup.to_owned());
+        }
+        let address = attr(node, "src").unwrap_or_default().trim();
+        let (scheme, _) = address.split_once(':').unwrap_or_default();
+        let has_page = !["about", "javascript", "blob"]
+            .iter()
+            .any(|other| scheme.eq_ignore_ascii_case(other));
+        if has_page && !address.is_empty() {
+            Content::Address(address.to_owned())
+        } else {
+            Content::Nothing
+        }
+    }
+
     /// Records where an element starts, so that `#fragment` links can scroll to it.
     fn anchor(&mut self, node: &Node, row: i64) {
         // Table rows and inline elements are not drawn on their own. They start where the first
@@ -1328,7 +1626,13 @@ impl<'a> Painter<'a> {
                 let action = if is_field { Action::Use } else { Action::Click };
                 (node.id, action(node.id))
             }
-            (Some(href), _) => (node.id, Action::Open(href.to_owned())),
+            (Some(href), _) => {
+                let action = Action::Open {
+                    address: href.to_owned(),
+                    window: forms::window(self.doc, node.id),
+                };
+                (node.id, action)
+            }
             (None, Some(control)) => (control, Action::Use(control)),
             (None, None) => return None,
         };

@@ -118,17 +118,18 @@ impl Blocker {
     }
 
     /// The stylesheet that hides ads on a page. Empty if nothing should be hidden.
-    pub async fn hiding(&self, page: &Url) -> String {
-        let Some(lists) = self.lists(page).await else {
+    pub async fn hiding(&self, top: &Url, page: &Url) -> String {
+        let Some(lists) = self.lists(top).await else {
             return String::new();
         };
         let about = lists.engine.url_cosmetic_resources(page.as_str());
         lists.hiding.css(page, !about.generichide)
     }
 
-    /// Whether to keep a page from asking for something.
-    pub async fn blocks(&self, page: &Url, url: &Url, kind: Kind) -> bool {
-        let Some(lists) = self.lists(page).await else {
+    /// Whether to keep a page from asking for something. The user decides about ads for the whole page
+    /// that they look at, which is `top`.
+    pub async fn blocks(&self, top: &Url, page: &Url, url: &Url, kind: Kind) -> bool {
+        let Some(lists) = self.lists(top).await else {
             return false;
         };
         let kinds: &[&str] = match kind {
@@ -139,6 +140,7 @@ impl Blocker {
             // Lists mean both by this.
             Kind::Notice => &["ping", "xhr"],
             Kind::Socket => &["websocket"],
+            Kind::Frame => &["subdocument"],
         };
         kinds.iter().any(|kind| {
             let request = Request::new(url.as_str(), page.as_str(), kind, "GET");

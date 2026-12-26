@@ -316,7 +316,12 @@ fn links_in_repeated_names_work() {
     });
     assert_eq!(
         links,
-        ["a", "b", "a", "b"].map(|name| vec![Action::Open(name.into())])
+        ["a", "b", "a", "b"].map(|name| {
+            vec![Action::Open {
+                address: name.into(),
+                window: String::new(),
+            }]
+        })
     );
 }
 

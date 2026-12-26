@@ -23,12 +23,13 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rquickjs::{Ctx, IntoJs, Result as JsResult, Value};
+use rquickjs::{ArrayBuffer, Ctx, IntoJs, Result as JsResult, Value};
 use url::Url;
 
 use crate::dom::plain_text;
 use crate::page;
-use crate::wire::{self, Focus, FromPage, ToPage, View};
+use crate::paint::Ground;
+use crate::wire::{self, Focus, FromPage, ToPage, View, Window};
 use crew::{Crew, Facts, News, PAGE};
 use document::{Document, Files, text_field};
 use engine::{Engine, Limits, Outbox, Resources, Shared, nothing};
@@ -101,6 +102,11 @@ pub fn run(
             &start.hiding,
         )
     })?;
+    let ground = Ground {
+        cols: start.cols,
+        color: start.background,
+    };
+    let is_framed = start.framing.is_some();
     let stage = Rc::new(Stage::new(
         shared.clone(),
         Document::new(doc, charset, shared.drawings.clone()),
@@ -115,13 +121,16 @@ pub fn run(
         engine,
         shared,
         stage,
-        cols: start.cols,
+        ground,
+        is_framed,
+        has_loaded: false,
         is_shown: true,
         is_seen: true,
         is_urgent: false,
         was_settled: false,
         has_view: false,
         handled: 0,
+        heard: 0,
         last_view: Instant::now(),
         view_pause: VIEW_PAUSE,
         last_frame: Instant::now(),
@@ -136,7 +145,11 @@ struct Running {
     engine: Engine,
     shared: Rc<Shared>,
     stage: Rc<Stage>,
-    cols: usize,
+    ground: Ground,
+    /// Whether this page is in a frame of another one.
+    is_framed: bool,
+    /// Whether Ocelot knows that the page has loaded.
+    has_loaded: bool,
     /// Whether the user is looking at this page.
     is_shown: bool,
     /// Whether Ocelot has shown the last view.
@@ -147,6 +160,8 @@ struct Running {
     has_view: bool,
     /// How many things that the user did have been handled.
     handled: u32,
+    /// The same for what has happened in frames.
+    heard: u32,
     last_view: Instant,
     /// How long to wait between views, so that drawing leaves time for scripts.
     view_pause: Duration,
@@ -234,6 +249,10 @@ impl Running {
                 // Ocelot waits for a view that says so, even if nothing else is new.
                 self.stage.page.borrow_mut().has_changed = true;
             }
+            News::Ocelot(message) if message.is_from_frames() => {
+                self.heard = self.heard.wrapping_add(1);
+                self.last_change = Instant::now();
+            }
             News::Ocelot(_) => {}
         }
         let message = match self.engine.hear(news) {
@@ -262,7 +281,7 @@ impl Running {
                 self.engine.call::<_, ()>("showPage", one(is_shown));
             }
             ToPage::Resize { cols, rows } => {
-                self.cols = cols;
+                self.ground.cols = cols;
                 self.stage.page.borrow_mut().resize(cols, rows);
                 self.call("resized");
             }
@@ -305,6 +324,35 @@ impl Running {
                     let field = (field.as_u64() as f64).into_js(ctx)?;
                     Ok(vec![field, Files(files).into_js(ctx)?])
                 });
+            }
+            ToPage::Frames(rows) => {
+                let rows = rows.iter().map(|frame| (frame.node, frame.rows));
+                self.stage.page.borrow_mut().fit_frames(rows.collect());
+            }
+            ToPage::FrameLoaded(node) => {
+                let frame = node.as_u64() as f64;
+                self.engine.call::<_, ()>("frameLoaded", one(frame));
+            }
+            ToPage::Posted(posted) => {
+                self.engine.call::<_, ()>("posted", |ctx| {
+                    let (kind, number) = match posted.from {
+                        Window::Own | Window::Named(_) => ("own", 0.0),
+                        Window::Parent => ("parent", 0.0),
+                        Window::Top => ("top", 0.0),
+                        Window::Inside(node) => ("inside", node.as_u64() as f64),
+                        Window::Other(number) => ("other", f64::from(number)),
+                    };
+                    Ok(vec![
+                        kind.into_js(ctx)?,
+                        number.into_js(ctx)?,
+                        posted.site.into_js(ctx)?,
+                        posted.text.into_js(ctx)?,
+                        ArrayBuffer::new(ctx.clone(), posted.bytes)?.into_js(ctx)?,
+                    ])
+                });
+                // Pages say a lot to each other that nobody can see.
+                self.was_settled = false;
+                return;
             }
             ToPage::Visit { entry, url } => {
                 self.engine.call::<_, ()>("visit", |ctx| {
@@ -390,11 +438,15 @@ impl Running {
 
     /// Sends a drawing of the page if there is something new to see.
     fn show(&mut self) -> Result<(), String> {
+        if self.is_framed && !self.has_loaded && self.stage.progress.get() == Progress::Loaded {
+            self.has_loaded = true;
+            self.shared.outbox.send(&FromPage::Loaded);
+        }
         self.notice_drawings();
         if !self.stage.page.borrow().is_new() {
             if !self.was_settled && self.is_settled() {
                 self.was_settled = true;
-                self.shared.outbox.send(&FromPage::Settled);
+                self.shared.outbox.send(&FromPage::Settled(self.heard));
             }
             return Ok(());
         }
@@ -409,7 +461,7 @@ impl Running {
         }
         let start = Instant::now();
         let mut page = self.stage.page.borrow_mut();
-        let (painting, scroll) = page.paint(self.cols)?;
+        let (painting, scroll) = page.paint(self.ground)?;
         let title = page.doc.find_title_node().map(plain_text);
         let focus = self.stage.focus.take();
         let view = View {

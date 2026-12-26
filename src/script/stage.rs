@@ -3,13 +3,15 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use blitz_dom::NodeId;
 use blitz_traits::net::Body;
 use rquickjs::{Ctx, Function, Object, Result};
 
-use super::crew::lock;
+use super::crew::{Parcel, lock};
 use super::document::{self, Document, Id, Text};
 use super::engine::{Shared, host_steps};
-use crate::wire::{self, FromPage, MAX_SENT, Start, Store, ToPage};
+use crate::forms;
+use crate::wire::{self, FromPage, MAX_SENT, Post, Start, Store, ToPage, Window};
 
 /// The page's part of the web's interfaces, which are one program in several files.
 pub const WEB: &str = concat!(
@@ -26,6 +28,7 @@ pub const WEB: &str = concat!(
     include_str!("web/window.js"),
     include_str!("web/workers.js"),
     include_str!("web/database.js"),
+    include_str!("web/frames.js"),
     include_str!("web/language.js"),
     include_str!("web/running.js"),
     "\n}"
@@ -67,6 +70,20 @@ impl Stage {
     }
 }
 
+/// The window that the web's interfaces mean. They say which kind it is, and its number or name.
+fn window(kind: &str, name: String) -> Window {
+    match kind {
+        "parent" => Window::Parent,
+        "top" => Window::Top,
+        "inside" => name.parse().map_or(Window::Own, |number| {
+            Window::Inside(NodeId::from_u64(number))
+        }),
+        "other" => name.parse().map_or(Window::Own, Window::Other),
+        "named" => Window::Named(name),
+        _ => Window::Own,
+    }
+}
+
 /// What the web's interfaces need from the page.
 pub fn define<'js>(
     ctx: &Ctx<'js>,
@@ -84,6 +101,12 @@ pub fn define<'js>(
     host.set("referrer", &start.referrer)?;
     host.set("local", flat(&start.local))?;
     host.set("session", flat(&start.session))?;
+    if let Some(framing) = &start.framing {
+        host.set("frame_name", &framing.name)?;
+        host.set("around", framing.around.clone())?;
+        host.set("places", framing.places.clone())?;
+        host.set("is_nobody", framing.is_nobody)?;
+    }
     host_steps! { ctx, host, stage;
         cookies = |it| {
             it.shared.outbox.send(&FromPage::Cookies);
@@ -113,14 +136,29 @@ pub fn define<'js>(
             })
             .flatten()
         };
-        open = |it, url: Text, is_replacement: bool| {
+        open = |it, url: Text, is_replacement: bool, kind: Text, name: Text| {
             it.shared.outbox.send(&FromPage::Open(wire::Open {
                 url: url.0,
                 form: None,
                 is_replacement,
+                window: window(&kind.0, name.0),
             }));
         };
-        send_form = |it, address: Text, form: Id, button: Id| {
+        // Sends a message to another page. Nobody gets the ports.
+        post = |it, kind: Text, name: Text, site: Text, parcel: Parcel| {
+            it.shared.outbox.send(&FromPage::Post(Post {
+                to: window(&kind.0, name.0),
+                site: site.0,
+                text: parcel.text,
+                bytes: parcel.bytes,
+            }));
+        };
+        fill_frame = |it, frame: Id, page: Option<Text>| {
+            it.page.borrow_mut().fill_frame(frame, page.map(|page| page.0));
+        };
+        // The name of the window that a link or the form of a button leads to.
+        window_of = |it, link: Id| forms::window(&it.page.borrow().doc, link.0);
+        send_form = |it, address: Text, form: Id, button: Id, kind: Text, name: Text| {
             let request = it.page.borrow().submission(&address.0, form, button);
             let Some(request) = request else {
                 return;
@@ -137,6 +175,7 @@ pub fn define<'js>(
                 url: request.url.into(),
                 form: request.content_type.map(|kind| (kind, body)),
                 is_replacement: false,
+                window: window(&kind.0, name.0),
             }));
         };
         pick_file = |it, field: Id| {

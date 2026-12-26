@@ -89,11 +89,11 @@ impl Web {
 
     /// Asks as a script would. The page is at another port, unless the address of one is given.
     fn ask(&self, page: Option<&str>, fetch: Fetch) -> Result<Answer, String> {
-        let asker = Asker {
-            page: Url::parse(page.unwrap_or("http://127.0.0.1:1/app")).unwrap(),
-            is_local: true,
-            reuse: Reuse::Allowed,
-        };
+        let asker = Asker::new(
+            Url::parse(page.unwrap_or("http://127.0.0.1:1/app")).unwrap(),
+            true,
+            Reuse::Allowed,
+        );
         self.runtime.block_on(self.gate.fetch(&asker, fetch))
     }
 
@@ -415,11 +415,7 @@ fn redirects_do_not_get_around_the_rules() {
 fn pages_on_the_internet_cannot_reach_the_users_network() {
     let web = Web::new();
     let ask = |page: &str, url: &str, purpose| {
-        let asker = Asker {
-            page: Url::parse(page).unwrap(),
-            is_local: false,
-            reuse: Reuse::Allowed,
-        };
+        let asker = Asker::new(Url::parse(page).unwrap(), false, Reuse::Allowed);
         let fetch = Fetch {
             purpose,
             ..get(url)
@@ -453,11 +449,11 @@ fn pages_on_the_internet_cannot_reach_the_users_network() {
 
 #[test]
 fn encrypted_pages_only_ask_for_encrypted_things() {
-    let asker = Asker {
-        page: Url::parse("https://a.test/").unwrap(),
-        is_local: false,
-        reuse: Reuse::Allowed,
-    };
+    let asker = Asker::new(
+        Url::parse("https://a.test/").unwrap(),
+        false,
+        Reuse::Allowed,
+    );
     let url = |url: &str| {
         Trip::new(&asker, get(url))
             .map(|trip| trip.url.to_string())
@@ -625,11 +621,11 @@ fn a_file_that_is_wanted_twice_is_only_loaded_once() {
         Cache::open(temp.0.clone()),
         Blocker::open(None, Sites::open(None)),
     );
-    let asker = Asker {
-        page: Url::parse(&web.at("127.0.0.1", "/app")).unwrap(),
-        is_local: true,
-        reuse: Reuse::Allowed,
-    };
+    let asker = Asker::new(
+        Url::parse(&web.at("127.0.0.1", "/app")).unwrap(),
+        true,
+        Reuse::Allowed,
+    );
     let url = web.at("127.0.0.1", "/good");
     let answers = web.runtime.block_on(async {
         let ask = || web.gate.fetch(&asker, get(&url));
@@ -692,11 +688,7 @@ fn answers_can_be_read_while_they_arrive() {
         Blocker::open(None, Sites::open(None)),
     );
     let server = Dripping::start("");
-    let asker = Asker {
-        page: server.url.clone(),
-        is_local: true,
-        reuse: Reuse::Allowed,
-    };
+    let asker = Asker::new(server.url.clone(), true, Reuse::Allowed);
     let at = |path: &str| get(server.url.join(path).unwrap().as_str());
     let open = |fetch: Fetch| {
         let opened = web.gate.open(&asker, fetch, Sent::default());
@@ -769,5 +761,115 @@ fn answers_can_be_read_while_they_arrive() {
             let error = web.runtime.block_on(whole).err().unwrap();
             assert!(error.contains("too large"), "{error}");
         }
+    }
+}
+
+#[test]
+fn servers_say_who_may_show_their_pages_in_frames() {
+    let own = Url::parse("https://shop.test/pay").unwrap();
+    let is_allowed = |head: &[&str], around: &[&str]| {
+        let mut headers = HeaderMap::new();
+        for line in head {
+            let (name, value) = line.split_once(": ").unwrap();
+            let name = header::HeaderName::from_bytes(name.as_bytes()).unwrap();
+            headers.append(name, value.parse().unwrap());
+        }
+        let around = around.iter().map(|page| Url::parse(page).unwrap());
+        may_be_framed(&headers, &own, &around.collect::<Vec<_>>())
+    };
+    let (shop, news) = ("https://shop.test/", "https://a.news.test/x");
+    let old = "x-frame-options";
+    let new = "content-security-policy: img-src *; Frame-Ancestors";
+    for (head, around, expected) in [
+        (vec![], vec![news], true),
+        (vec![format!("{old}: Deny")], vec![shop], false),
+        (vec![format!("{old}: SameOrigin")], vec![shop], true),
+        (vec![format!("{old}: SameOrigin")], vec![news], false),
+        // All pages around it count, not only the next one.
+        (vec![format!("{old}: SameOrigin")], vec![news, shop], false),
+        // This one was never understood by all browsers, and says nothing to the others.
+        (vec![format!("{old}: ALLOW-FROM {shop}")], vec![news], true),
+        (vec![format!("{new} 'none'")], vec![shop], false),
+        (vec![new.into()], vec![shop], false),
+        (vec![format!("{new} 'self'")], vec![shop], true),
+        (vec![format!("{new} 'self'")], vec![news, shop], false),
+        (
+            vec![format!("{new} 'self' *.news.test")],
+            vec![news, shop],
+            true,
+        ),
+        (
+            vec![format!("{new} *.news.test")],
+            vec!["https://news.test/"],
+            false,
+        ),
+        (
+            vec![format!("{new} *.news.test")],
+            vec!["https://bad-news.test/"],
+            false,
+        ),
+        (
+            vec![format!("{new} HTTPS://a.news.test/path")],
+            vec![news],
+            true,
+        ),
+        (
+            vec![format!("{new} a.news.test")],
+            vec!["http://a.news.test/"],
+            false,
+        ),
+        (
+            vec![format!("{new} a.news.test")],
+            vec!["https://a.news.test:444/"],
+            false,
+        ),
+        (
+            vec![format!("{new} a.news.test:*")],
+            vec!["https://a.news.test:444/"],
+            true,
+        ),
+        (
+            vec![format!("{new} http://a.news.test:443")],
+            vec![news],
+            true,
+        ),
+        (vec![format!("{new} https:")], vec![news], true),
+        (vec![format!("{new} https:")], vec!["http://a.test/"], false),
+        (vec![format!("{new} *")], vec!["file:///home/x.html"], false),
+        // Each of several rules has to agree.
+        (
+            vec![format!("{new} *"), format!("{new} 'self'")],
+            vec![news],
+            false,
+        ),
+        (
+            vec![format!("{new} *, frame-ancestors 'self'")],
+            vec![news],
+            false,
+        ),
+        (
+            vec![format!("{old}: DENY"), format!("{new} *")],
+            vec![news],
+            true,
+        ),
+    ] {
+        let head: Vec<_> = head.iter().map(String::as_str).collect();
+        assert_eq!(is_allowed(&head, &around), expected, "{head:?} {around:?}");
+    }
+}
+
+#[test]
+fn processes_cannot_ask_for_pages_of_other_sites() {
+    // They would get to see what is on them.
+    assert!(postcard::to_stdvec(&Purpose::Frame).is_err());
+    assert!(postcard::to_stdvec(&Kind::Frame).is_err());
+    for purpose in [Purpose::Part, Purpose::Data, Purpose::Notice] {
+        assert!(postcard::to_stdvec(&purpose).is_ok());
+    }
+    for number in 3..=u8::MAX {
+        assert!(postcard::from_bytes::<Purpose>(&[number]).is_err());
+    }
+    for number in 6..=u8::MAX {
+        assert!(postcard::from_bytes::<Kind>(&[number]).is_err());
     }
 }

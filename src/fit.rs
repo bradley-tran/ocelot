@@ -16,7 +16,7 @@ use style::values::specified::FlexWrap;
 use style::values::specified::box_::{DisplayInside, Overflow};
 
 use crate::cell_font::{CELL_H, CELL_W};
-use crate::dom::{attr, is_picture, tag};
+use crate::dom::{attr, is_frame, is_picture, tag};
 use crate::page::lay_out;
 use crate::paint::{Sight, border_box, height, look, text_place};
 
@@ -267,11 +267,12 @@ fn find(doc: &BaseDocument) -> Vec<Wide> {
         let Sight::Box { place, clip } = sight else {
             return;
         };
-        let picture = is_picture(node).then(|| Rect::from_origin_size(Point::ZERO, place.size()));
-        let Some(text) = picture.or_else(|| text_place(node)) else {
+        let is_whole = is_picture(node) || is_frame(node);
+        let whole = is_whole.then(|| Rect::from_origin_size(Point::ZERO, place.size()));
+        let Some(text) = whole.or_else(|| text_place(node)) else {
             return;
         };
-        let end = if clips(node) {
+        let end = if clips(node) && !is_frame(node) {
             clip.x1.min(place.x1)
         } else {
             clip.x1
@@ -431,7 +432,7 @@ impl<'a> Round<'a> {
                 words |= match is_picture(node) {
                     true => PICTURE,
                     // Here, [`TIGHT`] makes lines wrap.
-                    false if is_in_cell => 0,
+                    false if is_in_cell || is_frame(node) => 0,
                     false => TEXT,
                 };
             } else if wide.is_out(match index {

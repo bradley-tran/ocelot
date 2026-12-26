@@ -7,7 +7,7 @@ use super::*;
 use crate::grid::Grid;
 use crate::page::Loader;
 use crate::paint::{Area, Field, Painting};
-use crate::wire::{Credentials, Focus, Kind, Purpose, Store, View};
+use crate::wire::{Credentials, Focus, Kind, Purpose, Store, View, Window};
 
 #[test]
 #[ignore = "this is the program that runs pages for the other tests"]
@@ -32,15 +32,12 @@ impl Hostage {
         let (sender, messages) = channel(WAITING);
         let office = Arc::new(Office {
             scripts: Loader::forgetful().scripts,
-            asker: Mutex::new(Asker {
-                page: Url::parse(url).unwrap(),
-                is_local: false,
-                reuse: Reuse::Allowed,
-            }),
+            asker: Mutex::new(Asker::new(Url::parse(url).unwrap(), false, Reuse::Allowed)),
             sockets: Sockets::new(to.clone()),
             to,
             requests: Mutex::default(),
             runtime: runtime.handle().clone(),
+            waiting: AtomicUsize::new(0),
         });
         let reader = office.clone();
         thread::spawn(move || reader.listen(ours, &sender));
@@ -159,7 +156,7 @@ fn pages_cannot_take_the_address_of_another_site() {
     ] {
         let mut page = Hostage::new(from);
         page.say(&entry(to));
-        page.say(&FromPage::Settled);
+        page.say(&FromPage::Settled(0));
         if is_fine {
             page.page.shutdown(std::net::Shutdown::Both).unwrap();
         }
@@ -236,6 +233,7 @@ fn pages_can_only_lead_to_other_pages() {
             url: url.into(),
             form: form.map(|(kind, body)| (kind.into(), body.into())),
             is_replacement: false,
+            window: Window::Own,
         };
         request(&page, open).map(|request| (request.method.to_string(), request.url.to_string()))
     };

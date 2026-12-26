@@ -8,7 +8,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::pin::pin;
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll};
 use std::thread;
@@ -25,6 +25,7 @@ use crate::databases::{Databases, Reader};
 use crate::forms;
 use crate::net::{USER_AGENT, lock};
 use crate::page::{Markup, Place};
+use crate::paint::Ground;
 use crate::policy::{Arriving, Asker, Gate};
 use crate::sandbox;
 use crate::script;
@@ -32,8 +33,8 @@ use crate::sockets::{Backlog, Sockets};
 use crate::storage::{Sites, Storage};
 use crate::uploads::Sent;
 use crate::wire::{
-    self, Answer, DatabaseWish, Fetch, FromPage, MOST_UNREAD, More, Open, Purpose, Reuse, Start,
-    ToPage,
+    self, Answer, DatabaseWish, Fetch, Framing, FromPage, MOST_UNREAD, More, Open, Posted, Purpose,
+    Reuse, Start, ToPage,
 };
 
 /// Tells Ocelot that it is the process of a page.
@@ -48,7 +49,7 @@ const MAX_READERS: usize = 200;
 
 /// Everything that pages with scripts share.
 pub struct Scripts {
-    gate: Arc<Gate>,
+    pub gate: Arc<Gate>,
     storage: Storage,
     databases: Databases,
     /// Where the user has turned scripts on.
@@ -80,6 +81,8 @@ pub struct Live {
     row: usize,
     /// How many things that the user did the page has been told of.
     pub told: u32,
+    /// The same for what has happened in frames.
+    pub told_of_frames: u32,
     /// When the user last clicked or typed something on the page.
     touched: Option<Instant>,
 }
@@ -92,6 +95,8 @@ struct Office {
     requests: Mutex<HashMap<u32, Running>>,
     sockets: Arc<Sockets>,
     runtime: Handle,
+    /// How many bytes of messages from other pages it has not got yet.
+    waiting: AtomicUsize,
 }
 
 /// A request that has no answer yet, or not all of it.
@@ -108,8 +113,11 @@ pub struct Source {
     pub hiding: String,
     /// The page as others know it.
     pub asker: Asker,
-    pub cols: usize,
+    pub ground: Ground,
     pub rows: usize,
+    pub framing: Option<Framing>,
+    /// The address that the page knows the user to have come from.
+    pub referrer: String,
 }
 
 impl Live {
@@ -119,9 +127,12 @@ impl Live {
             markup,
             hiding,
             asker,
-            cols,
+            ground,
             rows,
+            framing,
+            referrer,
         } = source;
+        let cols = ground.cols;
         let shows_log = scripts.gate.shows_log;
         let (ours, theirs) = UnixStream::pair().map_err(explain)?;
         let mut command = command();
@@ -150,7 +161,7 @@ impl Live {
             url: asker.page.to_string(),
             markup,
             hiding,
-            referrer: String::new(),
+            referrer,
             cols,
             rows,
             local: scripts.storage.lasting(&asker.page),
@@ -158,6 +169,8 @@ impl Live {
             user_agent: USER_AGENT.into(),
             time_zone: time_zone().unwrap_or_default(),
             shows_log,
+            background: ground.color,
+            framing,
         };
         let office = Arc::new(Office {
             scripts,
@@ -166,14 +179,23 @@ impl Live {
             to,
             requests: Mutex::default(),
             runtime: Handle::current(),
+            waiting: AtomicUsize::new(0),
         });
         office.tell(ToPage::Start(Box::new(start)));
         // Both threads end when the connection closes.
         let mut writing = ours.try_clone().map_err(explain)?;
+        // The other one keeps the office, which has what this waits for.
+        let writer = Arc::downgrade(&office);
         thread::spawn(move || {
             while let Ok(message) = outgoing.recv() {
                 if wire::write(&mut writing, &message).is_err() {
                     break;
+                }
+                if let ToPage::Posted(posted) = &message
+                    && let Some(office) = writer.upgrade()
+                {
+                    let weight = posted.text.len() + posted.bytes.len() + 64;
+                    office.waiting.fetch_sub(weight, Ordering::Relaxed);
                 }
             }
         });
@@ -194,6 +216,7 @@ impl Live {
             is_shown: true,
             row: 0,
             told: 0,
+            told_of_frames: 0,
             touched: None,
         })
     }
@@ -220,6 +243,8 @@ impl Live {
     pub fn tell(&mut self, message: ToPage) {
         if message.is_input() {
             self.told = self.told.wrapping_add(1);
+        } else if message.is_from_frames() {
+            self.told_of_frames = self.told_of_frames.wrapping_add(1);
         }
         if matches!(message, ToPage::Click(_) | ToPage::Type(_)) {
             self.touched = Some(Instant::now());
@@ -237,9 +262,32 @@ impl Live {
     /// Whether the user has just done something, so that the page may ask for a file. It can only
     /// do that once, or the user could not get away from it.
     pub fn take_touch(&mut self) -> bool {
+        let is_touched = self.is_touched();
+        self.touched = None;
+        is_touched
+    }
+
+    /// The same without using it up.
+    pub fn is_touched(&self) -> bool {
         const RECENT: Duration = Duration::from_secs(5);
-        let touched = self.touched.take();
-        touched.is_some_and(|time| time.elapsed() < RECENT)
+        self.touched.is_some_and(|time| time.elapsed() < RECENT)
+    }
+
+    /// Passes on a message from another page. That page can send more than this one has time for, so
+    /// what is too much gets lost.
+    pub fn post(&mut self, posted: Posted) {
+        const MOST_WAITING: usize = 64 << 20;
+        let weight = posted.text.len() + posted.bytes.len() + 64;
+        let waiting = &self.office.waiting;
+        if waiting.load(Ordering::Relaxed) + weight <= MOST_WAITING {
+            waiting.fetch_add(weight, Ordering::Relaxed);
+            self.tell(ToPage::Posted(posted));
+        }
+    }
+
+    /// The page as servers know it now.
+    pub fn asker(&self) -> Asker {
+        lock(&self.office.asker).clone()
     }
 
     /// Pages that nobody looks at stand still.
@@ -311,8 +359,9 @@ impl Office {
         // more.
         let mut readers = HashMap::new();
         while let Ok(message) = wire::read(&mut from) {
-            let page = lock(&self.asker).page.clone();
-            let jar = self.scripts.gate.client.jar();
+            let asker = lock(&self.asker).clone();
+            let jar = asker.jar(&self.scripts.gate.client);
+            let page = asker.page.clone();
             match message {
                 FromPage::Fetch(fetch) => self.fetch(fetch),
                 FromPage::Cancel(id) => {
@@ -367,7 +416,7 @@ impl Office {
                             None => return,
                         }
                     }
-                    if matches!(message, FromPage::Settled) {
+                    if matches!(message, FromPage::Settled(_)) {
                         // The user only wanted everything new while the page was loading.
                         lock(&self.asker).reuse = Reuse::Allowed;
                     }

@@ -89,6 +89,32 @@ pub fn owner(doc: &BaseDocument, control: &Node) -> Option<NodeId> {
         .map(|form| form.id)
 }
 
+/// The name of the window that shows what a link leads to, or the answer to the form of a control.
+/// Empty if that is the one that they are in.
+pub fn window(doc: &BaseDocument, id: NodeId) -> String {
+    let Some(node) = doc.get_node(id) else {
+        return String::new();
+    };
+    let own = match tag(node) {
+        "a" | "area" | "form" => attr(node, "target"),
+        _ => attr(node, "formtarget").or_else(|| {
+            let form = doc.get_node(owner(doc, node)?)?;
+            attr(form, "target")
+        }),
+    };
+    let child = |node: &Node, name: &'static str| {
+        let children = node.children.iter().filter_map(|id| doc.get_node(*id));
+        children.filter(move |child| tag(child) == name).collect()
+    };
+    let for_all = || {
+        let heads: Vec<&Node> = child(doc.try_root_element()?, "head");
+        let bases: Vec<&Node> = child(heads.first()?, "base");
+        bases.iter().find_map(|base| attr(base, "target"))
+    };
+    let window = own.or_else(for_all).unwrap_or_default();
+    window.trim().to_owned()
+}
+
 /// Everything that belongs to a form, in page order.
 pub fn controls(doc: &BaseDocument, form: NodeId) -> Vec<NodeId> {
     inside(doc, doc.root_node().id)

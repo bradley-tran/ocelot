@@ -1,5 +1,7 @@
 //! Fetches a page and lays it out so that its text falls on terminal cells.
 
+pub mod frames;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::poll_fn;
@@ -37,13 +39,14 @@ use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::live::{self, Live, Scripts};
 use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time};
-use crate::paint::{self, Area, Field, Painting, Start};
+use crate::paint::{self, Field, Ground, Painting, Start};
 use crate::policy::{Asker, Gate};
 use crate::storage::{Sites, Storage};
-use crate::unfold::Unfolded;
+use crate::unfold::{FrameRows, Unfolded};
 use crate::uploads::Uploads;
 use crate::vector;
-use crate::wire::{FileWish, FromPage, Kind, Reuse, ToPage, Upload, View};
+use crate::wire::{FileWish, Framing, FromPage, Kind, Reuse, ToPage, Upload, View, Window};
+use frames::{Frames, World};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pictures that take longer than this are not shown, but can still be saved.
@@ -101,6 +104,18 @@ i:empty, span:empty {
 /* Borders are not drawn, and space between rows has to be a whole row. */
 table {
     border-spacing: 2px 0;
+}
+iframe {
+    border-width: 0;
+}
+/* Pages that consist of frames have them side by side, which leaves each of them too few columns. */
+frameset {
+    display: block;
+}
+frame {
+    display: block;
+    width: 100%;
+    height: 100vh;
 }
 td, th {
     border-top-width: 0 !important;
@@ -160,6 +175,13 @@ input[type="checkbox"], input[type="radio"] {
     max-height: none !important;
     min-height: var(--ocelot-least) !important;
     contain: none !important;
+}
+/* Frames have to be exactly as tall as what is in them. */
+[ocelot-full][ocelot-full~="frame"] {
+    box-sizing: border-box !important;
+    height: var(--ocelot-least) !important;
+    min-height: 0 !important;
+    aspect-ratio: auto !important;
 }
 [ocelot-full~="item"] {
     flex-basis: auto !important;
@@ -260,6 +282,11 @@ pub struct Page {
     /// Set if this is a picture that the user has opened by itself.
     pub picture: Option<PictureFile>,
     source: Source,
+    /// Whether there is something to see. A page with scripts has to send it first.
+    has_view: bool,
+    /// Whether the page has stopped changing.
+    is_settled: bool,
+    frames: Frames,
 }
 
 /// A picture as the server has sent it.
@@ -281,20 +308,29 @@ struct Still {
     entered: Entered,
     doc: BaseDocument,
     unfolded: Unfolded,
+    ground: Ground,
     counts: Arc<Counts>,
     /// How many resources had arrived when the page was last laid out.
     used: usize,
+    /// How tall its frames were then.
+    rows: FrameRows,
 }
 
 impl Page {
-    pub fn new(url: Url, mut doc: BaseDocument, cols: usize) -> Result<Self, String> {
+    #[cfg(test)]
+    pub fn new(url: Url, doc: BaseDocument, cols: usize) -> Result<Self, String> {
+        Self::still_on(Ground::white(cols), url, doc)
+    }
+
+    /// A page that does not run scripts.
+    fn still_on(ground: Ground, url: Url, mut doc: BaseDocument) -> Result<Self, String> {
         let title = doc.find_title_node().map(plain_text).unwrap_or_default();
         let entered = Entered::default();
         let mut unfolded = Unfolded::default();
         let painting = guarded(|| {
             Fixes::default().apply(&mut doc);
-            unfolded = Unfolded::new(&mut doc);
-            paint::paint(&doc, &entered, None, cols)
+            unfolded = Unfolded::new(&mut doc, &FrameRows::default());
+            paint::paint(&doc, &entered, None, &unfolded, ground)
         })?;
         Ok(Self {
             url,
@@ -308,9 +344,14 @@ impl Page {
                 entered,
                 doc,
                 unfolded,
+                ground,
                 counts: Arc::default(),
                 used: 0,
+                rows: FrameRows::default(),
             })),
+            has_view: true,
+            is_settled: true,
+            frames: Frames::default(),
         })
     }
 
@@ -325,6 +366,9 @@ impl Page {
             drawings: 1,
             picture: None,
             source: Source::Live(Box::new(live)),
+            has_view: false,
+            is_settled: false,
+            frames: Frames::default(),
         }
     }
 
@@ -373,6 +417,7 @@ impl Page {
             _ => self.follow_row(top, &view.painting),
         });
         self.title = view.title;
+        (self.has_view, self.is_settled) = (true, false);
         self.set_painting(view.painting);
         if let Some(live) = self.as_live() {
             live.tell(ToPage::Seen);
@@ -383,30 +428,47 @@ impl Page {
     /// Lays the page out again, for another terminal size or with resources that have arrived.
     /// Takes the row at the top of the screen, and gives the row where the same content is now.
     /// Pages with scripts do this themselves when they get to it.
-    pub fn refit(&mut self, cols: usize, rows: usize, top: usize) -> Result<usize, String> {
-        let still = match &mut self.source {
-            Source::Still(still) => still,
-            Source::Live(live) => {
-                live.resize(cols, rows);
-                return Ok(top);
+    pub fn refit(&mut self, cols: usize, rows: usize, mut top: usize) -> Result<usize, String> {
+        /// Frames can get narrower when they get taller. This is for pages where that never ends.
+        const MOST_ROUNDS: usize = 3;
+        let has_new_frames = self.renew_frames();
+        for _ in 0..MOST_ROUNDS {
+            let frame_rows = self.frames.rows();
+            let still = match &mut self.source {
+                Source::Still(still) => still,
+                Source::Live(live) => {
+                    live.resize(cols, rows);
+                    if has_new_frames {
+                        self.draw_frames();
+                    }
+                    return Ok(top);
+                }
+            };
+            let used = still.counts.finished();
+            still.ground.cols = cols;
+            let doc = &mut still.doc;
+            let painting = guarded(|| {
+                still.unfolded.fold(doc);
+                doc.set_viewport(viewport(cols, rows));
+                fixes::refit(doc);
+                still.unfolded = Unfolded::new(doc, &frame_rows);
+                paint::paint(doc, &still.entered, None, &still.unfolded, still.ground)
+            })?;
+            still.used = used;
+            if let Some(picture) = &mut self.picture {
+                picture.rows = rows;
             }
-        };
-        let used = still.counts.finished();
-        let doc = &mut still.doc;
-        let painting = guarded(|| {
-            still.unfolded.fold(doc);
-            doc.set_viewport(viewport(cols, rows));
-            fixes::refit(doc);
-            still.unfolded = Unfolded::new(doc);
-            paint::paint(doc, &still.entered, None, cols)
-        })?;
-        still.used = used;
-        if let Some(picture) = &mut self.picture {
-            picture.rows = rows;
+            top = self.follow_row(top, &painting);
+            self.set_painting(painting);
+            if self.frames.rows() == frame_rows {
+                break;
+            }
         }
-        let new_top = self.follow_row(top, &painting);
-        self.set_painting(painting);
-        Ok(new_top)
+        let frame_rows = self.frames.rows();
+        if let Source::Still(still) = &mut self.source {
+            still.rows = frame_rows;
+        }
+        Ok(top)
     }
 
     /// Whether the page is laid out for this terminal size. Only pictures depend on its height.
@@ -415,16 +477,27 @@ impl Page {
         self.painting.grid.cols == cols && picture.is_none_or(|picture| picture.rows == rows)
     }
 
+    /// How many columns and rows a page without scripts is laid out for.
+    pub fn size(&self) -> (usize, usize) {
+        let rows = self.still().map_or(0.0, |still| {
+            let (_, height) = still.doc.viewport().window_size;
+            f64::from(height) / CELL_H
+        });
+        (self.painting.grid.cols, rows as usize)
+    }
+
     fn set_painting(&mut self, painting: Painting) {
         self.painting = painting;
         self.drawings += 1;
+        self.place_frames();
     }
 
     /// Draws the page again without changing its layout, to show what the user has entered.
     fn repaint(&mut self) -> Result<(), String> {
-        let cols = self.painting.grid.cols;
         if let Source::Still(still) = &self.source {
-            let painting = guarded(|| paint::paint(&still.doc, &still.entered, None, cols))?;
+            let (unfolded, ground) = (&still.unfolded, still.ground);
+            let painting =
+                guarded(|| paint::paint(&still.doc, &still.entered, None, unfolded, ground))?;
             self.set_painting(painting);
         }
         Ok(())
@@ -443,21 +516,7 @@ impl Page {
     }
 
     fn field(&self, id: NodeId) -> Option<&Field> {
-        self.painting.fields.iter().find(|field| field.id == id)
-    }
-
-    /// Where a text field or menu shows its value, if it can be seen.
-    pub fn field_area(&self, id: NodeId) -> Option<&Area> {
-        self.field(id).map(|field| &field.area)
-    }
-
-    /// The text fields that the user can type in, with the row where they start.
-    pub fn text_fields(&self) -> Vec<(NodeId, usize)> {
-        let fields = self.painting.fields.iter();
-        fields
-            .filter(|field| field.is_usable && matches!(field.control, Control::Text { .. }))
-            .map(|field| (field.id, field.area.rows.start))
-            .collect()
+        self.painting.own_fields().find(|field| field.id == id)
     }
 
     pub fn text(&self, field: NodeId) -> String {
@@ -563,6 +622,12 @@ impl Page {
         }
     }
 
+    /// The name of the window that shows the answer to the form that a control belongs to.
+    pub fn form_window(&self, control: NodeId) -> String {
+        let still = self.still();
+        still.map_or(String::new(), |it| forms::window(&it.doc, control))
+    }
+
     /// Finds the row in a new painting that shows what is in the given row now.
     fn follow_row(&self, row: usize, new: &Painting) -> usize {
         let new_rows = new.rows.iter().map(|start| (start.node, start.row));
@@ -594,13 +659,16 @@ impl Page {
 
     /// Whether resources are still on their way.
     pub fn is_waiting(&self) -> bool {
-        self.still().is_some_and(|still| still.counts.pending() > 0)
+        let is_waiting = |still: &Still| still.counts.pending() > 0;
+        self.still().is_some_and(is_waiting) || self.frames.are_waiting()
     }
 
     /// Whether resources have arrived that the page does not show yet.
     pub fn is_stale(&self) -> bool {
-        self.still()
-            .is_some_and(|still| still.counts.finished() > still.used)
+        let has_new = |still: &Still| {
+            still.counts.finished() > still.used || still.rows != self.frames.rows()
+        };
+        self.still().is_some_and(has_new) || self.frames.are_stale()
     }
 
     /// The full address of an image on this page.
@@ -885,13 +953,21 @@ impl Loader {
                 Allow::None => false,
                 Allow::All => true,
             };
-            if !is_on || html.picture.is_some() {
-                return Ok(Visit::Page(Box::new(self.show(html, manner).await?)));
-            }
-            match self.run(html, manner).await? {
-                Started::Page(page) => return Ok(Visit::Page(page)),
-                Started::Forward(next) => request = *next,
-            }
+            let world = World::new(self.clone(), html.asker.clone(), manner, None);
+            let ground = Ground::white(manner.cols);
+            let mut page = if !is_on || html.picture.is_some() {
+                Box::new(self.show(html, manner, ground).await?)
+            } else {
+                match self.run(html, manner, ground, None).await? {
+                    Started::Page(page) => page,
+                    Started::Forward(next) => {
+                        request = *next;
+                        continue;
+                    }
+                }
+            };
+            page.settle_in(world);
+            return Ok(Visit::Page(page));
         }
         Err("The pages keep sending each other on".into())
     }
@@ -917,52 +993,43 @@ impl Loader {
             Sent::File(_) if url.scheme() == "file" => return Err(not_a_page(&url)),
             Sent::File(offer) => return Ok(Loaded::File(offer)),
         };
-        // A server that reports a problem usually sends a page that explains it.
-        let problem = response.problem;
-        let problem = problem.map(|status| format!("The server answered {status}"));
-        let is_missing = problem.is_some() && is_blank(&bytes);
-        let markup = to_markup(&response, &bytes).filter(|_| !is_missing);
-        let markup = markup.ok_or_else(|| match &problem {
-            Some(problem) => format!("Could not load {}. {problem}", readable(&url)),
-            None => not_a_page(&url),
-        })?;
-        let Response {
-            url: mut final_url,
-            is_local,
-            ..
-        } = *response;
-        if final_url.fragment().is_none() {
-            final_url.set_fragment(url.fragment());
-        }
-        Ok(Loaded::Html(Box::new(Html {
-            hiding: self.gate.blocker.hiding(&final_url).await,
-            markup,
-            problem,
-            asker: Asker {
-                page: final_url,
-                is_local,
-                reuse,
-            },
-            picture: None,
-        })))
+        let mut html = read_answer(&url, *response, &bytes, reuse)?;
+        let page = &html.asker.page;
+        html.hiding = self.gate.blocker.hiding(page, page).await;
+        Ok(Loaded::Html(Box::new(html)))
     }
 
     /// Starts a page with scripts, and waits until there is something to see.
-    async fn run(&self, html: Html, manner: Manner) -> Result<Started, String> {
+    async fn run(
+        &self,
+        html: Html,
+        manner: Manner,
+        ground: Ground,
+        framing: Option<(Framing, String)>,
+    ) -> Result<Started, String> {
+        let is_framed = framing.is_some();
+        let (framing, referrer) = framing.unzip();
         let source = live::Source {
             markup: html.markup.clone(),
             hiding: html.hiding.clone(),
             asker: html.asker.clone(),
-            cols: manner.cols,
+            ground,
             rows: manner.rows,
+            framing,
+            referrer: referrer.unwrap_or_default(),
         };
         let mut live = Live::start(self.scripts.clone(), source)?;
         let (url, charset) = (html.asker.page.clone(), html.markup.charset);
+        let is_own = |window: &Window| match window {
+            Window::Own => true,
+            Window::Inside(_) => false,
+            _ => !is_framed,
+        };
         let mut early = Vec::new();
         loop {
             match poll_fn(|cx| live.poll_message(cx)).await {
                 // Many pages do nothing but send the user to another one.
-                Some(FromPage::Open(open)) => {
+                Some(FromPage::Open(open)) if is_own(&open.window) => {
                     let next = live::request(&url, open)?;
                     return Ok(Started::Forward(Box::new(next)));
                 }
@@ -975,7 +1042,7 @@ impl Loader {
                     }
                 }
                 None => {
-                    let mut page = self.show(html, manner).await?;
+                    let mut page = self.show(html, manner, ground).await?;
                     page.problem = Some("The scripts of this page have crashed".into());
                     return Ok(Started::Page(Box::new(page)));
                 }
@@ -990,7 +1057,7 @@ impl Loader {
     }
 
     /// Lays out a page that does not run scripts.
-    async fn show(&self, html: Html, manner: Manner) -> Result<Page, String> {
+    async fn show(&self, html: Html, manner: Manner, ground: Ground) -> Result<Page, String> {
         let Manner {
             cols,
             rows,
@@ -1045,7 +1112,7 @@ impl Loader {
             let (started, used) = (counts.started(), counts.finished());
             guarded(|| doc.resolve_at_time_origin())?;
             if counts.started() == started || out_of_time {
-                let mut page = Page::new(url, doc, cols)?;
+                let mut page = Page::still_on(ground, url, doc)?;
                 (page.problem, page.charset) = (problem, markup.charset);
                 page.picture = picture;
                 if let Source::Still(still) = &mut page.source {
@@ -1287,11 +1354,7 @@ fn picture_page(mut response: Response, bytes: Vec<u8>, reuse: Reuse) -> Html {
     Html {
         markup: text.into(),
         problem: None,
-        asker: Asker {
-            page: response.url,
-            is_local: response.is_local,
-            reuse,
-        },
+        asker: Asker::new(response.url, response.is_local, reuse),
         hiding: String::new(),
         picture: Some(PictureFile {
             name,
@@ -1299,6 +1362,30 @@ fn picture_page(mut response: Response, bytes: Vec<u8>, reuse: Reuse) -> Html {
             rows: 0,
         }),
     }
+}
+
+/// A page of what a server has sent, if that is text. The first address is the one that it was asked for.
+fn read_answer(url: &Url, response: Response, bytes: &[u8], reuse: Reuse) -> Result<Html, String> {
+    // A server that reports a problem usually sends a page that explains it.
+    let problem = response.problem;
+    let problem = problem.map(|status| format!("The server answered {status}"));
+    let is_missing = problem.is_some() && is_blank(bytes);
+    let markup = to_markup(&response, bytes).filter(|_| !is_missing);
+    let markup = markup.ok_or_else(|| match &problem {
+        Some(problem) => format!("Could not load {}. {problem}", readable(url)),
+        None => not_a_page(url),
+    })?;
+    let mut page = response.url;
+    if page.fragment().is_none() {
+        page.set_fragment(url.fragment());
+    }
+    Ok(Html {
+        markup,
+        problem,
+        asker: Asker::new(page, response.is_local, reuse),
+        hiding: String::new(),
+        picture: None,
+    })
 }
 
 fn escape(text: &str) -> String {
@@ -1403,7 +1490,7 @@ pub fn parse(
         // Incremental layout keeps the old height of text that rewraps because a float beside it
         // changed size, which cuts off the end of the page.
         incremental: Some(false),
-        // Frames are not shown, so there is no need to load what is in them.
+        // What is in frames are pages of their own, see `page/frames.rs`.
         subdocument_depth: usize::MAX,
         svg_zoom: Some(vector::zoom),
         ..Default::default()

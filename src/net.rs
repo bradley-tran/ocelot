@@ -90,6 +90,25 @@ pub struct Response {
     pub disposition: String,
 }
 
+impl Response {
+    /// What a server has answered. Its body can still be on its way.
+    pub fn new(url: Url, response: reqwest::Response) -> Self {
+        let kind = response.headers().get(CONTENT_TYPE);
+        let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
+        let disposition = response.headers().get(CONTENT_DISPOSITION);
+        let status = response.status();
+        Self {
+            kind: essence(kind),
+            charset: charset::of_type(kind),
+            is_local: comes_from_near(&response),
+            problem: (!status.is_success()).then_some(status),
+            disposition: disposition.map(any_text).unwrap_or_default(),
+            body: response.into(),
+            url,
+        }
+    }
+}
+
 /// What a server sends, as far as it has arrived.
 #[derive(Default)]
 pub struct Body {
@@ -277,18 +296,7 @@ impl Client {
                 url = target;
                 continue;
             }
-            let kind = response.headers().get(CONTENT_TYPE);
-            let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
-            let disposition = response.headers().get(CONTENT_DISPOSITION);
-            return Ok(Response {
-                kind: essence(kind),
-                charset: charset::of_type(kind),
-                is_local: comes_from_near(&response),
-                problem: (!status.is_success()).then_some(status),
-                disposition: disposition.map(any_text).unwrap_or_default(),
-                body: response.into(),
-                url,
-            });
+            return Ok(Response::new(url, response));
         }
         Err("the server sends the request in circles".into())
     }

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use blitz_traits::net::Bytes;
+use blitz_traits::net::{Body, Bytes, Request};
 use reqwest::cookie::CookieStore as _;
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Response, StatusCode, Upgraded};
@@ -19,8 +19,8 @@ use crate::blocker::Blocker;
 use crate::cache::{Cache, Head, LARGEST, Slot};
 use crate::forms::referer;
 use crate::net::{
-    Client, MAX_BODY, MAX_REDIRECTS, add_part, cause, comes_from_near, essence, lock, loses_body,
-    redirect_target, sending_time,
+    self, Client, Jar, MAX_BODY, MAX_REDIRECTS, add_part, cause, comes_from_near, essence, lock,
+    loses_body, redirect_target, sending_time,
 };
 use crate::reach::{OwnNetwork, is_local};
 use crate::sockets::Handshake;
@@ -90,6 +90,9 @@ const PUBLIC: [HeaderName; 7] = [
     header::PRAGMA,
 ];
 
+/// Why a page does not get something that is on the lists of ads and trackers.
+pub const BLOCKED: &str = "blocked as an ad or tracker";
+
 /// A page that asks for something.
 #[derive(Clone)]
 pub struct Asker {
@@ -99,6 +102,41 @@ pub struct Asker {
     pub is_local: bool,
     /// Whether the user wants everything new.
     pub reuse: Reuse,
+    /// The page that the user looks at. It is another one if this page is in a frame.
+    pub top: Url,
+    /// Set for a page in a frame that belongs to another site than the pages around it. It does not
+    /// get to see the user's own cookies, or its site would know where the user goes. These are only
+    /// for this frame.
+    pub jar: Option<Arc<Jar>>,
+    /// Whether the page around it wants it to be treated as if it belonged to no site.
+    pub is_nobody: bool,
+}
+
+impl Asker {
+    /// A page that the user has opened.
+    pub fn new(page: Url, is_local: bool, reuse: Reuse) -> Self {
+        Self {
+            top: page.clone(),
+            page,
+            is_local,
+            reuse,
+            jar: None,
+            is_nobody: false,
+        }
+    }
+
+    pub fn jar<'a>(&'a self, client: &'a Client) -> &'a Jar {
+        self.jar.as_deref().unwrap_or(client.jar())
+    }
+
+    /// The site of the page, as others get to know it.
+    pub fn origin(&self) -> String {
+        if self.is_nobody {
+            "null".into()
+        } else {
+            self.page.origin().ascii_serialization()
+        }
+    }
 }
 
 /// Gets things for pages.
@@ -247,7 +285,7 @@ impl Gate {
     pub async fn fetch(&self, asker: &Asker, fetch: Fetch) -> Result<Answer, String> {
         let limit = match fetch.kind {
             Kind::Image | Kind::Style => PART_LIMIT,
-            Kind::Script | Kind::Data | Kind::Notice | Kind::Socket => Duration::MAX,
+            Kind::Script | Kind::Data | Kind::Notice | Kind::Socket | Kind::Frame => Duration::MAX,
         };
         let note = self.note(&fetch);
         let mut trip = Trip::new(asker, fetch)?;
@@ -368,8 +406,11 @@ impl Gate {
         let mut address = trip.url.clone();
         let is_safe = address.scheme() == "https";
         let _ = address.set_scheme(if is_safe { "wss" } else { "ws" });
-        if self.blocker.blocks(&asker.page, &address, trip.kind).await {
-            return Err("blocked as an ad or tracker".into());
+        let is_blocked = self
+            .blocker
+            .blocks(&asker.top, &asker.page, &address, trip.kind);
+        if is_blocked.await {
+            return Err(BLOCKED.into());
         }
 
         let mut request = reqwest::Request::new(Method::GET, trip.url.clone());
@@ -380,7 +421,8 @@ impl Gate {
         let origin = HeaderValue::from_str(&trip.origin).map_err(|error| error.to_string())?;
         headers.insert(header::ORIGIN, origin);
         let with_cookies = trip.takes_cookies();
-        if with_cookies && let Some(cookies) = self.client.jar().cookies(&trip.url) {
+        let jar = asker.jar(&self.client);
+        if with_cookies && let Some(cookies) = jar.cookies(&trip.url) {
             headers.insert(header::COOKIE, cookies);
         }
         let permit = self.client.permit(&trip.url).await;
@@ -388,7 +430,7 @@ impl Gate {
         drop(permit);
         if with_cookies {
             let mut cookies = response.headers().get_all(header::SET_COOKIE).iter();
-            self.client.jar().set_cookies(&mut cookies, &trip.url);
+            jar.set_cookies(&mut cookies, &trip.url);
         }
         let protocol = handshake.check(response.status(), response.headers())?;
         let connection = response.upgrade().await.map_err(|error| cause(&error))?;
@@ -461,13 +503,85 @@ impl Gate {
         Err("the server sends the request in circles".into())
     }
 
+    /// Gets a page that another one wants to show in a frame, if that may be there. The pages around it
+    /// start with the outermost one.
+    pub async fn open_frame(
+        &self,
+        asker: &Asker,
+        around: &[Url],
+        request: Request,
+    ) -> Result<net::Response, String> {
+        let Request {
+            url,
+            method,
+            headers,
+            content_type,
+            body,
+            ..
+        } = request;
+        let headers = headers.iter().filter_map(|(name, value)| {
+            let value = value.to_str().ok()?;
+            Some((name.to_string(), value.to_owned()))
+        });
+        let content_type = content_type.map(|kind| ("content-type".to_owned(), kind));
+        let fetch = Fetch {
+            id: 0,
+            is_watched: false,
+            in_parts: false,
+            method: method.to_string(),
+            url: url.into(),
+            headers: headers.chain(content_type).collect(),
+            body: match body {
+                Body::Bytes(body) => body.into(),
+                _ => Vec::new(),
+            },
+            purpose: Purpose::Frame,
+            kind: Kind::Frame,
+            credentials: Credentials::Always,
+            reuse: Reuse::Allowed,
+        };
+        let note = self.note(&fetch);
+        let mut trip = Trip::new(asker, fetch)?;
+        let result = self.follow_frame(&mut trip, around).await;
+        if let Some(mut note) = note {
+            match &result {
+                Ok(response) => {
+                    note.status = response.problem.map_or(200, |status| status.as_u16());
+                    note.how = "for a frame, ";
+                    note.log(Ok(response.body.size.unwrap_or(0) as usize));
+                }
+                Err(error) => note.log(Err(error)),
+            }
+        }
+        result
+    }
+
+    async fn follow_frame(
+        &self,
+        trip: &mut Trip<'_>,
+        around: &[Url],
+    ) -> Result<net::Response, String> {
+        for _ in 0..MAX_REDIRECTS {
+            let Some(reply) = self.step(trip).await? else {
+                continue;
+            };
+            if !may_be_framed(&reply.headers, &trip.url, around) {
+                return Err("the site does not allow this page to show it".into());
+            }
+            if let Content::Coming(response) = reply.content {
+                return Ok(net::Response::new(trip.url.clone(), response));
+            }
+        }
+        Err("the server sends the request in circles".into())
+    }
+
     /// Asks the current server, if the page may do that and read the answer. Gives nothing if the
     /// server sends the request on.
     async fn step(&self, trip: &mut Trip<'_>) -> Result<Option<Reply>, String> {
         trip.check_address()?;
-        let page = &trip.asker.page;
-        if self.blocker.blocks(page, &trip.url, trip.kind).await {
-            return Err("blocked as an ad or tracker".into());
+        let Asker { page, top, .. } = trip.asker;
+        if self.blocker.blocks(top, page, &trip.url, trip.kind).await {
+            return Err(BLOCKED.into());
         }
         // How fast a request is sent would tell the page something about the other site.
         if trip.needs_permission() && (!trip.is_simple() || trip.is_watched) {
@@ -539,14 +653,19 @@ impl Gate {
         let with_cookies = trip.takes_cookies();
         let mut headers = trip.headers.clone();
         headers.extend(trip.introduction());
-        if with_cookies && let Some(cookies) = self.client.jar().cookies(&trip.url) {
+        let jar = trip.asker.jar(&self.client);
+        if with_cookies && let Some(cookies) = jar.cookies(&trip.url) {
             headers.insert(header::COOKIE, cookies);
         }
         // The answer to a question like "has it changed?" is only for who has asked.
+        let has_own_cookies = trip.asker.jar.is_some() && headers.contains_key(header::COOKIE);
         let is_plain = trip.method == Method::GET
             && trip.reuse != Reuse::Never
+            && !has_own_cookies
+            // Pages are always new, whether they are in a frame or not.
+            && trip.purpose != Purpose::Frame
             && !CONDITIONS.iter().any(|name| headers.contains_key(name));
-        let site = site_name(&trip.asker.page);
+        let site = site_name(&trip.asker.top);
         let variant = trip.variant(trip.needs_permission(), with_cookies);
         let slot = if is_plain {
             self.cache.slot(&site, &variant, &trip.url).await
@@ -598,7 +717,7 @@ impl Gate {
         let status = response.status();
         if with_cookies {
             let mut cookies = response.headers().get_all(header::SET_COOKIE).iter();
-            self.client.jar().set_cookies(&mut cookies, &trip.url);
+            jar.set_cookies(&mut cookies, &trip.url);
         }
         if !trip.is_reading() && (status.is_success() || status.is_redirection()) {
             let variants = [false, true].map(|with_origin| {
@@ -755,8 +874,8 @@ impl<'a> Trip<'a> {
             body,
             is_watched,
             sent: Sent::default(),
-            origin: asker.page.origin().ascii_serialization(),
-            is_foreign: false,
+            origin: asker.origin(),
+            is_foreign: asker.is_nobody,
             is_same_site: true,
             how: "",
             last_event: None,
@@ -827,9 +946,11 @@ impl<'a> Trip<'a> {
     }
 
     fn takes_cookies(&self) -> bool {
-        self.is_same_site
+        // A frame can go to another site, and has cookies of its own there.
+        let has_jar = self.purpose == Purpose::Frame && self.asker.jar.is_some();
+        (self.is_same_site || has_jar)
             && match (self.purpose, self.credentials) {
-                (Purpose::Part, _) | (_, Credentials::Always) => true,
+                (Purpose::Part | Purpose::Frame, _) | (_, Credentials::Always) => true,
                 (_, Credentials::SameOrigin) => !self.is_foreign,
                 (_, Credentials::Never) => false,
             }
@@ -840,6 +961,8 @@ impl<'a> Trip<'a> {
     fn variant(&self, with_origin: bool, with_cookies: bool) -> String {
         let origin = if with_origin { &self.origin } else { "" };
         let is_local = self.asker.is_local;
+        // What is kept for a page with cookies of its own was asked for without any.
+        let with_cookies = with_cookies && self.asker.jar.is_none();
         format!("{origin} {with_cookies} {is_local}")
     }
 
@@ -888,6 +1011,18 @@ impl<'a> Trip<'a> {
         }
         if let Some(last) = &self.last_event {
             headers.insert(HeaderName::from_static("last-event-id"), last.clone());
+        }
+        if self.purpose == Purpose::Frame {
+            // Some servers only send a page if they know that it goes into a frame, or only if not.
+            let site = match (self.is_foreign, self.is_same_site) {
+                (false, _) => "same-origin",
+                (true, true) => "same-site",
+                (true, false) => "cross-site",
+            };
+            for (name, value) in [("dest", "iframe"), ("mode", "navigate"), ("site", site)] {
+                let name = HeaderName::try_from(format!("sec-fetch-{name}"));
+                headers.extend(name.map(|name| (name, HeaderValue::from_static(value))));
+            }
         }
         headers
     }
@@ -964,7 +1099,7 @@ impl<'a> Trip<'a> {
     fn patience(&self) -> Duration {
         let patience = match self.kind {
             Kind::Image | Kind::Style | Kind::Notice => PATIENCE,
-            Kind::Script => SCRIPT_PATIENCE,
+            Kind::Script | Kind::Frame => SCRIPT_PATIENCE,
             Kind::Data | Kind::Socket => DATA_PATIENCE,
         };
         // Before an answer can come, everything has to be sent.
@@ -1005,8 +1140,74 @@ pub fn words(headers: &HeaderMap, name: &HeaderName) -> Vec<String> {
     words.map(str::to_owned).collect()
 }
 
+/// Whether a server lets other pages show its page in a frame. This keeps them from making the user
+/// click on something there without knowing it.
+fn may_be_framed(headers: &HeaderMap, url: &Url, around: &[Url]) -> bool {
+    let policies = words(headers, &header::CONTENT_SECURITY_POLICY);
+    let rules = policies.iter().flat_map(|policy| policy.split(';'));
+    let rules = rules.filter_map(|rule| {
+        let mut rule = rule.split_ascii_whitespace();
+        let name = rule.next()?;
+        let is_about_frames = name.eq_ignore_ascii_case("frame-ancestors");
+        is_about_frames.then(|| rule.collect::<Vec<_>>())
+    });
+    let rules: Vec<_> = rules.collect();
+    if !rules.is_empty() {
+        // This is newer than the other header, and counts instead of it.
+        return rules.iter().all(|sources| {
+            let is_allowed = |page| sources.iter().any(|source| covers(source, page, url));
+            around.iter().all(is_allowed)
+        });
+    }
+    let options = words(headers, &header::X_FRAME_OPTIONS);
+    let has = |name: &str| options.iter().any(|word| word.eq_ignore_ascii_case(name));
+    let is_same = |page: &Url| page.origin() == url.origin();
+    !has("deny") && (!has("sameorigin") || around.iter().all(is_same))
+}
+
+/// Whether a page is one of those that a server means by a source such as `https://*.example.com`.
+fn covers(source: &str, page: &Url, own: &Url) -> bool {
+    let source = source.to_ascii_lowercase();
+    let is_safer = |scheme: &str| page.scheme() == scheme || page.scheme() == format!("{scheme}s");
+    match source.as_str() {
+        "'none'" => return false,
+        "'self'" => return page.origin() == own.origin(),
+        "*" => return matches!(page.scheme(), "http" | "https"),
+        _ => {}
+    }
+    if let Some(scheme) = source.strip_suffix(':') {
+        return is_safer(scheme);
+    }
+    let (scheme, rest) = source
+        .split_once("://")
+        .unwrap_or((own.scheme(), source.as_str()));
+    let place = rest.split('/').next().unwrap_or_default();
+    let (host, port) = match place.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (place, None),
+    };
+    let name = page.host_str().unwrap_or_default();
+    let has_host = match host.strip_prefix("*.") {
+        Some(end) => name
+            .strip_suffix(end)
+            .is_some_and(|start| start.ends_with('.')),
+        None => host == "*" || host == name,
+    };
+    let has_port = match port {
+        Some("*") => true,
+        Some(port) => {
+            page.port_or_known_default()
+                .map(|it| it.to_string())
+                .as_deref()
+                == Some(port)
+        }
+        None => page.port().is_none(),
+    };
+    is_safer(scheme) && has_host && has_port
+}
+
 /// Whether the same people run both, as far as one can tell from the addresses.
-fn is_same_site(one: &Url, other: &Url) -> bool {
+pub fn is_same_site(one: &Url, other: &Url) -> bool {
     one.scheme() == other.scheme() && one.has_host() && site_name(one) == site_name(other)
 }
 

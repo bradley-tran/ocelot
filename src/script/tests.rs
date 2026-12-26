@@ -11,7 +11,7 @@ use url::Url;
 use super::{STACK, run};
 use crate::databases::{Databases, Reader};
 use crate::files::Temp;
-use crate::paint::Action;
+use crate::paint::{Action, WHITE};
 use crate::wire::{
     self, Answer, Connect, Fetch, FileWish, Focus, FromPage, Goodbye, Listen, MOST_UNHEARD,
     MOST_UNREAD, More, SocketMessage, SocketNews, Start, ToPage, Typed, Upload, View,
@@ -106,6 +106,8 @@ impl Running {
             user_agent: "Test".into(),
             time_zone: "Europe/Berlin".into(),
             shows_log: true,
+            background: WHITE,
+            framing: None,
         })));
         running.settle();
         running
@@ -206,7 +208,7 @@ impl Running {
                 self.tell(ToPage::Reply(reply));
             }
             // It may not have known everything when it sent this.
-            FromPage::Settled => {
+            FromPage::Settled(_) => {
                 let handled = self.view.as_ref().map(|view| view.handled);
                 self.is_settled = handled == Some(self.told);
             }

@@ -116,6 +116,15 @@ A page with scripts reacts to every key you type in a field, and decides itself 
 Pages can ask you something in the status bar: answer with `y` or `n`, or type an answer and press
 `Enter`. `Esc` says no.
 
+### Pages in frames
+
+Many pages show another page in a part of themselves, such as the result of an example, a chart, or the
+boxes of older documentation. You can read, search and use these like everything else. When you pick a link
+that changes something further away, the screen moves there, and `H` goes back.
+
+Some frames have nothing to show in a terminal, such as videos and most maps, and some sites do not allow
+others to show their pages. You then see a link with a title and an address, which opens the page by itself.
+
 ### Ads and trackers
 
 Ocelot blocks what [EasyList and EasyPrivacy](https://easylist.to) name as ads and trackers. It gets
@@ -183,6 +192,15 @@ wide pictures get smaller. Tables that are too wide get less space between their
 enough, they are split into parts below each other, like on paper, each with the names of the rows. What
 a page cuts off on purpose stays cut off. Scripts do not notice any of this.
 
+A page in a frame is as long as everything on it, and what comes after it moves down. If a page consists
+of nothing but frames, they are below each other. Each of them is a page of its own, with a process of its
+own if it runs scripts. If it comes from another site than the page around it, it starts without cookies
+and stored data, and it forgets everything afterwards. So nobody can see on which pages you meet their ads
+and buttons, but you are not logged in there either. Such a frame can only send you to another page after
+you have used it, and it cannot ask you anything in the status bar. Up to 16 frames are loaded, and tiny or
+hidden ones never are. Scripts can send messages to the pages in other frames, but not look into them, even
+if they belong to the same site.
+
 Images are drawn with block characters, six blocks to a cell, so they work in terminals without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws
 those itself as Alacritty and Kitty do.
@@ -194,7 +212,7 @@ the room. Thin lines are made stronger, because they would hardly be visible in 
 
 Images, stylesheets and scripts are kept for as long as their servers allow, so that pages load faster
 the next time. Each site has its own copies, because otherwise a page could find out where else you
-have been from how fast a file arrives. Pages themselves are always loaded again. Web fonts and frames
+have been from how fast a file arrives. Pages themselves are always loaded again. Web fonts
 are never loaded, since Ocelot does not show them. Cookies only go along with what a page loads from
 its own site, and pages on the internet cannot reach your own network. When you click on a link to
 another site, that site is not told where you came from.

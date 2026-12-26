@@ -15,7 +15,7 @@ fn write(temp: &Temp, name: &str, list: &str) {
 fn blocks(blocker: &Blocker, page: &str, url: &str, kind: Kind) -> bool {
     let (page, url) = (Url::parse(page).unwrap(), Url::parse(url).unwrap());
     let runtime = Runtime::new().unwrap();
-    runtime.block_on(blocker.blocks(&page, &url, kind))
+    runtime.block_on(blocker.blocks(&page, &page, &url, kind))
 }
 
 #[test]
@@ -75,7 +75,10 @@ fn lists_decide_what_is_hidden() {
     write(&temp, LISTS[0].0, ADS);
     let blocker = Blocker::open(Some(temp.0.clone()), Sites::open(None));
     let runtime = Runtime::new().unwrap();
-    let hidden = |page| runtime.block_on(blocker.hiding(&Url::parse(page).unwrap()));
+    let hidden = |page| {
+        let page = Url::parse(page).unwrap();
+        runtime.block_on(blocker.hiding(&page, &page))
+    };
     let rule = |selector| format!("{selector}{{display:none!important}}\n");
     let any = rule(".any-ad");
     assert_eq!(hidden("https://a.test/"), any);
@@ -100,7 +103,9 @@ fn nothing_is_blocked_without_lists() {
             Kind::Script
         ));
         let page = Url::parse("https://a.test/").unwrap();
-        let hiding = Runtime::new().unwrap().block_on(blocker.hiding(&page));
+        let hiding = Runtime::new()
+            .unwrap()
+            .block_on(blocker.hiding(&page, &page));
         assert_eq!(hiding, "");
         assert_eq!(blocker.problem(), None);
     }

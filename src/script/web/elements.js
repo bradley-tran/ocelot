@@ -500,7 +500,6 @@ reflect(HTMLIFrameElement, "url", "src");
 reflect(HTMLIFrameElement, "text", "srcdoc name width height allow loading referrerPolicy frameBorder scrolling");
 reflect(HTMLIFrameElement, "flag", "allowFullscreen");
 reflect(HTMLIFrameElement, "tokens", "sandbox");
-hide(HTMLIFrameElement.prototype, { get contentWindow() { return null; }, get contentDocument() { return null; } });
 
 /** Parts that are on their way, by address. */
 const awaitedParts = new Map();
@@ -513,6 +512,7 @@ const partDone = (el, isGood) => {
 const loadPart = (el) => {
   if (el[HAS_LOADED] !== undefined) return;
   const name = el[NAME];
+  if (name === "iframe" || name === "frame") return loadFrame(el);
   let url = null;
   if (name === "link") {
     const rel = (host.attr(el[ID], "rel") ?? "").toLowerCase(), href = host.attr(el[ID], "href") ?? null;
@@ -542,7 +542,7 @@ const checkParts = (url, isGood) => {
   awaitedParts.delete(url);
   for (const el of all ?? []) partDone(el, isGood);
 };
-const NOTICED = new Set(["src", "href", "srcset", "open", "width", "height"]);
+const NOTICED = new Set(["src", "srcdoc", "href", "srcset", "open", "width", "height"]);
 const attrChanged = (el, name, value) => {
   if (name === "width" || name === "height") {
     if (el[NAME] === "canvas") emptyCanvas(el);
@@ -552,6 +552,9 @@ const attrChanged = (el, name, value) => {
     if (el[NAME] !== "details") return;
     const [oldState, newState] = value === null ? ["open", "closed"] : ["closed", "open"];
     later(() => dispatch(el, new ToggleEvent("toggle", { oldState, newState })));
+  } else if (el[NAME] === "iframe" || el[NAME] === "frame") {
+    el[HAS_LOADED] = undefined;
+    if (host.is_shown(el[ID])) loadFrame(el);
   } else if (value !== null && (el[NAME] === "img" || el[NAME] === "link")) {
     el[HAS_LOADED] = undefined;
     // Pages often load pictures ahead of time, without showing them yet.
@@ -707,7 +710,9 @@ const sendForm = (form, submitter) => {
     form.closest("dialog")?.close(submitter?.value);
     return;
   }
-  host.send_form(document.URL, form[ID], submitter ? submitter[ID] : 0);
+  const [kind, name] = windowFor(submitter ?? form);
+  if (kind === "inside") leaveFrame(wrap(Number(name)));
+  host.send_form(document.URL, form[ID], submitter ? submitter[ID] : 0, kind, name);
 };
 
 /** What is wrong with a control, as names of the fields of a `ValidityState`. */
@@ -1086,8 +1091,8 @@ const afterClick = (el, target, event) => {
     dispatch(el, new Event("input", { bubbles: true, composed: true }));
     dispatch(el, new Event("change", { bubbles: true }));
   } else if (name === "a" || name === "area") {
-    if (el[SPACE] === HTML) go(el.href);
-    else go(address(el.getAttribute("href") ?? el.getAttribute("xlink:href")));
+    if (el[SPACE] === HTML) followLink(el, el.href);
+    else followLink(el, address(el.getAttribute("href") ?? el.getAttribute("xlink:href")));
   } else if (name === "summary") el.parentElement.toggleAttribute("open");
   else if (name === "label") {
     const { control } = el;

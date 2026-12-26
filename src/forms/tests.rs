@@ -1,6 +1,7 @@
 use super::*;
+use crate::page::frames::Element;
 use crate::page::{self, Page};
-use crate::paint::Action;
+use crate::paint::{Action, Area};
 
 fn open(html: &str) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
@@ -73,11 +74,15 @@ fn fields_stand_out_from_the_page() {
     assert_eq!(page.painting.grid.height(), 1);
 }
 
+fn area_of(page: &Page, node: NodeId) -> &Area {
+    page.field_area(Element { frame: 0, node }).unwrap()
+}
+
 #[test]
 fn fields_are_as_wide_as_the_page_says() {
     let width = |field: &str| {
         let page = open(field);
-        page.field_area(controls(&page)[0]).unwrap().cols.len()
+        area_of(&page, controls(&page)[0]).cols.len()
     };
     assert_eq!(width("<input>"), 20);
     assert_eq!(width("<input size=7>"), 7);
@@ -91,7 +96,7 @@ fn fields_are_as_wide_as_the_page_says() {
 #[test]
 fn tall_controls_keep_their_text_in_the_middle() {
     let page = open("<div style='height:5px'></div><input value=x style='height:44px;padding:0'>");
-    let area = page.field_area(controls(&page)[0]).unwrap();
+    let area = area_of(&page, controls(&page)[0]);
     assert_eq!(area.rows, 1..2);
     let shaded = |row| page.painting.grid.background(0, row) != [255; 3];
     assert_eq!([0, 1, 2, 3].map(shaded), [true, true, true, false]);

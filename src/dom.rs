@@ -25,6 +25,11 @@ pub fn is_picture(node: &Node) -> bool {
     element.is_some_and(|element| element.image_data().is_some()) || attr(node, DRAWN).is_some()
 }
 
+/// Whether an element shows another page.
+pub fn is_frame(node: &Node) -> bool {
+    matches!(tag(node), "iframe" | "frame")
+}
+
 /// The element and everything inside it, in page order.
 pub fn inside(doc: &BaseDocument, node: NodeId) -> impl Iterator<Item = &Node> {
     TreeTraverser::new_with_root(doc, node).filter_map(|id| doc.get_node(id))

@@ -11,7 +11,6 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
 
-use blitz_dom::NodeId;
 use blitz_traits::net::{Method, Request};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -27,8 +26,8 @@ use crate::find::{self, Found};
 use crate::forms::{self, Choice, Control};
 use crate::grid::Spot;
 use crate::icons;
-use crate::live;
 use crate::net::lock;
+use crate::page::frames::{Element, FrameId, News};
 use crate::page::{Allow, Loader, Manner, Page, PictureFile, Visit};
 use crate::paint::Action;
 use crate::picker::{Picker, Row, Step};
@@ -36,7 +35,7 @@ use crate::prompt::Prompt;
 use crate::screen::{Screen, fit, shorten_middle, width};
 use crate::settings::Settings;
 use crate::storage::site_name;
-use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View};
+use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View, Window};
 
 const KEYS: &str = "f:pick  Tab:type  /:find  i:image  o:open  s:scripts  H:back  q:quit";
 /// The same for a picture that the user has opened by itself.
@@ -108,6 +107,8 @@ struct Entry {
     is_answer: bool,
     /// What the page's scripts call this entry. The one that the page started with is zero.
     state: u32,
+    /// Where the frames of the page were when the user left this entry.
+    frames: Vec<(FrameId, Url)>,
 }
 
 enum Mode {
@@ -126,12 +127,12 @@ enum Mode {
     },
     /// Typing in a text field on the page.
     Edit {
-        field: NodeId,
+        field: Element,
         prompt: Prompt,
     },
     Choose(Menu),
-    /// Choosing files for the page. Shows a list of them instead of the page.
-    Files(Picker),
+    /// Choosing files for the page, or for a frame of it. Shows a list of them instead of the page.
+    Files(FrameId, Picker),
     /// Looking at the bookmarks instead of the page.
     Bookmarks {
         /// Only bookmarks with these words are shown.
@@ -141,6 +142,8 @@ enum Mode {
     },
     /// Answering something that the page wants to know.
     Question {
+        /// Where the page is that wants to know.
+        frame: FrameId,
         text: String,
         /// Nothing if it can only be yes or no.
         reply: Option<Prompt>,
@@ -168,7 +171,7 @@ struct Find {
 
 /// An open menu on the page.
 struct Menu {
-    select: NodeId,
+    select: Element,
     choices: Vec<Choice>,
     /// Only choices that contain this text are shown.
     filter: Prompt,
@@ -241,7 +244,8 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
         viewer.update_find(0);
         screen.show(&viewer.frame()).map_err(explain)?;
         let page = viewer.changing_page();
-        let live = page.clone().filter(|_| viewer.can_listen());
+        let shown = viewer.page();
+        let can_listen = page.is_some() && viewer.can_listen();
         let can_notice = viewer.can_notice();
         let uploads = viewer.loader.uploads();
         let has_progress = viewer.is_busy();
@@ -271,7 +275,7 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
             }
             () = sleep(PROGRESS), if has_progress => {}
             () = uploads.started() => {}
-            message = live_message(live) => viewer.message_from_page(message),
+            (frame, news) = page_news(shown, can_listen) => viewer.take_news(frame, news),
             () = late_images(page, refresh_at) => {
                 viewer.refresh();
                 refresh_at = Instant::now() + REFRESH;
@@ -288,14 +292,19 @@ async fn finished<T>(work: Option<&mut Work<T>>) -> Result<T, String> {
     }
 }
 
-/// The next message from a page that runs scripts.
-async fn live_message(page: Option<Rc<RefCell<Page>>>) -> Option<FromPage> {
-    let Some(page) = page.filter(|page| page.borrow().is_live()) else {
+/// The next thing that happens to a page or in one of its frames. If the user cannot take notice of it
+/// now, this only goes on with loading.
+async fn page_news(page: Option<Rc<RefCell<Page>>>, can_listen: bool) -> (FrameId, News) {
+    let Some(page) = page else {
         return std::future::pending().await;
     };
-    poll_fn(|cx| match page.borrow_mut().as_live() {
-        Some(live) => live.poll_message(cx),
-        None => Poll::Pending,
+    poll_fn(|cx| {
+        let mut page = page.borrow_mut();
+        if can_listen {
+            return page.poll_news(cx);
+        }
+        page.poll_loading(cx);
+        Poll::Pending
     })
     .await
 }
@@ -375,7 +384,7 @@ impl Viewer {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
             Event::Paste(text) => {
                 let before = self.typed_text();
-                if let Mode::Files(picker) = &mut self.mode {
+                if let Mode::Files(_, picker) = &mut self.mode {
                     picker.paste(&text);
                 } else if let Mode::Address(prompt)
                 | Mode::Find { prompt, .. }
@@ -419,9 +428,9 @@ impl Viewer {
             Mode::Find { prompt, scroll } => self.find_key(key, prompt, scroll),
             Mode::Edit { field, prompt } => self.edit_key(key, field, prompt),
             Mode::Choose(menu) => self.menu_key(key, menu),
-            Mode::Files(picker) => self.file_key(key, picker),
+            Mode::Files(frame, picker) => self.file_key(key, frame, picker),
             Mode::Bookmarks { filter, picked } => self.bookmark_key(key, filter, picked),
-            Mode::Question { text, reply } => self.question_key(key, text, reply),
+            Mode::Question { frame, text, reply } => self.question_key(key, frame, text, reply),
             Mode::Confirm(what) => return self.confirm_key(key, what),
         }
         Flow::Continue
@@ -436,6 +445,11 @@ impl Viewer {
             KeyCode::Char('q') => self.mode = Mode::Confirm(Confirm::Quit),
             KeyCode::Esc if self.loading.is_some() || self.export.is_some() => {
                 (self.loading, self.export) = (None, None);
+            }
+            KeyCode::Esc if self.frame_on_its_way().is_some() => {
+                if let Some(page) = self.page() {
+                    page.borrow_mut().stop_frames();
+                }
             }
             KeyCode::Esc if self.find.is_none() && !self.downloads.is_empty() => {
                 self.mode = Mode::Confirm(Confirm::StopSaving);
@@ -489,16 +503,17 @@ impl Viewer {
         Flow::Continue
     }
 
-    fn edit_key(&mut self, key: KeyEvent, field: NodeId, mut prompt: Prompt) {
+    fn edit_key(&mut self, key: KeyEvent, field: Element, mut prompt: Prompt) {
         let Some(page) = self.page() else { return };
         let before = prompt.text().to_owned();
         let is_multiline = matches!(
-            page.borrow().control(field),
+            self.control(field),
             Some(Control::Text {
                 multiline: true,
                 ..
             })
         );
+        let is_live = self.look(field.frame, Page::is_live).unwrap_or(false);
         let cols = page
             .borrow()
             .field_area(field)
@@ -507,7 +522,7 @@ impl Viewer {
             KeyCode::Up => prompt.move_line(-1, cols),
             KeyCode::Down => prompt.move_line(1, cols),
             // The page decides what this does, and the user may go on typing.
-            KeyCode::Enter if !is_multiline && page.borrow().is_live() => {}
+            KeyCode::Enter if !is_multiline && is_live => {}
             KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => {
                 self.keep_text(field, &prompt);
                 if key.code != KeyCode::Esc {
@@ -538,27 +553,39 @@ impl Viewer {
         let (Mode::Edit { field, prompt }, Some(page)) = (&self.mode, self.page()) else {
             return;
         };
-        if let Some(live) = page.borrow_mut().as_live() {
-            live.tell(ToPage::Type(Typed {
-                field: *field,
-                key: key.to_owned(),
-                before,
-                text: prompt.text().to_owned(),
-            }));
-        }
+        let typed = Typed {
+            field: field.node,
+            key: key.to_owned(),
+            before,
+            text: prompt.text().to_owned(),
+        };
+        page.borrow_mut().tell(field.frame, ToPage::Type(typed));
+    }
+
+    /// Looks at the page in a frame.
+    fn look<T>(&self, frame: FrameId, work: impl FnOnce(&Page) -> T) -> Option<T> {
+        Some(work(self.page()?.borrow().part(frame)?))
+    }
+
+    /// Changes the page in a frame.
+    fn change<T>(&self, frame: FrameId, work: impl FnOnce(&mut Page) -> T) -> Option<T> {
+        self.page()?.borrow_mut().within(frame, work)
+    }
+
+    fn control(&self, element: Element) -> Option<Control> {
+        self.look(element.frame, |page| page.control(element.node))?
     }
 
     /// Stores what the user has typed in the page.
-    fn keep_text(&mut self, field: NodeId, prompt: &Prompt) {
-        if let Some(page) = self.page() {
-            let result = page.borrow_mut().set_text(field, prompt.text().to_owned());
-            self.report(result);
-        }
+    fn keep_text(&mut self, field: Element, prompt: &Prompt) {
+        let text = prompt.text().to_owned();
+        let result = self.change(field.frame, |page| page.set_text(field.node, text));
+        self.report(result.unwrap_or(Ok(())));
     }
 
     /// Starts typing in the text field after or before the given one. Without one, it starts with
     /// the first that is not above the screen.
-    fn next_field(&mut self, from: Option<NodeId>, back: bool) {
+    fn next_field(&mut self, from: Option<Element>, back: bool) {
         let Some(entry) = self.history.get(self.current) else {
             return;
         };
@@ -570,11 +597,11 @@ impl Viewer {
             Some(current) => (current + 1) % fields.len(),
             None if back => {
                 let end = entry.scroll + self.rows;
-                let is_visible = |(_, row): &(NodeId, usize)| *row < end;
+                let is_visible = |(_, row): &(Element, usize)| *row < end;
                 fields.iter().rposition(is_visible).unwrap_or(0)
             }
             None => {
-                let is_visible = |(_, row): &(NodeId, usize)| *row >= entry.scroll;
+                let is_visible = |(_, row): &(Element, usize)| *row >= entry.scroll;
                 fields.iter().position(is_visible).unwrap_or(0)
             }
         };
@@ -587,22 +614,19 @@ impl Viewer {
         }
     }
 
-    fn use_control(&mut self, control: NodeId) {
+    fn use_control(&mut self, control: Element) {
         let Some(page) = self.page() else { return };
-        if let Some(live) = page.borrow_mut().as_live() {
-            live.tell(ToPage::Click(control));
-        }
-        let kind = page.borrow().control(control);
-        match kind {
+        let Element { frame, node } = control;
+        page.borrow_mut().tell(frame, ToPage::Click(node));
+        match self.control(control) {
             Some(Control::Text { .. }) => self.edit(control),
             Some(Control::Select) => {
-                let page = page.borrow();
-                let choices = page.choices(control);
+                let menu = self.look(frame, |page| (page.choices(node), page.chosen(node)));
+                let (choices, chosen) = menu.unwrap_or_default();
                 if choices.is_empty() {
                     self.message = Some("There is nothing to choose from".into());
                     return;
                 }
-                let chosen = page.chosen(control);
                 let picked = choices.iter().position(|c| chosen.contains(&c.id));
                 self.mode = Mode::Choose(Menu {
                     select: control,
@@ -613,18 +637,17 @@ impl Viewer {
                 self.show_active();
             }
             Some(Control::Check | Control::Radio | Control::Summary) => {
-                page.borrow_mut().toggle(control);
-                self.refresh();
+                self.change(frame, |page| page.toggle(node));
+                self.refresh_frame(frame);
             }
             Some(Control::Reset) => {
-                page.borrow_mut().reset(control);
-                self.refresh();
+                self.change(frame, |page| page.reset(node));
+                self.refresh_frame(frame);
             }
             Some(Control::Submit) => self.submit(control),
             Some(Control::File) => {
-                let wish = page.borrow().file_wish(control);
-                if let Some(wish) = wish {
-                    self.pick_files(wish);
+                if let Some(wish) = self.look(frame, |page| page.file_wish(node)).flatten() {
+                    self.pick_files(frame, wish);
                 }
             }
             None => {}
@@ -632,27 +655,83 @@ impl Viewer {
     }
 
     /// Lets the user type in a text field.
-    fn edit(&mut self, field: NodeId) {
-        let Some(page) = self.page() else { return };
-        let page = page.borrow();
-        let prompt = match page.control(field) {
+    fn edit(&mut self, field: Element) {
+        let text = self.look(field.frame, |page| page.text(field.node));
+        let text = text.unwrap_or_default();
+        let prompt = match self.control(field) {
             Some(Control::Text {
                 multiline: true, ..
-            }) => Prompt::multiline(page.text(field)),
-            Some(Control::Text { .. }) => Prompt::new(page.text(field)),
+            }) => Prompt::multiline(text),
+            Some(Control::Text { .. }) => Prompt::new(text),
             _ => return,
         };
         self.mode = Mode::Edit { field, prompt };
         self.show_active();
     }
 
-    fn submit(&mut self, control: NodeId) {
-        let Some(page) = self.page() else { return };
-        let request = page.borrow().submit(control);
-        match request {
-            Ok(request) => self.load(request, Target::New, Reuse::Allowed),
-            Err(message) => self.message = Some(message),
+    fn submit(&mut self, control: Element) {
+        let form = self.look(control.frame, |page| {
+            let window = page.form_window(control.node);
+            Ok((page.submit(control.node)?, window))
+        });
+        match form {
+            Some(Ok((request, window))) => match self.frame_named(control.frame, &window) {
+                Some(frame) => self.go_in_frame(control.frame, frame, request),
+                None => self.load(request, Target::New, Reuse::Allowed),
+            },
+            Some(Err(message)) => self.message = Some(message),
+            None => {}
         }
+    }
+
+    /// The frame that a link or form of the page in the frame `from` leads to. Nothing means the whole
+    /// window, because there is only one.
+    fn frame_named(&self, from: FrameId, name: &str) -> Option<FrameId> {
+        let window = Window::Named(name.to_owned());
+        let frame = self.page()?.borrow().find_window(from, &window);
+        frame.filter(|frame| *frame != 0)
+    }
+
+    /// Goes to another page in a frame. The user can come back from there.
+    fn go_in_frame(&mut self, from: FrameId, frame: FrameId, request: Request) {
+        let Some(page) = self.page() else { return };
+        let entry = &self.history[self.current];
+        let mut scroll = entry.scroll;
+        let entry = |scroll| Entry {
+            url: entry.url.clone(),
+            page: Some(page.clone()),
+            scroll,
+            is_answer: entry.is_answer,
+            state: entry.state,
+            frames: Vec::new(),
+        };
+        let place = |page: &Page| {
+            let part = page.part(frame).filter(|part| !part.is_live())?;
+            let is_there = request.url.fragment().is_some()
+                && part.url[..Position::AfterQuery] == request.url[..Position::AfterQuery];
+            let row = is_there
+                .then(|| fragment_row(part, &request.url))
+                .flatten()?;
+            usize::try_from(page.row_of(frame)? + row as i64).ok()
+        };
+        let row = place(&page.borrow());
+        if let Some(row) = row {
+            return self.push(entry(row));
+        }
+        // What follows starts at its top. It can be a long way from the link that leads there.
+        let start = page.borrow().row_of(frame);
+        let start = usize::try_from(start.unwrap_or(0)).unwrap_or(0);
+        if scroll > start || (from != frame && scroll + self.rows / 2 < start) {
+            scroll = start;
+        }
+        let entry = entry(scroll);
+        self.push(entry);
+        page.borrow_mut().send_frame(from, frame, request, true);
+    }
+
+    /// The address that the user has gone to in a frame, if it is still on its way.
+    fn frame_on_its_way(&self) -> Option<Url> {
+        self.page()?.borrow().frame_on_its_way().cloned()
     }
 
     fn menu_key(&mut self, key: KeyEvent, mut menu: Menu) {
@@ -661,10 +740,11 @@ impl Viewer {
             KeyCode::Esc => return,
             KeyCode::Enter => {
                 let option = menu.shown().get(menu.picked).map(|choice| choice.id);
-                if let (Some(option), Some(page)) = (option, self.page()) {
-                    let result = page.borrow_mut().choose(menu.select, option);
-                    self.report(result);
-                    if !page.borrow().takes_several(menu.select) {
+                if let Some(option) = option {
+                    let Element { frame, node } = menu.select;
+                    let result = self.change(frame, |page| page.choose(node, option));
+                    self.report(result.unwrap_or(Ok(())));
+                    if !self.takes_several(menu.select) {
                         return;
                     }
                 }
@@ -674,12 +754,17 @@ impl Viewer {
         self.mode = Mode::Choose(menu);
     }
 
-    /// Lets the user look for the files that go in a field of the page.
-    fn pick_files(&mut self, wish: FileWish) {
-        self.mode = Mode::Files(Picker::new(wish, &self.source));
+    fn takes_several(&self, select: Element) -> bool {
+        let takes_several = |page: &Page| page.takes_several(select.node);
+        self.look(select.frame, takes_several).unwrap_or(false)
     }
 
-    fn file_key(&mut self, key: KeyEvent, mut picker: Picker) {
+    /// Lets the user look for the files that go in a field of the page, or of the page in a frame.
+    fn pick_files(&mut self, frame: FrameId, wish: FileWish) {
+        self.mode = Mode::Files(frame, Picker::new(wish, &self.source));
+    }
+
+    fn file_key(&mut self, key: KeyEvent, frame: FrameId, mut picker: Picker) {
         let step = match key.code {
             KeyCode::Esc if picker.chosen.is_empty() => return,
             KeyCode::Esc => Ok(picker.finish()),
@@ -698,27 +783,27 @@ impl Viewer {
         match step {
             Ok(Step::Done(files)) => {
                 self.source = picker.folder().to_owned();
-                self.attach(picker.wish.field, files);
+                let node = picker.wish.field;
+                self.attach(Element { frame, node }, files);
             }
-            Ok(Step::Stay) => self.mode = Mode::Files(picker),
+            Ok(Step::Stay) => self.mode = Mode::Files(frame, picker),
             Err(problem) => {
                 self.message = Some(problem);
-                self.mode = Mode::Files(picker);
+                self.mode = Mode::Files(frame, picker);
             }
         }
     }
 
-    fn attach(&mut self, field: NodeId, files: Vec<Upload>) {
-        let Some(page) = self.page() else { return };
+    fn attach(&mut self, field: Element, files: Vec<Upload>) {
         // Many pages hide the field and only show a button.
         self.message = match &files[..] {
             [] => None,
             [file] => Some(format!("Chosen: {}", file.name)),
             several => Some(format!("Chosen: {} files", several.len())),
         };
-        let result = page.borrow_mut().attach(field, files);
-        if result.is_err() {
-            self.report(result);
+        let result = self.change(field.frame, |page| page.attach(field.node, files));
+        if let Some(Err(message)) = result {
+            self.message = Some(message);
         }
     }
 
@@ -1019,30 +1104,27 @@ impl Viewer {
     /// Follows a link or uses a control.
     fn pick(&mut self, spot: Spot) {
         let Some(page) = self.page() else { return };
-        let action = page
-            .borrow()
-            .painting
-            .actions
-            .get(spot.id as usize)
-            .cloned();
+        let (frame, action) = match page.borrow().painting.action(spot.id) {
+            Some((frame, action)) => (frame, action.clone()),
+            None => return,
+        };
         match action {
-            Some(Action::Open(href)) => {
-                let target = page.borrow().resolve(&href);
-                match target {
-                    Ok(url) => {
-                        let request = forms::follow(&page.borrow().url, url);
-                        self.go_to(request);
-                    }
-                    Err(message) => self.message = Some(message),
+            Action::Open { address, window } => {
+                let request = {
+                    let page = page.borrow();
+                    // A frame without a page can still say what belongs there.
+                    let part = page.part(frame).unwrap_or(&page);
+                    let target = part.resolve(&address);
+                    target.map(|url| forms::follow(&part.url, url))
+                };
+                match (request, self.frame_named(frame, &window)) {
+                    (Ok(request), Some(to)) => self.go_in_frame(frame, to, request),
+                    (Ok(request), None) => self.go_to(request),
+                    (Err(message), _) => self.message = Some(message),
                 }
             }
-            Some(Action::Use(control)) => self.use_control(control),
-            Some(Action::Click(node)) => {
-                if let Some(live) = page.borrow_mut().as_live() {
-                    live.tell(ToPage::Click(node));
-                }
-            }
-            None => {}
+            Action::Use(node) => self.use_control(Element { frame, node }),
+            Action::Click(node) => page.borrow_mut().tell(frame, ToPage::Click(node)),
         }
     }
 
@@ -1051,10 +1133,8 @@ impl Viewer {
         let Some(page) = self.page() else { return };
         let source = {
             let page = page.borrow();
-            page.painting
-                .images
-                .get(spot.id as usize)
-                .map(|source| page.resolve_image(source))
+            let image = page.painting.image(spot.id);
+            image.map(|(frame, source)| page.part(frame).unwrap_or(&page).resolve_image(source))
         };
         let url = match source {
             Some(Ok(url)) => url,
@@ -1123,6 +1203,7 @@ impl Viewer {
                 scroll: row,
                 is_answer,
                 state: 0,
+                frames: Vec::new(),
             }),
             None => {
                 self.message = Some(format!(
@@ -1213,29 +1294,72 @@ impl Viewer {
         }
     }
 
-    /// Does what a page with scripts asks for. Nothing means that it has crashed.
-    fn message_from_page(&mut self, message: Option<FromPage>) {
+    /// Deals with what has happened to the page or in one of its frames.
+    fn take_news(&mut self, frame: FrameId, news: News) {
         let Some(page) = self.page() else { return };
+        let is_other = matches!(news, News::Arrived | News::Crashed);
+        let rest = page.borrow_mut().take_news(frame, news);
+        if is_other && self.active().is_some_and(|field| field.frame == frame) {
+            // What the user was typing in is gone.
+            self.mode = Mode::Normal;
+        }
+        self.drop_lost_field();
+        match rest {
+            Some(News::Message(message)) => self.message_from_page(frame, message),
+            Some(News::File(offer)) => self.offer_from_page(offer),
+            Some(News::Failed(message)) => self.message = Some(message),
+            Some(News::Crashed) => {
+                self.message =
+                    Some("This page has stopped working. Press r to load it again".into());
+            }
+            Some(News::Arrived) | None => self.scroll_by(0),
+        }
+    }
+
+    /// Ends typing in a field of a frame that is no longer there.
+    fn drop_lost_field(&mut self) {
+        let is_lost = |field: Element| {
+            let page = self.page();
+            field.frame != 0 && page.is_none_or(|page| page.borrow().field_area(field).is_none())
+        };
+        if self.active().is_some_and(is_lost) {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    /// Does what a page with scripts asks for.
+    fn message_from_page(&mut self, frame: FrameId, message: FromPage) {
+        let Some(page) = self.page() else { return };
+        // Pages of others must not look as if they were the page that the user has opened.
+        let can_ask = self.look(frame, |page| page.is_home() && page.rights().can_ask);
         match message {
-            Some(FromPage::View(view)) => self.show_view(&page, *view),
-            Some(FromPage::Open(open)) => {
+            FromPage::View(view) => self.show_view(&page, frame, *view),
+            FromPage::Open(open) => {
                 let is_replacement = open.is_replacement;
-                let request = live::request(&page.borrow().url, open);
+                let goal = page.borrow_mut().goal(frame, open);
+                let state = page.borrow_mut().live_state(frame);
+                let is_touched = state.is_some_and(|(is_touched, _)| is_touched);
                 let target = if is_replacement {
                     Target::Existing(self.current)
                 } else {
                     Target::New
                 };
-                match request {
-                    Ok(request) => self.load(request, target, Reuse::Allowed),
+                match goal {
+                    Ok(Some((0, request))) => self.load(request, target, Reuse::Allowed),
+                    // Frames can change all the time without the user having a part in it.
+                    Ok(Some((to, request))) if is_replacement || !is_touched => {
+                        page.borrow_mut().send_frame(frame, to, request, false);
+                    }
+                    Ok(Some((to, request))) => self.go_in_frame(frame, to, request),
+                    Ok(None) => {}
                     Err(message) => self.message = Some(message),
                 }
             }
-            Some(FromPage::Entry {
+            FromPage::Entry {
                 entry: state,
                 url,
                 is_replacement,
-            }) => {
+            } => {
                 let Ok(url) = Url::parse(&url) else { return };
                 page.borrow_mut().url = url.clone();
                 let own = self.history.iter().filter(|entry| {
@@ -1253,63 +1377,73 @@ impl Viewer {
                         scroll,
                         is_answer: false,
                         state,
+                        frames: Vec::new(),
                     });
                 }
             }
-            Some(FromPage::Go(steps)) => {
+            FromPage::Go(steps) => {
                 let target = self.current.checked_add_signed(steps as isize);
                 if target.is_some_and(|target| target < self.history.len()) {
                     self.go(steps as isize);
                 }
             }
-            Some(FromPage::Say(text)) => self.message = Some(one_line(&text)),
-            Some(FromPage::Pick(wish)) => {
-                let was_touched = page.borrow_mut().take_touch();
+            FromPage::Say(text) if can_ask == Some(true) => self.message = Some(one_line(&text)),
+            FromPage::Pick(wish) => {
+                let was_touched = self.change(frame, Page::take_touch) == Some(true);
                 if was_touched && matches!(self.mode, Mode::Normal) {
-                    self.pick_files(wish);
+                    self.pick_files(frame, wish);
                 }
             }
-            Some(FromPage::Ask {
+            FromPage::Ask { .. } if can_ask != Some(true) => self.reply(frame, None),
+            FromPage::Ask {
                 question,
                 suggestion,
-            }) => {
+            } => {
                 self.questions += 1;
                 if self.questions > MAX_QUESTIONS {
                     self.message = Some("This page keeps asking, so the answer is no".into());
-                    return self.reply(None);
+                    return self.reply(frame, None);
                 }
                 self.mode = Mode::Question {
+                    frame,
                     text: one_line(&question),
                     reply: suggestion.map(Prompt::new),
                 };
             }
             // The others are answered before they get here, or are only for people who write pages.
-            Some(_) => {}
-            None => {
-                self.message =
-                    Some("This page has stopped working. Press r to load it again".into());
-            }
+            _ => {}
         }
     }
 
-    fn show_view(&mut self, page: &Rc<RefCell<Page>>, view: View) {
+    fn show_view(&mut self, page: &Rc<RefCell<Page>>, frame: FrameId, view: View) {
         let (focus, handled) = (view.focus, view.handled);
-        let shows_found = view.scroll.is_none() && self.shows_found();
+        let shows_found = (view.scroll.is_none() || frame != 0) && self.shows_found();
         let entry = &mut self.history[self.current];
         let before = entry.scroll;
-        entry.scroll = page.borrow_mut().show(view, before);
+        entry.scroll = page.borrow_mut().show_in(frame, view, before);
         self.follow_found(before, shows_found);
         self.scroll_by(0);
-        let told = page.borrow_mut().as_live().map(|live| live.told);
-        if told != Some(handled) {
+        self.drop_lost_field();
+        let state = page.borrow_mut().live_state(frame);
+        let Some((is_touched, told)) = state else {
+            return;
+        };
+        if told != handled {
             // The page has yet to learn about something that the user has done since.
             return;
         }
-        let is_there = |control| page.borrow().control(control).is_some();
+        let is_there = |control: Element| {
+            let page = page.borrow();
+            let part = page.part(control.frame);
+            part.is_some_and(|part| part.control(control.node).is_some())
+        };
         match &mut self.mode {
+            Mode::Edit { field, .. } if field.frame != frame => {}
+            Mode::Choose(menu) if menu.select.frame != frame => {}
             Mode::Edit { field, prompt } if is_there(*field) => {
                 // Pages change what is typed, or empty the field after using it.
-                let text = page.borrow().text(*field);
+                let text = page.borrow().part(frame).map(|part| part.text(field.node));
+                let text = text.unwrap_or_default();
                 if text != prompt.text() {
                     prompt.set_text(text);
                 }
@@ -1318,43 +1452,56 @@ impl Viewer {
             Mode::Edit { .. } | Mode::Choose(_) => self.mode = Mode::Normal,
             _ => {}
         }
+        let active = self.active();
+        let element = |node| Element { frame, node };
         match focus {
-            Focus::Nothing if matches!(self.mode, Mode::Edit { .. }) => self.mode = Mode::Normal,
+            Focus::Nothing
+                if matches!(self.mode, Mode::Edit { .. })
+                    && active.is_some_and(|field| field.frame == frame) =>
+            {
+                self.mode = Mode::Normal;
+            }
+            // Pages in frames only get what the user types if they have picked something there.
             Focus::Field(field)
-                if self.active() != Some(field)
+                if active != Some(element(field))
+                    && (frame == 0 || is_touched)
                     && matches!(self.mode, Mode::Normal | Mode::Edit { .. }) =>
             {
-                self.edit(field);
+                self.edit(element(field));
             }
             _ => {}
         }
         self.show_active();
     }
 
-    /// Answers what the page has asked.
-    fn reply(&mut self, reply: Option<String>) {
-        if let Some(page) = self.page()
-            && let Some(live) = page.borrow_mut().as_live()
-        {
-            live.tell(ToPage::Reply(reply));
+    /// Answers what the page in a frame has asked.
+    fn reply(&mut self, frame: FrameId, reply: Option<String>) {
+        if let Some(page) = self.page() {
+            page.borrow_mut().tell(frame, ToPage::Reply(reply));
         }
     }
 
-    fn question_key(&mut self, key: KeyEvent, text: String, mut reply: Option<Prompt>) {
+    fn question_key(
+        &mut self,
+        key: KeyEvent,
+        frame: FrameId,
+        text: String,
+        mut reply: Option<Prompt>,
+    ) {
         match (&mut reply, key.code) {
             (None, _) => {
                 if let Some(is_yes) = yes_or_no(key) {
-                    return self.reply(is_yes.then(String::new));
+                    return self.reply(frame, is_yes.then(String::new));
                 }
             }
-            (Some(_), KeyCode::Esc) => return self.reply(None),
+            (Some(_), KeyCode::Esc) => return self.reply(frame, None),
             (Some(prompt), KeyCode::Enter) => {
                 let text = prompt.text().to_owned();
-                return self.reply(Some(text));
+                return self.reply(frame, Some(text));
             }
             (Some(prompt), _) => prompt.key(key),
         }
-        self.mode = Mode::Question { text, reply };
+        self.mode = Mode::Question { frame, text, reply };
     }
 
     /// Asks whether to save the file that the user has come to, once they have time for it.
@@ -1495,9 +1642,8 @@ impl Viewer {
     fn tell_scroll(&mut self) {
         if let Some(entry) = self.history.get(self.current)
             && let Some(page) = &entry.page
-            && let Some(live) = page.borrow_mut().as_live()
         {
-            live.scroll(entry.scroll);
+            page.borrow_mut().scroll(entry.scroll);
         }
     }
 
@@ -1509,7 +1655,7 @@ impl Viewer {
                 self.mode = mode;
             }
             Mode::Edit { field, prompt } => self.keep_text(field, &prompt),
-            Mode::Question { .. } => self.reply(None),
+            Mode::Question { frame, .. } => self.reply(frame, None),
             _ => {}
         }
     }
@@ -1520,20 +1666,7 @@ impl Viewer {
         };
         let page = match result {
             Ok(Visit::Page(page)) => *page,
-            Ok(Visit::File(_)) if self.folder.is_none() => {
-                self.message = Some(NO_FOLDER.into());
-                return;
-            }
-            Ok(Visit::File(offer)) => {
-                self.questions += 1;
-                if self.questions > MAX_QUESTIONS {
-                    let message = "This page keeps offering files, so the answer is no";
-                    self.message = Some(message.into());
-                } else {
-                    self.offer = Some(offer);
-                }
-                return;
-            }
+            Ok(Visit::File(offer)) => return self.offer_from_page(offer),
             Err(message) => {
                 self.message = Some(message);
                 return;
@@ -1567,6 +1700,7 @@ impl Viewer {
                     scroll: entry.scroll,
                     is_answer,
                     state: 0,
+                    frames: Vec::new(),
                 };
                 self.visit(index);
             }
@@ -1576,13 +1710,34 @@ impl Viewer {
                 scroll: row,
                 is_answer,
                 state: 0,
+                frames: Vec::new(),
             }),
         }
         self.fit_page();
     }
 
+    fn offer_from_page(&mut self, offer: Box<Offer>) {
+        self.questions += 1;
+        if self.folder.is_none() {
+            self.message = Some(NO_FOLDER.into());
+        } else if self.questions > MAX_QUESTIONS {
+            let message = "This page keeps offering files, so the answer is no";
+            self.message = Some(message.into());
+        } else {
+            self.offer = Some(offer);
+        }
+    }
+
+    /// Notes where the frames of the current page are, so that the user can come back to that.
+    fn note_frames(&mut self) {
+        if let Some(page) = self.page() {
+            self.history[self.current].frames = page.borrow().frame_places();
+        }
+    }
+
     /// Adds an entry after the current one, replacing everything that came after it.
     fn push(&mut self, entry: Entry) {
+        self.note_frames();
         self.history.truncate(self.current + 1);
         self.history.push(entry);
         self.visit(self.history.len() - 1);
@@ -1610,6 +1765,7 @@ impl Viewer {
             if !is_same {
                 self.leave_page();
             }
+            self.note_frames();
             let entry = &self.history[index];
             let mut page = page.borrow_mut();
             if page.url != entry.url
@@ -1618,8 +1774,12 @@ impl Viewer {
                 live.visit(entry.state, &entry.url);
                 page.url = entry.url.clone();
             }
+            let places = entry.frames.clone();
             drop(page);
             self.visit(index);
+            if let Some(page) = self.page() {
+                page.borrow_mut().restore_places(&places);
+            }
         } else {
             let request = Request::get(self.history[index].url.clone());
             self.load(request, Target::Existing(index), Reuse::Allowed);
@@ -1632,12 +1792,10 @@ impl Viewer {
         let mut kept = Vec::new();
         for (other, entry) in self.history.iter().enumerate() {
             let Some(page) = &entry.page else { continue };
-            let mut distance = KEPT_PAGES;
-            if let Some(live) = page.borrow_mut().as_live() {
-                let is_current = current.as_ref().is_some_and(|c| Rc::ptr_eq(c, page));
-                live.set_shown(is_current);
-                distance = KEPT_LIVE;
-            }
+            let is_current = current.as_ref().is_some_and(|c| Rc::ptr_eq(c, page));
+            page.borrow_mut().set_shown(is_current);
+            let is_live = page.borrow().is_live();
+            let distance = if is_live { KEPT_LIVE } else { KEPT_PAGES };
             // The answer to a form could only be loaded again by sending the form again.
             if other.abs_diff(index) <= distance || entry.is_answer {
                 kept.push(page.clone());
@@ -1680,8 +1838,22 @@ impl Viewer {
         self.show_active();
     }
 
+    /// Lays the page in a frame out again after the user has changed it.
+    fn refresh_frame(&mut self, frame: FrameId) {
+        if frame != 0 {
+            let refit = |page: &mut Page| {
+                let (cols, rows) = page.size();
+                page.refit(cols, rows, 0)
+            };
+            if let Some(Err(message)) = self.change(frame, refit) {
+                self.message = Some(message);
+            }
+        }
+        self.refresh();
+    }
+
     /// The field or menu that the user is working in.
-    fn active(&self) -> Option<NodeId> {
+    fn active(&self) -> Option<Element> {
         match &self.mode {
             Mode::Edit { field, .. } => Some(*field),
             Mode::Choose(menu) => Some(menu.select),
@@ -1824,7 +1996,7 @@ impl Viewer {
 
     /// The part of the list of files that is on screen, if the user is choosing one.
     fn file_rows(&self) -> Option<Vec<String>> {
-        let Mode::Files(picker) = &self.mode else {
+        let Mode::Files(_, picker) = &self.mode else {
             return None;
         };
         let rows = picker.rows(self.cols, self.rows).into_iter().map(|row| {
@@ -1845,7 +2017,7 @@ impl Viewer {
         let (Some(find), Some(page)) = (&self.find, self.page()) else {
             return;
         };
-        if let Mode::Bookmarks { .. } | Mode::Files(_) = self.mode {
+        if let Mode::Bookmarks { .. } | Mode::Files(..) = self.mode {
             return;
         }
         let page = page.borrow();
@@ -1871,7 +2043,7 @@ impl Viewer {
         let top = self.history.get(self.current)?.scroll;
         let area = page.field_area(self.active()?)?;
         let rows = area.rows.start.max(top)..area.rows.end.min(top + self.rows);
-        if rows.is_empty() {
+        if rows.is_empty() || area.cols.is_empty() {
             return None;
         }
         let row = rows.start - top;
@@ -1881,7 +2053,7 @@ impl Viewer {
         match &self.mode {
             Mode::Edit { field, prompt } => {
                 let is_masked = matches!(
-                    page.control(*field),
+                    self.control(*field),
                     Some(Control::Text { masked: true, .. })
                 );
                 let cols = area.cols.len();
@@ -1899,7 +2071,8 @@ impl Viewer {
             }
             Mode::Choose(menu) => {
                 let shown = menu.shown();
-                let chosen = page.chosen(menu.select);
+                let part = page.part(menu.select.frame);
+                let chosen = part.map_or(Vec::new(), |part| part.chosen(menu.select.node));
                 // Open towards the side that has room.
                 let below = self.rows - row - 1;
                 let opens_down = below >= shown.len().min(8) || below >= row;
@@ -1943,22 +2116,20 @@ impl Viewer {
             Mode::Question {
                 text,
                 reply: Some(prompt),
+                ..
             } => {
                 question = fit(&format!(" {text} "), (width(text) + 2).min(self.cols / 2));
                 Some((question.as_str(), prompt, ""))
             }
             Mode::Choose(menu) => {
-                let is_several = self
-                    .page()
-                    .is_some_and(|page| page.borrow().takes_several(menu.select));
-                let help = if is_several {
+                let help = if self.takes_several(menu.select) {
                     "Type to search, Enter to add or remove, Esc: done "
                 } else {
                     "Type to search, Enter to choose, Esc: cancel "
                 };
                 Some((" Choose: ", &menu.filter, help))
             }
-            Mode::Files(picker) => {
+            Mode::Files(_, picker) => {
                 let help = if picker.wish.several {
                     "Tab: complete, Enter to add or remove, Esc: done "
                 } else {
@@ -2020,6 +2191,8 @@ impl Viewer {
         } else if let Some(loading) = &self.loading {
             let address = address::readable(&loading.url);
             format!("{} {address}  (Esc to stop)", loading.label)
+        } else if let Some(url) = self.frame_on_its_way() {
+            format!("Loading {}  (Esc to stop)", address::readable(&url))
         } else if self.export.is_some() {
             "Opening the image in another program".into()
         } else if let Mode::Hints { kind, .. } = self.mode {
@@ -2029,8 +2202,7 @@ impl Viewer {
             }
             .into()
         } else if let Mode::Edit { field, .. } = self.mode {
-            let page = self.page();
-            match page.and_then(|page| page.borrow().control(field)) {
+            match self.control(field) {
                 Some(Control::Text {
                     multiline: true, ..
                 }) => "Type your text  (Tab: next field, Esc: done)",
@@ -2125,6 +2297,8 @@ fn hint_labels(count: usize) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+mod frame_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]

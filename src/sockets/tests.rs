@@ -143,11 +143,11 @@ impl Side {
             gate: Arc::new(Gate::new(client, Cache::default(), blocker)),
             sockets: Sockets::new(to),
             told,
-            asker: Asker {
-                page: Url::parse("http://127.0.0.1:1/app").unwrap(),
-                is_local: true,
-                reuse: Reuse::Allowed,
-            },
+            asker: Asker::new(
+                Url::parse("http://127.0.0.1:1/app").unwrap(),
+                true,
+                Reuse::Allowed,
+            ),
             server,
             asked,
         }

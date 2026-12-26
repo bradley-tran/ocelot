@@ -6,6 +6,7 @@ use blitz_dom::NodeId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::grid::Rgb;
 use crate::page::Markup;
 use crate::paint::Painting;
 
@@ -65,6 +66,12 @@ pub enum ToPage {
     },
     /// Whether the user can see the page. It stands still while they cannot.
     Shown(bool),
+    /// How many rows there are in the frames of the page. They get as much room when it is drawn.
+    Frames(Vec<FrameRows>),
+    /// The page in a frame of this page has loaded.
+    FrameLoaded(#[serde(with = "crate::dom::id")] NodeId),
+    /// A script in another window has sent a message.
+    Posted(Posted),
     /// The last [`View`] was used, so the page may send another one.
     Seen,
     /// The user has scrolled, so that this row is the first one on screen.
@@ -104,6 +111,72 @@ impl ToPage {
                 | Self::Attach { .. }
         )
     }
+
+    /// Whether this is something that has happened in a frame of the page, or around it.
+    pub fn is_from_frames(&self) -> bool {
+        matches!(
+            self,
+            Self::Frames(_) | Self::FrameLoaded(_) | Self::Posted(_)
+        )
+    }
+}
+
+/// How tall the content of a frame is.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct FrameRows {
+    #[serde(with = "crate::dom::id")]
+    pub node: NodeId,
+    pub rows: usize,
+}
+
+/// A page that is around another one or in it, as the other one knows it.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Window {
+    /// The page itself.
+    Own,
+    Parent,
+    Top,
+    /// The page in one of its own frames.
+    Inside(#[serde(with = "crate::dom::id")] NodeId),
+    /// Another one that has sent it a message, by a number that only Ocelot understands.
+    Other(u32),
+    /// The name that a link has for it, such as `_blank`.
+    Named(String),
+}
+
+/// A message from the scripts of one page to those of another one.
+#[derive(Serialize, Deserialize)]
+pub struct Post {
+    pub to: Window,
+    /// The only site that may get it, or empty if it does not matter which one does.
+    pub site: String,
+    /// What it says, as `web/workers.js` packs it.
+    pub text: String,
+    #[serde(with = "bytes")]
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Posted {
+    pub from: Window,
+    /// The site that the message comes from.
+    pub site: String,
+    pub text: String,
+    #[serde(with = "bytes")]
+    pub bytes: Vec<u8>,
+}
+
+/// What a page in a frame knows about its place.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Framing {
+    /// The name that others know the frame by.
+    pub name: String,
+    /// The sites of the pages around it, starting with the closest one.
+    pub around: Vec<String>,
+    /// The addresses of those that belong to its own site, and nothing for the others.
+    pub places: Vec<Option<String>>,
+    /// Whether it is treated as if it belonged to no site.
+    pub is_nobody: bool,
 }
 
 /// A file that the user gives to a page. This is all that the page learns about it.
@@ -144,6 +217,10 @@ pub struct Start {
     pub time_zone: String,
     /// Whether to send a [`FromPage::Report`] for everything that scripts log.
     pub shows_log: bool,
+    /// What can be seen where the page has no color.
+    pub background: Rgb,
+    /// Nothing if the page has the whole window for itself.
+    pub framing: Option<Framing>,
 }
 
 /// A key that the user pressed in a text field.
@@ -192,8 +269,9 @@ impl Answer {
 #[derive(Serialize, Deserialize)]
 pub enum FromPage {
     View(Box<View>),
-    /// The page has finished loading or reacting to the user, and has stopped changing for now.
-    Settled,
+    /// The page has finished loading or reacting to the user, and has stopped changing for now. Says how
+    /// many of the messages it has got for which [`ToPage::is_from_frames`] says yes.
+    Settled(u32),
     Fetch(Fetch),
     /// The page no longer needs what it asked for.
     Cancel(u32),
@@ -233,6 +311,9 @@ pub enum FromPage {
     LeaveDatabases(u32),
     /// The worker with this number has ended.
     Gone(u32),
+    /// The page has loaded. Only pages in frames say this, because the pages around them want to know.
+    Loaded,
+    Post(Post),
     /// Goes to another page.
     Open(Open),
     /// Changes the address of the page without loading anything.
@@ -373,6 +454,10 @@ pub enum Purpose {
     Data,
     /// To tell a server something without learning the answer.
     Notice,
+    /// To show it as a page of its own in a frame. The process of a page cannot ask for this, since it
+    /// would get to see the pages of other sites.
+    #[serde(skip)]
+    Frame,
 }
 
 /// What the page needs something for. Lists of ads and trackers make a difference between these.
@@ -385,6 +470,8 @@ pub enum Kind {
     Notice,
     /// A connection that stays open.
     Socket,
+    #[serde(skip)]
+    Frame,
 }
 
 /// Whether an answer from before will do. The later ones are stricter.
@@ -480,6 +567,8 @@ pub struct Open {
     pub form: Option<(String, Vec<u8>)>,
     /// Whether the new page takes the place of this one in the history.
     pub is_replacement: bool,
+    /// Which window shows it.
+    pub window: Window,
 }
 
 /// Bytes as one piece, because sending them one by one is slow.

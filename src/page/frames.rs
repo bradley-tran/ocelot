@@ -1,0 +1,1324 @@
+//! Shows pages that are in other pages.
+//!
+//! The page in a frame is a page like any other, with a process of its own if it runs scripts. So the
+//! rules for what pages may do to each other do not depend on how well these behave. The page around it
+//! only leaves room for it, see [`Opening`]. What it shows is drawn in there, so that the user can read
+//! and use it like the rest of the page.
+//!
+//! In a terminal only the page as a whole scrolls. That is why a frame is as tall as everything in it,
+//! see `unfold.rs`.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+
+use blitz_dom::NodeId;
+use blitz_traits::net::Request;
+use reqwest::header::ACCEPT;
+use tokio::time::timeout;
+use url::{Position, Url};
+
+use super::{
+    Html, Loaded, Loader, MAX_FORWARDS, Manner, Markup, PAGE_TIMEOUT, PICTURE_TIMEOUT, Page,
+    Source, Started, Visit, is_picture, is_readable, picture_page, picture_style, read_answer,
+};
+use crate::address::readable;
+use crate::cell_font::char_width;
+use crate::charset;
+use crate::databases::Databases;
+use crate::downloads::Offer;
+use crate::drawing;
+use crate::forms::{self, Control};
+use crate::grid::{Grid, Piece, Style};
+use crate::live::{self, Scripts};
+use crate::net::{Jar, Response, decode_data, essence};
+use crate::paint::{Action, Area, Content, Field, Ground, Opening, Painting};
+use crate::policy::{Asker, BLOCKED, is_same_site};
+use crate::screen::shorten_middle;
+use crate::storage::{Sites, Storage};
+use crate::unfold::FrameRows;
+use crate::wire::{self, Framing, FromPage, Open, Post, Posted, Reuse, ToPage, View, Window};
+
+/// Identifies a frame of a page, or of one of its frames. Zero is the page itself.
+pub type FrameId = u32;
+
+/// How many frames can be there at the same time, with those in other frames. Pages with more than this
+/// have them for ads. The user can open the others by themselves.
+const MOST_FRAMES: usize = 16;
+/// How many frames can be sent somewhere before there is room for them.
+const MOST_EARLY: usize = 100;
+/// How many frames can be in each other.
+const MOST_AROUND: usize = 4;
+
+/// The color of links that have none of their own.
+const LINK_COLOR: [f32; 4] = [0.0, 0.0, 0.93, 1.0];
+
+/// An element of a page, or of a page in one of its frames.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Element {
+    pub frame: FrameId,
+    pub node: NodeId,
+}
+
+/// What has happened to a page or in one of its frames.
+pub enum News {
+    /// The scripts of the page want something.
+    Message(FromPage),
+    /// The frame shows something else.
+    Arrived,
+    /// The user has gone to something in the frame that is not a page.
+    File(Box<Offer>),
+    /// Why the user does not get what they have gone to in the frame.
+    Failed(String),
+    Crashed,
+}
+
+/// What a page may do in a frame. Pages can take these rights away from others.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Rights {
+    pub has_scripts: bool,
+    /// Whether it belongs to its site.
+    pub has_site: bool,
+    /// Whether the page around it can be sent somewhere else if the user has just used the frame.
+    pub can_leave: bool,
+    pub can_open: bool,
+    pub can_ask: bool,
+}
+
+impl Rights {
+    pub const ALL: Self = Self {
+        has_scripts: true,
+        has_site: true,
+        can_leave: true,
+        can_open: true,
+        can_ask: true,
+    };
+
+    /// What is left of these if a page puts another one in a sandbox.
+    fn within(self, sandbox: Option<&str>) -> Self {
+        let Some(sandbox) = sandbox else { return self };
+        let has = |name: &str| {
+            let mut words = sandbox.split_ascii_whitespace();
+            words.any(|word| word.eq_ignore_ascii_case(name))
+        };
+        Self {
+            has_scripts: self.has_scripts && has("allow-scripts"),
+            has_site: self.has_site && has("allow-same-origin"),
+            can_leave: self.can_leave
+                && (has("allow-top-navigation") || has("allow-top-navigation-by-user-activation")),
+            can_open: self.can_open && has("allow-popups"),
+            can_ask: self.can_ask && has("allow-modals"),
+        }
+    }
+}
+
+/// What there is around a page in a frame.
+#[derive(Clone)]
+pub struct Around {
+    /// The pages around it, starting with the outermost one.
+    pub pages: Vec<Url>,
+    pub rights: Rights,
+    pub name: String,
+}
+
+/// What a page needs to load others in its frames.
+#[derive(Clone)]
+pub struct World {
+    loader: Loader,
+    /// The page as servers know it.
+    asker: Asker,
+    manner: Manner,
+    runs_scripts: bool,
+    pages: Vec<Url>,
+    rights: Rights,
+    /// How many frames there are in the whole window.
+    count: Arc<AtomicUsize>,
+}
+
+impl World {
+    pub fn new(loader: Loader, asker: Asker, manner: Manner, around: Option<&Around>) -> Self {
+        Self {
+            loader,
+            asker,
+            manner,
+            runs_scripts: false,
+            pages: around.map_or_else(Vec::new, |around| around.pages.clone()),
+            rights: around.map_or(Rights::ALL, |around| around.rights),
+            count: Arc::default(),
+        }
+    }
+}
+
+/// The place of a frame among the [`MOST_FRAMES`].
+struct Seat(Arc<AtomicUsize>);
+
+impl Seat {
+    fn take(count: &Arc<AtomicUsize>) -> Option<Self> {
+        let is_free = |taken| (taken < MOST_FRAMES).then_some(taken + 1);
+        let taken = count.try_update(Ordering::Relaxed, Ordering::Relaxed, is_free);
+        taken.is_ok().then(|| Self(count.clone()))
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+type Work = Pin<Box<dyn Future<Output = Result<Visit, String>>>>;
+
+/// What to load in a frame.
+#[derive(Clone)]
+struct Order {
+    content: Wanted,
+    /// The page that wants it.
+    asker: Asker,
+    /// The page around the frame, with what it shares with others.
+    parent: Asker,
+    loader: Loader,
+    own: Own,
+    around: Around,
+    runs_scripts: bool,
+    /// Whether the user has gone there, so that they want to know what becomes of it.
+    is_wanted: bool,
+}
+
+#[derive(Clone)]
+enum Wanted {
+    Page(Box<Request>),
+    Markup(Markup),
+}
+
+/// What a frame has for itself if it belongs to another site than the page around it. Nothing of it
+/// lasts, or its site would know where else the user goes.
+#[derive(Clone)]
+struct Own {
+    jar: Arc<Jar>,
+    loader: Loader,
+}
+
+struct Frame {
+    id: FrameId,
+    opening: Opening,
+    own: Own,
+    page: Option<Box<Page>>,
+    loading: Option<Work>,
+    /// What is on its way, so that it can be asked for again.
+    order: Option<Order>,
+    /// What has arrived, but is not shown yet.
+    arrived: Option<(Order, Result<Visit, String>)>,
+    /// What to show if there is no page, or if there is nothing on it.
+    notice: Option<Painting>,
+    /// Whether the page around it has no room for it at the moment.
+    is_hidden: bool,
+    seat: Option<Seat>,
+}
+
+/// The frames of a page.
+#[derive(Default)]
+pub struct Frames {
+    /// Nothing if the page cannot have any.
+    world: Option<World>,
+    list: Vec<Frame>,
+    /// Where scripts have sent frames before there was room for them.
+    early: Vec<(NodeId, Request)>,
+    /// What the scripts of the page know about how tall its frames are.
+    told: FrameRows,
+    /// Whose turn it is to say something, so that nobody has to wait for one who never stops.
+    turn: usize,
+}
+
+impl Frames {
+    fn at(&self, node: NodeId) -> Option<&Frame> {
+        self.list.iter().find(|frame| frame.opening.node == node)
+    }
+
+    /// How tall the frames are whose content is known.
+    pub fn rows(&self) -> FrameRows {
+        let shown = self.list.iter().filter(|frame| !frame.is_hidden);
+        let rows =
+            shown.filter_map(|frame| Some((frame.opening.node, frame.shown()?.grid.height())));
+        rows.collect()
+    }
+
+    /// Whether something has arrived for one of them that it does not show yet.
+    pub fn are_stale(&self) -> bool {
+        self.pages().any(|(_, page)| page.is_stale())
+    }
+
+    pub fn are_waiting(&self) -> bool {
+        self.pages().any(|(_, page)| page.is_waiting())
+    }
+
+    fn pages(&self) -> impl Iterator<Item = (&Frame, &Page)> {
+        let list = self.list.iter();
+        list.filter_map(|frame| Some((frame, &**frame.page.as_ref()?)))
+    }
+}
+
+impl Frame {
+    /// Whether this is the frame with a number, or has it in there.
+    fn has(&self, id: FrameId) -> bool {
+        let page = self.page.as_ref();
+        self.id == id || page.is_some_and(|page| page.frames.list.iter().any(|it| it.has(id)))
+    }
+
+    /// The address that the user has gone to in there, if it has not arrived yet.
+    fn on_its_way(&self) -> Option<&Url> {
+        match &self.order.as_ref().filter(|order| order.is_wanted)?.content {
+            Wanted::Page(request) => Some(&request.url),
+            Wanted::Markup(_) => None,
+        }
+    }
+
+    /// Stays with what is in there instead of going where the user wanted to.
+    fn stay(&mut self) {
+        if self.order.take_if(|order| order.is_wanted).is_some() {
+            self.loading = None;
+        }
+    }
+
+    /// What the user sees in there, unless that is not known yet.
+    fn shown(&self) -> Option<&Painting> {
+        let notice = self.notice.as_ref();
+        let Some(page) = &self.page else {
+            return notice.filter(|_| self.order.is_none());
+        };
+        if !page.has_view {
+            return None;
+        }
+        let has_nothing = page.is_finished() && !page.is_waiting() && page.painting.is_blank();
+        Some(notice.filter(|_| has_nothing).unwrap_or(&page.painting))
+    }
+
+    fn start(&mut self, order: Order, world: &World) {
+        let (cols, rows) = self.opening.size;
+        let manner = Manner {
+            cols,
+            rows,
+            ..world.manner
+        };
+        let ground = Ground {
+            cols,
+            color: self.opening.background,
+        };
+        self.arrived = None;
+        self.loading = Some(Box::pin(order.clone().load(manner, ground)));
+        self.order = Some(order);
+    }
+
+    /// Goes on with what is on its way.
+    fn poll_loading(&mut self, cx: &mut Context) {
+        if let Some(loading) = &mut self.loading
+            && let Poll::Ready(result) = loading.as_mut().poll(cx)
+        {
+            self.loading = None;
+            self.arrived = self.order.take().map(|order| (order, result));
+        }
+        if let Some(page) = &mut self.page {
+            page.poll_loading(cx);
+        }
+    }
+
+    /// Shows what has arrived.
+    fn take_arrived(&mut self, count: &Arc<AtomicUsize>) -> Option<News> {
+        let (order, result) = self.arrived.take()?;
+        let Order {
+            content, is_wanted, ..
+        } = order;
+        let address = match &content {
+            Wanted::Page(request) => Some(&request.url),
+            Wanted::Markup(_) => None,
+        };
+        let notice = address.map(|address| notice(&self.opening, address));
+        match result {
+            Ok(Visit::Page(mut page)) => {
+                self.notice = notice;
+                if let Some(world) = &mut page.frames.world {
+                    world.count = count.clone();
+                }
+                let (cols, rows) = self.opening.size;
+                if !page.fits(cols, rows) {
+                    let _ = page.refit(cols, rows, 0);
+                }
+                page.place_frames();
+                page.set_shown(!self.is_hidden);
+                self.page = Some(page);
+                Some(News::Arrived)
+            }
+            Ok(Visit::File(offer)) if is_wanted => Some(News::File(offer)),
+            Err(problem) if is_wanted => {
+                let address = address.map(readable).unwrap_or_default();
+                Some(News::Failed(format!("Could not load {address}: {problem}")))
+            }
+            Err(problem) if problem == BLOCKED => {
+                // There is no use in telling the user where ads would be.
+                self.notice = Some(Painting::empty(self.opening.size.0));
+                Some(News::Arrived)
+            }
+            _ => {
+                self.notice = notice;
+                Some(News::Arrived)
+            }
+        }
+    }
+}
+
+impl Order {
+    /// What the page at an address in the frame uses, and how servers know it.
+    fn settle(&self, page: Url, is_local: bool, reuse: Reuse) -> (Loader, Asker) {
+        let has_site = self.around.rights.has_site;
+        let is_close = has_site && !self.parent.is_nobody && is_same_site(&self.parent.page, &page);
+        let (loader, jar) = if is_close {
+            (self.loader.clone(), self.parent.jar.clone())
+        } else {
+            (self.own.loader.clone(), Some(self.own.jar.clone()))
+        };
+        let asker = Asker {
+            page,
+            is_local,
+            reuse,
+            top: self.parent.top.clone(),
+            jar,
+            is_nobody: !has_site,
+        };
+        (loader, asker)
+    }
+
+    async fn load(mut self, manner: Manner, ground: Ground) -> Result<Visit, String> {
+        for _ in 0..MAX_FORWARDS {
+            let (loader, loaded) = match self.content.clone() {
+                Wanted::Page(request) => self.ask(*request, manner.reuse).await?,
+                Wanted::Markup(markup) => {
+                    let Asker { page, is_local, .. } = &self.asker;
+                    let (loader, asker) = self.settle(page.clone(), *is_local, manner.reuse);
+                    let html = Html {
+                        hiding: loader.hiding(&asker).await,
+                        markup,
+                        problem: None,
+                        asker,
+                        picture: None,
+                    };
+                    (loader, Loaded::Html(Box::new(html)))
+                }
+            };
+            let html = match loaded {
+                Loaded::Html(html) => *html,
+                Loaded::File(offer) => return Ok(Visit::File(offer)),
+            };
+            let asker = html.asker.clone();
+            let mut page = if self.runs_scripts && html.picture.is_none() {
+                let framing = Framing {
+                    name: self.around.name.clone(),
+                    around: self.around.sites(),
+                    places: self.around.places(&asker),
+                    is_nobody: asker.is_nobody,
+                };
+                let referrer = forms::referer(&self.asker.page, &asker.page);
+                let framing = (framing, referrer.unwrap_or_default());
+                match loader.run(html, manner, ground, Some(framing)).await? {
+                    Started::Page(page) => page,
+                    Started::Forward(next) => {
+                        (self.content, self.asker) = (Wanted::Page(next), asker);
+                        continue;
+                    }
+                }
+            } else {
+                Box::new(loader.show(html, manner, ground).await?)
+            };
+            let world = World::new(loader, asker, manner, Some(&self.around));
+            page.frames.world = Some(World {
+                runs_scripts: page.is_live(),
+                ..world
+            });
+            return Ok(Visit::Page(page));
+        }
+        Err("The pages keep sending each other on".into())
+    }
+
+    /// Asks for a page, and finds out whether it can be in the frame.
+    async fn ask(&self, request: Request, reuse: Reuse) -> Result<(Loader, Loaded), String> {
+        let url = request.url.clone();
+        let (loader, goal) = self.settle(url.clone(), false, reuse);
+        let mut asker = self.asker.clone();
+        asker.jar = goal.jar;
+        let answer = timeout(
+            PAGE_TIMEOUT,
+            loader.ask_for_frame(&asker, &self.around, request),
+        );
+        let answer = answer.await;
+        let (response, bytes) =
+            answer.unwrap_or_else(|_| Err("the server took too long".into()))?;
+        let Some(bytes) = bytes else {
+            let offer = Offer::new(response, None);
+            return Ok((loader, Loaded::File(Box::new(offer))));
+        };
+        let mut html = if picture_style(&bytes).is_some() && !is_readable(&response, &bytes) {
+            picture_page(response, bytes, reuse)
+        } else {
+            read_answer(&url, response, &bytes, reuse)?
+        };
+        // It can have been sent to another site.
+        let (loader, asker) = self.settle(html.asker.page, html.asker.is_local, reuse);
+        html.hiding = loader.hiding(&asker).await;
+        html.asker = asker;
+        Ok((loader, Loaded::Html(Box::new(html))))
+    }
+}
+
+impl Around {
+    /// The sites of the pages around a frame, starting with the closest one.
+    fn sites(&self) -> Vec<String> {
+        let pages = self.pages.iter().rev();
+        pages
+            .map(|page| page.origin().ascii_serialization())
+            .collect()
+    }
+
+    /// The addresses of those that a page may know.
+    fn places(&self, asker: &Asker) -> Vec<Option<String>> {
+        let is_known = |page: &&Url| !asker.is_nobody && page.origin() == asker.page.origin();
+        let pages = self.pages.iter().rev();
+        let places = pages.map(|page| Some(page).filter(is_known).map(Url::to_string));
+        places.collect()
+    }
+}
+
+impl Loader {
+    /// One that remembers nothing.
+    fn stranger(&self) -> Self {
+        let gate = self.gate.clone();
+        let sites = Sites::open(None);
+        let scripts = Scripts::new(
+            gate.clone(),
+            Storage::default(),
+            Databases::default(),
+            sites,
+        );
+        Self {
+            gate,
+            scripts: Arc::new(scripts),
+        }
+    }
+
+    async fn hiding(&self, asker: &Asker) -> String {
+        self.gate.blocker.hiding(&asker.top, &asker.page).await
+    }
+
+    /// Asks for something that a page wants to have in a frame. Only reads all of it if it can be shown.
+    async fn ask_for_frame(
+        &self,
+        asker: &Asker,
+        around: &Around,
+        mut request: Request,
+    ) -> Result<(Response, Option<Vec<u8>>), String> {
+        request.headers.insert(ACCEPT, super::ACCEPT_PAGE);
+        let mut response = if request.url.scheme() == "file" && asker.page.scheme() == "file" {
+            self.gate.client.open(request, false).await?
+        } else {
+            self.gate.open_frame(asker, &around.pages, request).await?
+        };
+        let start = response.body.start().await?.to_vec();
+        let is_shown = response.problem.is_some()
+            || is_readable(&response, &start)
+            || is_picture(&response, &start);
+        if !is_shown {
+            return Ok((response, None));
+        }
+        let bytes = timeout(PICTURE_TIMEOUT, std::mem::take(&mut response.body).all());
+        let bytes = bytes.await;
+        let bytes = bytes.unwrap_or_else(|_| Err("the server took too long".into()))?;
+        Ok((response, Some(bytes)))
+    }
+}
+
+impl Painting {
+    /// Whether there is nothing to see except colors.
+    fn is_blank(&self) -> bool {
+        self.grid.is_blank(0..self.grid.cols, 0..self.grid.height())
+    }
+}
+
+/// Says what belongs in a frame that shows nothing, as a link that opens it by itself.
+fn notice(opening: &Opening, address: &Url) -> Painting {
+    let (cols, _) = opening.size;
+    let place = readable(address);
+    let place = place.split_once("://").map_or(&*place, |(_, rest)| rest);
+    let text = if opening.title.is_empty() {
+        place.to_owned()
+    } else {
+        format!("{} ({place})", opening.title)
+    };
+    let background = opening.background;
+    let mut grid = Grid::new(cols, 1, background);
+    let style = Style {
+        fg: drawing::readable(LINK_COLOR, background),
+        bg: background,
+        bold: false,
+        italic: false,
+        underline: true,
+        strike: false,
+    };
+    let piece = Piece {
+        id: 1,
+        goes_on: false,
+    };
+    let mut col = 0;
+    for c in shorten_middle(&text, cols).chars() {
+        grid.put(col, 0, c, style, Some(0), piece);
+        col += char_width(c) as i64;
+    }
+    let mut painting = Painting::plain(grid);
+    painting.actions = vec![Action::Open {
+        address: address.to_string(),
+        window: "_top".into(),
+    }];
+    painting
+}
+
+/// A number that no frame has had before.
+fn next_id() -> FrameId {
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    // Nobody opens four billion frames.
+    LAST.fetch_add(1, Ordering::Relaxed) as FrameId + 1
+}
+
+impl Page {
+    /// Lets the page have frames.
+    pub(super) fn settle_in(&mut self, mut world: World) {
+        world.runs_scripts = self.is_live();
+        self.frames.world = Some(world);
+        self.place_frames();
+    }
+
+    /// The page as servers know it now.
+    fn asker(&self) -> Option<Asker> {
+        let world = self.frames.world.as_ref()?;
+        Some(match &self.source {
+            Source::Live(live) => live.asker(),
+            Source::Still(_) => world.asker.clone(),
+        })
+    }
+
+    /// Looks at which frames the page has now, and loads those that are new.
+    pub(super) fn place_frames(&mut self) {
+        let Some(world) = self.frames.world.clone() else {
+            return;
+        };
+        let openings = self.painting.openings.clone();
+        for frame in &mut self.frames.list {
+            let is_hidden = !openings.iter().any(|it| it.node == frame.opening.node);
+            if frame.is_hidden != is_hidden {
+                frame.is_hidden = is_hidden;
+                if let Some(page) = &mut frame.page {
+                    page.set_shown(!is_hidden);
+                }
+            }
+        }
+        for opening in openings {
+            self.place_frame(opening, &world);
+        }
+        self.draw_frames();
+    }
+
+    fn place_frame(&mut self, opening: Opening, world: &World) {
+        let node = opening.node;
+        let index = self
+            .frames
+            .list
+            .iter()
+            .position(|it| it.opening.node == node);
+        let Some(index) = index else {
+            self.frames.list.push(Frame {
+                id: next_id(),
+                opening,
+                own: Own {
+                    jar: Arc::default(),
+                    loader: world.loader.stranger(),
+                },
+                page: None,
+                loading: None,
+                order: None,
+                arrived: None,
+                notice: None,
+                is_hidden: false,
+                seat: None,
+            });
+            let index = self.frames.list.len() - 1;
+            self.fill_frame(index, world);
+            let mut early = self.frames.early.iter();
+            if let Some(early) = early.position(|(other, _)| *other == node)
+                && let Some(asker) = self.asker()
+            {
+                let (_, request) = self.frames.early.remove(early);
+                let order = self.order(index, world, asker, Wanted::Page(Box::new(request)));
+                self.load_frame(index, order, world, true);
+            }
+            return;
+        };
+        let frame = &mut self.frames.list[index];
+        let before = std::mem::replace(&mut frame.opening, opening);
+        if before.content != frame.opening.content {
+            return self.fill_frame(index, world);
+        }
+        if before.size != frame.opening.size
+            && let Some(page) = &mut frame.page
+        {
+            let (cols, rows) = frame.opening.size;
+            // If this fails, the frame shows what it has shown before.
+            let _ = page.refit(cols, rows, 0);
+        }
+    }
+
+    /// Loads what the page wants to have in a frame.
+    fn fill_frame(&mut self, index: usize, world: &World) {
+        let frame = &mut self.frames.list[index];
+        (frame.page, frame.loading, frame.order) = (None, None, None);
+        (frame.arrived, frame.notice) = (None, None);
+        let (content, is_nobody) = match &self.frames.list[index].opening.content {
+            Content::Nothing => return,
+            Content::Markup(markup) => (self.inner_markup(markup), false),
+            Content::Address(address) => match self.resolve_image(address) {
+                Ok(url) if url.scheme() == "data" => match read_data(&url) {
+                    Some(markup) => (Wanted::Markup(markup), true),
+                    None => return,
+                },
+                Ok(url) => {
+                    let request = forms::follow(&self.url, url);
+                    (Wanted::Page(Box::new(request)), false)
+                }
+                Err(_) => return,
+            },
+        };
+        let Some(asker) = self.asker() else { return };
+        let mut order = self.order(index, world, asker, content);
+        order.around.rights.has_site &= !is_nobody;
+
+        let pages = &order.around.pages;
+        let whole = |url: &Url| url[..Position::AfterQuery].to_owned();
+        let is_in_itself = match &order.content {
+            Wanted::Page(request) => pages.iter().any(|page| whole(page) == whole(&request.url)),
+            Wanted::Markup(_) => false,
+        };
+        self.load_frame(index, order, world, !is_in_itself);
+    }
+
+    /// Loads something in a frame if there are not too many of them. Otherwise the user gets a link.
+    fn load_frame(&mut self, index: usize, order: Order, world: &World, may_load: bool) {
+        let can_load = may_load && order.around.pages.len() <= MOST_AROUND;
+        if can_load && self.frames.list[index].seat.is_none() {
+            let mut seat = Seat::take(&world.count);
+            if seat.is_none() {
+                // The page has maybe taken some out that nobody can see anymore.
+                for frame in self.frames.list.iter_mut().filter(|frame| frame.is_hidden) {
+                    (frame.page, frame.loading, frame.order) = (None, None, None);
+                    frame.seat = None;
+                }
+                seat = Seat::take(&world.count);
+            }
+            self.frames.list[index].seat = seat;
+        }
+        let frame = &mut self.frames.list[index];
+        if can_load && frame.seat.is_some() {
+            frame.start(order, world);
+        } else if let Wanted::Page(request) = &order.content {
+            frame.notice = Some(notice(&frame.opening, &request.url));
+            frame.page = None;
+        }
+    }
+
+    fn order(&self, index: usize, world: &World, asker: Asker, content: Wanted) -> Order {
+        let frame = &self.frames.list[index];
+        let rights = world.rights.within(frame.opening.sandbox.as_deref());
+        let parent = self.asker().unwrap_or_else(|| world.asker.clone());
+        let mut pages = world.pages.clone();
+        pages.push(parent.page.clone());
+        Order {
+            content,
+            asker,
+            parent,
+            loader: world.loader.clone(),
+            own: frame.own.clone(),
+            around: Around {
+                pages,
+                rights,
+                name: frame.opening.name.clone(),
+            },
+            runs_scripts: world.runs_scripts && rights.has_scripts,
+            is_wanted: false,
+        }
+    }
+
+    /// A page that is a part of this one. Its addresses are relative to the same place.
+    fn inner_markup(&self, markup: &str) -> Wanted {
+        let mut text = markup.to_owned();
+        if let Some(base) = &self.painting.base {
+            // Without a doctype at the start, the page would follow the rules of very old ones.
+            let start = text.len() - text.trim_start().len();
+            let has_type = text[start..]
+                .get(..9)
+                .is_some_and(|start| start.eq_ignore_ascii_case("<!doctype"));
+            let place = text.find('>').filter(|_| has_type).map_or(0, |end| end + 1);
+            let base = base.replace('&', "&amp;").replace('"', "&quot;");
+            text.insert_str(place, &format!("<base href=\"{base}\">"));
+        }
+        Wanted::Markup(Markup {
+            text,
+            charset: self.charset,
+            is_xml: false,
+        })
+    }
+
+    /// Makes room for what is in the frames, and draws it.
+    pub(super) fn draw_frames(&mut self) {
+        if self.frames.list.is_empty() {
+            return;
+        }
+        let rows = self.frames.rows();
+        if let Source::Live(live) = &mut self.source
+            && rows != self.frames.told
+        {
+            let list = rows.iter().map(|(node, rows)| wire::FrameRows {
+                node: *node,
+                rows: *rows,
+            });
+            live.tell(ToPage::Frames(list.collect()));
+            self.frames.told = rows;
+            self.is_settled = false;
+        }
+        let nodes: Vec<_> = self.painting.openings.iter().map(|it| it.node).collect();
+        let shown = nodes.into_iter().enumerate().filter_map(|(index, node)| {
+            let frame = self.frames.at(node)?;
+            Some((index, frame.id, frame.shown()?))
+        });
+        self.painting.fill(shown);
+        self.drawings += 1;
+    }
+
+    /// The page in a frame.
+    pub fn part(&self, frame: FrameId) -> Option<&Self> {
+        if frame == 0 {
+            return Some(self);
+        }
+        let mut pages = self.frames.pages();
+        pages.find_map(|(it, page)| page.part(if it.id == frame { 0 } else { frame }))
+    }
+
+    /// Tells the scripts of the page in a frame something.
+    pub fn tell(&mut self, frame: FrameId, message: ToPage) {
+        if let Some(live) = self.part_mut(frame).and_then(Self::as_live) {
+            live.tell(message);
+        }
+    }
+
+    /// Whether the user has just used the page in a frame, and how much of what they have done its
+    /// scripts have been told of. Nothing if it has none.
+    pub fn live_state(&mut self, frame: FrameId) -> Option<(bool, u32)> {
+        let live = self.part_mut(frame)?.as_live()?;
+        Some((live.is_touched(), live.told))
+    }
+
+    /// The same to change something that nobody can see.
+    fn part_mut(&mut self, frame: FrameId) -> Option<&mut Self> {
+        if frame == 0 {
+            return Some(self);
+        }
+        let mut list = self.frames.list.iter_mut();
+        let found = list.find(|it| it.has(frame))?;
+        let inner = if found.id == frame { 0 } else { frame };
+        found.page.as_mut()?.part_mut(inner)
+    }
+
+    /// Does something with the page in a frame, and draws what is around it again.
+    pub fn within<T>(&mut self, frame: FrameId, work: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if frame == 0 {
+            return Some(work(self));
+        }
+        let mut list = self.frames.list.iter_mut();
+        let found = list.find(|it| it.has(frame))?;
+        let inner = if found.id == frame { 0 } else { frame };
+        let result = found.page.as_mut()?.within(inner, work);
+        self.draw_frames();
+        result
+    }
+
+    /// The frame that a frame is in.
+    fn parent_of(&self, frame: FrameId) -> Option<FrameId> {
+        if self.frames.list.iter().any(|it| it.id == frame) {
+            return Some(0);
+        }
+        self.frames.pages().find_map(|(it, page)| {
+            let parent = page.parent_of(frame)?;
+            Some(if parent == 0 { it.id } else { parent })
+        })
+    }
+
+    /// The row where a frame starts, which can be above the page.
+    pub fn row_of(&self, frame: FrameId) -> Option<i64> {
+        if frame == 0 {
+            return Some(0);
+        }
+        let openings = &self.painting.openings;
+        self.frames.list.iter().find_map(|it| {
+            let opening = openings
+                .iter()
+                .find(|other| other.node == it.opening.node)?;
+            let inner = match it.id == frame {
+                true => 0,
+                false => it.page.as_ref()?.row_of(frame)?,
+            };
+            Some(opening.corner.1 + inner)
+        })
+    }
+
+    /// Goes on with loading frames, without showing anything new.
+    pub fn poll_loading(&mut self, cx: &mut Context) {
+        for frame in &mut self.frames.list {
+            frame.poll_loading(cx);
+        }
+    }
+
+    /// The next thing that happens to the page, or in the frame with the given number.
+    pub fn poll_news(&mut self, cx: &mut Context) -> Poll<(FrameId, News)> {
+        let count = self.frames.list.len() + 1;
+        for step in 0..count {
+            let turn = (self.frames.turn + step) % count;
+            let news = match turn.checked_sub(1) {
+                None => self.poll_own_news(cx).map(|news| (0, news)),
+                Some(index) => self.poll_frame_news(index, cx),
+            };
+            if news.is_ready() {
+                self.frames.turn = turn + 1;
+                return news;
+            }
+        }
+        Poll::Pending
+    }
+
+    fn poll_own_news(&mut self, cx: &mut Context) -> Poll<News> {
+        match &mut self.source {
+            Source::Live(live) => {
+                let message = live.poll_message(cx);
+                message.map(|message| message.map_or(News::Crashed, News::Message))
+            }
+            Source::Still(_) => Poll::Pending,
+        }
+    }
+
+    fn poll_frame_news(&mut self, index: usize, cx: &mut Context) -> Poll<(FrameId, News)> {
+        let Some(world) = &self.frames.world else {
+            return Poll::Pending;
+        };
+        let frame = &mut self.frames.list[index];
+        frame.poll_loading(cx);
+        if let Some(news) = frame.take_arrived(&world.count) {
+            return Poll::Ready((frame.id, news));
+        }
+        let Some(page) = &mut frame.page else {
+            return Poll::Pending;
+        };
+        let id = frame.id;
+        let news = page.poll_news(cx);
+        news.map(|(inner, news)| (if inner == 0 { id } else { inner }, news))
+    }
+
+    /// Does what is only between pages. Gives back what the user has to do with.
+    pub fn take_news(&mut self, frame: FrameId, news: News) -> Option<News> {
+        match news {
+            News::Arrived => {
+                self.redraw_around(frame);
+                // If it has scripts, it says so itself.
+                if self.part(frame).is_none_or(|page| !page.is_live()) {
+                    self.tell_loaded(frame);
+                }
+            }
+            News::Crashed if frame != 0 => {
+                let parent = self.parent_of(frame)?;
+                self.within(parent, |page| {
+                    let mut list = page.frames.list.iter_mut();
+                    if let Some(it) = list.find(|it| it.id == frame) {
+                        it.page = None;
+                    }
+                    page.draw_frames();
+                });
+            }
+            News::Message(FromPage::Settled(heard)) => {
+                self.within(frame, |page| {
+                    let live = page.as_live();
+                    page.is_settled = live.is_some_and(|live| live.told_of_frames == heard);
+                });
+            }
+            News::Message(FromPage::Loaded) => self.tell_loaded(frame),
+            News::Message(FromPage::Post(post)) => self.pass_on(frame, post),
+            // The address of a frame is nowhere to be seen, and going back always goes to a page that
+            // the user has come from.
+            News::Message(FromPage::Entry { url, .. }) if frame != 0 => {
+                let url = Url::parse(&url).ok()?;
+                self.part_mut(frame)?.url = url;
+            }
+            News::Message(FromPage::Go(_)) if frame != 0 => {}
+            news => return Some(news),
+        }
+        None
+    }
+
+    /// Finds out where the scripts of a page want to go, and which frame shows that. Gives nothing if they
+    /// may not do that.
+    pub fn goal(
+        &mut self,
+        frame: FrameId,
+        open: Open,
+    ) -> Result<Option<(FrameId, Request)>, String> {
+        let Some(page) = self.part(frame) else {
+            return Ok(None);
+        };
+        let is_touched = matches!(&page.source, Source::Live(live) if live.is_touched());
+        let window = open.window.clone();
+        let request = live::request(&page.url, open)?;
+        // There is only one window, so it has to show what would be in a new one.
+        let to = self.find_window(frame, &window);
+        if let (None, Window::Inside(node)) = (to, window) {
+            if let Some(page) = self.part_mut(frame) {
+                let early = &mut page.frames.early;
+                early.retain(|(other, _)| *other != node);
+                // Those that nobody ever sees could stay here for ever.
+                early.drain(..(early.len() + 1).saturating_sub(MOST_EARLY));
+                early.push((node, request));
+            }
+            return Ok(None);
+        }
+        let is_allowed = match to {
+            Some(to) => self.may_steer(frame, to),
+            None => frame == 0 || (page.rights().can_open && is_touched),
+        };
+        Ok(is_allowed.then_some((to.unwrap_or(0), request)))
+    }
+
+    /// Draws everything around a frame again, because it shows something else.
+    fn redraw_around(&mut self, frame: FrameId) {
+        if let Some(parent) = self.parent_of(frame) {
+            self.within(parent, Self::draw_frames);
+        }
+    }
+
+    /// Tells the page around a frame that this has loaded.
+    fn tell_loaded(&mut self, frame: FrameId) {
+        let Some(parent) = self.parent_of(frame) else {
+            return;
+        };
+        let Some(page) = self.part_mut(parent) else {
+            return;
+        };
+        let frame = page.frames.list.iter().find(|it| it.id == frame);
+        let node = frame.map(|frame| frame.opening.node);
+        if let (Source::Live(live), Some(node)) = (&mut page.source, node) {
+            live.tell(ToPage::FrameLoaded(node));
+            page.is_settled = false;
+        }
+    }
+
+    /// Shows what a page with scripts looks like now, maybe in a frame. Takes the row at the top of the
+    /// screen, and gives the row that should be there afterwards.
+    pub fn show_in(&mut self, frame: FrameId, mut view: View, top: usize) -> usize {
+        if frame == 0 {
+            return self.show(view, top);
+        }
+        let start = self.row_of(frame).unwrap_or(0);
+        let wanted = view.scroll.take();
+        let inner = usize::try_from(top as i64 - start).unwrap_or(0);
+        let shown = self.within(frame, |page| {
+            let height = page.painting.grid.height();
+            let is_touched = page.as_live().is_some_and(|live| live.is_touched());
+            let row = page.show(view, inner);
+            match wanted.filter(|_| is_touched) {
+                Some(row) => Some(row),
+                // Otherwise the user is not looking at it, or they see how it starts.
+                None => (inner > 0 && inner < height).then_some(row),
+            }
+        });
+        match shown.flatten() {
+            Some(row) => usize::try_from(start + row as i64).unwrap_or(0),
+            None => top,
+        }
+    }
+
+    /// Tells the scripts of the page and of its frames which row is at the top of the screen.
+    pub fn scroll(&mut self, row: usize) {
+        if let Source::Live(live) = &mut self.source {
+            live.scroll(row);
+        }
+        for frame in &mut self.frames.list {
+            let mut openings = self.painting.openings.iter();
+            let opening = openings.find(|it| it.node == frame.opening.node);
+            if let (Some(opening), Some(page)) = (opening, &mut frame.page) {
+                // They know nothing of how much more the user can see.
+                let last = page.painting.grid.height().saturating_sub(opening.size.1);
+                let inner = usize::try_from(row as i64 - opening.corner.1).unwrap_or(0);
+                page.scroll(inner.min(last));
+            }
+        }
+    }
+
+    /// Pages that nobody looks at stand still.
+    pub fn set_shown(&mut self, is_shown: bool) {
+        if let Source::Live(live) = &mut self.source {
+            live.set_shown(is_shown);
+        }
+        let world = self.frames.world.as_ref();
+        for frame in &mut self.frames.list {
+            let is_shown = is_shown && !frame.is_hidden;
+            if let Some(page) = &mut frame.page {
+                page.set_shown(is_shown);
+            }
+            if !is_shown {
+                // Nobody would listen to the server.
+                frame.loading = None;
+            } else if let (None, Some(order), Some(world)) = (&frame.loading, &frame.order, world) {
+                frame.start(order.clone(), world);
+            }
+        }
+    }
+
+    /// Which frame a page means by one of the windows that it knows.
+    pub fn find_window(&self, from: FrameId, window: &Window) -> Option<FrameId> {
+        let exists = |frame| frame == 0 || self.parent_of(frame).is_some();
+        match window {
+            Window::Own => Some(from),
+            Window::Parent => Some(self.parent_of(from).unwrap_or(0)),
+            Window::Top => Some(0),
+            Window::Inside(node) => Some(self.part(from)?.frames.at(*node)?.id),
+            Window::Other(frame) => Some(*frame).filter(|frame| exists(*frame)),
+            Window::Named(name) => match name.to_ascii_lowercase().as_str() {
+                "" | "_self" => Some(from),
+                "_parent" => self.find_window(from, &Window::Parent),
+                "_top" => Some(0),
+                _ => {
+                    let own = self.part(from).and_then(|page| page.named(name));
+                    own.or_else(|| self.named(name))
+                }
+            },
+        }
+    }
+
+    /// Finds a frame by its name.
+    fn named(&self, name: &str) -> Option<FrameId> {
+        let mut list = self.frames.list.iter();
+        list.find_map(|frame| match &frame.page {
+            _ if frame.opening.name == name => Some(frame.id),
+            Some(page) => page.named(name),
+            None => None,
+        })
+    }
+
+    /// Whether the scripts of one page can send another one somewhere else. Without this rule, an ad
+    /// could take the user away, or change what they believe to be a part of the page.
+    pub fn may_steer(&self, from: FrameId, to: FrameId) -> bool {
+        let Some(page) = self.part(from) else {
+            return false;
+        };
+        if from == to || page.frames.list.iter().any(|it| it.has(to)) || from == 0 {
+            return true;
+        }
+        let site = |frame| self.part(frame).and_then(Self::asker).map(|it| it.origin());
+        let is_same =
+            |frame| site(frame) == site(from) && site(from).is_some_and(|it| it != "null");
+        if to == 0 {
+            let world = page.frames.world.as_ref();
+            let is_touched = matches!(&page.source, Source::Live(live) if live.is_touched());
+            return world.is_some_and(|it| it.rights.can_leave) && (is_touched || is_same(0));
+        }
+        is_same(to) || self.parent_of(to).is_some_and(is_same)
+    }
+
+    /// What the page may do.
+    pub fn rights(&self) -> Rights {
+        let world = self.frames.world.as_ref();
+        world.map_or(Rights::ALL, |world| world.rights)
+    }
+
+    /// Whether a page in a frame belongs to the same site as everything around it.
+    pub fn is_home(&self) -> bool {
+        self.asker().is_none_or(|asker| asker.jar.is_none())
+    }
+
+    /// Gives a message from the scripts of one page to those of another one.
+    fn pass_on(&mut self, from: FrameId, post: Post) {
+        let sender = self.part(from).and_then(Self::asker);
+        let Some((sender, to)) = sender.zip(self.find_window(from, &post.to)) else {
+            return;
+        };
+        let is_child = |of: FrameId| self.parent_of(from) == Some(of) && from != 0;
+        let relation = if to == from {
+            Window::Own
+        } else if is_child(to) {
+            let page = self.part(to);
+            let mut list = page.iter().flat_map(|page| &page.frames.list);
+            match list.find(|it| it.id == from) {
+                Some(it) => Window::Inside(it.opening.node),
+                None => return,
+            }
+        } else if self.parent_of(to) == Some(from) {
+            Window::Parent
+        } else if from == 0 {
+            Window::Top
+        } else {
+            Window::Other(from)
+        };
+        let site = sender.origin();
+        let Some(page) = self.part_mut(to) else {
+            return;
+        };
+        let origin = page.asker().map(|asker| asker.origin());
+        let is_meant = post.site.is_empty() || origin.as_ref() == Some(&post.site);
+        if let Some(live) = page.as_live().filter(|_| is_meant) {
+            live.post(Posted {
+                from: relation,
+                site,
+                text: post.text,
+                bytes: post.bytes,
+            });
+            page.is_settled = false;
+        }
+    }
+
+    /// Goes to another page in a frame, as the page in the frame `from` wants it.
+    pub fn send_frame(&mut self, from: FrameId, to: FrameId, request: Request, is_wanted: bool) {
+        let sender = self.part(from).and_then(Self::asker);
+        let Some((sender, parent)) = sender.zip(self.parent_of(to)) else {
+            return;
+        };
+        let Some(page) = self.part_mut(parent) else {
+            return;
+        };
+        let index = page.frames.list.iter().position(|it| it.id == to);
+        let Some((index, world)) = index.zip(page.frames.world.clone()) else {
+            return;
+        };
+        let content = Wanted::Page(Box::new(request));
+        let mut order = page.order(index, &world, sender, content);
+        order.is_wanted = is_wanted;
+        page.load_frame(index, order, &world, true);
+        self.redraw_around(to);
+    }
+
+    /// The address that the user has gone to in a frame, if it is still on its way.
+    pub fn frame_on_its_way(&self) -> Option<&Url> {
+        self.frames.list.iter().find_map(|frame| {
+            let in_there = || frame.page.as_ref()?.frame_on_its_way();
+            frame.on_its_way().or_else(in_there)
+        })
+    }
+
+    /// Stays with what is in the frames.
+    pub fn stop_frames(&mut self) {
+        for frame in &mut self.frames.list {
+            frame.stay();
+            if let Some(page) = &mut frame.page {
+                page.stop_frames();
+            }
+        }
+    }
+
+    /// Where all frames are or are about to be, so that the user can go back to that.
+    pub fn frame_places(&self) -> Vec<(FrameId, Url)> {
+        let mut places = Vec::new();
+        for (frame, page) in self.frames.pages() {
+            let url = frame.on_its_way().unwrap_or(&page.url);
+            places.push((frame.id, url.clone()));
+            places.extend(page.frame_places());
+        }
+        places
+    }
+
+    /// Goes back to where frames were before.
+    pub fn restore_places(&mut self, places: &[(FrameId, Url)]) {
+        for (frame, url) in places {
+            let around = self.parent_of(*frame).and_then(|page| self.part_mut(page));
+            let mut list = around.into_iter().flat_map(|page| &mut page.frames.list);
+            let Some(it) = list.find(|it| it.id == *frame) else {
+                continue;
+            };
+            let Some(now) = it.page.as_ref().map(|page| page.url.clone()) else {
+                continue;
+            };
+            if now == *url {
+                it.stay();
+            } else if it.on_its_way() != Some(url) {
+                self.send_frame(*frame, *frame, forms::follow(&now, url.clone()), true);
+            }
+        }
+    }
+
+    /// Whether nothing will change anymore unless the user does something, as far as one can know.
+    pub fn is_finished(&self) -> bool {
+        let mut shown = self.frames.list.iter().filter(|frame| !frame.is_hidden);
+        self.is_settled
+            && shown.all(|frame| {
+                frame.order.is_none()
+                    && frame.arrived.is_none()
+                    && frame.page.as_ref().is_none_or(|page| page.is_finished())
+            })
+    }
+
+    /// Lays out the pages in frames again that have something new to show. Tells whether there were
+    /// any.
+    pub(super) fn renew_frames(&mut self) -> bool {
+        let mut has_new = false;
+        for frame in &mut self.frames.list {
+            if let Some(page) = &mut frame.page
+                && page.is_stale()
+            {
+                let (cols, rows) = frame.opening.size;
+                let _ = page.refit(cols, rows, 0);
+                has_new = true;
+            }
+        }
+        has_new
+    }
+
+    /// A text field or menu that can be seen.
+    fn seen_field(&self, field: Element) -> Option<&Field> {
+        let mut fields = self.painting.all_fields();
+        let is_it =
+            |(frame, other): &(FrameId, &Field)| *frame == field.frame && other.id == field.node;
+        fields.find(is_it).map(|(_, field)| field)
+    }
+
+    /// Where a text field or menu shows its value, if it can be seen.
+    pub fn field_area(&self, field: Element) -> Option<&Area> {
+        self.seen_field(field).map(|field| &field.area)
+    }
+
+    /// The text fields that the user can type in, with the row where they start.
+    pub fn text_fields(&self) -> Vec<(Element, usize)> {
+        let fields = self.painting.all_fields().filter(|(_, field)| {
+            let is_text = matches!(field.control, Control::Text { .. });
+            field.is_usable && is_text && !field.area.is_empty()
+        });
+        let fields = fields.map(|(frame, field)| {
+            let node = field.id;
+            (Element { frame, node }, field.area.rows.start)
+        });
+        let mut fields: Vec<_> = fields.collect();
+        if fields.iter().any(|(field, _)| field.frame != 0) {
+            fields.sort_by_key(|(_, row)| *row);
+        }
+        fields
+    }
+}
+
+/// The page in an address that starts with `data:`.
+fn read_data(url: &Url) -> Option<Markup> {
+    let (kind, bytes) = decode_data(url).ok()?;
+    let essence = essence(&kind);
+    let is_page = matches!(essence.as_str(), "text/html" | "application/xhtml+xml");
+    let charset = charset::of_page(&bytes, charset::of_type(&kind), &essence, url);
+    let (text, charset, _) = charset.decode(&bytes);
+    is_page.then(|| Markup {
+        text: text.into_owned(),
+        charset,
+        is_xml: false,
+    })
+}

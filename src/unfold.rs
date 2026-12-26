@@ -4,6 +4,8 @@
 //! as tall as all of that, and everything that it is in grows along. Whatever comes after it moves
 //! down. This only changes how a page is drawn: its scripts measure what other browsers show, see
 //! `script/scroll.rs`.
+//!
+//! Frames get as tall as what is in them in the same way, or as short. See `page/frames.rs`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,7 +22,7 @@ use style::shared_lock::Locked;
 use style::values::specified::box_::{DisplayInside, Overflow};
 
 use crate::cell_font::{CELL_H, CELL_W};
-use crate::dom::{around, inside, is_picture, tag};
+use crate::dom::{around, inside, is_frame, is_picture, tag};
 use crate::fit::Fitted;
 use crate::forms::Control;
 use crate::page::lay_out;
@@ -43,6 +45,10 @@ pub struct Unfolded {
     pub areas: Vec<Area>,
     /// What else has made the page longer.
     pub moved: Vec<Moved>,
+    /// What has made it shorter.
+    pub lost: Vec<Lost>,
+    /// How tall the page wants the frames to be whose content is known, in pixels.
+    frames: HashMap<NodeId, f64>,
     /// How long the page was before, in pixels.
     pub height: f64,
     /// What wraps or got narrower.
@@ -60,6 +66,18 @@ pub struct Moved {
     /// Where it is now.
     pub now: f64,
 }
+
+/// A frame with less in it than the page has left room for.
+pub struct Lost {
+    pub frame: NodeId,
+    /// Where it is now on the page, in pixels.
+    pub now: f64,
+    /// How much shorter it is.
+    pub height: f64,
+}
+
+/// How many rows there are in each frame of a page.
+pub type FrameRows = HashMap<NodeId, usize>;
 
 /// An area that is open. All of its numbers are pixels.
 pub struct Area {
@@ -95,18 +113,20 @@ struct Opened {
     is_item: bool,
     /// Whether it is a grid whose rows can be as tall as they need to be.
     has_rows: bool,
+    /// Whether it is a frame, which has exactly its least height.
+    is_frame: bool,
 }
 
 impl Unfolded {
     /// Opens the areas of a page that has been laid out, and lays it out again.
-    pub fn new(doc: &mut BaseDocument) -> Self {
+    pub fn new(doc: &mut BaseDocument, frames: &FrameRows) -> Self {
         let mut refused = HashSet::new();
         loop {
             let mut this = Self {
                 fitted: Fitted::new(doc, &refused),
                 ..Self::default()
             };
-            this.open_all(doc, &refused);
+            this.open_all(doc, frames, &refused);
             this.add_moved(doc);
             let covering = this.covering(doc);
             if covering.is_empty() {
@@ -147,14 +167,24 @@ impl Unfolded {
         }
     }
 
-    fn open_all(&mut self, doc: &mut BaseDocument, refused: &HashSet<NodeId>) {
-        for _ in 0..MAX_ROUNDS {
+    /// How tall the page wants a frame to be, if that is not how tall it is now. In pixels.
+    pub fn frame_height(&self, id: NodeId) -> Option<f64> {
+        self.frames.get(&id).copied()
+    }
+
+    fn open_all(&mut self, doc: &mut BaseDocument, frames: &FrameRows, refused: &HashSet<NodeId>) {
+        for round in 0..MAX_ROUNDS {
             let mut areas = find(doc);
             areas.retain(|id| !refused.contains(id) && !self.areas.iter().any(|it| it.id == *id));
-            if areas.is_empty() {
+            let mut unfit = Vec::new();
+            if round == 0 {
+                unfit = self.find_frames(doc, frames);
+                unfit.retain(|(id, _)| !refused.contains(id));
+            }
+            if areas.is_empty() && unfit.is_empty() {
                 break;
             }
-            if self.areas.is_empty() {
+            if self.opened.is_empty() {
                 self.height = paint::height(doc);
             }
             for area in areas {
@@ -162,6 +192,10 @@ impl Unfolded {
                 self.areas.extend(found);
                 self.open(doc, area);
             }
+            for (frame, more) in unfit {
+                self.resize(doc, frame, more);
+            }
+            self.shrink_around_frames(doc);
             lay_out(doc);
             for _ in 0..MAX_DEPTH {
                 if !self.stretch(doc) {
@@ -175,6 +209,94 @@ impl Unfolded {
                 .get_node(area.id)
                 .map_or(area.before, |node| place(doc, node).y0);
         }
+        self.lost.retain_mut(|lost| {
+            let frame = doc.get_node(lost.frame);
+            frame.is_some_and(|frame| {
+                lost.now = place(doc, frame).y0;
+                is_in_flow(doc, frame, &self.areas)
+            })
+        });
+    }
+
+    /// Finds the frames that are not as tall as what is in them, and how much taller they have to be.
+    fn find_frames(&mut self, doc: &BaseDocument, frames: &FrameRows) -> Vec<(NodeId, f64)> {
+        let mut unfit = Vec::new();
+        for (id, rows) in frames {
+            let Some(node) = doc.get_node(*id).filter(|node| is_frame(node)) else {
+                continue;
+            };
+            if node.primary_styles().is_none() {
+                continue;
+            }
+            let layout = node.unrounded_layout();
+            let inset = layout.border + layout.padding;
+            let height = f64::from(layout.size.height - inset.top - inset.bottom);
+            self.frames.insert(*id, height);
+            let more = *rows as f64 * CELL_H - height;
+            if more.abs() >= 0.5 {
+                unfit.push((*id, more));
+            }
+        }
+        unfit
+    }
+
+    /// Makes a frame taller or shorter. Everything that it is in only grows along if it has to.
+    fn resize(&mut self, doc: &mut BaseDocument, frame: NodeId, more: f64) {
+        if more > 0.0 {
+            if let Some(mut area) = self.describe(doc, frame) {
+                area.hidden = more;
+                // Its page scrolls, but not the element that scripts of the page around it know.
+                area.is_main = false;
+                self.areas.push(area);
+            }
+            self.open(doc, frame);
+        }
+        let Some(node) = doc.get_node(frame) else {
+            return;
+        };
+        let place = place(doc, node);
+        let least = height_in_style(node, place.height() + more);
+        let style = node
+            .element_data()
+            .and_then(|it| it.style_attribute.clone());
+        if more < 0.0 {
+            self.lost.push(Lost {
+                frame,
+                now: place.y0,
+                height: -more,
+            });
+        }
+        let opened = self.opened.entry(frame).or_insert(Opened {
+            place,
+            style,
+            least,
+            top: None,
+            is_item: false,
+            has_rows: false,
+            is_frame: true,
+        });
+        (opened.least, opened.is_frame) = (least, true);
+        opened.mark(doc, frame);
+    }
+
+    /// What is around short frames does not have to be as tall as before, if other things in there have
+    /// opened it.
+    fn shrink_around_frames(&mut self, doc: &mut BaseDocument) {
+        let mut shorter: HashMap<NodeId, f64> = HashMap::new();
+        for lost in &self.lost {
+            let mut next = doc.get_node(lost.frame).and_then(Node::containing_block);
+            while let Some(node) = next.and_then(|id| doc.get_node(id)) {
+                *shorter.entry(node.id).or_default() += lost.height;
+                next = node.containing_block();
+            }
+        }
+        for (id, height) in shorter {
+            let Some((opened, node)) = self.opened.get_mut(&id).zip(doc.get_node(id)) else {
+                continue;
+            };
+            opened.least = height_in_style(node, (opened.place.height() - height).max(0.0));
+            opened.mark(doc, id);
+        }
     }
 
     /// Notes where things are that got longer without scrolling, so that what comes after them can be
@@ -187,20 +309,7 @@ impl Unfolded {
             let Some((node, before)) = doc.get_node(id).zip(self.fitted.place_before(id)) else {
                 continue;
             };
-            let is_in_flow = |node: &Node| {
-                let style = node.primary_styles();
-                style.is_some_and(|style| {
-                    matches!(
-                        style.clone_position(),
-                        Position::Static | Position::Relative
-                    )
-                })
-            };
-            let is_open = |node: &Node| self.areas.iter().any(|area| area.id == node.id);
-            let mut boxes = std::iter::successors(Some(node), |node| {
-                node.containing_block().and_then(|id| doc.get_node(id))
-            });
-            if boxes.all(|node| is_in_flow(node) && !is_open(node)) {
+            if is_in_flow(doc, node, &self.areas) {
                 self.moved.push(Moved {
                     before: before.y0,
                     now: place(doc, node).y0,
@@ -301,6 +410,7 @@ impl Unfolded {
                 top,
                 is_item,
                 has_rows: false,
+                is_frame: false,
             };
             opened.mark(doc, id);
             self.opened.insert(id, opened);
@@ -425,6 +535,9 @@ impl Opened {
         if self.has_rows {
             kinds.push_str(" rows");
         }
+        if self.is_frame {
+            kinds.push_str(" frame");
+        }
         if let Some(top) = self.top {
             kinds.push_str(" placed");
             doc.set_style_property(id, "--ocelot-top", &format!("{top}px"));
@@ -432,6 +545,24 @@ impl Opened {
         doc.set_style_property(id, "--ocelot-least", &format!("{}px", self.least));
         doc.mutate().set_attribute(id, name(), &kinds);
     }
+}
+
+/// Whether what comes after an element on the page has to make room for it, wherever that is.
+fn is_in_flow(doc: &BaseDocument, node: &Node, areas: &[Area]) -> bool {
+    let is_placed = |node: &Node| {
+        let style = node.primary_styles();
+        style.is_none_or(|style| {
+            !matches!(
+                style.clone_position(),
+                Position::Static | Position::Relative
+            )
+        })
+    };
+    let is_open = |node: &Node| areas.iter().any(|area| area.id == node.id);
+    let mut boxes = std::iter::successors(Some(node), |node| {
+        node.containing_block().and_then(|id| doc.get_node(id))
+    });
+    boxes.all(|node| !is_placed(node) && !is_open(node))
 }
 
 fn name() -> QualName {
@@ -515,7 +646,7 @@ fn has_more(doc: &BaseDocument, area: &Node) -> bool {
             return false;
         };
         let size = node.unrounded_layout().size;
-        let is_thing = is_picture(node) || Control::of(node).is_some();
+        let is_thing = is_picture(node) || is_frame(node) || Control::of(node).is_some();
         let thing = is_thing.then(|| Rect::new(0.0, 0.0, size.width.into(), size.height.into()));
         let is_visible =
             style.get_inherited_box().visibility == style::computed_values::visibility::T::Visible;

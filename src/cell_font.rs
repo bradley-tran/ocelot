@@ -28,7 +28,7 @@ pub fn is_layout_control(c: char) -> bool {
     )
 }
 
-const UNITS_PER_EM: u16 = 1024;
+pub const UNITS_PER_EM: u16 = 1024;
 const NARROW: u16 = UNITS_PER_EM / 2;
 const ASCENT: i16 = 768;
 const DESCENT: i16 = -256;
@@ -37,6 +37,8 @@ const DESCENT: i16 = -256;
 /// many times lets one group cover a whole run of characters without a glyph per character.
 const BLOCK: u32 = 256;
 const GLYPHS: u16 = 1 + 3 * BLOCK as u16;
+/// How many bytes the outlines of a glyph take.
+const GLYPH_SIZE: u16 = 36;
 
 /// Cells the terminal advances for `c`. Private-use characters come from icon fonts, which a
 /// terminal cannot show, so they take no space.
@@ -77,11 +79,11 @@ pub fn build() -> Vec<u8> {
     assemble(&[
         (b"OS/2", os2()),
         (b"cmap", cmap()),
-        (b"glyf", vec![0; 4]),
+        (b"glyf", glyf()),
         (b"head", head()),
         (b"hhea", hhea()),
         (b"hmtx", hmtx()),
-        (b"loca", vec![0; (GLYPHS as usize + 1) * 2]),
+        (b"loca", loca()),
         (b"maxp", maxp()),
         (b"name", name()),
         (b"post", post()),
@@ -173,6 +175,30 @@ fn cmap() -> Vec<u8> {
     out.take()
 }
 
+/// Two outlines without any area for each glyph, so that nothing is ever drawn. The part that reads
+/// vector pictures throws texts away if their letters have no outlines at all.
+fn glyf() -> Vec<u8> {
+    const ON_CURVE: u8 = 1;
+    let mut glyph = Buf::default();
+    glyph.i16s(&[2, 0, 0, NARROW as i16, ASCENT]);
+    // The last points of the outlines, and no instructions.
+    glyph.u16s(&[1, 3, 0]);
+    glyph.0.extend([ON_CURVE; 4]);
+    glyph.i16s(&[0, 0, NARROW as i16, 0]);
+    glyph.i16s(&[0, 0, ASCENT, 0]);
+    let glyph = glyph.take();
+    assert_eq!(glyph.len(), usize::from(GLYPH_SIZE));
+    glyph.repeat(GLYPHS.into())
+}
+
+/// Where each glyph starts, in units of two bytes.
+fn loca() -> Vec<u8> {
+    let mut out = Buf::default();
+    let starts: Vec<_> = (0..=GLYPHS).map(|glyph| glyph * (GLYPH_SIZE / 2)).collect();
+    out.u16s(&starts);
+    out.take()
+}
+
 fn hmtx() -> Vec<u8> {
     let mut out = Buf::default();
     out.u16s(&[NARROW, 0]);
@@ -206,7 +232,9 @@ fn hhea() -> Vec<u8> {
 
 fn maxp() -> Vec<u8> {
     let mut out = Buf::default();
-    out.u32s(&[0x0001_0000]).u16s(&[GLYPHS]).zeros(26);
+    out.u32s(&[0x0001_0000]);
+    // Four points in two outlines are the most that a glyph has.
+    out.u16s(&[GLYPHS, 4, 2]).zeros(22);
     out.take()
 }
 

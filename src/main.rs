@@ -36,6 +36,7 @@ mod storage;
 mod tests;
 mod unfold;
 mod uploads;
+mod vector;
 mod viewer;
 mod wire;
 

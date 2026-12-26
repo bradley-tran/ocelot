@@ -264,13 +264,15 @@ class SVGGraphicsElement extends SVGElement {
   createSVGTransform() { return new SVGTransform(); }
   createSVGTransformFromMatrix(matrix) { const made = new SVGTransform(); made.setMatrix(matrix); return made; }
   createSVGMatrix() { return new DOMMatrix(); }
-  getBBox() { const { x, y, width, height } = OWN.getBoundingClientRect.call(this); return new DOMRect(x, y, width, height); }
-  getCTM() { return new DOMMatrix(); }
-  getScreenCTM() { return new DOMMatrix(); }
-  getTotalLength() { return 0; }
-  getPointAtLength() { return new DOMPoint(); }
-  getComputedTextLength() { return this.textContent.length * 8; }
-  createSVGPoint() { return Object.assign(new DOMPoint(), { matrixTransform() { return this; } }); }
+  getBBox() { return new DOMRect(...(host.shape_bounds(this[ID]) ?? [])); }
+  getCTM() { return new DOMMatrix(host.shape_way(this[ID], false) ?? undefined); }
+  getScreenCTM() { return new DOMMatrix(host.shape_way(this[ID], true) ?? undefined); }
+  getTotalLength() { return host.shape_length(this[ID]); }
+  getPointAtLength(way) { return new DOMPoint(...(host.shape_point(this[ID], +way || 0) ?? [])); }
+  getNumberOfChars() { return this.textContent.length; }
+  getComputedTextLength() { return host.text_length(this[ID]); }
+  getSubStringLength(start, count) { const { length } = this.textContent; return length && (host.text_length(this[ID]) * Math.min(count, length - start)) / length; }
+  createSVGPoint() { return new DOMPoint(); }
 }
 expose({ SVGGraphicsElement });
 for (const [name, tag] of Object.entries({ SVG: "svg", G: "g", Path: "path", Rect: "rect", Circle: "circle", Ellipse: "ellipse", Line: "line", Polyline: "polyline", Polygon: "polygon", Text: "text", TSpan: "tspan", Use: "use", Image: "image", Defs: "defs", Symbol: "symbol", Mask: "mask", Pattern: "pattern", ClipPath: "clipPath", LinearGradient: "linearGradient", RadialGradient: "radialGradient", Stop: "stop", Title: "title", Desc: "desc", Style: "style", Script: "script", ForeignObject: "foreignObject", Marker: "marker", A: "a", Filter: "filter" })) {

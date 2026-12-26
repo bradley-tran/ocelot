@@ -9,6 +9,7 @@ mod news;
 mod packing;
 mod programs;
 mod scroll;
+mod shapes;
 mod stage;
 mod stream;
 #[cfg(test)]

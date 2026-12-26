@@ -37,6 +37,17 @@ What is different from the original:
   then everything is 0 pixels wide for scripts. Other browsers only wait for the ones of the page itself.
 - `update_base_url` in `src/document.rs` follows the `<base>` of a page, which says what its addresses are
   relative to. The original looked for the stylesheets and pictures of such pages in the wrong places.
+- The stylesheets of a page also change the pictures in it. The original only gave usvg, which draws them,
+  the attributes of an inline `<svg>` and the `<style>` elements in it, so the lines of many charts were
+  black areas, and hidden labels were shown. `write_declarations` in `src/node/svg_style.rs` adds the rest.
+- HTML in a `<foreignObject>` is written as text into the picture, because usvg leaves it out. Many diagrams
+  have their labels there. `write_foreign_texts` in `src/node/svg_foreign.rs` does this, unless the picture
+  has another text for programs that do not know HTML.
+- An inline `<svg>` without a size of its own can be read again for the place that it gets, with `svg_in` in
+  `src/document.rs`. Before, it was stretched.
+- `SvgImageData::zoom` in `src/node/svg.rs` makes an `<img>` larger than its file says. Ocelot decides how
+  much with `svg_zoom` in `DocumentConfig`, so that the words in badges have room.
+- `svg_matrix`, `svg_text_lines` and `view_transform` tell scripts where the parts of a picture are.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a
 new copy with the same changes, unless it does this itself. These tests fail without them:
@@ -48,5 +59,8 @@ new copy with the same changes, unless it does this itself. These tests fail wit
 `scripts_can_change_rows_without_a_table`, `wide_tables_are_split_like_on_paper`,
 `split_tables_keep_cells_that_span_others`, `scripts_can_change_tables_that_are_too_wide`,
 `areas_stay_open_while_scripts_add_styles`, `pages_can_say_what_their_links_are_relative_to`,
-`pages_load_their_files_from_where_they_say`, `forms_go_where_the_page_says` and
-`scripts_follow_the_base_of_the_page`.
+`pages_load_their_files_from_where_they_say`, `forms_go_where_the_page_says`,
+`scripts_follow_the_base_of_the_page`, `the_styles_of_a_page_change_its_pictures`,
+`texts_are_as_large_as_pictures_say`, `changes_of_styles_show_in_pictures`,
+`html_in_pictures_can_be_read`, `pictures_fit_the_place_that_they_have`, `badges_can_be_read`,
+`shapes_have_sizes`, `texts_in_pictures_have_sizes` and `scripts_find_their_way_in_pictures`.

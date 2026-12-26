@@ -21,6 +21,7 @@ mod canvas;
 mod packing;
 mod programs;
 mod scroll;
+mod shapes;
 mod workers;
 
 const URL: &str = "https://a.test/dir/page?q=1";

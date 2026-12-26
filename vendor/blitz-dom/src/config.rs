@@ -69,6 +69,9 @@ pub struct DocumentConfig {
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub subdocument_depth: usize,
+    /// Says how much larger vector pictures are than they say, see `SvgImageData::zoom`.
+    #[cfg(feature = "svg")]
+    pub svg_zoom: Option<fn(&crate::node::SvgImageData) -> f32>,
     /// The time the document was created, on the embedder's clock. Animation times are
     /// measured from it. Defaults to [`Timestamp::ZERO`].
     pub time_origin: Timestamp,
@@ -93,6 +96,8 @@ impl Default for DocumentConfig {
             incremental: None,
             abort_signal: None,
             subdocument_depth: 0,
+            #[cfg(feature = "svg")]
+            svg_zoom: None,
             time_origin: Timestamp::ZERO,
             #[cfg(feature = "devtools")]
             devtools_provider: None,

@@ -88,7 +88,7 @@ impl<'a> Picture<'a> {
             height: pixmap.height() as usize,
             rgba: Cow::Owned(pixmap.take()),
             is_multiplied: true,
-            has_lines: false,
+            has_lines: true,
         })
     }
 

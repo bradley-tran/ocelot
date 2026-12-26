@@ -307,7 +307,8 @@ const fragmentOf = (html, mayRun = false) => {
 class Node extends EventTarget {
   constructor() { super(); illegal(); }
   get nodeType() { return this[KIND]; }
-  get nodeName() { return { 3: "#text", 8: "#comment", 9: "#document", 11: "#document-fragment" }[this[KIND]]; }
+  /** Libraries that clean up HTML use this one for all kinds of nodes. */
+  get nodeName() { return { 3: "#text", 8: "#comment", 9: "#document", 11: "#document-fragment" }[this[KIND]] ?? this.tagName ?? this.name; }
   get nodeValue() { return null; }
   set nodeValue(_) {}
   get parentNode() { return this[SHADOW_HOST] ? null : wrap(host.parent(this[ID])); }
@@ -520,7 +521,6 @@ expose({ Node, CharacterData, Text, CDATASection, Comment, ProcessingInstruction
 // === Attributes ===
 class Attr extends Node {
   get nodeType() { return 2; }
-  get nodeName() { return this.name; }
   get name() { return this[STATE].name; }
   get localName() { return this.name.replace(/^.*:/, ""); }
   get prefix() { return this.name.includes(":") ? this.name.split(":")[0] : null; }
@@ -618,7 +618,6 @@ const rectOf = ([x = 0, y = 0, width = 0, height = 0]) => new DOMRect(x, y, widt
 const scrollPlace = (args) => (typeof args[0] === "object" && args[0] ? args[0] : { left: args[0], top: args[1] });
 
 class Element extends Node {
-  get nodeName() { return this.tagName; }
   get tagName() { return this[SPACE] === HTML ? this[NAME].toUpperCase() : this[NAME]; }
   get localName() { return this[NAME]; }
   get namespaceURI() { return this[SPACE]; }

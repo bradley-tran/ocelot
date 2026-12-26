@@ -428,6 +428,10 @@ pub struct BaseDocument {
     /// elements without re-fetching from the network.
     pub(crate) image_cache: HashMap<String, ImageData>,
 
+    /// How much larger vector pictures are than they say
+    #[cfg(feature = "svg")]
+    pub(crate) svg_zoom: Option<fn(&crate::node::SvgImageData) -> f32>,
+
     /// Tracks in-flight image requests. When an image is being fetched, additional
     /// requests for the same URL are queued here instead of starting new fetches.
     pub(crate) pending_images: HashMap<String, PendingImage>,
@@ -618,6 +622,8 @@ impl BaseDocument {
             has_changes: false,
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
+            #[cfg(feature = "svg")]
+            svg_zoom: config.svg_zoom,
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
@@ -887,6 +893,19 @@ impl BaseDocument {
             }
             data.attr(local_name!("href")).map(|s| s.to_string())
         })
+    }
+
+    /// The picture of an inline `<svg>` for a place with the given size
+    #[cfg(feature = "svg")]
+    pub fn svg_in(
+        &self,
+        node_id: NodeId,
+        width: f32,
+        height: f32,
+    ) -> Option<crate::node::SvgImageData> {
+        let source = self.get_node(node_id)?.sized_svg_source(Some((width, height)));
+        let images = Some((&self.url, &self.image_cache));
+        crate::util::parse_svg(source.as_bytes(), &self.font_ctx, images).ok()
     }
 
     pub fn get_node(&self, node_id: NodeId) -> Option<&Node> {
@@ -1840,7 +1859,8 @@ impl BaseDocument {
             #[cfg(feature = "svg")]
             Resource::Svg(_kind, svg) => {
                 // Create the ImageData and cache it
-                let image = ImageData::Svg(svg);
+                let zoom = self.svg_zoom.map_or(1.0, |zoom| zoom(&svg));
+                let image = ImageData::Svg(crate::node::SvgImageData { zoom, ..svg });
                 self.apply_loaded_image(&res.request_url, res.request_id, image);
             }
             Resource::DocumentSrc(html) => {

@@ -42,6 +42,7 @@ use crate::policy::{Asker, Gate};
 use crate::storage::{Sites, Storage};
 use crate::unfold::Unfolded;
 use crate::uploads::Uploads;
+use crate::vector;
 use crate::wire::{FileWish, FromPage, Kind, Reuse, ToPage, Upload, View};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,13 +60,15 @@ const MAX_FORWARDS: usize = 10;
 
 /// Gives all text the size of a terminal cell. `!important` in a browser stylesheet beats anything
 /// the page says. The root element keeps its own font size, because pages use it to scale `rem`.
-/// Headings are always bold, since their size can no longer set them apart.
+/// Headings are always bold, since their size can no longer set them apart. The sizes in vector
+/// pictures say how large their texts are in their own coordinates, so these stay.
 ///
 /// Columns are off because they would have to be read by scrolling down and back up, and because
 /// Blitz loses text in columns beside a float.
 ///
 /// Transitions are off because time stands still on a page, so they would never get anywhere.
 const CELL_CSS: &str = r#"
+@namespace svg url("http://www.w3.org/2000/svg");
 *, *::before, *::after, *::marker {
     font-family: "Ocelot Cell" !important;
     line-height: 16px !important;
@@ -75,7 +78,8 @@ const CELL_CSS: &str = r#"
     column-width: auto !important;
     transition: none !important;
 }
-:root *, :root *::before, :root *::after, :root *::marker {
+:root :not(svg|*), :root :not(svg|*) > svg|svg,
+:root *::before, :root *::after, :root *::marker {
     font-size: 16px !important;
 }
 h1, h2, h3, h4, h5, h6 {
@@ -1384,6 +1388,8 @@ pub fn parse(
     // Off in Blitz, which does not notice when a change elsewhere makes a difference for it. Pages
     // with scripts take care of that themselves.
     stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+    // Off as well. Charts say with these where their texts go, among other things.
+    stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
     let config = DocumentConfig {
         viewport: Some(viewport(cols, rows)),
         base_url,
@@ -1399,6 +1405,7 @@ pub fn parse(
         incremental: Some(false),
         // Frames are not shown, so there is no need to load what is in them.
         subdocument_depth: usize::MAX,
+        svg_zoom: Some(vector::zoom),
         ..Default::default()
     };
     let read = if markup.is_xml {

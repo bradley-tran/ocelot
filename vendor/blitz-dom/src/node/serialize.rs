@@ -26,6 +26,12 @@ struct SerializeOpts {
     skip_root_transform: bool,
     /// Leave the root background to CSS box painting rather than usvg
     skip_root_background: bool,
+    /// Add what the stylesheets of the page say, which usvg does not know
+    page_styles: bool,
+    /// Whether there is a `<style>` in it, which usvg also reads
+    has_sheet: bool,
+    /// The width and height of the root, instead of what it says itself
+    root_size: Option<(f32, f32)>,
 }
 
 impl SerializeOpts {
@@ -36,6 +42,9 @@ impl SerializeOpts {
             xml_namespaces: false,
             skip_root_transform: false,
             skip_root_background: false,
+            page_styles: false,
+            has_sheet: false,
+            root_size: None,
         }
     }
 }
@@ -160,6 +169,12 @@ impl Node {
     /// `currentColor` resolved against each element's computed `color`.
     #[cfg(feature = "svg")]
     pub fn svg_source(&self) -> String {
+        self.sized_svg_source(None)
+    }
+
+    /// The same as `svg_source`, with another width and height if they are given.
+    #[cfg(feature = "svg")]
+    pub(crate) fn sized_svg_source(&self, root_size: Option<(f32, f32)>) -> String {
         let mut output = String::new();
         let opts = SerializeOpts {
             style: OutputStyle::Normal,
@@ -167,9 +182,20 @@ impl Node {
             xml_namespaces: true,
             skip_root_transform: true,
             skip_root_background: true,
+            page_styles: true,
+            has_sheet: self.has_style_element(),
+            root_size,
         };
         self.write_outer_html_in_style(&mut output, opts, 0);
         output
+    }
+
+    #[cfg(feature = "svg")]
+    fn has_style_element(&self) -> bool {
+        let mut children = self.children.iter().map(|child| &self.tree()[*child]);
+        children.any(|child| {
+            child.data.is_element_with_tag_name(&local_name!("style")) || child.has_style_element()
+        })
     }
 
     fn write_outer_html_in_style(&self, writer: &mut String, opts: SerializeOpts, nesting: usize) {
@@ -226,8 +252,15 @@ impl Node {
                         writer.push_str(INDENT);
                     }
                 }
+                // usvg leaves out what is in these.
+                let is_foreign = opts.page_styles && &*data.name.local == "foreignObject";
+                #[cfg(feature = "svg")]
+                if is_foreign && self.has_replacement() {
+                    return;
+                }
+                let name = if is_foreign { "g" } else { &*data.name.local };
                 writer.push('<');
-                writer.push_str(&data.name.local);
+                writer.push_str(name);
 
                 if opts.xml_namespaces {
                     let parent_ns = (nesting > 0)
@@ -246,12 +279,35 @@ impl Node {
                     }
                 }
 
+                // Declarations for the `style` attribute, after those that it already has
+                let mut declarations = String::new();
+                if opts.skip_root_background && nesting == 0 {
+                    declarations.push_str("background-color:initial!important;");
+                }
+                #[cfg(feature = "svg")]
+                if opts.page_styles {
+                    let is_root = nesting == 0;
+                    super::svg_style::write_declarations(
+                        self,
+                        is_root,
+                        opts.has_sheet,
+                        &mut declarations,
+                    );
+                }
+                if let Some((width, height)) = opts.root_size.filter(|_| nesting == 0) {
+                    writer.push_str(&format!(" width=\"{width}\" height=\"{height}\""));
+                }
+
                 let mut declared_prefixes = Vec::new();
                 for attr in data.attrs() {
-                    if opts.skip_root_transform
-                        && nesting == 0
+                    let is_replaced = opts.skip_root_transform
                         && attr.name.expanded() == nsname!("transform")
-                    {
+                        || opts.root_size.is_some()
+                            && (attr.name.expanded() == nsname!("width")
+                                || attr.name.expanded() == nsname!("height"));
+                    // With a condition such as `requiredExtensions`, usvg would not show it.
+                    let is_condition = is_foreign && attr.name.local.starts_with("required");
+                    if nesting == 0 && is_replaced || is_condition {
                         continue;
                     }
                     writer.push(' ');
@@ -273,22 +329,18 @@ impl Node {
                     } else {
                         encode_quoted_attribute_to_string(&attr.value, writer);
                     }
-                    if opts.skip_root_background
-                        && nesting == 0
-                        && attr.name.expanded() == nsname!("style")
-                    {
+                    if attr.name.expanded() == nsname!("style") && !declarations.is_empty() {
                         if !attr.value.trim().is_empty() {
                             writer.push(';');
                         }
-                        writer.push_str("background-color:initial!important");
+                        encode_quoted_attribute_to_string(&declarations, writer);
                     }
                     writer.push('"');
                 }
-                if opts.skip_root_background
-                    && nesting == 0
-                    && data.attr(local_name!("style")).is_none()
-                {
-                    writer.push_str(" style=\"background-color:initial!important\"");
+                if !declarations.is_empty() && data.attr(local_name!("style")).is_none() {
+                    writer.push_str(" style=\"");
+                    encode_quoted_attribute_to_string(&declarations, writer);
+                    writer.push('"');
                 }
                 if !has_children {
                     writer.push_str(" /");
@@ -299,7 +351,11 @@ impl Node {
                 }
 
                 if has_children {
-                    for &child_id in &self.children {
+                    #[cfg(feature = "svg")]
+                    if is_foreign {
+                        self.write_foreign_texts(writer);
+                    }
+                    for &child_id in self.children.iter().filter(|_| !is_foreign) {
                         self.tree()[child_id].write_outer_html_in_style(writer, opts, nesting + 1);
                     }
 
@@ -309,7 +365,7 @@ impl Node {
                         }
                     }
                     writer.push_str("</");
-                    writer.push_str(&data.name.local);
+                    writer.push_str(name);
                     writer.push('>');
                     if matches!(style, OutputStyle::Pretty) {
                         writer.push('\n');

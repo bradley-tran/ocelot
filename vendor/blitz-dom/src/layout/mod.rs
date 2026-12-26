@@ -474,8 +474,8 @@ impl LayoutPassState<'_> {
                                 }
                                 (
                                     IntrinsicSizes {
-                                        width,
-                                        height,
+                                        width: width.map(|width| width * svg.zoom),
+                                        height: height.map(|height| height * svg.zoom),
                                         ratio: Some(svg.aspect_ratio()),
                                     },
                                     DEFAULT_OBJECT_SIZE,

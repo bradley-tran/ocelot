@@ -14,6 +14,7 @@ use crate::paint::Action;
 use crate::storage::Sites;
 use crate::unfold::Unfolded;
 
+mod vector;
 mod wide;
 
 fn open(html: &str, cols: usize) -> Page {

@@ -35,7 +35,7 @@ parley = { version = "0.14", default-features = false, features = ["std"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 psl = "2"
 reqwest = { version = "0.13", default-features = false, features = ["brotli", "cookies", "gzip", "http2", "rustls"] }
-resvg = { version = "0.51", default-features = false }
+resvg = { version = "0.51", default-features = false, features = ["text"] }
 rquickjs = { version = "0.15", default-features = false, features = ["std", "loader"] }
 serde = { version = "1", features = ["derive"] }
 stylo = "0.26"

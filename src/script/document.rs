@@ -16,7 +16,7 @@ use blitz_dom::{
 };
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::net::Request;
-use kurbo::{Point, Vec2};
+use kurbo::{Affine, Point, Vec2};
 use rquickjs::{Array, Ctx, FromJs, Function, IntoJs, Object, Result, TypedArray, Value};
 use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpace;
@@ -38,6 +38,7 @@ use crate::wire::{FileWish, Upload};
 use super::canvas::Sheet;
 use super::engine::bytes_of;
 use super::scroll::Areas;
+use super::shapes::{self, Shapes};
 use super::stage::Stage;
 
 /// A number for each part of a page with floating boxes, which changes when something moves that can
@@ -903,10 +904,43 @@ impl Document {
         out.text.trim_end_matches(' ').to_owned()
     }
 
+    /// Looks at an element in an inline `<svg>`, for which Blitz has no box.
+    fn shape<T>(&mut self, id: Id, of: impl Fn(&Shapes<'_>, &Node) -> T) -> Option<T> {
+        self.lay_out();
+        let node = self.doc.get_node(id.0).filter(|_| self.has_box(id.0))?;
+        Some(of(&Shapes::around(&self.doc, id.0)?, node))
+    }
+
+    /// The way from the coordinates of an element in an inline `<svg>` to those of the window.
+    fn way_to_window(&mut self, id: Id) -> Option<Affine> {
+        let (svg, way) = self.shape(id, |shapes, node| {
+            let layout = shapes.svg.unrounded_layout();
+            let inset = layout.border + layout.padding;
+            let inset = Affine::translate((f64::from(inset.left), f64::from(inset.top)));
+            let way = inset * shapes.way(node, shapes::Around::Outermost);
+            (shapes.svg.id, way)
+        })?;
+        let corner = self.rect_list(Id(svg), |doc| {
+            doc.get_client_bounding_rect(svg).into_iter().collect()
+        });
+        let &[x, y, ..] = &corner[..] else {
+            return None;
+        };
+        Some(Affine::translate((x, y)) * way)
+    }
+
     fn rect_list(&mut self, id: Id, of: impl Fn(&BaseDocument) -> Vec<BoundingRect>) -> Vec<f64> {
         self.lay_out();
         if !self.has_box(id.0) {
             return Vec::new();
+        }
+        if around(&self.doc, id.0).any(|node| tag(node) == "svg") {
+            let bounds = self.shape(id, |shapes, node| shapes.bounds(node)).flatten();
+            let place = bounds.zip(self.way_to_window(id));
+            let area = place.map(|(area, way)| way.transform_rect_bbox(area));
+            return area.map_or(Vec::new(), |area| {
+                vec![area.x0, area.y0, area.width(), area.height()]
+            });
         }
         // Blitz also moves the box that scrolls, not only what is in it.
         let own = self.doc.get_node(id.0);
@@ -1485,6 +1519,37 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             doc.get_client_bounding_rect(id.0).into_iter().collect()
         });
         rects = |it, id: Id| it.rect_list(id, |doc| doc.node_client_rects(id.0));
+        shape_bounds = |it, id: Id| {
+            let area = it.shape(id, |shapes, node| shapes.bounds(node)).flatten();
+            area.map(|area| vec![area.x0, area.y0, area.width(), area.height()])
+        };
+        shape_way = |it, id: Id, is_to_window: bool| {
+            let way = if is_to_window {
+                it.way_to_window(id)
+            } else {
+                it.shape(id, |shapes, node| shapes.way(node, shapes::Around::Closest))
+            };
+            way.map(|way| way.as_coeffs().to_vec())
+        };
+        shape_length = |it, id: Id| {
+            let length = |shapes: &Shapes<'_>, node: &Node| {
+                let outline = shapes.outline(node);
+                outline.map_or(0.0, |outline| shapes::length_of(&outline))
+            };
+            it.shape(id, length).unwrap_or_default()
+        };
+        shape_point = |it, id: Id, way: f64| {
+            let outline = it.shape(id, |shapes, node| shapes.outline(node)).flatten();
+            let at = outline.map(|outline| shapes::point_at(&outline, way));
+            at.map(|at| vec![at.x, at.y])
+        };
+        // Some measure hundreds of texts and change something each time, so this does not lay out
+        // the page again.
+        text_length = |it, id: Id| {
+            let shapes = Shapes::around(&it.doc, id.0);
+            let node = it.doc.get_node(id.0);
+            shapes.zip(node).map_or(0.0, |(shapes, node)| shapes.text_length(node))
+        };
         offset = |it, id: Id| {
             it.lay_out();
             let rect = it.doc.offset_rect(id.0).filter(|_| it.has_box(id.0));

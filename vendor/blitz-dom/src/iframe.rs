@@ -85,6 +85,8 @@ impl BaseDocument {
             incremental: Some(self.incremental_layout),
             abort_signal: Some(abort_signal),
             subdocument_depth: self.subdocument_depth + 1,
+            #[cfg(feature = "svg")]
+            svg_zoom: self.svg_zoom,
             time_origin: self.frame_time,
             // A sub-document is a separate devtools target with its own provider
             #[cfg(feature = "devtools")]

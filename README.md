@@ -169,7 +169,7 @@ has one correction, without which some boxes would cover the text above them.
 
 Blitz leaves out the captions of tables, and whatever is in a table but not in a cell. Many sites frame
 their pictures that way, so the part of Blitz that keeps the page is a changed copy as well, in
-[vendor/blitz-dom](vendor/blitz-dom).
+[vendor/blitz-dom](vendor/blitz-dom). It also draws the charts in a page with the styles of that page.
 
 Many sites have areas that scroll by themselves, such as a list of chapters beside the text, a box with
 code, or everything between a header and a footer. Here only the page as a whole scrolls. Such an area is
@@ -186,6 +186,11 @@ a page cuts off on purpose stays cut off. Scripts do not notice any of this.
 Images are drawn with block characters, six blocks to a cell, so they work in terminals without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws
 those itself as Alacritty and Kitty do.
+
+The texts in vector pictures (SVG) become real text of the terminal, so that you can read and search the
+numbers beside a chart, the names in a diagram, or the badges of a software project. If two of them need
+the same place, the one that was drawn last gets it. Small pictures get a little larger if their words need
+the room. Thin lines are made stronger, because they would hardly be visible in blocks of this size.
 
 Images, stylesheets and scripts are kept for as long as their servers allow, so that pages load faster
 the next time. Each site has its own copies, because otherwise a page could find out where else you
@@ -224,11 +229,9 @@ Databases (IndexedDB) stay when you close a page, so sites can keep a login or a
 have the same site open in several windows, they take turns when they change something. Pages that you
 open from your own disk only have their databases until they are closed.
 
-What scripts draw (canvas) is shown like a picture, such as charts, maps and small games. The texts in it
-become real text of the terminal, so that you can read the numbers beside a chart. If two of them need the
-same place, the one that was drawn last gets it. Thin lines are made stronger, because they would hardly
-be visible in blocks of this size. As in other browsers, a page cannot read what it has drawn with the
-pictures of another site, unless that site allows it. Shadows, blurring and 3D (WebGL) are left out, and
-so are the texts when a page saves its drawing as a file.
+What scripts draw (canvas) is shown like a vector picture, such as charts, maps and small games, with texts
+that you can read. As in other browsers, a page cannot read what it has drawn with the pictures of another
+site, unless that site allows it. Shadows, blurring and 3D (WebGL) are left out, and so are the texts when
+a page saves its drawing as a file.
 
 What scripts cannot use yet includes video.

@@ -10,6 +10,10 @@ mod serialize;
 mod stylo_data;
 #[cfg(feature = "svg")]
 mod svg;
+#[cfg(feature = "svg")]
+mod svg_foreign;
+#[cfg(feature = "svg")]
+mod svg_style;
 mod text;
 
 pub use crate::text::parley::{INLINE_BOX_CHAR, TextBrush, TextLayout, TextOffsetMap};
@@ -31,4 +35,6 @@ pub use scrollbar::{ScrollbarColor, ScrollbarRef, ScrollbarWidth};
 pub use stylo_data::ComputedStyleRef;
 #[cfg(feature = "svg")]
 pub use svg::{SvgImageData, SvgIntrinsicDimensions};
+#[cfg(feature = "svg")]
+pub use svg_style::svg_matrix;
 pub use text::{GeneratedTextInputEvent, TextInputData};

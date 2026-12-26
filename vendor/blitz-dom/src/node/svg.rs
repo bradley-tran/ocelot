@@ -80,6 +80,8 @@ pub struct SvgImageData {
     pub tree: Arc<usvg::Tree>,
     /// The dimensions declared on the root `<svg>` element.
     pub intrinsic_dimensions: SvgIntrinsicDimensions,
+    /// How much larger an `<img>` with it is than it says, unless the page gives it a size.
+    pub zoom: f32,
 }
 
 impl SvgImageData {
@@ -114,6 +116,7 @@ impl SvgImageData {
         Ok(Self {
             tree: Arc::new(tree),
             intrinsic_dimensions: SvgIntrinsicDimensions::from_xmltree(&doc),
+            zoom: 1.0,
         })
     }
 
@@ -137,6 +140,21 @@ impl SvgImageData {
             .height
             .is_some_and(|len| len.unit != LengthUnit::Percent);
         declared.then(|| self.tree.size().height())
+    }
+
+    /// The transform from the coordinates in the `<svg>` to a viewport of the given size.
+    pub fn view_transform(&self, width: f32, height: f32) -> usvg::Transform {
+        let dimensions = &self.intrinsic_dimensions;
+        dimensions.view_box.map_or(usvg::Transform::identity(), |view_box| {
+            view_box_transform(view_box, dimensions.preserve_aspect_ratio, width, height)
+        })
+    }
+
+    /// Whether what it shows does not depend on how large the place for it is.
+    pub fn has_own_size(&self) -> bool {
+        let dimensions = &self.intrinsic_dimensions;
+        dimensions.view_box.is_some()
+            || self.intrinsic_width().is_some() && self.intrinsic_height().is_some()
     }
 
     /// The aspect ratio of the root `<svg>`'s `viewBox`, if it declares one.

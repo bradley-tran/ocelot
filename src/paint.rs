@@ -6,7 +6,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use blitz_dom::node::{ImageData, ListItemLayoutPosition, Marker, SpecialElementData, TextBrush};
+use blitz_dom::node::{
+    ImageData, ListItemLayoutPosition, Marker, SpecialElementData, SvgImageData, TextBrush,
+};
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::{Point, Rect, Size, Vec2};
 use parley::{GlyphRun, Layout, PositionedLayoutItem};
@@ -22,13 +24,14 @@ use style::values::specified::text::TextAlignKeyword;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
 use crate::dom::{attr, is_picture, tag};
-use crate::drawing::{Drawings, Spot, readable, scale_in};
+use crate::drawing::{self, Drawings, Placed, Spot, readable, scale_in};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::grid::{Grid, Id, Piece, Rgb, Style, blend};
 use crate::icons;
 use crate::picture::{Look, Picture, Placement};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
+use crate::vector;
 
 const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
@@ -997,10 +1000,7 @@ impl<'a> Painter<'a> {
         }
         let natural = match data {
             Some(ImageData::Raster(image)) => Size::new(image.width.into(), image.height.into()),
-            Some(ImageData::Svg(svg)) => Size::new(
-                svg.tree.size().width().into(),
-                svg.tree.size().height().into(),
-            ),
+            Some(ImageData::Svg(svg)) => natural_size(svg),
             // An image that is missing still shows where it belongs.
             _ if tag(node) == "img" => content.size(),
             _ => return,
@@ -1008,8 +1008,16 @@ impl<'a> Painter<'a> {
         if content.is_zero_area() || natural.is_zero_area() {
             return;
         }
-        let whole = fit_object(computed.clone_object_fit(), content, natural);
-        let shown = whole.intersect(content);
+        let view = fit_object(computed.clone_object_fit(), content, natural);
+        let svg = match data {
+            Some(ImageData::Svg(svg)) => Some(self.vector(node, svg, view)),
+            _ => None,
+        };
+        let (natural, whole) = match &svg {
+            Some((svg, whole)) => (natural_size(svg), *whole),
+            None => (natural, view),
+        };
+        let shown = whole.intersect(view).intersect(content);
         let (cols, rows) = cells(shown);
         let (visible_cols, visible_rows) = cells(shown.intersect(clip));
         if visible_cols.is_empty() || visible_rows.is_empty() {
@@ -1018,19 +1026,30 @@ impl<'a> Painter<'a> {
 
         let alt = attr(node, "alt").unwrap_or_default();
         let alt_style = self.text_style(computed);
+        let scale = Vec2::new(
+            natural.width / whole.width(),
+            natural.height / whole.height(),
+        );
+        let labels = svg
+            .as_ref()
+            .map(|(svg, _)| vector::labels(&svg.tree, scale));
+        let labels = labels.unwrap_or_default();
+        let is_small = cols.end - cols.start < 3 || rows.end - rows.start < 2;
         // Icons this small would only be a smudge. Their description may say it better.
-        if cols.end - cols.start < 3 || rows.end - rows.start < 2 {
+        if is_small && labels.is_empty() {
             if alt.chars().map(char_width).sum::<usize>() as i64 <= cols.end - cols.start {
                 self.label(alt, cols.start, rows.start, clip, alt_style);
             }
         } else {
-            let picture = match data {
-                Some(ImageData::Raster(image)) => Some(Picture::from_raster(image)),
-                Some(ImageData::Svg(svg)) => Picture::from_svg(svg, whole.width(), whole.height()),
+            let texts = drawing::place(&labels, natural, whole, &cols, &rows);
+            let picture = match (data, &svg) {
+                (Some(ImageData::Raster(image)), _) => Some(Picture::from_raster(image)),
+                (_, Some((svg, _))) => Picture::from_svg(svg, whole.width(), whole.height()),
                 _ => None,
             };
             if let Some(picture) = picture {
-                self.picture(&picture, whole, shown, clip, &HashSet::new());
+                self.picture(&picture, whole, shown, clip, &cells_of(&texts));
+                self.texts(texts, shown.intersect(clip), computed);
             } else {
                 self.fill(shown.intersect(clip), IMAGE_COLOR);
                 self.label(
@@ -1050,6 +1069,46 @@ impl<'a> Painter<'a> {
         }
         if let Some(action) = self.action_of(node) {
             self.grid.set_action(visible_cols, visible_rows, action);
+        }
+    }
+
+    /// The vector picture to draw in an area, and where all of it goes. That can be more than what is
+    /// shown there, or less.
+    fn vector(&self, node: &Node, svg: &SvgImageData, view: Rect) -> (SvgImageData, Rect) {
+        let (width, height) = (view.width() as f32, view.height() as f32);
+        // One that does not say how large it is depends on the place that it gets.
+        let fitted = (tag(node) == "svg" && !svg.has_own_size())
+            .then(|| self.doc.svg_in(node.id, width, height))
+            .flatten();
+        let svg = fitted.unwrap_or_else(|| svg.clone());
+        let size = natural_size(&svg);
+        let to_view = svg.viewport_transform(width, height);
+        let corner = view.origin() + Vec2::new(to_view.tx.into(), to_view.ty.into());
+        let size = Size::new(
+            size.width * f64::from(to_view.sx),
+            size.height * f64::from(to_view.sy),
+        );
+        (svg, Rect::from_origin_size(corner, size))
+    }
+
+    /// Writes texts over the picture that they belong to.
+    fn texts(&mut self, texts: Vec<Placed<'_>>, visible: Rect, computed: &ComputedValues) {
+        let (cols, rows) = cells(visible);
+        let plain = self.text_style(computed);
+        for text in texts {
+            let around = self.start_piece();
+            for Spot { col, row, c } in text.cells {
+                if cols.contains(&col) && rows.contains(&row) {
+                    let style = Style {
+                        fg: readable(text.label.color, self.grid.background(col, row)),
+                        bold: text.label.is_bold,
+                        italic: text.label.is_italic,
+                        ..plain
+                    };
+                    self.write(col, row, c, style, None);
+                }
+            }
+            self.piece = around;
         }
     }
 
@@ -1107,32 +1166,12 @@ impl<'a> Painter<'a> {
         drawing
             .rows
             .set(Some((visible_rows.start, visible_rows.end)));
-        let texts = drawing.place(whole, &cols, &rows);
-        let behind = texts.iter().flat_map(|text| &text.cells).flat_map(|spot| {
-            let end = spot.col + char_width(spot.c).max(1) as i64;
-            (spot.col..end).map(|col| (col, spot.row))
-        });
-        let behind = behind.collect();
+        let texts = drawing::place(&drawing.labels, drawing.size(), whole, &cols, &rows);
         if let Some(picture) = drawing.picture() {
             let picture = Picture::from_drawing(picture);
-            self.picture(&picture, whole, shown, clip, &behind);
+            self.picture(&picture, whole, shown, clip, &cells_of(&texts));
         }
-        let plain = self.text_style(computed);
-        for text in texts {
-            let around = self.start_piece();
-            for Spot { col, row, c } in text.cells {
-                if visible_cols.contains(&col) && visible_rows.contains(&row) {
-                    let style = Style {
-                        fg: readable(text.label.color, self.grid.background(col, row)),
-                        bold: text.label.is_bold,
-                        italic: text.label.is_italic,
-                        ..plain
-                    };
-                    self.write(col, row, c, style, None);
-                }
-            }
-            self.piece = around;
-        }
+        self.texts(texts, shown.intersect(clip), computed);
         if let Some(action) = self.action_of(node) {
             self.grid.set_action(visible_cols, visible_rows, action);
         }
@@ -1378,6 +1417,17 @@ fn fit_object(fit: ObjectFit, content: Rect, natural: Size) -> Rect {
         ObjectFit::ScaleDown => across.min(down).min(1.0),
     };
     Rect::from_center_size(content.center(), natural * scale)
+}
+
+fn natural_size(svg: &SvgImageData) -> Size {
+    let size = svg.tree.size();
+    Size::new(size.width().into(), size.height().into())
+}
+
+/// The cells that texts go to.
+fn cells_of(texts: &[Placed<'_>]) -> HashSet<(i64, i64)> {
+    let spots = texts.iter().flat_map(|text| &text.cells);
+    spots.flat_map(Spot::cells).collect()
 }
 
 /// The address of the largest version of an image that the page offers.

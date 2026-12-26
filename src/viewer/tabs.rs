@@ -229,6 +229,32 @@ impl Tab {
     }
 }
 
+/// Which tabs the bar shows, and how many cells each of them has.
+pub struct BarLayout {
+    pub count: usize,
+    pub size: usize,
+    pub first: usize,
+    pub fitting: usize,
+}
+
+impl BarLayout {
+    /// The tab at a place, and whether its name is there. An arrow stands for the next one behind it.
+    pub fn at(&self, col: usize) -> Option<(usize, bool)> {
+        let has_arrows = self.fitting < self.count;
+        let end = self.first + self.fitting;
+        let Some(col) = col.checked_sub(has_arrows.into()) else {
+            return Some((self.first.checked_sub(1)?, false));
+        };
+        match self.first + col / self.size {
+            place if place < end => Some((place, true)),
+            _ if has_arrows && end < self.count && col == self.fitting * self.size => {
+                Some((end, false))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Works on what is on its way in the tabs that the user does not see. Gives the place of one that has
 /// it, and what that is.
 pub async fn unseen_loaded(
@@ -468,17 +494,34 @@ impl Viewer {
         let index = tabs.position(|tab| Some(tab.id) == opener);
         let index = index.unwrap_or(self.place.min(self.others.len() - 1));
         let next = self.others.remove(index);
-        let mut tab = std::mem::replace(&mut self.tab, next);
-        if !tab.history.is_empty() {
-            tab.visit(tab.current, false);
-            tab.forget_pages();
-            (tab.loading, tab.find, tab.opener) = (None, None, None);
-            self.closed.push((self.place, tab));
-            let extra = self.closed.len().saturating_sub(MOST_CLOSED);
-            self.closed.drain(..extra);
-        }
+        let tab = std::mem::replace(&mut self.tab, next);
+        self.put_away(tab, self.place);
         self.place = index;
         self.arrive();
+    }
+
+    /// Closes any tab. The user stays where they are if it is another one.
+    pub(super) fn close_tab_at(&mut self, place: usize) {
+        if place == self.place {
+            return self.close_tab();
+        }
+        let index = if place > self.place { place - 1 } else { place };
+        let tab = self.remove_other(index);
+        self.put_away(tab, place);
+        self.fit_page();
+    }
+
+    /// Keeps a closed tab in case the user wants it back.
+    fn put_away(&mut self, mut tab: Tab, place: usize) {
+        if tab.history.is_empty() {
+            return;
+        }
+        tab.visit(tab.current, false);
+        tab.forget_pages();
+        (tab.loading, tab.find, tab.opener) = (None, None, None);
+        self.closed.push((place, tab));
+        let extra = self.closed.len().saturating_sub(MOST_CLOSED);
+        self.closed.drain(..extra);
     }
 
     /// Brings back the tab that the user has closed last.
@@ -521,14 +564,20 @@ impl Viewer {
             Err(message) => self.unread = Some(message),
         }
         if self.others[index].is_empty() {
-            self.others.remove(index);
-            if index < self.place {
-                self.place -= 1;
-            } else if index < self.place + self.opened {
-                self.opened -= 1;
-            }
-            self.fit_rows();
+            self.remove_other(index);
         }
+    }
+
+    /// Takes away a tab that the user does not see.
+    fn remove_other(&mut self, index: usize) -> Tab {
+        let tab = self.others.remove(index);
+        if index < self.place {
+            self.place -= 1;
+        } else if index < self.place + self.opened {
+            self.opened -= 1;
+        }
+        self.fit_rows();
+        tab
     }
 
     /// Ends the pages with scripts in tabs where the user has not been for a long time.
@@ -541,8 +590,8 @@ impl Viewer {
         }
     }
 
-    /// The names of the tabs, as far as there is room for them.
-    pub(super) fn bar(&self) -> String {
+    /// How the bar with the tabs is divided.
+    pub(super) fn bar_layout(&self) -> BarLayout {
         let count = self.count();
         let size = (self.cols / count).clamp(LEAST_COLS, MOST_COLS);
         // The arrows at both ends say that there are more.
@@ -550,7 +599,22 @@ impl Viewer {
             all if all >= count => count,
             _ => (self.cols.saturating_sub(2) / size).max(1),
         };
-        let first = self.place.saturating_sub(fitting / 2).min(count - fitting);
+        BarLayout {
+            count,
+            size: size.min(self.cols),
+            first: self.place.saturating_sub(fitting / 2).min(count - fitting),
+            fitting,
+        }
+    }
+
+    /// The names of the tabs, as far as there is room for them.
+    pub(super) fn bar(&self) -> String {
+        let BarLayout {
+            count,
+            size,
+            first,
+            fitting,
+        } = self.bar_layout();
         let mut out = String::from("\x1b[0m");
         let edge = |has_more: bool, arrow: &'static str| match has_more {
             _ if fitting == count => "",
@@ -571,7 +635,7 @@ impl Viewer {
             } else {
                 "\x1b[0m"
             };
-            let text = fit(&format!("{start}{name} "), size.min(self.cols));
+            let text = fit(&format!("{start}{name} "), size);
             let _ = write!(out, "{style}{text}");
         }
         out.push_str("\x1b[0m");

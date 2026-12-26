@@ -11,7 +11,7 @@ use crate::downloads::size_text;
 use crate::files::{full_path, kind_of};
 use crate::find::{place_in, simplify};
 use crate::prompt::Prompt;
-use crate::screen::{fit, shorten_middle, width};
+use crate::screen::{first_shown, fit, shorten_middle, width};
 use crate::wire::{FileWish, Upload};
 
 /// How large all files together can be that the user chooses at once. Pages with scripts get them
@@ -159,10 +159,15 @@ impl Picker {
 
     /// Opens the folder or takes the file that the user has got to.
     pub fn enter(&mut self) -> Result<Step, String> {
-        let typed = self.prompt.text().trim();
-        if typed.is_empty() {
+        if self.prompt.text().trim().is_empty() {
             return Ok(self.finish());
         }
+        self.take()
+    }
+
+    /// The same if the user points to it.
+    pub fn take(&mut self) -> Result<Step, String> {
+        let typed = self.prompt.text().trim();
         let (path, is_folder) = match self.picked_path() {
             Some(picked) => picked,
             // This has no entry if its name starts with a dot or if the folder is a secret.
@@ -216,7 +221,7 @@ impl Picker {
         let space = cols.saturating_sub(SIZE + 5);
         let names = widest.unwrap_or(0).min(space);
         let folder = full_path(self.folder());
-        let first = (self.picked + 1).saturating_sub(rows);
+        let first = first_shown(self.picked, rows);
         let visible = shown.iter().enumerate().skip(first).take(rows);
         let visible = visible.map(|(index, entry)| {
             let mut chosen = self.chosen.iter();

@@ -26,6 +26,11 @@ pub struct Label {
 }
 
 impl Label {
+    /// Whether a cell of the page is under the label.
+    pub fn covers(&self, row: usize, col: usize) -> bool {
+        self.spot.row == row && (self.col..self.col + self.text.len()).contains(&col)
+    }
+
     /// Draws the label. What the user has typed of it already is faint.
     pub fn write(&self, out: &mut String, typed: &str, scroll: usize) {
         let color = if self.is_second { 46 } else { 43 };

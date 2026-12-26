@@ -433,6 +433,11 @@ impl Grid {
         out.push_str("\x1b[0m");
     }
 
+    /// What can be picked at a place.
+    pub fn action_at(&self, row: usize, col: usize) -> Option<Id> {
+        self.rows.get(row)?.get(col)?.action
+    }
+
     /// The first cell of each action in the given rows, in reading order.
     pub fn actions_in(&self, rows: Range<usize>) -> Vec<Spot> {
         self.spots(rows, |cell| cell.action)

@@ -9,7 +9,7 @@ fn page(url: &str, html: &str, cols: usize) -> Page {
 }
 
 /// A browser of 80x10 cells that shows a 50-row page with two links.
-fn viewer() -> Viewer {
+pub fn viewer() -> Viewer {
     let mut viewer = Viewer::new(80, 10, Loader::forgetful());
     show(&mut viewer, "https://a.test/one", &long_page());
     viewer
@@ -23,7 +23,7 @@ fn long_page() -> String {
     )
 }
 
-fn show(viewer: &mut Viewer, url: &str, html: &str) {
+pub fn show(viewer: &mut Viewer, url: &str, html: &str) {
     viewer.load(
         Request::get(Url::parse(url).unwrap()),
         Target::New,
@@ -38,7 +38,7 @@ fn arrive(viewer: &mut Viewer, page: Page) {
     viewer.loaded(Ok(Visit::Page(Box::new(page))));
 }
 
-fn press(viewer: &mut Viewer, keys: &str) {
+pub fn press(viewer: &mut Viewer, keys: &str) {
     for c in keys.chars() {
         let code = match c {
             '\n' => KeyCode::Enter,
@@ -50,11 +50,11 @@ fn press(viewer: &mut Viewer, keys: &str) {
     }
 }
 
-fn scroll(viewer: &Viewer) -> usize {
+pub fn scroll(viewer: &Viewer) -> usize {
     viewer.tab.history[viewer.tab.current].scroll
 }
 
-fn loading(viewer: &Viewer) -> Option<(&str, Target)> {
+pub fn loading(viewer: &Viewer) -> Option<(&str, Target)> {
     viewer
         .tab
         .loading
@@ -283,17 +283,17 @@ fn page_titles_cannot_send_terminal_commands() {
     assert!(!frame.contains("\x1b]") && !frame.contains('\u{9b}') && !frame.contains("\x1b[31m"));
 }
 
-const FORM: &str = "<title>Form</title><style>*{margin:0}</style><form action=/s>\
+pub const FORM: &str = "<title>Form</title><style>*{margin:0}</style><form action=/s>\
     <input name=q value=a><br><input type=password name=p><br><textarea name=t></textarea><br>\
     <select name=s><option>Red<option>Green<option>Blue</select><br><button>Go</button></form>";
 
-fn form(html: &str) -> Viewer {
+pub fn form(html: &str) -> Viewer {
     let mut viewer = Viewer::new(80, 10, Loader::forgetful());
     show(&mut viewer, "https://a.test/form", html);
     viewer
 }
 
-fn press_key(viewer: &mut Viewer, code: KeyCode) {
+pub fn press_key(viewer: &mut Viewer, code: KeyCode) {
     assert_eq!(viewer.event(Event::Key(code.into())), Flow::Continue);
 }
 
@@ -530,7 +530,7 @@ fn found_places_move_with_the_page() {
 }
 
 /// The first rows on screen, without colors and spaces at the end.
-fn rows(viewer: &Viewer, count: usize) -> Vec<String> {
+pub fn rows(viewer: &Viewer, count: usize) -> Vec<String> {
     let frame = viewer.frame();
     let rows = frame.split(";1H").skip(1).take(count);
     let plain = rows.map(|row| {

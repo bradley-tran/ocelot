@@ -32,14 +32,15 @@ use crate::labels::{self, Label};
 use crate::net::lock;
 use crate::page::frames::{Element, FrameId, FramePlace, News};
 use crate::page::{Allow, Loader, Manner, Page, PictureFile, Visit};
-use crate::paint::Action;
+use crate::paint::{Action, Area};
 use crate::picker::{Picker, Row, Step};
 use crate::prompt::Prompt;
 use crate::refresh::Next;
-use crate::screen::{Screen, fit, shorten_middle, width};
+use crate::screen::{Screen, first_shown, fit, shorten_middle, width};
 use crate::settings::Settings;
 use crate::storage::site_name;
 use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View, Window};
+use mouse::Press;
 use tabs::{Tab, unseen_loaded};
 
 const KEYS: &str = "f:pick  F:in tab  Tab:type  /:find  o:open  s:scripts  H:back  q:quit";
@@ -89,8 +90,9 @@ pub struct Viewer {
     mode: Mode,
     /// What the user has searched for last, maybe on another page.
     last_find: String,
-    /// When the user last pressed a key.
+    /// When the user last pressed a key or used the mouse.
     last_key: Instant,
+    press: Option<Press>,
     /// An image on its way to another program.
     export: Option<Work<()>>,
     exports: Rc<RefCell<Exports>>,
@@ -205,6 +207,31 @@ struct Menu {
     picked: usize,
 }
 
+/// Where the list of a menu is on screen.
+struct MenuArea {
+    rows: Range<usize>,
+    cols: Range<usize>,
+    /// Position of the first choice in it among the ones that are shown.
+    first: usize,
+}
+
+/// What the user is typing in the status bar.
+struct PromptLine<'a> {
+    label: String,
+    prompt: &'a Prompt,
+    /// How many cells there are for it.
+    space: usize,
+    help: String,
+}
+
+/// What the status bar shows if the user is not typing there.
+struct Status {
+    left: String,
+    right: String,
+    /// The names of keys on the right, and where they start.
+    keys: (usize, &'static str),
+}
+
 impl Menu {
     fn shown(&self) -> Vec<&Choice> {
         let filter = self.filter.text().to_lowercase();
@@ -263,6 +290,13 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     viewer.bookmarks = Bookmarks::open(bookmarks);
     viewer.folder = files::downloads_dir().ok();
     viewer.settings = files::config_dir().ok().map(|dir| dir.join("settings"));
+    match Settings::read(viewer.settings.as_deref()) {
+        Ok(settings) if !settings.mouse => {}
+        settings => {
+            screen.listen_to_mouse().map_err(explain)?;
+            viewer.unread = settings.err();
+        }
+    }
     match url {
         Some(url) => viewer.load(Request::get(url), Target::New, Reuse::Allowed),
         None => viewer.ask_address(Prompt::default(), false),
@@ -405,6 +439,7 @@ impl Viewer {
             mode: Mode::Normal,
             last_find: String::new(),
             last_key: Instant::now(),
+            press: None,
             export: None,
             exports: Rc::default(),
             folder: None,
@@ -436,16 +471,7 @@ impl Viewer {
                 let before = self.typed_text();
                 if let Mode::Files(_, picker) = &mut self.mode {
                     picker.paste(&text);
-                } else if let Mode::Address { prompt, .. }
-                | Mode::Find { prompt, .. }
-                | Mode::Bookmarks { filter: prompt, .. }
-                | Mode::Edit { prompt, .. }
-                | Mode::Question {
-                    reply: Some(prompt),
-                    ..
-                }
-                | Mode::Choose(Menu { filter: prompt, .. }) = &mut self.mode
-                {
+                } else if let Some(prompt) = self.prompt() {
                     prompt.insert(&text);
                 }
                 self.tell_text("", before);
@@ -458,9 +484,27 @@ impl Viewer {
                     self.mode = Mode::Normal;
                 }
             }
+            Event::Mouse(event) => return self.mouse(event),
             _ => {}
         }
         Flow::Continue
+    }
+
+    /// What the user is typing.
+    fn prompt(&mut self) -> Option<&mut Prompt> {
+        match &mut self.mode {
+            Mode::Address { prompt, .. }
+            | Mode::Find { prompt, .. }
+            | Mode::Bookmarks { filter: prompt, .. }
+            | Mode::Edit { prompt, .. }
+            | Mode::Question {
+                reply: Some(prompt),
+                ..
+            }
+            | Mode::Files(_, Picker { prompt, .. })
+            | Mode::Choose(Menu { filter: prompt, .. }) => Some(prompt),
+            _ => None,
+        }
     }
 
     fn key(&mut self, key: KeyEvent) -> Flow {
@@ -599,6 +643,10 @@ impl Viewer {
             _ => prompt.key(key),
         }
         self.mode = Mode::Edit { field, prompt };
+        if !self.sees_active() {
+            // The user has scrolled away with the mouse.
+            self.show_active();
+        }
         self.tell_text(&key_name(key), before);
     }
 
@@ -842,6 +890,11 @@ impl Viewer {
                 Ok(Step::Stay)
             }
         };
+        self.file_step(frame, picker, step);
+    }
+
+    /// Goes on with what has come of choosing a file.
+    fn file_step(&mut self, frame: FrameId, picker: Picker, step: Result<Step, String>) {
         match step {
             Ok(Step::Done(files)) => {
                 self.source = picker.folder().to_owned();
@@ -980,17 +1033,20 @@ impl Viewer {
                 self.tab.find = None;
                 self.scroll_to(scroll);
             }
-            KeyCode::Enter => {
-                if let Some(find) = &self.tab.find {
-                    self.last_find = find.text.clone();
-                    self.check_found();
-                }
-            }
+            KeyCode::Enter => self.keep_found(),
             _ => {
                 prompt.key(key);
                 self.mode = Mode::Find { prompt, scroll };
                 self.find_typed();
             }
+        }
+    }
+
+    /// Goes on with what the user has found.
+    fn keep_found(&mut self) {
+        if let Some(find) = &self.tab.find {
+            self.last_find = find.text.clone();
+            self.check_found();
         }
     }
 
@@ -1224,11 +1280,7 @@ impl Viewer {
             KeyCode::Char(c) => {
                 typed.push(c.to_ascii_lowercase());
                 if let Some(label) = hints.iter().find(|label| label.text == typed) {
-                    return match kind {
-                        Hint::Action => self.pick(label.spot),
-                        Hint::Tab => self.pick_in_tab(label.spot),
-                        Hint::Image => self.show_image(label.spot),
-                    };
+                    return self.pick_label(kind, label.spot);
                 }
                 if !hints.iter().any(|label| label.text.starts_with(&typed)) {
                     typed.pop();
@@ -1237,6 +1289,14 @@ impl Viewer {
             _ => {}
         }
         self.mode = Mode::Hints { kind, hints, typed };
+    }
+
+    fn pick_label(&mut self, kind: Hint, spot: Spot) {
+        match kind {
+            Hint::Action => self.pick(spot),
+            Hint::Tab => self.pick_in_tab(spot),
+            Hint::Image => self.show_image(spot),
+        }
     }
 
     /// The request for the page that a link leads to. Gives nothing if this is not a link.
@@ -2008,6 +2068,7 @@ impl Viewer {
     fn refresh(&mut self) {
         let Some(page) = self.page() else { return };
         let shows_found = self.shows_found();
+        let sees_active = self.sees_active();
         let entry = &mut self.tab.history[self.tab.current];
         let before = entry.scroll;
         match page.borrow_mut().refit(self.cols, self.rows, entry.scroll) {
@@ -2016,7 +2077,9 @@ impl Viewer {
         }
         self.follow_found(before, shows_found);
         self.scroll_by(0);
-        self.show_active();
+        if sees_active {
+            self.show_active();
+        }
     }
 
     /// Lays the page in a frame out again after the user has changed it.
@@ -2040,6 +2103,53 @@ impl Viewer {
             Mode::Choose(menu) => Some(menu.select),
             _ => None,
         }
+    }
+
+    /// Where the field or menu is that the user is working in, and which of its rows are on screen.
+    fn active_area(&self) -> Option<(Area, Range<usize>)> {
+        let page = self.page()?;
+        let area = page.borrow().field_area(self.active()?)?.clone();
+        let top = self.tab.history.get(self.tab.current)?.scroll;
+        let rows = area.rows.start.max(top)..area.rows.end.min(top + self.rows);
+        (!rows.is_empty() && !area.cols.is_empty()).then_some((area, rows))
+    }
+
+    fn sees_active(&self) -> bool {
+        self.active_area().is_some()
+    }
+
+    fn is_masked(&self, field: Element) -> bool {
+        matches!(
+            self.control(field),
+            Some(Control::Text { masked: true, .. })
+        )
+    }
+
+    /// Where the list of an open menu is.
+    fn menu_area(&self, menu: &Menu) -> Option<MenuArea> {
+        let page = self.page()?;
+        let page = page.borrow();
+        let top = self.tab.history.get(self.tab.current)?.scroll;
+        let area = page.field_area(menu.select)?;
+        let row = area.rows.start.max(top) - top;
+        if row >= self.rows || area.rows.end <= top {
+            return None;
+        }
+        // Open towards the side that has room.
+        let size = menu.shown().len();
+        let below = self.rows - row - 1;
+        let opens_down = below >= size.min(8) || below >= row;
+        let count = size.min(if opens_down { below } else { row });
+        let start = if opens_down { row + 1 } else { row - count };
+        let widest = menu.choices.iter().map(|choice| width(&choice.label));
+        let cols = (widest.max().unwrap_or(0) + 3).max(area.cols.len());
+        let cols = cols.min(self.cols);
+        let col = area.cols.start.min(self.cols - cols);
+        Some(MenuArea {
+            rows: start..start + count,
+            cols: col..col + cols,
+            first: first_shown(menu.picked, count),
+        })
     }
 
     /// Scrolls to the field or menu that the user is working in, if it is not on screen.
@@ -2159,7 +2269,7 @@ impl Viewer {
         // Leave room for addresses, which are the only thing that some pages have.
         let space = self.cols.saturating_sub(2);
         let titles = widest.unwrap_or(0).min(space * 3 / 5);
-        let first = (picked + 1).saturating_sub(self.rows);
+        let first = first_shown(*picked, self.rows);
         let rows = shown.iter().enumerate().skip(first).take(self.rows);
         let rows = rows.map(|(index, mark)| {
             let (style, faint) = if index == *picked {
@@ -2225,23 +2335,15 @@ impl Viewer {
         let page = self.page()?;
         let page = page.borrow();
         let top = self.tab.history.get(self.tab.current)?.scroll;
-        let area = page.field_area(self.active()?)?;
-        let rows = area.rows.start.max(top)..area.rows.end.min(top + self.rows);
-        if rows.is_empty() || area.cols.is_empty() {
-            return None;
-        }
+        let (area, rows) = self.active_area()?;
         let row = rows.start - top;
         let mut line = |row: usize, col: usize, style: &str, text: &str| {
             let _ = write!(out, "\x1b[{};{}H{style}{text}\x1b[0m", row + 1, col + 1);
         };
         match &self.mode {
             Mode::Edit { field, prompt } => {
-                let is_masked = matches!(
-                    self.control(*field),
-                    Some(Control::Text { masked: true, .. })
-                );
                 let cols = area.cols.len();
-                let view = if is_masked {
+                let view = if self.is_masked(*field) {
                     prompt.masked().view(cols, rows.len())
                 } else {
                     prompt.view(cols, rows.len())
@@ -2257,25 +2359,17 @@ impl Viewer {
                 let shown = menu.shown();
                 let part = page.part(menu.select.frame);
                 let chosen = part.map_or(Vec::new(), |part| part.chosen(menu.select.node));
-                // Open towards the side that has room.
-                let below = self.rows - row - 1;
-                let opens_down = below >= shown.len().min(8) || below >= row;
-                let count = shown.len().min(if opens_down { below } else { row });
-                let start = if opens_down { row + 1 } else { row - count };
-                let first = (menu.picked + 1).saturating_sub(count);
-                let widest = menu.choices.iter().map(|choice| width(&choice.label));
-                let cols = (widest.max().unwrap_or(0) + 3).max(area.cols.len());
-                let cols = cols.min(self.cols);
-                let col = area.cols.start.min(self.cols - cols);
-                for (index, choice) in shown.iter().enumerate().skip(first).take(count) {
+                let list = self.menu_area(menu)?;
+                let shown = shown.iter().enumerate().skip(list.first);
+                for (row, (index, choice)) in list.rows.zip(shown) {
                     let mark = if chosen.contains(&choice.id) {
                         '•'
                     } else {
                         ' '
                     };
                     let style = if index == menu.picked { ACTIVE } else { MENU };
-                    let text = fit(&format!("{mark} {}", choice.label), cols);
-                    line(start + index - first, col, style, &text);
+                    let text = fit(&format!("{mark} {}", choice.label), list.cols.len());
+                    line(row, list.cols.start, style, &text);
                 }
                 None
             }
@@ -2285,31 +2379,60 @@ impl Viewer {
 
     /// Draws the status bar. Gives the row and column of the cursor if it belongs there.
     fn write_status(&self, out: &mut String) -> Option<(usize, usize)> {
-        let question;
+        let Some(line) = self.prompt_line() else {
+            let status = self.status();
+            out.push_str(&status.left);
+            out.push_str(&status.right);
+            out.push_str("\x1b[0m");
+            return None;
+        };
+        let view = line.prompt.view(line.space, 1);
+        let start = width(&line.label);
+        out.push_str(&fit(&line.label, start.min(self.cols)));
+        out.push_str(&fit(&view.lines[0], line.space));
+        out.push_str(&line.help);
+        out.push_str("\x1b[0m");
+        let col = start + view.cursor.1;
+        Some((self.status_row(), col.min(self.cols - 1)))
+    }
+
+    /// How much the user has found.
+    fn count_text(&self) -> String {
         let count = self.tab.find.as_ref().map(|find| match find.current {
             _ if find.found.is_empty() && self.is_loading_frames() => "Still loading ".to_owned(),
             _ if find.found.is_empty() => "Not found ".to_owned(),
             Some(current) => format!("{} of {} ", current + 1, find.found.len()),
             None => format!("{} found ", find.found.len()),
         });
-        let count = count.unwrap_or_default();
-        let prompt = match &self.mode {
+        count.unwrap_or_default()
+    }
+
+    /// What the user is typing in the status bar, unless there is a message.
+    fn prompt_line(&self) -> Option<PromptLine<'_>> {
+        if self.message.is_some() {
+            return None;
+        }
+        let count;
+        let (label, prompt, help): (String, _, _) = match &self.mode {
             Mode::Address { prompt, in_tab } => {
                 let label = if *in_tab {
                     " In a new tab: "
                 } else {
                     " Go to: "
                 };
-                Some((label, prompt, "An address, or words to search for "))
+                (label.into(), prompt, "An address, or words to search for ")
             }
-            Mode::Find { prompt, .. } => Some((" Find: ", prompt, count.as_str())),
+            Mode::Find { prompt, .. } => {
+                count = self.count_text();
+                (" Find: ".into(), prompt, count.as_str())
+            }
             Mode::Question {
                 text,
                 reply: Some(prompt),
                 ..
             } => {
-                question = fit(&format!(" {text} "), (width(text) + 2).min(self.cols / 2));
-                Some((question.as_str(), prompt, ""))
+                let question = fit(&format!(" {text} "), (width(text) + 2).min(self.cols / 2));
+                (question, prompt, "")
             }
             Mode::Choose(menu) => {
                 let help = if self.takes_several(menu.select) {
@@ -2317,7 +2440,7 @@ impl Viewer {
                 } else {
                     "Type to search, Enter to choose, Esc: cancel "
                 };
-                Some((" Choose: ", &menu.filter, help))
+                (" Choose: ".into(), &menu.filter, help)
             }
             Mode::Files(_, picker) => {
                 let help = if picker.wish.several {
@@ -2325,32 +2448,31 @@ impl Viewer {
                 } else {
                     "Tab: complete, Enter to choose, Esc: cancel "
                 };
-                Some((" File: ", &picker.prompt, help))
+                (" File: ".into(), &picker.prompt, help)
             }
-            Mode::Bookmarks { filter, .. } => Some((
-                " Bookmarks: ",
+            Mode::Bookmarks { filter, .. } => (
+                " Bookmarks: ".into(),
                 filter,
                 "Type to search, Enter to open, Delete to remove, Esc: close ",
-            )),
-            _ => None,
+            ),
+            _ => return None,
         };
-        if let (Some((label, prompt, help)), None) = (prompt, &self.message) {
-            // What the user types is more important.
-            let typed = width(label) + width(prompt.text()) + 1;
-            let help = if self.cols >= help.len() + typed.max(30) {
-                help
-            } else {
-                ""
-            };
-            let space = self.cols.saturating_sub(width(label) + help.len());
-            let view = prompt.view(space, 1);
-            out.push_str(&fit(label, width(label).min(self.cols)));
-            out.push_str(&fit(&view.lines[0], space));
-            out.push_str(help);
-            out.push_str("\x1b[0m");
-            let col = width(label) + view.cursor.1;
-            return Some((self.status_row(), col.min(self.cols - 1)));
-        }
+        // What the user types is more important.
+        let typed = width(&label) + width(prompt.text()) + 1;
+        let help = if self.cols >= help.len() + typed.max(30) {
+            help
+        } else {
+            ""
+        };
+        Some(PromptLine {
+            space: self.cols.saturating_sub(width(&label) + help.len()),
+            help: help.into(),
+            label,
+            prompt,
+        })
+    }
+
+    fn status(&self) -> Status {
         let entry = self.tab.history.get(self.tab.current);
         let position = match (entry, self.last_scroll()) {
             (None, _) => String::new(),
@@ -2362,6 +2484,7 @@ impl Viewer {
         let scripts = if is_live { " JS" } else { "" };
         let sent = self.sent().map(|percent| format!(" ↑ {percent}%"));
         let progress = self.saved_part() + &sent.unwrap_or_default();
+        let count = self.count_text();
         let mut right = format!(" {count}{progress}{scripts} {position:>4} ");
         let is_asking = matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_));
         let (keys, enough) = match self.picture(|_| ()) {
@@ -2369,7 +2492,9 @@ impl Viewer {
             None if self.has_bar() => (TAB_KEYS, 110),
             None => (KEYS, 110),
         };
-        if self.cols >= enough && self.message.is_none() && !is_asking {
+        let has_keys = self.cols >= enough && self.message.is_none() && !is_asking;
+        let keys = if has_keys { keys } else { "" };
+        if has_keys {
             right.insert_str(0, &format!("  {keys} "));
         }
         let space = self.cols.saturating_sub(width(&right));
@@ -2417,10 +2542,11 @@ impl Viewer {
         } else {
             "Press o to open an address, or q to quit".into()
         };
-        out.push_str(&fit(&format!(" {left}"), space));
-        out.push_str(&fit(&right, self.cols - space));
-        out.push_str("\x1b[0m");
-        None
+        Status {
+            left: fit(&format!(" {left}"), space),
+            right: fit(&right, self.cols - space),
+            keys: (space + 2, keys),
+        }
     }
 }
 
@@ -2480,6 +2606,7 @@ fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
         .copied()
 }
 
+mod mouse;
 mod tabs;
 
 #[cfg(test)]

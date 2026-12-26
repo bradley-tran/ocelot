@@ -37,6 +37,14 @@ impl Screen {
         Ok(screen)
     }
 
+    /// Lets the user click on things. Terminals only tell where the mouse is while a button is pressed or
+    /// let go, or it would keep Ocelot busy for nothing. To select text, the user has to hold Shift.
+    pub fn listen_to_mouse(&self) -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        out.write_all(b"\x1b[?1000h\x1b[?1006h")?;
+        out.flush()
+    }
+
     /// Shows a frame. The terminal waits for the whole frame, so scrolling does not flicker.
     pub fn show(&self, frame: &str) -> io::Result<()> {
         let mut out = io::stdout().lock();
@@ -49,6 +57,7 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        let _ = io::stdout().write_all(b"\x1b[?1006l\x1b[?1000l");
         let _ = execute!(
             io::stdout(),
             Show,
@@ -62,6 +71,12 @@ impl Drop for Screen {
             eprintln!("{message}");
         }
     }
+}
+
+/// The first entry of a list that is on screen, if there are this many rows for it. The one that the user
+/// has picked can always be seen.
+pub fn first_shown(picked: usize, rows: usize) -> usize {
+    (picked + 1).saturating_sub(rows)
 }
 
 /// Shortens a name in the middle, because the end shows what kind of file it is.

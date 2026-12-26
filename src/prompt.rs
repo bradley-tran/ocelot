@@ -5,7 +5,7 @@ use std::ops::Range;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::cell_font::char_width;
-use crate::screen::width;
+use crate::screen::{first_shown, width};
 
 #[derive(Default)]
 pub struct Prompt {
@@ -113,6 +113,11 @@ impl Prompt {
         let target = current.checked_add_signed(by).and_then(|i| lines.get(i));
         let Some(target) = target else { return };
         let col = width(&self.text[lines[current].start..self.cursor]);
+        self.cursor = self.place_in(target, col);
+    }
+
+    /// The place in the text that belongs to a column of a line.
+    fn place_in(&self, target: &Range<usize>, col: usize) -> usize {
         // Stay before the space that a long line was broken at, as the next line starts after it.
         let is_broken = self.text[target.end..].starts_with(|c| c != '\n');
         let line = &self.text[target.clone()];
@@ -125,7 +130,40 @@ impl Prompt {
             used += char_width(c);
             (used > col).then_some(index)
         });
-        self.cursor = target.start + offset.unwrap_or(end);
+        target.start + offset.unwrap_or(end)
+    }
+
+    /// Puts the cursor in a cell, given as a line and column of a view of this size.
+    pub fn point(&mut self, size: (usize, usize), place: (usize, usize), is_masked: bool) {
+        if is_masked {
+            let mut masked = self.masked();
+            masked.point(size, place, false);
+            let count = masked.text[..masked.cursor].chars().count();
+            let mut chars = self.text.char_indices();
+            self.cursor = chars.nth(count).map_or(self.text.len(), |(index, _)| index);
+            return;
+        }
+        let (cols, rows) = (size.0.max(1), size.1.max(1));
+        let line = if self.multiline {
+            let lines = wrap(&self.text, cols);
+            let first = first_shown(self.line_of_cursor(&lines), rows);
+            lines[(first + place.0).min(lines.len() - 1)].clone()
+        } else {
+            self.start_of_view(cols)..self.text.len()
+        };
+        self.cursor = self.place_in(&line, place.1);
+    }
+
+    /// Where the part of a single line starts that has the cursor in view.
+    fn start_of_view(&self, cols: usize) -> usize {
+        let mut start = 0;
+        for c in self.text[..self.cursor].chars() {
+            if width(&self.text[start..self.cursor]) < cols {
+                break;
+            }
+            start += c.len_utf8();
+        }
+        start
     }
 
     fn line_of_cursor(&self, lines: &[Range<usize>]) -> usize {
@@ -137,13 +175,7 @@ impl Prompt {
     pub fn view(&self, cols: usize, rows: usize) -> View {
         let (cols, rows) = (cols.max(1), rows.max(1));
         if !self.multiline {
-            let mut start = 0;
-            for c in self.text[..self.cursor].chars() {
-                if width(&self.text[start..self.cursor]) < cols {
-                    break;
-                }
-                start += c.len_utf8();
-            }
+            let start = self.start_of_view(cols);
             return View {
                 lines: vec![self.text[start..].to_owned()],
                 cursor: (0, width(&self.text[start..self.cursor])),
@@ -151,7 +183,7 @@ impl Prompt {
         }
         let lines = wrap(&self.text, cols);
         let current = self.line_of_cursor(&lines);
-        let first = (current + 1).saturating_sub(rows);
+        let first = first_shown(current, rows);
         let col = width(&self.text[lines[current].start..self.cursor]);
         View {
             lines: lines
@@ -243,6 +275,29 @@ mod tests {
         assert_eq!(at(&prompt), (1, 3));
         prompt.insert("\r\nx");
         assert_eq!(prompt.text(), "one two\nx\nthree");
+    }
+
+    #[test]
+    fn the_cursor_goes_where_the_user_points() {
+        let point = |prompt: &mut Prompt, size, place, is_masked| {
+            prompt.point(size, place, is_masked);
+            prompt.text()[..prompt.cursor].to_owned()
+        };
+        let mut prompt = Prompt::new("margay cat".into());
+        assert_eq!(point(&mut prompt, (20, 1), (0, 3), false), "mar");
+        assert_eq!(point(&mut prompt, (20, 1), (0, 15), false), "margay cat");
+        // Only the end of it is in view now.
+        assert_eq!(point(&mut prompt, (5, 1), (0, 0), false), "margay");
+        let mut secret = Prompt::new("日本đó".into());
+        assert_eq!(point(&mut secret, (20, 1), (0, 3), true), "日本đ");
+        assert_eq!(point(&mut secret, (20, 1), (0, 9), true), "日本đó");
+        let mut lines = Prompt::multiline("one two\nthree\n日本".into());
+        assert_eq!(point(&mut lines, (5, 2), (0, 2), false), "one two\nth");
+        assert_eq!(
+            point(&mut lines, (5, 9), (3, 3), false),
+            "one two\nthree\n日"
+        );
+        assert_eq!(point(&mut lines, (5, 9), (8, 0), false), "one two\nthree\n");
     }
 
     #[test]

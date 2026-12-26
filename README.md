@@ -62,6 +62,19 @@ To print a page as colored text instead, with `--js` to run its scripts first:
 cargo run -- --dump --color news.ycombinator.com | less -R
 ```
 
+### Mouse
+
+| Mouse | Action |
+|---|---|
+| Click | Follow a link, use a button or menu, or type in a field from there on |
+| Middle click, `Ctrl` and click | Open a link in a new tab behind the page |
+| Click on a tab | Go to it. A middle click closes it |
+| Click on the status bar | Change the address, or do what it says there, such as `H:back` or `y: yes` |
+| Wheel | Scroll, or move in a list |
+
+Hold `Shift` to select text with the mouse, as in any program that uses it. If you would rather select text
+without that, turn the mouse off in the [settings](#settings).
+
 ### Tabs
 
 Press `F` instead of `f` to open a link in a tab of its own, while you stay where you are. That way you can
@@ -73,7 +86,7 @@ bookmarks, `Alt+Enter` does the same. When you close such a tab with `x`, you ge
 from. `X` brings back up to ten closed tabs, one after the other, each with the pages that you can go back
 to.
 
-Pages in the other tabs load while you read, and pause for a moment whenever you press a key. When they have
+Pages in the other tabs load while you read, and pause for a moment whenever you do something. When they have
 loaded, they stand still until you go there. If more than eight tabs that you do not see have pages with
 scripts, Ocelot ends the one that you have not visited for the longest time, and loads it again when you go
 there. It never does that to a page where you have entered something.
@@ -90,14 +103,23 @@ Words that could be an address, such as `readme.md`, need a question mark before
 computer in your own network needs a slash or a port after its name: `nas/`. Paths of files are never
 sent to a search engine.
 
-To use another search engine, write its address into `~/.config/ocelot/settings`, or
-`$XDG_CONFIG_HOME/ocelot/settings` if that is set, with `%s` in place of the words. You have to make this
-file yourself, and changes have an effect at once:
+To use another search engine, write its address into the [settings](#settings).
+
+### Settings
+
+You can write what you want to be different into the file `~/.config/ocelot/settings`, or
+`$XDG_CONFIG_HOME/ocelot/settings` if that is set. You have to make this file yourself:
 
 ```
-# Works without scripts, but blocks you for a while after many searches in a short time.
+# The address of a search, with %s in place of the words. This one works without scripts, but blocks you
+# for a while after many searches in a short time.
 search = https://search.brave.com/search?q=%s
+
+# Leaves the mouse to the terminal.
+mouse = off
 ```
+
+Another search engine is used at once, and the mouse changes the next time you start Ocelot.
 
 ### Pictures and other files
 

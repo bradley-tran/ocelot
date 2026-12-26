@@ -97,6 +97,12 @@ Keys:
   Esc                Stop loading or going on, end the search, or stop saving files
   q                  Quit
 
+With the mouse:
+  Click              Pick a link, field, button, tab, or something that the status bar names
+  Middle click       Open a link in a new tab behind the page, or close a tab
+  Wheel              Scroll
+  Shift              Hold it to select text. With \"mouse = off\" in the settings, you do not need it
+
 In the address prompt and in the bookmarks:
   Alt+Enter          Open the page in a new tab
 

@@ -95,12 +95,38 @@ fn hints_ignore_letters_that_match_nothing() {
 }
 
 #[test]
-fn hint_labels_are_unique_and_the_same_length() {
-    for count in [1, 14, 15, 196, 197, 500] {
-        let labels = hint_labels(count);
-        let unique: std::collections::HashSet<_> = labels.iter().collect();
-        assert_eq!((labels.len(), unique.len()), (count, count));
-        assert!(labels.iter().all(|label| label.len() == labels[0].len()));
+fn all_hints_can_be_read() {
+    let mut viewer = viewer();
+    let story = |row: usize| {
+        format!(
+            "<div>{row}.<a href=/v{row}>^</a><a href=/s{row}>Story</a> <a href=/a{row}>A</a></div>"
+        )
+    };
+    let stories: String = (1..=9).map(story).collect();
+    let html = format!("<style>* {{ margin: 0 }}</style>{stories}");
+    show(&mut viewer, "https://a.test/", &html);
+    press(&mut viewer, "jf");
+    let frame = viewer.frame();
+    let mut screen = vec![vec!['.'; 80]; 10];
+    for part in frame.split("\x1b[0;1;30;4").skip(1) {
+        let before = &frame[..part.as_ptr() as usize - frame.as_ptr() as usize];
+        let place = before.rsplit("\x1b[").nth(1).unwrap();
+        let (row, col) = place.trim_end_matches('H').split_once(';').unwrap();
+        let (row, col): (usize, usize) = (row.parse().unwrap(), col.parse().unwrap());
+        let text = part.split("\x1b[22;1m").nth(1).unwrap();
+        for (place, c) in text.split('\x1b').next().unwrap().chars().enumerate() {
+            screen[row - 1][col - 1 + place] = c;
+        }
+    }
+    let rows: Vec<String> = screen.iter().map(|row| row.iter().collect()).collect();
+    assert!(rows[0].starts_with("SS.SA....SD."), "{rows:#?}");
+    let Mode::Hints { hints, .. } = &viewer.mode else {
+        panic!("no labels");
+    };
+    assert_eq!(hints.len(), 27);
+    for label in hints {
+        let text = label.text.to_ascii_uppercase();
+        assert!(rows[label.spot.row].contains(&text), "{text} {rows:#?}");
     }
 }
 

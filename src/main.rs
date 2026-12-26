@@ -17,6 +17,7 @@ mod forms;
 mod grid;
 mod hiding;
 mod icons;
+mod labels;
 mod live;
 mod net;
 mod page;

@@ -28,6 +28,7 @@ use crate::find::{self, Found};
 use crate::forms::{self, Choice, Control};
 use crate::grid::Spot;
 use crate::icons;
+use crate::labels::{self, Label};
 use crate::net::lock;
 use crate::page::frames::{Element, FrameId, FramePlace, News};
 use crate::page::{Allow, Loader, Manner, Page, PictureFile, Visit};
@@ -63,8 +64,6 @@ const NO_FOLDER: &str = "There is no folder to save this file in";
 const PROGRESS: Duration = Duration::from_millis(500);
 /// How long it takes at most until the page around a frame has made room for what has arrived in there.
 const SETTLING: Duration = Duration::from_secs(1);
-/// Letters for link labels, with the ones that are easiest to reach first.
-const HINT_LETTERS: &[u8] = b"sadfjklewcmpgh";
 /// Pages further than this from the current one in the history are loaded again when visited,
 /// because a laid-out page takes a lot of memory.
 const KEPT_PAGES: usize = 5;
@@ -134,7 +133,7 @@ enum Mode {
     Normal,
     Hints {
         kind: Hint,
-        hints: Vec<(String, Spot)>,
+        hints: Vec<Label>,
         typed: String,
     },
     Address {
@@ -1208,7 +1207,7 @@ impl Viewer {
             self.message = Some(nothing.into());
             return;
         }
-        let hints = hint_labels(spots.len()).into_iter().zip(spots).collect();
+        let hints = labels::label(&spots, self.cols);
         self.mode = Mode::Hints {
             kind,
             hints,
@@ -1216,13 +1215,7 @@ impl Viewer {
         };
     }
 
-    fn hint_key(
-        &mut self,
-        key: KeyEvent,
-        kind: Hint,
-        hints: Vec<(String, Spot)>,
-        mut typed: String,
-    ) {
+    fn hint_key(&mut self, key: KeyEvent, kind: Hint, hints: Vec<Label>, mut typed: String) {
         match key.code {
             KeyCode::Esc => return,
             KeyCode::Backspace => {
@@ -1230,14 +1223,14 @@ impl Viewer {
             }
             KeyCode::Char(c) => {
                 typed.push(c.to_ascii_lowercase());
-                if let Some((_, spot)) = hints.iter().find(|(label, _)| *label == typed) {
+                if let Some(label) = hints.iter().find(|label| label.text == typed) {
                     return match kind {
-                        Hint::Action => self.pick(*spot),
-                        Hint::Tab => self.pick_in_tab(*spot),
-                        Hint::Image => self.show_image(*spot),
+                        Hint::Action => self.pick(label.spot),
+                        Hint::Tab => self.pick_in_tab(label.spot),
+                        Hint::Image => self.show_image(label.spot),
                     };
                 }
-                if !hints.iter().any(|(label, _)| label.starts_with(&typed)) {
+                if !hints.iter().any(|label| label.text.starts_with(&typed)) {
                     typed.pop();
                 }
             }
@@ -2135,17 +2128,8 @@ impl Viewer {
         }
         self.write_found(&mut out);
         if let (Mode::Hints { hints, typed, .. }, Some(entry)) = (&self.mode, entry) {
-            for (label, spot) in hints.iter().filter(|(label, _)| label.starts_with(typed)) {
-                // Keep labels at the right edge from wrapping onto the next row.
-                let col = spot.col.min(self.cols.saturating_sub(label.len()));
-                let rest = label[typed.len()..].to_ascii_uppercase();
-                let _ = write!(
-                    out,
-                    "\x1b[{};{}H\x1b[0;1;30;43m\x1b[2m{}\x1b[22;1m{rest}\x1b[0m",
-                    spot.row - entry.scroll + 1,
-                    col + 1,
-                    typed.to_ascii_uppercase(),
-                );
+            for label in hints.iter().filter(|label| label.text.starts_with(typed)) {
+                label.write(&mut out, typed, entry.scroll);
             }
         }
         let field_cursor = self.write_active(&mut out);
@@ -2494,24 +2478,6 @@ fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
         .get(fragment)
         .or_else(|| anchors.get(&decoded))
         .copied()
-}
-
-/// Labels of equal length, so that no label is the start of another.
-fn hint_labels(count: usize) -> Vec<String> {
-    let base = HINT_LETTERS.len();
-    let mut length = 1;
-    while base.pow(length) < count {
-        length += 1;
-    }
-    let letter = |index: usize, place: u32| HINT_LETTERS[index / base.pow(place) % base] as char;
-    (0..count)
-        .map(|index| {
-            (0..length)
-                .rev()
-                .map(|place| letter(index, place))
-                .collect()
-        })
-        .collect()
 }
 
 mod tabs;

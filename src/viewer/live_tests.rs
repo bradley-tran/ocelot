@@ -113,9 +113,9 @@ impl Session {
         let col = width(&line[..line.find(text).unwrap()]);
         let label = hints
             .iter()
-            .filter(|(_, spot)| spot.row == row && spot.col <= col)
-            .max_by_key(|(_, spot)| spot.col)
-            .map(|(label, _)| label.clone());
+            .filter(|label| label.spot.row == row && label.spot.col <= col)
+            .max_by_key(|label| label.spot.col)
+            .map(|label| label.text.clone());
         self.press(&label.unwrap());
     }
 

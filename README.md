@@ -46,6 +46,9 @@ A search starts while you type. `Enter` keeps it, and `Esc` goes back to where y
 make no difference, and accents only count if you type them: `ha noi` finds `Hà Nội`, but `hà` does not
 find `ha`. After you open another page, `n` searches there for the same text.
 
+A label is at the start of what it belongs to. Where links are too close together for that, the labels move
+a little to the side, and they are yellow and cyan in turn if there is no space between them.
+
 While you type in a field, `Enter` sends the form, `Tab` and `Shift+Tab` go to the next or previous
 field, and `Esc` goes back to the page and keeps the text. In a menu, type to search, use the arrows
 to move, and press `Enter` to choose.

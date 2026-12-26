@@ -82,14 +82,23 @@ const documentIn = (el) => {
 
 /** The address of a window around this one, if it belongs to the same site. */
 const addressAround = (kind) => host.places?.at(kind === "parent" ? 0 : kind === "top" ? -1 : host.places.length) ?? null;
+/** What this page knows about windows that it has opened, and about the one that has opened its own. */
+const glimpses = new Map(), opened = new Set();
+const glimpse = (kind, name, state, address) => { glimpses.set(`${kind} ${name}`, { state, address }); };
+/** The address of such a window, if this page may know it. */
+const addressThere = (kind, name) => {
+  const { state, address } = glimpses.get(`${kind} ${name}`) ?? { state: "empty" };
+  return state === "empty" ? "about:blank" : state === "address" ? address : null;
+};
 /** Another window. Unless it belongs to an empty frame, scripts only get to use a few things of it. */
 const makeWindow = (kind, name, el = null) => {
-  let isClosed = false;
-  const isOpen = () => !isClosed && (!el || el.isConnected), isEmpty = () => el !== null && isEmptyFrame(el);
+  const isApart = kind === "opened" || kind === "opener";
+  const isOpen = () => (el ? el.isConnected : glimpses.get(`${kind} ${name}`)?.state !== "closed"), isEmpty = () => el !== null && isEmptyFrame(el);
   const place = new Proxy({}, {
     get(_, key) {
       if (key === "assign" || key === "replace") return (url) => goThere(url, key === "replace", kind, name);
-      const url = isEmpty() ? "about:blank" : el ? null : addressAround(kind);
+      const url = isEmpty() ? "about:blank" : el ? null : isApart ? addressThere(kind, name) : addressAround(kind);
+      if (key === "reload" && isApart && url !== null) return () => goThere(url, true, kind, name);
       if (url !== null) return key === "toString" ? () => url : new URL(url)[key];
       return typeof key === "symbol" ? undefined : forbidden(key);
     },
@@ -97,8 +106,12 @@ const makeWindow = (kind, name, el = null) => {
   });
   const members = {
     postMessage(data, options, transfer) { if (isOpen()) sendMessage(kind, name, data, options, transfer); },
-    // The user closes the tab. They are there now, and not here.
-    close() { if (kind === "named") isClosed = true; }, focus() {}, blur() {}, opener: null,
+    close() {
+      if (kind !== "opened" || !isOpen()) return;
+      glimpse(kind, name, "closed", "");
+      host.shut(kind, name);
+    },
+    focus() {}, blur() {}, opener: null,
     get closed() { return !isOpen(); },
     get location() { return place; },
     get length() { return 0; },
@@ -188,8 +201,8 @@ const frameWaits = (id) => {
   if (el) frameOf(el).wish = null;
 };
 /** A script of another window has sent a message. */
-const posted = (kind, number, site, text, bytes) => {
-  const source = kind === "own" ? g : kind === "inside" ? wrap(number)?.contentWindow : windowOf(kind, kind === "other" ? String(number) : "");
+const posted = (kind, name, site, text, bytes) => {
+  const source = kind === "own" ? g : kind === "inside" ? wrap(Number(name))?.contentWindow : windowOf(kind, name);
   dispatch(g, new MessageEvent("message", { data: unship(text, bytes, []).data, origin: site, source: source ?? null }));
 };
 
@@ -199,7 +212,7 @@ const leaveFrame = (el) => { frameOf(el).isAway = true; };
 const windowFor = (el) => {
   const name = host.window_of(el[ID]), frame = frameNamed(name);
   if (frame) return ["inside", String(frame[ID])];
-  return isOwnName(name) ? ["own", ""] : ["named", name];
+  return isOwnName(name) ? ["own", ""] : [opened.has(name) ? "opened" : "named", name];
 };
 /** Whether a name means the window of this page. */
 const isOwnName = (name) => name === "" || name === g.name || /^_self$/i.test(name) || (!host.around && /^_(parent|top)$/i.test(name));
@@ -228,14 +241,24 @@ const openWindow = (url, name, features) => {
   if (frame) { show("inside", String(frame[ID])); return frame.contentWindow; }
   if (!isBlank && isOwnName(name)) { show("own"); return g; }
   if (!mayOpen()) return null;
+  if (features.toLowerCase().split(/[\s,]+/).some((word) => /^no(opener|referrer)(=(?!0$|no$|false$).*)?$/.test(word))) {
+    show("named", isBlank ? "_blank" : name);
+    return null;
+  }
   // Scripts can only tell it from others that have no name if it gets one.
   const id = isBlank ? `_blank ${crypto.randomUUID()}` : name;
-  show("named", id);
-  const isAlone = features.toLowerCase().split(/[\s,]+/).some((word) => /^no(opener|referrer)(=(?!0$|no$|false$).*)?$/.test(word));
-  return isAlone ? null : windowOf("named", id);
+  opened.add(id);
+  if (glimpses.get(`opened ${id}`)?.state === "closed") glimpses.delete(`opened ${id}`);
+  show("opened", id);
+  return windowOf("opened", id);
 };
 Object.defineProperty(g, "length", { get: () => host.find_all(document[ID], FRAMES).length, set(value) { Object.defineProperty(g, "length", { value, writable: true, configurable: true }); }, configurable: true });
 if (host.around) {
   for (const name of ["top", "parent"]) Object.defineProperty(g, name, { value: windowOf(name), writable: name !== "top", configurable: true, enumerable: true });
   g.name = host.frame_name;
+}
+if (host.opener) {
+  glimpse("opener", "", ...host.opener);
+  g.opener = windowOf("opener");
+  if (!host.window_name.startsWith("_blank")) g.name = host.window_name;
 }

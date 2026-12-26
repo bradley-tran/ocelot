@@ -26,7 +26,9 @@ use crate::reach::{OwnNetwork, is_local};
 use crate::sockets::Handshake;
 use crate::storage::site_name;
 use crate::uploads::Sent;
-use crate::wire::{Answer, Connect, Credentials, Fetch, Kind, Listen, Purpose, Reuse, SocketNews};
+use crate::wire::{
+    Answer, Connect, Credentials, Fetch, Glimpse, Kind, Listen, Purpose, Reuse, SocketNews,
+};
 
 /// How long a server may take to send the next part of an answer.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -93,6 +95,50 @@ const PUBLIC: [HeaderName; 7] = [
 /// Why a page does not get something that is on the lists of ads and trackers.
 pub const BLOCKED: &str = "blocked as an ad or tracker";
 
+/// What a server says about the ties of its page with others that have opened its window or that are in
+/// windows which it opens. Browsers know this as `Cross-Origin-Opener-Policy`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ties {
+    Any,
+    /// Only to windows that it opens itself.
+    Opened,
+    /// Only to pages of the same site that say the same.
+    Own,
+    /// The same as `Opened`, but not even pages of the same site can open it and keep a tie to it.
+    Fresh,
+}
+
+impl Ties {
+    pub fn parse(header: &str) -> Self {
+        match header.split(';').next().unwrap_or_default().trim() {
+            "same-origin" | "same-origin-plus-COEP" => Self::Own,
+            "same-origin-allow-popups" => Self::Opened,
+            "noopener-allow-popups" => Self::Fresh,
+            _ => Self::Any,
+        }
+    }
+}
+
+/// A page as far as its ties to other windows are concerned.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Stance {
+    pub origin: String,
+    pub ties: Ties,
+}
+
+impl Stance {
+    /// Whether a window keeps its ties when it goes from this page to another one. If that `is_first`,
+    /// this one is the page that has opened the window.
+    pub fn leads_to(&self, next: &Self, is_first: bool) -> bool {
+        match (self.ties, next.ties) {
+            (_, Ties::Fresh) => false,
+            (Ties::Any, Ties::Any) => true,
+            (Ties::Opened | Ties::Fresh, Ties::Any) => is_first,
+            (one, other) => one == other && self.origin == next.origin,
+        }
+    }
+}
+
 /// A page that asks for something.
 #[derive(Clone)]
 pub struct Asker {
@@ -127,6 +173,16 @@ impl Asker {
 
     pub fn jar<'a>(&'a self, client: &'a Client) -> &'a Jar {
         self.jar.as_deref().unwrap_or(client.jar())
+    }
+
+    /// What another page may know about this one.
+    pub fn seen_by(&self, other: &Self) -> Glimpse {
+        let origin = self.origin();
+        if origin == other.origin() && origin != "null" {
+            Glimpse::Address(self.page.to_string())
+        } else {
+            Glimpse::Hidden
+        }
     }
 
     /// The site of the page, as others get to know it.

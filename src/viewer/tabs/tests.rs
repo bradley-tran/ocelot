@@ -258,9 +258,7 @@ fn links_can_ask_for_a_tab_in_front() {
         session.until("a message", |viewer| viewer.message.is_some());
         assert_eq!(place(&session), (1, 5));
         session.pick("Missing");
-        session.until("the tab", |viewer| viewer.count() == 6);
-        assert_eq!(place(&session), (2, 6));
-        // Nothing comes of it, so the user is back where they were.
+        // Nothing comes of the tab, so the user is back where they were, maybe before anybody can see it.
         session.until_shown("404");
         assert!(screen(&session.viewer).contains("front page"));
         assert_eq!(place(&session), (1, 5));
@@ -1067,6 +1065,7 @@ fn with_titles(cols: u16, rows: u16, titles: &[&str]) -> Viewer {
             viewer
                 .others
                 .push(std::mem::replace(&mut viewer.tab, Tab::new()));
+            viewer.tab.presence = Presence::Shown;
             viewer.place += 1;
         }
         let url = Url::parse("https://www.a.test/page").unwrap();
@@ -1075,7 +1074,7 @@ fn with_titles(cols: u16, rows: u16, titles: &[&str]) -> Viewer {
         let mut doc = crate::page::parse(&html.into(), cols.into(), rows.into(), base, None, "");
         doc.resolve_at_time_origin();
         let page = Page::new(url, doc, cols.into()).unwrap();
-        viewer.tab.take_in(page, Target::New, true);
+        viewer.tab.take_in(page, Target::New);
     }
     viewer.fit_rows();
     viewer
@@ -1150,6 +1149,7 @@ fn work_in_the_background_waits_for_the_user() {
             target: Target::New,
             page: Box::pin(async { Err("nothing".into()) }),
             wanted: None,
+            caller: None,
         });
         let start = Instant::now();
         let (index, _) = unseen_loaded(&mut tabs, start).await;

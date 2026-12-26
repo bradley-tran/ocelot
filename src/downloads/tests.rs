@@ -14,6 +14,7 @@ fn response(address: &str, kind: &str, disposition: &str) -> Response {
         is_local: false,
         disposition: disposition.into(),
         refresh: None,
+        ties: crate::policy::Ties::Any,
     }
 }
 

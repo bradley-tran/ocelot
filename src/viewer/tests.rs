@@ -670,6 +670,7 @@ fn offer(viewer: &mut Viewer, name: &str) {
         is_local: false,
         disposition: String::new(),
         refresh: None,
+        ties: crate::policy::Ties::Any,
     };
     viewer.loaded(Ok(Visit::File(Box::new(Offer::new(response, None)))));
     viewer.give_news();

@@ -32,7 +32,7 @@ use crate::icons;
 use crate::labels::{self, Label};
 use crate::net::lock;
 use crate::page::frames::{Element, FrameId, FramePlace, Goal, News};
-use crate::page::{Allow, Loader, Manner, Page, PictureFile, Visit};
+use crate::page::{Allow, Caller, Loader, Manner, Page, PictureFile, Visit};
 use crate::paint::{Action, Area};
 use crate::picker::{Picker, Row, Step};
 use crate::prompt::Prompt;
@@ -43,7 +43,8 @@ use crate::settings::Settings;
 use crate::storage::site_name;
 use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View, Window};
 use mouse::Press;
-use tabs::{Tab, unseen_loaded};
+use tabs::{Presence, Tab, unseen_loaded};
+use ties::awake_news;
 
 const KEYS: &str = "f:pick  F:in tab  Tab:type  /:find  o:open  s:scripts  H:back  q:quit";
 /// The same if there are several tabs.
@@ -266,6 +267,8 @@ struct Loading {
     page: Work<Visit>,
     /// Ends the loading early if the user wants to see what there is.
     wanted: Option<Rc<Notify>>,
+    /// The page that has opened the tab, if the new one may know it.
+    caller: Option<Caller>,
 }
 
 type Work<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
@@ -333,6 +336,7 @@ async fn browse(
     // Since when there has been something that is not written down.
     let mut unsaved: Option<Instant> = None;
     loop {
+        viewer.tend_ties();
         viewer.give_news();
         viewer.tell_scroll();
         viewer.go_on_finding();
@@ -340,6 +344,7 @@ async fn browse(
         let page = viewer.changing_page();
         let shown = viewer.page();
         let can_listen = page.is_some() && viewer.can_listen();
+        let awake = viewer.awake_pages();
         let can_notice = viewer.can_notice();
         let uploads = viewer.loader.uploads();
         let has_progress = viewer.is_busy()
@@ -383,6 +388,9 @@ async fn browse(
             () = sleep(PROGRESS), if has_progress => {}
             () = uploads.started() => {}
             (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
+            (tab, frame, news) = awake_news(awake) => {
+                viewer.take_awake_news(tab, frame, news);
+            }
             request = page_leaves(shown, is_idle) => viewer.go_on(request),
             () = late_images(page, refresh_at) => {
                 viewer.refresh();
@@ -526,6 +534,7 @@ impl Viewer {
             height: 0,
             rows: 0,
         };
+        viewer.tab.presence = Presence::Shown;
         viewer.resize(cols, rows);
         viewer
     }
@@ -872,7 +881,8 @@ impl Viewer {
             Some(Ok((request, window))) => match self.goal(control.frame, window) {
                 Goal::Frame(0) => self.load(request, Target::New, Reuse::Allowed),
                 Goal::Frame(frame) => self.go_in_frame(control.frame, frame, request),
-                Goal::New(name) => self.open_window(&name, request),
+                Goal::New { name, .. } => self.open_window(&name, request, None, false),
+                Goal::Opener => {}
             },
             Some(Err(message)) => self.message = Some(message),
             None => {}
@@ -1415,7 +1425,10 @@ impl Viewer {
             Action::Open { window, .. } => match (self.link(spot), self.goal(frame, window)) {
                 (Some(Ok(request)), Goal::Frame(0)) => self.go_to(request),
                 (Some(Ok(request)), Goal::Frame(to)) => self.go_in_frame(frame, to, request),
-                (Some(Ok(request)), Goal::New(name)) => self.open_window(&name, request),
+                (Some(Ok(request)), Goal::New { name, .. }) => {
+                    self.open_window(&name, request, None, false);
+                }
+                (Some(Ok(_)), Goal::Opener) => {}
                 (Some(Err(message)), _) => self.message = Some(message),
                 (None, _) => {}
             },
@@ -1475,6 +1488,8 @@ impl Viewer {
         if in_tab {
             self.open_tab(Request::get(url), true, None);
         } else {
+            // This has nothing to do with the page that has opened the tab.
+            self.cut_ties(self.tab.id);
             self.open(url);
         }
     }
@@ -1530,11 +1545,12 @@ impl Viewer {
     }
 
     fn load(&mut self, request: Request, target: Target, reuse: Reuse) {
-        self.tab.loading = Some(self.loading(request, target, reuse));
+        self.tab.loading = Some(self.loading(&self.tab, request, target, reuse));
     }
 
-    fn loading(&self, request: Request, target: Target, reuse: Reuse) -> Loading {
-        let manner = self.manner(reuse);
+    /// Loads a page for a tab.
+    fn loading(&self, tab: &Tab, request: Request, target: Target, reuse: Reuse) -> Loading {
+        let (manner, caller) = (self.manner(reuse), self.caller_of(tab));
         Loading {
             url: request.url.clone(),
             label: if request.method == Method::POST {
@@ -1543,8 +1559,9 @@ impl Viewer {
                 "Loading"
             },
             target,
-            page: Box::pin(self.loader.clone().visit(request, manner)),
+            page: Box::pin(self.loader.clone().visit(request, manner, caller.clone())),
             wanted: None,
+            caller,
         }
     }
 
@@ -1678,7 +1695,12 @@ impl Viewer {
                         page.borrow_mut().send_frame(frame, to, request, false);
                     }
                     Ok(Some((Goal::Frame(to), request))) => self.go_in_frame(frame, to, request),
-                    Ok(Some((Goal::New(name), request))) => self.open_window(&name, request),
+                    Ok(Some((Goal::New { name, is_tied }, request))) => {
+                        self.open_window(&name, request, Some((frame, is_tied)), is_replacement);
+                    }
+                    Ok(Some((Goal::Opener, request))) => {
+                        self.steer_opener(self.tab.id, request, is_replacement);
+                    }
                     Ok(None) => {}
                     Err(message) => self.message = Some(message),
                 }
@@ -1688,27 +1710,12 @@ impl Viewer {
                 url,
                 is_replacement,
             } => {
-                let Ok(url) = Url::parse(&url) else { return };
-                page.borrow_mut().url = url.clone();
-                let own = self.tab.history.iter().filter(|entry| {
-                    let other = entry.page.as_ref();
-                    other.is_some_and(|other| Rc::ptr_eq(other, &page))
-                });
-                if is_replacement || own.count() >= MAX_ENTRIES {
-                    let entry = &mut self.tab.history[self.tab.current];
-                    (entry.url, entry.state) = (url, state);
-                } else {
-                    let scroll = self.tab.history[self.tab.current].scroll;
-                    self.push(Entry {
-                        url,
-                        page: Some(page),
-                        scroll,
-                        is_answer: false,
-                        state,
-                        frames: Vec::new(),
-                    });
+                if self.tab.enter(&page, state, &url, is_replacement) {
+                    self.fit_page();
                 }
             }
+            FromPage::Post(post) => self.deliver(self.tab.id, frame, post),
+            FromPage::Close(window) => self.close_window(self.tab.id, frame, &window),
             FromPage::Go(steps) => {
                 let target = self.tab.current.checked_add_signed(steps as isize);
                 if target.is_some_and(|target| target < self.tab.history.len()) {
@@ -2047,7 +2054,7 @@ impl Viewer {
             }
         };
         if loading.target == Target::Back {
-            self.tab.take_in(page, loading.target, true);
+            self.tab.take_in(page, loading.target);
             return self.fit_page();
         }
         self.leave_page();
@@ -2055,7 +2062,7 @@ impl Viewer {
         if let Some(note) = self.about(&page) {
             self.message = Some(note);
         }
-        self.tab.take_in(page, loading.target, true);
+        self.tab.take_in(page, loading.target);
         self.fit_page();
     }
 
@@ -2091,7 +2098,7 @@ impl Viewer {
     }
 
     fn push(&mut self, entry: Entry) {
-        self.tab.push(entry, true);
+        self.tab.push(entry);
         self.fit_page();
     }
 
@@ -2142,7 +2149,7 @@ impl Viewer {
     }
 
     fn visit(&mut self, index: usize) {
-        self.tab.visit(index, true);
+        self.tab.visit(index);
         self.fit_page();
     }
 
@@ -2710,6 +2717,7 @@ fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
 
 mod mouse;
 mod tabs;
+mod ties;
 
 #[cfg(test)]
 mod frame_tests;

@@ -342,22 +342,37 @@ impl Running {
             }
             ToPage::Posted(posted) => {
                 self.engine.call::<_, ()>("posted", |ctx| {
-                    let (kind, number) = match posted.from {
-                        Window::Own | Window::Named(_) => ("own", 0.0),
-                        Window::Parent => ("parent", 0.0),
-                        Window::Top => ("top", 0.0),
-                        Window::Inside(node) => ("inside", node.as_u64() as f64),
-                        Window::Other(number) => ("other", f64::from(number)),
+                    let (kind, name) = match posted.from {
+                        Window::Own | Window::Named(_) => ("own", String::new()),
+                        Window::Parent => ("parent", String::new()),
+                        Window::Top => ("top", String::new()),
+                        Window::Inside(node) => ("inside", node.as_u64().to_string()),
+                        Window::Other(number) => ("other", number.to_string()),
+                        Window::Opener => ("opener", String::new()),
+                        Window::Opened(name) => ("opened", name),
                     };
                     Ok(vec![
                         kind.into_js(ctx)?,
-                        number.into_js(ctx)?,
+                        name.into_js(ctx)?,
                         posted.site.into_js(ctx)?,
                         posted.text.into_js(ctx)?,
                         ArrayBuffer::new(ctx.clone(), posted.bytes)?.into_js(ctx)?,
                     ])
                 });
                 // Pages say a lot to each other that nobody can see.
+                self.was_settled = false;
+                return;
+            }
+            ToPage::Glimpse { window, glimpse } => {
+                let (kind, name) = match window {
+                    Window::Opened(name) => ("opened", name),
+                    _ => ("opener", String::new()),
+                };
+                self.engine.call::<_, ()>("glimpse", |ctx| {
+                    let [state, address] = stage::glimpse(&glimpse);
+                    let words = [kind, &name, state, address];
+                    words.into_iter().map(|word| word.into_js(ctx)).collect()
+                });
                 self.was_settled = false;
                 return;
             }

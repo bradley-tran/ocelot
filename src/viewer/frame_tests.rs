@@ -14,11 +14,12 @@ fn html(body: &str) -> String {
 }
 
 /// Answers with a page for each path. In these, `NEAR` stands for the address of the server, and `FAR`
-/// for the same server as another site.
+/// for the same server as another site. If the query ends with `ties=`, the rest is what the server says
+/// about the ties of the page to other windows.
 pub fn serve_pages(pages: &'static [(&str, &str)]) -> Url {
     let (server, _) = serve_with(|request| {
-        let path = request.split(' ').nth(1).unwrap_or_default();
-        let path = path.split('?').next().unwrap_or_default();
+        let address = request.split(' ').nth(1).unwrap_or_default();
+        let path = address.split('?').next().unwrap_or_default();
         let page = pages.iter().find(|(served, _)| *served == path);
         let Some((_, page)) = page else {
             return "404 Not Found\r\n\r\n".into();
@@ -29,7 +30,14 @@ pub fn serve_pages(pages: &'static [(&str, &str)]) -> Url {
         let host = request.lines().find_map(|line| line.strip_prefix("host: "));
         let (_, port) = host.unwrap().split_once(':').unwrap();
         let page = page.replace("NEAR", &format!("http://127.0.0.1:{port}"));
-        html(&page.replace("FAR", &format!("http://localhost:{port}")))
+        let page = html(&page.replace("FAR", &format!("http://localhost:{port}")));
+        match address.split_once("ties=") {
+            Some((_, ties)) => {
+                let header = format!("\r\nCross-Origin-Opener-Policy: {ties}\r\n\r\n");
+                page.replacen("\r\n\r\n", &header, 1)
+            }
+            None => page,
+        }
     });
     server
 }
@@ -253,7 +261,10 @@ fn frames_of_other_sites_cannot_take_over() {
             is_replacement: false,
             window,
         };
-        assert!(page.borrow_mut().goal(frame, open).unwrap().is_none());
+        session
+            .viewer
+            .message_from_page(frame, FromPage::Open(open));
+        assert!(session.viewer.others.is_empty() && session.viewer.tab.loading.is_none());
     }
     // The user can still leave through it.
     session.pick("Press");

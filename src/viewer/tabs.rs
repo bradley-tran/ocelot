@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
+use super::ties::Opening;
 use super::*;
-use crate::page::MAX_FORWARDS;
+use crate::page::{Caller, MAX_FORWARDS};
+use crate::policy::Stance;
 use crate::session::{Saved, SavedTab};
 
 /// How many tabs beside the one that the user sees keep pages with scripts, each of which needs a
@@ -34,15 +36,30 @@ const QUIET: Duration = Duration::from_millis(300);
 /// After this much work, somebody else gets a turn.
 const TURN: Duration = Duration::from_millis(10);
 
+/// How many messages for others a page can have that nobody has seen yet.
+const MOST_UNHEARD: usize = 1000;
+
 /// How many cells a tab has in the bar, depending on how many there are.
 const LEAST_COLS: usize = 14;
 const MOST_COLS: usize = 30;
 
 pub type TabId = u32;
 
+/// How close a tab is to the user.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Presence {
+    /// It is on screen.
+    Shown,
+    /// Its page runs, because it and the one on screen know each other.
+    Awake,
+    /// Its page stands still once it has loaded.
+    Asleep,
+}
+
 /// A page that is open, with those that the user has seen there before.
 pub struct Tab {
-    id: TabId,
+    pub id: TabId,
+    pub presence: Presence,
     pub history: Vec<Entry>,
     /// Position in the history, which is empty until the first page has loaded.
     pub current: usize,
@@ -55,12 +72,13 @@ pub struct Tab {
     /// The title of the current page, if that has been given up.
     title: String,
     /// What to tell the user when they come here.
-    note: Option<String>,
+    pub note: Option<String>,
     /// Where the user came from, so that they get back there when they close this one.
-    opener: Option<TabId>,
-    /// The tab with the page that has asked for this one, and the name that it has there. That is empty
-    /// if it has none. Nothing if the user has opened this one.
-    window: Option<(TabId, String)>,
+    pub opener: Option<TabId>,
+    /// Nothing if the user has opened it.
+    pub opening: Option<Opening>,
+    /// The page that it shows or has shown last.
+    pub stance: Option<Stance>,
     /// When the user was here, or when it was opened.
     seen: Instant,
 }
@@ -70,6 +88,7 @@ impl Tab {
         static LAST: AtomicU32 = AtomicU32::new(0);
         Self {
             id: LAST.fetch_add(1, Ordering::Relaxed),
+            presence: Presence::Asleep,
             history: Vec::new(),
             current: 0,
             loading: None,
@@ -79,7 +98,8 @@ impl Tab {
             title: String::new(),
             note: None,
             opener: None,
-            window: None,
+            opening: None,
+            stance: None,
             seen: Instant::now(),
         }
     }
@@ -166,8 +186,9 @@ impl Tab {
     }
 
     /// Puts a page that has loaded into the history.
-    pub fn take_in(&mut self, page: Page, target: Target, is_shown: bool) {
-        let came = (is_shown && !page.is_finished()).then(Instant::now);
+    pub fn take_in(&mut self, page: Page, target: Target) {
+        let is_running = self.presence != Presence::Asleep;
+        let came = (is_running && !page.is_finished()).then(Instant::now);
         let (url, is_answer) = (page.url.clone(), page.is_answer);
         let row = fragment_row(&page, &url).unwrap_or(0);
         let mut entry = Entry {
@@ -181,7 +202,7 @@ impl Tab {
         match target {
             Target::Back => {
                 self.history[self.current].page = entry.page;
-                self.visit(self.current, is_shown);
+                self.visit(self.current);
             }
             Target::Existing(index) if index < self.history.len() => {
                 let old = &self.history[index];
@@ -189,15 +210,30 @@ impl Tab {
                     entry.scroll = old.scroll;
                 }
                 self.history[index] = entry;
-                self.visit(index, is_shown);
+                self.visit(index);
             }
-            _ => self.push(entry, is_shown),
+            _ => self.push(entry),
         }
         self.came = came;
     }
 
+    /// Lets the page run or puts it to sleep, now that the user is somewhere else.
+    pub fn rest(&mut self, presence: Presence, loader: &Loader, manner: Manner) {
+        if self.presence == presence {
+            return;
+        }
+        self.presence = presence;
+        if presence == Presence::Asleep {
+            if let Some(page) = self.page() {
+                page.borrow_mut().release();
+            }
+            self.load_on(loader, manner);
+        }
+        self.visit(self.current);
+    }
+
     /// Lets what is still loading go on while the user is somewhere else.
-    fn load_on(&mut self, loader: &Loader, manner: Manner) {
+    pub fn load_on(&mut self, loader: &Loader, manner: Manner) {
         if self.loading.is_none() {
             self.loading = self.unfinished();
         }
@@ -206,7 +242,8 @@ impl Tab {
             loading.wanted = Some(wanted.clone());
             let page = std::mem::replace(&mut loading.page, Box::pin(pending()));
             let is_new = loading.target != Target::Back;
-            let page = load_unseen(loader.clone(), page, is_new, manner, wanted);
+            let caller = loading.caller.clone();
+            let page = load_unseen(loader.clone(), page, is_new, manner, caller, wanted);
             loading.page = Box::pin(page);
         }
     }
@@ -228,6 +265,7 @@ impl Tab {
                     target: Target::Back,
                     page: Box::pin(ready(Ok(Visit::Page(Box::new(page.into_inner()))))),
                     wanted: None,
+                    caller: None,
                 })
             }
             Err(page) => {
@@ -238,25 +276,59 @@ impl Tab {
         }
     }
 
+    /// Notes that the scripts of the current page have given it another address. Tells whether there is a
+    /// new entry for that.
+    pub fn enter(
+        &mut self,
+        page: &Rc<RefCell<Page>>,
+        state: u32,
+        url: &str,
+        is_replacement: bool,
+    ) -> bool {
+        let Ok(url) = Url::parse(url) else {
+            return false;
+        };
+        page.borrow_mut().url = url.clone();
+        let own = self.history.iter().filter(|entry| {
+            let other = entry.page.as_ref();
+            other.is_some_and(|other| Rc::ptr_eq(other, page))
+        });
+        if is_replacement || own.count() >= MAX_ENTRIES {
+            let entry = &mut self.history[self.current];
+            (entry.url, entry.state) = (url, state);
+            return false;
+        }
+        self.push(Entry {
+            url,
+            page: Some(page.clone()),
+            scroll: self.history[self.current].scroll,
+            is_answer: false,
+            state,
+            frames: Vec::new(),
+        });
+        true
+    }
+
     /// Adds an entry after the current one, replacing everything that came after it.
-    pub fn push(&mut self, entry: Entry, is_shown: bool) {
+    pub fn push(&mut self, entry: Entry) {
         self.note_frames();
         self.history.truncate(self.current + 1);
         self.history.push(entry);
-        self.visit(self.history.len() - 1, is_shown);
+        self.visit(self.history.len() - 1);
     }
 
     /// Goes to an entry. If nobody sees the tab, it only keeps the page of this one.
-    pub fn visit(&mut self, index: usize, is_shown: bool) {
+    pub fn visit(&mut self, index: usize) {
         self.current = index;
+        let is_running = self.presence != Presence::Asleep;
         let current = self.page();
         let mut kept = Vec::new();
         for (other, entry) in self.history.iter().enumerate() {
             let Some(page) = &entry.page else { continue };
             let is_current = current.as_ref().is_some_and(|c| Rc::ptr_eq(c, page));
-            page.borrow_mut().set_shown(is_current && is_shown);
+            page.borrow_mut().set_shown(is_current && is_running);
             let distance = match page.borrow().is_live() {
-                _ if !is_shown => 0,
+                _ if self.presence != Presence::Shown => 0,
                 true => KEPT_LIVE,
                 false => KEPT_PAGES,
             };
@@ -365,6 +437,7 @@ async fn load_unseen(
     mut visit: Work<Visit>,
     is_new: bool,
     manner: Manner,
+    caller: Option<Caller>,
     wanted: Rc<Notify>,
 ) -> Result<Visit, String> {
     for _ in 0..MAX_FORWARDS {
@@ -380,7 +453,7 @@ async fn load_unseen(
             () = sleep(UNSEEN_PATIENCE) => None,
         };
         match next {
-            Some(next) => visit = Box::pin(loader.clone().visit(next, manner)),
+            Some(next) => visit = Box::pin(loader.clone().visit(next, manner, caller.clone())),
             None => {
                 for (frame, message) in unheard {
                     page.keep(frame, message);
@@ -425,9 +498,12 @@ async fn complete(
             },
             Some(News::Message(message)) => {
                 // Nothing more happens until the user comes, because its scripts wait for the answer.
-                let is_last = matches!(message, FromPage::Ask { .. } | FromPage::Open(_));
+                let is_last = matches!(
+                    message,
+                    FromPage::Ask { .. } | FromPage::Open(_) | FromPage::Close(_)
+                );
                 unheard.push((frame, message));
-                if is_last {
+                if is_last || unheard.len() >= MOST_UNHEARD {
                     return None;
                 }
             }
@@ -459,6 +535,7 @@ impl Viewer {
         }
         self.place = saved.front;
         self.tab = self.others.remove(self.place);
+        self.tab.presence = Presence::Shown;
         self.fit_rows();
         self.load_entry(self.tab.current);
         // Problems are more important, and the user sees the tabs anyway.
@@ -501,7 +578,7 @@ impl Viewer {
     }
 
     /// How many tabs there are, and which one comes first.
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.others.len() + 1
     }
 
@@ -520,15 +597,15 @@ impl Viewer {
     }
 
     /// Opens a page in a new tab, next to the current one and behind those that were opened from it
-    /// before. If the current page has asked for that, it can have a name for it.
-    pub(super) fn open_tab(&mut self, request: Request, is_shown: bool, name: Option<&str>) {
+    /// before. If the current page has asked for that, it says how.
+    pub(super) fn open_tab(&mut self, request: Request, is_shown: bool, opening: Option<Opening>) {
         if is_shown && self.tab.is_empty() {
             return self.load(request, Target::New, Reuse::Allowed);
         }
         let mut tab = Tab::new();
         tab.opener = is_shown.then_some(self.tab.id);
-        tab.window = name.map(|name| (self.tab.id, name.to_owned()));
-        tab.loading = Some(self.loading(request, Target::New, Reuse::Allowed));
+        tab.opening = opening;
+        tab.loading = Some(self.loading(&tab, request, Target::New, Reuse::Allowed));
         tab.load_on(&self.loader, self.manner(Reuse::Allowed));
         self.opened += 1;
         let place = self.place + self.opened;
@@ -536,44 +613,9 @@ impl Viewer {
         if is_shown {
             self.show_tab(place);
         } else {
+            self.rest_others();
             self.fit_rows();
             self.fit_page();
-        }
-    }
-
-    /// Shows what the current page wants to have in a window of its own. That is a new tab, or the one
-    /// that the page has given this name before.
-    pub(super) fn open_window(&mut self, name: &str, request: Request) {
-        let is_named = |tab: &Tab, by: Option<TabId>| {
-            tab.window.as_ref().is_some_and(|(from, known)| {
-                !name.is_empty() && known == name && by.is_none_or(|by| by == *from)
-            })
-        };
-        if is_named(&self.tab, None) {
-            return self.go_to(request);
-        }
-        // What the user types must not end up somewhere else.
-        let is_free = match self.mode {
-            Mode::Normal => true,
-            Mode::Edit { .. } => self.has_entered,
-            _ => false,
-        };
-        let mut others = self.others.iter();
-        let Some(index) = others.position(|tab| is_named(tab, Some(self.tab.id))) else {
-            if is_free {
-                self.leave_mode();
-            }
-            return self.open_tab(request, is_free, Some(name));
-        };
-        let loading = self.loading(request, Target::New, Reuse::Allowed);
-        let manner = self.manner(Reuse::Allowed);
-        let tab = &mut self.others[index];
-        tab.loading = Some(loading);
-        tab.load_on(&self.loader, manner);
-        if is_free {
-            self.leave_mode();
-            self.others[index].opener = Some(self.tab.id);
-            self.show_tab(if index < self.place { index } else { index + 1 });
         }
     }
 
@@ -581,7 +623,7 @@ impl Viewer {
     /// since.
     pub(super) fn came_by_link(&self) -> bool {
         let is_opener = |tab: &Tab| Some(tab.id) == self.tab.opener;
-        self.tab.window.is_some() && self.others.iter().any(is_opener)
+        self.tab.opening.is_some() && self.others.iter().any(is_opener)
     }
 
     /// Goes to another tab because the user wants to be there.
@@ -607,9 +649,7 @@ impl Viewer {
         });
     }
 
-    fn show_tab(&mut self, place: usize) {
-        self.tab.load_on(&self.loader, self.manner(Reuse::Allowed));
-        self.tab.visit(self.tab.current, false);
+    pub(super) fn show_tab(&mut self, place: usize) {
         let index = if place > self.place { place - 1 } else { place };
         let tab = self.others.remove(index);
         let old = std::mem::replace(&mut self.tab, tab);
@@ -626,8 +666,13 @@ impl Viewer {
     /// Shows the tab that the user has come to.
     fn arrive(&mut self) {
         self.opened = 0;
+        self.tab.presence = Presence::Shown;
+        self.rest_others();
         self.fit_rows();
         self.tab.seen = Instant::now();
+        if let Some(page) = self.page() {
+            page.borrow_mut().release();
+        }
         if let Some(note) = self.tab.note.take() {
             self.message = Some(note);
         }
@@ -657,6 +702,7 @@ impl Viewer {
             self.message = Some("This is the only tab. Press q to quit".into());
             return;
         }
+        self.cut_ties(self.tab.id);
         let opener = self.tab.opener;
         let mut tabs = self.others.iter();
         let index = tabs.position(|tab| Some(tab.id) == opener);
@@ -674,6 +720,7 @@ impl Viewer {
             return self.close_tab();
         }
         let index = if place > self.place { place - 1 } else { place };
+        self.cut_ties(self.others[index].id);
         let tab = self.remove_other(index);
         self.put_away(tab, place);
         self.fit_page();
@@ -684,7 +731,8 @@ impl Viewer {
         if tab.history.is_empty() {
             return;
         }
-        tab.visit(tab.current, false);
+        tab.presence = Presence::Asleep;
+        tab.visit(tab.current);
         tab.forget_pages();
         (tab.loading, tab.find, tab.opener) = (None, None, None);
         self.closed.push((place, tab));
@@ -724,7 +772,7 @@ impl Viewer {
             Ok(Visit::Page(page)) => {
                 let note = self.about(&page);
                 let tab = &mut self.others[index];
-                tab.take_in(*page, loading.target, false);
+                tab.take_in(*page, loading.target);
                 tab.note = note;
                 self.save_memory();
             }
@@ -732,6 +780,7 @@ impl Viewer {
             Err(message) => self.unread = Some(message),
         }
         if self.others[index].is_empty() {
+            self.cut_ties(self.others[index].id);
             self.remove_other(index);
         }
     }
@@ -750,7 +799,10 @@ impl Viewer {
 
     /// Ends the pages with scripts in tabs where the user has not been for a long time.
     fn save_memory(&mut self) {
-        let is_live = |tab: &&mut Tab| tab.page().is_some_and(|page| page.borrow().is_live());
+        let is_live = |tab: &&mut Tab| {
+            let is_asleep = tab.presence == Presence::Asleep;
+            is_asleep && tab.page().is_some_and(|page| page.borrow().is_live())
+        };
         let mut tabs: Vec<_> = self.others.iter_mut().filter(is_live).collect();
         tabs.sort_by_key(|tab| Reverse(tab.seen));
         for tab in tabs.into_iter().skip(KEPT_TABS) {

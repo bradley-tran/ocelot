@@ -35,11 +35,13 @@ use crate::grid::{Grid, Piece, Style};
 use crate::live::{self, Scripts};
 use crate::net::{Jar, Response, decode_data, essence};
 use crate::paint::{Action, Area, Content, Field, Ground, Opening, Painting};
-use crate::policy::{Asker, BLOCKED, is_same_site};
+use crate::policy::{Asker, BLOCKED, Ties, is_same_site};
 use crate::screen::shorten_middle;
 use crate::storage::{Sites, Storage};
 use crate::unfold::FrameRows;
-use crate::wire::{self, Framing, FromPage, Open, Post, Posted, Reuse, ToPage, View, Window};
+use crate::wire::{
+    self, Framing, FromPage, Glimpse, Open, Post, Posted, Reuse, ToPage, View, Window,
+};
 
 /// Where a frame is, or nothing if it has not left its first page or does not show that yet.
 pub type FramePlace = (FrameId, Option<Url>);
@@ -73,8 +75,15 @@ pub struct Element {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Goal {
     Frame(FrameId),
-    /// A new window, or the one that has got this name before. Empty if it has none.
-    New(String),
+    /// A new window, or the one that has got this name before.
+    New {
+        /// Empty if it has none.
+        name: String,
+        /// Whether the page and the one in the window know each other.
+        is_tied: bool,
+    },
+    /// The page that has opened this window.
+    Opener,
 }
 
 /// What has happened to a page or in one of its frames.
@@ -527,6 +536,7 @@ impl Order {
                         asker,
                         picture: None,
                         refresh: None,
+                        ties: Ties::Any,
                     };
                     (loader, Loaded::Html(Box::new(html)))
                 }
@@ -704,7 +714,7 @@ fn notice(opening: &Opening, address: &Url) -> Painting {
 }
 
 /// A number that no frame has had before.
-fn next_id() -> FrameId {
+pub(super) fn next_id() -> FrameId {
     static LAST: AtomicUsize = AtomicUsize::new(0);
     // Nobody opens four billion frames.
     LAST.fetch_add(1, Ordering::Relaxed) as FrameId + 1
@@ -1163,7 +1173,10 @@ impl Page {
                 self.hand_over_mail(frame);
                 self.tell_loaded(frame);
             }
-            News::Message(FromPage::Post(post)) => self.pass_on(frame, post),
+            News::Message(FromPage::Post(post)) => {
+                let post = self.pass_on(frame, post)?;
+                return Some(News::Message(FromPage::Post(post)));
+            }
             News::Message(FromPage::Refresh(refresh)) => self.part_mut(frame)?.plan(refresh),
             News::Next(request) => self.send_frame(frame, frame, *request, false),
             // The address of a frame is nowhere to be seen, and going back always goes to a page that
@@ -1188,13 +1201,7 @@ impl Page {
         let request = live::request(&page.url, open)?;
         let goal = match self.goal_of(frame, &window) {
             Some(Goal::Frame(to)) => self.may_steer(frame, to).then_some(Goal::Frame(to)),
-            // Without this rule, pages could open one after the other.
-            Some(goal) => {
-                let can_open = page.rights().can_open;
-                let page = self.part_mut(frame).filter(|_| can_open);
-                let live = page.and_then(Self::as_live);
-                live.is_some_and(live::Live::take_opening).then_some(goal)
-            }
+            Some(goal) => page.rights().can_open.then_some(goal),
             None => {
                 if let (Window::Inside(node), Some(page)) = (window, self.part_mut(frame)) {
                     let early = &mut page.frames.early;
@@ -1213,11 +1220,55 @@ impl Page {
     pub fn goal_of(&self, from: FrameId, window: &Window) -> Option<Goal> {
         match (self.find_window(from, window), window) {
             (Some(frame), _) => Some(Goal::Frame(frame)),
-            (None, Window::Named(name)) if name.eq_ignore_ascii_case("_blank") => {
-                Some(Goal::New(String::new()))
-            }
-            (None, Window::Named(name)) => Some(Goal::New(name.clone())),
+            (None, Window::Named(name)) if name.eq_ignore_ascii_case("_blank") => Some(Goal::New {
+                name: String::new(),
+                is_tied: false,
+            }),
+            (None, Window::Named(name) | Window::Opened(name)) => Some(Goal::New {
+                name: name.clone(),
+                is_tied: matches!(window, Window::Opened(_)),
+            }),
+            // Only the page itself has been opened, and not those in its frames.
+            (None, Window::Opener) if from == 0 => Some(Goal::Opener),
             _ => None,
+        }
+    }
+
+    /// Whether the scripts of a page may open a window now. Without this rule, they could open one after
+    /// the other.
+    pub fn take_opening(&mut self, frame: FrameId) -> bool {
+        let live = self.part_mut(frame).and_then(Self::as_live);
+        live.is_some_and(live::Live::take_opening)
+    }
+
+    /// The page in a frame as others know it.
+    pub fn asker_in(&self, frame: FrameId) -> Option<Asker> {
+        self.part(frame)?.asker()
+    }
+
+    /// Puts a message away until the user looks at the page.
+    pub fn hold(&mut self, frame: FrameId, message: FromPage) {
+        if let Some(live) = self.part_mut(frame).and_then(Self::as_live) {
+            live.hold(message);
+        }
+    }
+
+    /// Gives the messages back that have waited for the user.
+    pub fn release(&mut self) {
+        if let Some(live) = self.as_live() {
+            live.release();
+        }
+        for frame in &mut self.frames.list {
+            if let Some(page) = &mut frame.page {
+                page.release();
+            }
+        }
+    }
+
+    /// Tells the scripts of the page in a frame about another window if they do not know that yet.
+    pub fn glimpse(&mut self, frame: FrameId, window: Window, glimpse: Glimpse) {
+        if let Some(live) = self.part_mut(frame).and_then(Self::as_live) {
+            live.glimpse(window, glimpse);
         }
     }
 
@@ -1264,7 +1315,8 @@ impl Page {
         }
     }
 
-    fn hand_over(&mut self, frame: FrameId, site: &str, posted: Posted) {
+    /// Gives a message to the page in a frame, unless it is only for another site.
+    pub fn hand_over(&mut self, frame: FrameId, site: &str, posted: Posted) {
         let Some(page) = self.part_mut(frame) else {
             return;
         };
@@ -1350,16 +1402,19 @@ impl Page {
             Window::Top => Some(0),
             Window::Inside(node) => Some(self.part(from)?.frames.at(*node)?.id),
             Window::Other(frame) => Some(*frame).filter(|frame| exists(*frame)),
-            Window::Named(name) => match name.to_ascii_lowercase().as_str() {
-                "" | "_self" => Some(from),
-                "_parent" => self.find_window(from, &Window::Parent),
-                "_top" => Some(0),
-                "_blank" => None,
-                _ => {
-                    let own = self.part(from).and_then(|page| page.named(name));
-                    own.or_else(|| self.named(name))
+            Window::Opener => None,
+            Window::Named(name) | Window::Opened(name) => {
+                match name.to_ascii_lowercase().as_str() {
+                    "" | "_self" => Some(from),
+                    "_parent" => self.find_window(from, &Window::Parent),
+                    "_top" => Some(0),
+                    "_blank" => None,
+                    _ => {
+                        let own = self.part(from).and_then(|page| page.named(name));
+                        own.or_else(|| self.named(name))
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -1404,13 +1459,12 @@ impl Page {
         self.asker().is_none_or(|asker| asker.jar.is_none())
     }
 
-    /// Gives a message from the scripts of one page to those of another one.
-    fn pass_on(&mut self, from: FrameId, post: Post) {
+    /// Gives a message from the scripts of one page to those of another one. Gives it back if it is for
+    /// another window.
+    fn pass_on(&mut self, from: FrameId, post: Post) -> Option<Post> {
         // A page that says something also listens by now.
         self.hand_over_mail(from);
-        let Some(sender) = self.part(from).and_then(Self::asker) else {
-            return;
-        };
+        let sender = self.asker_in(from)?;
         let to = self.find_window(from, &post.to);
         let relation = match (to, self.place_of(from)) {
             (Some(to), _) if to == from => Window::Own,
@@ -1425,7 +1479,8 @@ impl Page {
             (Some(to), _) => self.place_of(to),
             // The page has not been laid out since it has this frame.
             (None, Window::Inside(node)) => Some((from, node)),
-            _ => return,
+            (None, to @ (Window::Opened(_) | Window::Opener)) => return Some(Post { to, ..post }),
+            _ => return None,
         };
         let site = post.site;
         let posted = Posted {
@@ -1443,6 +1498,7 @@ impl Page {
         } else if let Some(to) = to {
             self.hand_over(to, &site, posted);
         }
+        None
     }
 
     /// Goes to another page in a frame, as the page in the frame `from` wants it.

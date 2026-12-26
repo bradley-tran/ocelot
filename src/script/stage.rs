@@ -13,7 +13,7 @@ use super::engine::{Shared, host_steps};
 use crate::forms;
 use crate::page::Place;
 use crate::refresh::{Next, Refresh};
-use crate::wire::{self, FromPage, MAX_SENT, Post, Start, Store, ToPage, Window};
+use crate::wire::{self, FromPage, Glimpse, MAX_SENT, Post, Start, Store, ToPage, Window};
 
 /// The page's part of the web's interfaces, which are one program in several files.
 pub const WEB: &str = concat!(
@@ -95,7 +95,20 @@ fn window(kind: &str, name: String) -> Window {
         }),
         "other" => name.parse().map_or(Window::Own, Window::Other),
         "named" => Window::Named(name),
+        "opened" => Window::Opened(name),
+        "opener" => Window::Opener,
         _ => Window::Own,
+    }
+}
+
+/// The words in which the web's interfaces learn about the page in another window: what it is and, if they
+/// may know that, its address.
+pub fn glimpse(glimpse: &Glimpse) -> [&str; 2] {
+    match glimpse {
+        Glimpse::Empty => ["empty", ""],
+        Glimpse::Address(address) => ["address", address],
+        Glimpse::Hidden => ["hidden", ""],
+        Glimpse::Closed => ["closed", ""],
     }
 }
 
@@ -121,6 +134,10 @@ pub fn define<'js>(
         host.set("around", framing.around.clone())?;
         host.set("places", framing.places.clone())?;
         host.set("is_nobody", framing.is_nobody)?;
+    }
+    if let Some(opener) = &start.opener {
+        host.set("window_name", &opener.name)?;
+        host.set("opener", glimpse(&opener.glimpse).to_vec())?;
     }
     let is_part = start.markup.is_part;
     host_steps! { ctx, host, stage;
@@ -159,6 +176,9 @@ pub fn define<'js>(
                 is_replacement,
                 window: window(&kind.0, name.0),
             }));
+        };
+        shut = |it, kind: Text, name: Text| {
+            it.shared.outbox.send(&FromPage::Close(window(&kind.0, name.0)));
         };
         // Sends a message to another page. Nobody gets the ports.
         post = |it, kind: Text, name: Text, site: Text, parcel: Parcel| {

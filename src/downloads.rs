@@ -183,15 +183,16 @@ impl Place {
     fn find(dir: &Path, name: &str) -> io::Result<(Self, File)> {
         for number in 0..MOST_NUMBERS {
             let file = numbered(name, number);
-            // This also finds links that lead nowhere.
-            if dir.join(&file).symlink_metadata().is_ok() {
-                continue;
-            }
             let part = dir.join(format!("{file}.part"));
             let output = match create_new(&part) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 output => output?,
             };
+            // Only from now on, no other download can take the name. This also finds links that lead nowhere.
+            if dir.join(&file).symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&part);
+                continue;
+            }
             let place = Self {
                 dir: dir.to_owned(),
                 name: name.to_owned(),

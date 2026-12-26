@@ -1783,7 +1783,7 @@ fn files_are_told_apart_from_pages() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let visit = |path: &str| {
         let request = Request::get(server.join(path).unwrap());
-        runtime.block_on(page::Loader::forgetful().visit(request, manner(40)))
+        runtime.block_on(page::Loader::forgetful().visit(request, manner(40), None))
     };
     for path in ["/page", "/log", "/feed", "/shown", "/a.svg"] {
         assert!(matches!(visit(path), Ok(page::Visit::Page(_))), "{path}");
@@ -1873,7 +1873,7 @@ fn pictures_can_be_opened_by_themselves() {
         let mut manner = manner(100);
         manner.scripts = page::Allow::All;
         runtime
-            .block_on(page::Loader::forgetful().visit(request, manner))
+            .block_on(page::Loader::forgetful().visit(request, manner, None))
             .unwrap()
     };
     // The screen has 100x40 cells of 8x16 pixels.

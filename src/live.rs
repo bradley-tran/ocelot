@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
+use std::mem::discriminant;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::pin::pin;
@@ -33,8 +34,8 @@ use crate::sockets::{Backlog, Sockets};
 use crate::storage::{Sites, Storage};
 use crate::uploads::Sent;
 use crate::wire::{
-    self, Answer, DatabaseWish, Fetch, Framing, FromPage, MOST_UNREAD, More, Open, Posted, Purpose,
-    Reuse, Start, ToPage,
+    self, Answer, DatabaseWish, Fetch, Framing, FromPage, Glimpse, MOST_UNREAD, More, Open, Opener,
+    Posted, Purpose, Reuse, Start, ToPage, Window,
 };
 
 /// Tells Ocelot that it is the process of a page.
@@ -74,6 +75,10 @@ pub struct Live {
     messages: Receiver<FromPage>,
     /// Messages that arrived when nobody could use them yet.
     kept: VecDeque<FromPage>,
+    /// Those that have to wait until the user looks at the page.
+    held: Vec<FromPage>,
+    /// What the page has been told about other windows.
+    glimpses: Vec<(Window, Glimpse)>,
     /// Whether the process has ended.
     is_over: bool,
     size: (usize, usize),
@@ -118,6 +123,7 @@ pub struct Source {
     pub ground: Ground,
     pub rows: usize,
     pub framing: Option<Framing>,
+    pub opener: Option<Opener>,
     /// The address that the page knows the user to have come from.
     pub referrer: String,
 }
@@ -132,8 +138,11 @@ impl Live {
             ground,
             rows,
             framing,
+            opener,
             referrer,
         } = source;
+        let known = opener.iter().map(|it| (Window::Opener, it.glimpse.clone()));
+        let glimpses = known.collect();
         let cols = ground.cols;
         let shows_log = scripts.gate.shows_log;
         let (ours, theirs) = UnixStream::pair().map_err(explain)?;
@@ -173,6 +182,7 @@ impl Live {
             shows_log,
             background: ground.color,
             framing,
+            opener,
         };
         let office = Arc::new(Office {
             scripts,
@@ -213,6 +223,8 @@ impl Live {
             office,
             messages,
             kept: VecDeque::new(),
+            held: Vec::new(),
+            glimpses,
             is_over: false,
             size: (cols, rows),
             is_shown: true,
@@ -241,6 +253,37 @@ impl Live {
     /// Puts messages back that will be of use later.
     pub fn keep(&mut self, messages: impl IntoIterator<Item = FromPage>) {
         self.kept.extend(messages);
+    }
+
+    /// Puts a message away until the user looks at the page.
+    pub fn hold(&mut self, message: FromPage) {
+        /// More than this would only be noise.
+        const MOST_HELD: usize = 20;
+        if !matches!(message, FromPage::Say(_)) {
+            // The page waits for an answer to these, so there is only one of each kind.
+            let kind = discriminant(&message);
+            self.held.retain(|other| discriminant(other) != kind);
+        } else if self.held.len() >= MOST_HELD {
+            return;
+        }
+        self.held.push(message);
+    }
+
+    /// Gives the messages back that have waited for the user.
+    pub fn release(&mut self) {
+        for message in self.held.drain(..).rev() {
+            self.kept.push_front(message);
+        }
+    }
+
+    /// Tells the page about another window if it does not know that yet.
+    pub fn glimpse(&mut self, window: Window, glimpse: Glimpse) {
+        match self.glimpses.iter_mut().find(|(other, _)| *other == window) {
+            Some((_, known)) if *known == glimpse => return,
+            Some((_, known)) => *known = glimpse.clone(),
+            None => self.glimpses.push((window.clone(), glimpse.clone())),
+        }
+        self.tell(ToPage::Glimpse { window, glimpse });
     }
 
     pub fn tell(&mut self, message: ToPage) {

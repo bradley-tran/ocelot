@@ -551,7 +551,7 @@ expose({
   alert: function alert(message = "") { host.say(String(message)); },
   confirm: function confirm(message = "") { return host.ask(String(message), undefined) !== undefined; },
   prompt: function prompt(message = "", suggestion = "") { return host.ask(String(message), String(suggestion ?? "")) ?? null; },
-  print() {}, stop() {}, focus() {}, blur() {}, close() {}, moveTo() {}, moveBy() {}, resizeTo() {}, resizeBy() {},
+  print() {}, stop() {}, focus() {}, blur() {}, close() { if (!host.around) host.shut("own", ""); }, moveTo() {}, moveBy() {}, resizeTo() {}, resizeBy() {},
   open: function open(url, name, features) { return openWindow(url, name, features); },
   postMessage: function postMessage(data, options) {
     const copy = copyValue(data), target = typeof options === "string" ? options : options?.targetOrigin ?? "/";

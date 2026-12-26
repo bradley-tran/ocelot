@@ -92,7 +92,9 @@ you, and `H` takes you back as usual: at the first page of such a tab, it closes
 a text field, the tab opens behind the page instead.
 
 Pages in the other tabs load while you read, and pause for a moment whenever you do something. When they have
-loaded, they stand still until you go there. If more than eight tabs that you do not see have pages with
+loaded, they stand still until you go there. Only a page and a tab that one of its scripts has opened keep
+running together, because they may have [something to say to each other](#logins-in-another-tab). If more than
+eight tabs that you do not see have pages with
 scripts, Ocelot ends the one that you have not visited for the longest time, and loads it again when you go
 there. It never does that to a page where you have entered something.
 
@@ -205,6 +207,24 @@ to load them again.
 
 Some sites lead you to another page because their scripts are off. The status bar says so, and `s` then
 opens the page that you wanted, with scripts.
+
+### Logins in another tab
+
+Many sites let you log in with an account that you have elsewhere. The page for that opens in a new tab. When
+you are done, the tab closes by itself, and the site knows you. Scripts are off on sites that you have not
+used before, so you may have to press `s` on the login page. If you change your mind, press `H` or `x`.
+
+For this, a page and a tab that one of its scripts has opened can send each other messages, and they notice
+when the other one is gone. They do not see more than that: if they belong to different sites, not even each
+other's address. Questions and notes from the page that you do not see wait until you are back there.
+
+A page can send you elsewhere in the tabs that it has opened, but only pages of the same site can do that the
+other way around. Otherwise, a login page that looks real could wait for you where you have left your shop.
+When you open an address or a bookmark in one of the two tabs, they no longer have anything to do with each
+other. Servers can ask for the same (`Cross-Origin-Opener-Policy`). Links never connect two pages.
+
+Logins that need more than messages do not work yet, for example if the pages share what they have stored
+while both are open.
 
 ### Pages in frames
 
@@ -348,7 +368,6 @@ site, unless that site allows it. Shadows, blurring and 3D (WebGL) are left out,
 a page saves its drawing as a file.
 
 Scripts can open a page in a new tab, but only once each time that you click or type something, so pages
-cannot flood you with ads. The two pages cannot talk to each other yet, which logins in a separate window
-need.
+cannot flood you with ads.
 
 What scripts cannot use yet includes video.

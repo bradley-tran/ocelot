@@ -36,6 +36,7 @@ impl Session {
         let viewer = &mut self.viewer;
         let run = async {
             loop {
+                viewer.tend_ties();
                 viewer.give_news();
                 if is_true(viewer) {
                     break;
@@ -46,6 +47,7 @@ impl Session {
                 let shown = viewer.page();
                 let can_listen = page.is_some() && viewer.can_listen();
                 let is_idle = viewer.is_idle();
+                let awake = viewer.awake_pages();
                 let loading = viewer.tab.loading.as_mut().map(|loading| &mut loading.page);
                 tokio::select! {
                     result = finished(loading) => viewer.loaded(result),
@@ -55,6 +57,9 @@ impl Session {
                     result = downloads::finished(&mut viewer.downloads) => viewer.saved(result),
                     () = sleep(PROGRESS) => {}
                     (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
+                    (tab, frame, news) = awake_news(awake) => {
+                        viewer.take_awake_news(tab, frame, news);
+                    }
                     request = page_leaves(shown, is_idle) => viewer.go_on(request),
                     () = late_images(page, Instant::now()) => viewer.refresh(),
                 }

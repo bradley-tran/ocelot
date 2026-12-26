@@ -75,6 +75,11 @@ pub enum ToPage {
     FrameWaits(#[serde(with = "crate::dom::id")] NodeId),
     /// A script in another window has sent a message.
     Posted(Posted),
+    /// Something has changed about the page in another window.
+    Glimpse {
+        window: Window,
+        glimpse: Glimpse,
+    },
     /// The last [`View`] was used, so the page may send another one.
     Seen,
     /// The user has scrolled, so that this row is the first one on screen.
@@ -145,6 +150,30 @@ pub enum Window {
     Other(u32),
     /// The name that a link has for it, such as `_blank`.
     Named(String),
+    /// The page that has opened the window of this one.
+    Opener,
+    /// One that a script of the page has opened, by the name that it has there.
+    Opened(String),
+}
+
+/// What a page may know about the one in a window that it has opened, or that has opened its own.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Glimpse {
+    /// There is no page yet.
+    Empty,
+    /// The address of a page from the same site.
+    Address(String),
+    /// There is a page of another site.
+    Hidden,
+    Closed,
+}
+
+/// What a page knows about how its window was opened.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Opener {
+    /// The name that the page there has given to this window. Empty if it has none.
+    pub name: String,
+    pub glimpse: Glimpse,
 }
 
 /// A message from the scripts of one page to those of another one.
@@ -224,6 +253,8 @@ pub struct Start {
     pub background: Rgb,
     /// Nothing if the page has the whole window for itself.
     pub framing: Option<Framing>,
+    /// Nothing if no script has opened the window.
+    pub opener: Option<Opener>,
 }
 
 /// A key that the user pressed in a text field.
@@ -319,6 +350,8 @@ pub enum FromPage {
     Post(Post),
     /// Goes to another page.
     Open(Open),
+    /// Closes its own window or one that it has opened.
+    Close(Window),
     /// Goes to another page after some time, or loads itself again. The address is complete.
     Refresh(Refresh),
     /// Changes the address of the page without loading anything.

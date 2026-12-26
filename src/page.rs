@@ -41,14 +41,14 @@ use crate::forms::{self, Choice, Control, Entered};
 use crate::live::{self, Live, Scripts};
 use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time};
 use crate::paint::{self, Field, Ground, Painting, Start};
-use crate::policy::{Asker, Gate};
+use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::refresh::{Next, Refresh, of_markup};
 use crate::storage::{Sites, Storage};
 use crate::unfold::{FrameRows, Unfolded};
 use crate::uploads::Uploads;
 use crate::vector;
-use crate::wire::{FileWish, Framing, FromPage, Kind, Reuse, ToPage, Upload, View, Window};
-use frames::{Frames, World};
+use crate::wire::{FileWish, Framing, FromPage, Kind, Opener, Reuse, ToPage, Upload, View, Window};
+use frames::{FrameId, Frames, World, next_id};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pictures that take longer than this are not shown, but can still be saved.
@@ -271,8 +271,12 @@ pre[ocelot-fit~="text"], pre [ocelot-fit~="text"] {
 }
 "#;
 
+/// Tells pages apart, also if they have the same address.
+pub type PageId = FrameId;
+
 /// A loaded page, laid out and drawn for one terminal width.
 pub struct Page {
+    pub id: PageId,
     pub url: Url,
     pub charset: Charset,
     pub title: String,
@@ -290,6 +294,7 @@ pub struct Page {
     /// The page to go to if the user turns on the scripts. That one has only sent them here because
     /// these are off.
     pub with_scripts: Option<Url>,
+    pub ties: Ties,
     source: Source,
     /// Whether there is something to see. A page with scripts has to send it first.
     has_view: bool,
@@ -342,6 +347,7 @@ impl Page {
             paint::paint(&doc, &entered, None, &unfolded, ground)
         })?;
         Ok(Self {
+            id: next_id(),
             url,
             charset: UTF_8,
             title,
@@ -352,6 +358,7 @@ impl Page {
             is_answer: false,
             next: None,
             with_scripts: None,
+            ties: Ties::Any,
             source: Source::Still(Box::new(Still {
                 entered,
                 doc,
@@ -370,6 +377,7 @@ impl Page {
     /// A page that runs scripts. It is empty until it sends a view.
     pub fn live(url: Url, live: Live, cols: usize) -> Self {
         Self {
+            id: next_id(),
             url,
             charset: UTF_8,
             title: String::new(),
@@ -380,6 +388,7 @@ impl Page {
             is_answer: false,
             next: None,
             with_scripts: None,
+            ties: Ties::Any,
             source: Source::Live(Box::new(live)),
             has_view: false,
             is_settled: false,
@@ -398,6 +407,13 @@ impl Page {
         match &mut self.source {
             Source::Still(_) => None,
             Source::Live(live) => Some(live),
+        }
+    }
+
+    pub fn stance(&self) -> Stance {
+        Stance {
+            origin: self.url.origin().ascii_serialization(),
+            ties: self.ties,
         }
     }
 
@@ -877,6 +893,30 @@ struct Html {
     picture: Option<PictureFile>,
     /// What the server wants the page to do by itself.
     refresh: Option<Refresh>,
+    ties: Ties,
+}
+
+/// The page that has opened a window for another one.
+#[derive(Clone)]
+pub struct Caller {
+    pub asker: Asker,
+    /// What it calls the window.
+    pub name: String,
+    /// The page that the window shows now, or that of the caller if there is none.
+    pub before: Stance,
+    pub is_first: bool,
+}
+
+impl Caller {
+    /// What a page may know about this, or nothing if there is no tie between them.
+    fn as_opener(&self, page: &Asker, ties: Ties) -> Option<Opener> {
+        let origin = page.origin();
+        let next = Stance { origin, ties };
+        self.before.leads_to(&next, self.is_first).then(|| Opener {
+            name: self.name.clone(),
+            glimpse: self.asker.seen_by(page),
+        })
+    }
 }
 
 /// The way through pages that send the user on before they show anything.
@@ -887,6 +927,7 @@ struct Trail {
     is_free: bool,
     /// The first one that did it because its scripts are off.
     with_scripts: Option<Url>,
+    caller: Option<Caller>,
 }
 
 impl Trail {
@@ -895,6 +936,7 @@ impl Trail {
             count: 0,
             is_free,
             with_scripts: None,
+            caller: None,
         }
     }
 
@@ -1021,15 +1063,21 @@ impl Loader {
     /// Loads a page. Anything else is an error.
     pub async fn load(self, request: Request, manner: Manner) -> Result<Page, String> {
         let url = request.url.clone();
-        match self.visit(request, manner).await? {
+        match self.visit(request, manner, None).await? {
             Visit::Page(page) => Ok(*page),
             Visit::File(_) => Err(not_a_page(&url)),
         }
     }
 
     /// Loads a page, or finds a file that the user can save.
-    pub async fn visit(self, mut request: Request, manner: Manner) -> Result<Visit, String> {
+    pub async fn visit(
+        self,
+        mut request: Request,
+        manner: Manner,
+        caller: Option<Caller>,
+    ) -> Result<Visit, String> {
         let mut trail = Trail::new(true);
+        trail.caller = caller;
         while !trail.has_ended() {
             let is_form = request.method == Method::POST;
             let asked = request.url.clone();
@@ -1045,6 +1093,7 @@ impl Loader {
                 Allow::None => false,
                 Allow::All => true,
             };
+            let ties = html.ties;
             let world = World::new(self.clone(), html.asker.clone(), manner, None);
             let ground = Ground::white(manner.cols);
             let started = self.start(html, manner, ground, is_on, None, &mut trail);
@@ -1058,6 +1107,7 @@ impl Loader {
             // Servers often answer a form by sending the browser on to an ordinary page.
             page.is_answer = is_form && page.url == asked;
             page.with_scripts = trail.with_scripts;
+            page.ties = ties;
             page.settle_in(world);
             return Ok(Visit::Page(page));
         }
@@ -1152,6 +1202,8 @@ impl Loader {
     ) -> Result<Started, String> {
         let is_framed = framing.is_some();
         let (framing, referrer) = framing.unzip();
+        let caller = trail.caller.as_ref();
+        let opener = caller.and_then(|caller| caller.as_opener(&html.asker, html.ties));
         let source = live::Source {
             markup: html.markup.clone(),
             hiding: html.hiding.clone(),
@@ -1159,6 +1211,7 @@ impl Loader {
             ground,
             rows: manner.rows,
             framing,
+            opener,
             referrer: referrer.unwrap_or_default(),
         };
         let mut live = Live::start(self.scripts.clone(), source)?;
@@ -1189,8 +1242,11 @@ impl Loader {
                     }
                 }
                 Some(message) => {
-                    // It waits for the user to answer a question.
-                    let is_ready = matches!(message, FromPage::View(_) | FromPage::Ask { .. });
+                    // It waits for the user to answer a question, or there will never be more to see.
+                    let is_ready = matches!(
+                        message,
+                        FromPage::View(_) | FromPage::Ask { .. } | FromPage::Close(Window::Own)
+                    );
                     early.push(message);
                     if is_ready {
                         break;
@@ -1518,6 +1574,7 @@ fn picture_page(mut response: Response, bytes: Vec<u8>, reuse: Reuse) -> Html {
             rows: 0,
         }),
         refresh: None,
+        ties: Ties::Any,
     }
 }
 
@@ -1533,6 +1590,8 @@ fn read_answer(url: &Url, response: Response, bytes: &[u8], reuse: Reuse) -> Res
         None => not_a_page(url),
     })?;
     let mut page = response.url;
+    // Nobody can be sure who has said it otherwise.
+    let is_safe = page.scheme() == "https" || response.is_local;
     if page.fragment().is_none() {
         page.set_fragment(url.fragment());
     }
@@ -1543,6 +1602,7 @@ fn read_answer(url: &Url, response: Response, bytes: &[u8], reuse: Reuse) -> Res
         hiding: String::new(),
         picture: None,
         refresh: response.refresh.as_deref().and_then(Refresh::parse),
+        ties: if is_safe { response.ties } else { Ties::Any },
     })
 }
 

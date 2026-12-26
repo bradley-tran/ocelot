@@ -108,6 +108,7 @@ impl Running {
             shows_log: true,
             background: WHITE,
             framing: None,
+            opener: None,
         })));
         running.settle();
         running

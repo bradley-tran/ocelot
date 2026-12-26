@@ -22,6 +22,7 @@ use url::Url;
 use crate::charset::{self, Charset};
 use crate::files;
 use crate::forms::referer;
+use crate::policy::Ties;
 use crate::reach::{Internet, OwnNetwork, is_local, is_local_ip};
 use crate::storage::site_name;
 use crate::uploads::{Sent, Uploads};
@@ -90,6 +91,8 @@ pub struct Response {
     pub disposition: String,
     /// Where it sends the user after some time, such as `5; url=/new`.
     pub refresh: Option<String>,
+    /// Which other windows may know the one that shows it.
+    pub ties: Ties,
 }
 
 impl Response {
@@ -99,6 +102,7 @@ impl Response {
         let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
         let disposition = response.headers().get(CONTENT_DISPOSITION);
         let refresh = response.headers().get(REFRESH);
+        let ties = response.headers().get("cross-origin-opener-policy");
         let status = response.status();
         Self {
             kind: essence(kind),
@@ -107,6 +111,7 @@ impl Response {
             problem: (!status.is_success()).then_some(status),
             disposition: disposition.map(any_text).unwrap_or_default(),
             refresh: refresh.map(any_text),
+            ties: ties.map_or(Ties::Any, |ties| Ties::parse(&any_text(ties))),
             body: response.into(),
             url,
         }
@@ -216,6 +221,7 @@ impl Client {
             is_local: true,
             disposition: String::new(),
             refresh: None,
+            ties: Ties::Any,
         };
         match url.scheme() {
             "data" => {

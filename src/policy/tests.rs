@@ -873,3 +873,36 @@ fn processes_cannot_ask_for_pages_of_other_sites() {
         assert!(postcard::from_bytes::<Kind>(&[number]).is_err());
     }
 }
+
+#[test]
+fn windows_keep_the_ties_that_both_servers_want() {
+    let kinds = [
+        ("unsafe-none", Ties::Any),
+        ("same-origin-allow-popups; report-to=\"x\"", Ties::Opened),
+        ("same-origin", Ties::Own),
+        ("noopener-allow-popups", Ties::Fresh),
+        ("something else", Ties::Any),
+    ];
+    for (header, ties) in kinds {
+        assert_eq!(Ties::parse(header), ties, "{header}");
+    }
+    let stance = |origin: &str, ties| Stance {
+        origin: origin.into(),
+        ties,
+    };
+    let kinds = [Ties::Any, Ties::Opened, Ties::Own, Ties::Fresh];
+    // From the page that opens a window to the first one there, and from that to the next one.
+    for (is_first, origin, expected) in [
+        (true, "a", ["1000", "1100", "0010", "1000"]),
+        (true, "b", ["1000", "1000", "0000", "1000"]),
+        (false, "a", ["1000", "0100", "0010", "0000"]),
+        (false, "b", ["1000", "0000", "0000", "0000"]),
+    ] {
+        let keeps = kinds.map(|from| {
+            let from = stance("a", from);
+            let to = kinds.map(|to| from.leads_to(&stance(origin, to), is_first));
+            to.map(|keeps| if keeps { "1" } else { "0" }).concat()
+        });
+        assert_eq!(keeps, expected, "{is_first} {origin}");
+    }
+}

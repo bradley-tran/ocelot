@@ -92,6 +92,7 @@ Keys:
   c                  Copy the address of the page
   C                  Label the links and videos, then type a label to copy the address of one
   y                  Save the picture that you have opened by itself
+  S                  Open the file that you have saved last in another program
   H L                Go back or forward
   F                  Label the links, then type a label to open one in a new tab behind the page
   T                  Open an address or search the web in a new tab

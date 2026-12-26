@@ -56,6 +56,10 @@ impl Session {
                     }
                     result = downloads::finished(&mut viewer.downloads) => viewer.saved(result),
                     problem = viewer.player.problem() => viewer.message = Some(problem),
+                    result = finished(viewer.export.as_mut()) => {
+                        viewer.export = None;
+                        viewer.message = result.err();
+                    }
                     () = sleep(PROGRESS) => {}
                     (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
                     (tab, frame, news) = awake_news(awake) => {

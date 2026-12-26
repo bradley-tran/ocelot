@@ -338,7 +338,7 @@ fn lock_part(part: &Path) -> Result<File, String> {
 
 /// Where a file goes. It has another name until it is complete.
 pub struct Place {
-    dir: PathBuf,
+    pub(super) dir: PathBuf,
     name: String,
     pub(super) number: usize,
     part: PathBuf,
@@ -383,14 +383,13 @@ impl Place {
     }
 
     /// Gives the complete file its name.
-    pub(super) fn finish(&self) -> io::Result<String> {
+    pub(super) fn finish(&self) -> io::Result<PathBuf> {
         let mut is_over = lock(&self.is_over);
         if *is_over {
             return Err(io::Error::other("it was stopped"));
         }
         for number in self.number..MOST_NUMBERS {
-            let name = numbered(&self.name, number);
-            let file = self.dir.join(&name);
+            let file = self.dir.join(numbered(&self.name, number));
             // Another program may have taken the name by now, and renaming would replace its file.
             match create_new(&file) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -401,7 +400,7 @@ impl Place {
                 return Err(error);
             }
             *is_over = true;
-            return Ok(name);
+            return Ok(file);
         }
         Err(io::Error::other("there are too many files with this name"))
     }

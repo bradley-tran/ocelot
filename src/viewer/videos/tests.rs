@@ -213,10 +213,12 @@ fn videos_can_be_picked_like_links() {
 #[test]
 fn the_user_learns_why_nothing_plays() {
     let (mut viewer, stand_in) = player("problems", "<video src=/a.mp4></video>");
-    viewer.player = Player::new(vec!["/nowhere".into()], true);
+    viewer.player = Player::new(Programs::new(vec!["/nowhere".into()], true));
     press(&mut viewer, "v");
     assert_eq!(message(&viewer), "Playing videos needs mpv");
-    viewer.player = Player::new(stand_in.folders(), false);
+    let mut programs = stand_in.programs();
+    programs.has_desktop = false;
+    viewer.player = Player::new(programs);
     press(&mut viewer, "v");
     let text = "Playing videos needs a desktop with windows";
     assert_eq!(message(&viewer), text);

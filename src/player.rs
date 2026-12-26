@@ -1,9 +1,7 @@
 //! Plays videos and sounds in mpv, which has everything that a terminal lacks for them.
 
-use std::env;
 #[cfg(test)]
 use std::fs;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 #[cfg(test)]
 use std::time::Duration;
@@ -12,6 +10,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use url::Url;
 
 use crate::downloads::name_in;
+use crate::external::Programs;
 #[cfg(test)]
 use crate::files::Temp;
 use crate::net::USER_AGENT;
@@ -42,48 +41,31 @@ impl Video {
 }
 
 pub struct Player {
-    /// Where the programs of the user are.
-    folders: Vec<PathBuf>,
-    /// Whether there can be windows.
-    has_desktop: bool,
+    programs: Programs,
     /// What has gone wrong since mpv has started.
     problems: (UnboundedSender<String>, UnboundedReceiver<String>),
 }
 
 impl Player {
-    /// Plays nothing until there are folders with programs.
-    pub fn new(folders: Vec<PathBuf>, has_desktop: bool) -> Self {
+    pub fn new(programs: Programs) -> Self {
         Self {
-            folders,
-            has_desktop,
+            programs,
             problems: mpsc::unbounded_channel(),
         }
     }
 
-    /// Uses the programs that the user could start in this terminal.
-    pub fn open() -> Self {
-        let folders = env::var_os("PATH").map(|path| env::split_paths(&path).collect());
-        let is_set = |name| env::var_os(name).is_some_and(|value| !value.is_empty());
-        let has_desktop =
-            cfg!(target_os = "macos") || is_set("WAYLAND_DISPLAY") || is_set("DISPLAY");
-        Self::new(folders.unwrap_or_default(), has_desktop)
-    }
-
-    /// Looks each time, because the user can install something in between.
-    fn find(&self, program: &str) -> Option<PathBuf> {
-        let mut places = self.folders.iter().map(|folder| folder.join(program));
-        places.find(|place| place.is_file())
-    }
-
     /// Whether it is worth handing over a page, because mpv may find the video in there.
     pub fn can_search(&self) -> bool {
-        self.find(FINDER).is_some()
+        self.programs.find(FINDER).is_some()
     }
 
     /// Opens a window that plays something. It stays when Ocelot quits.
     pub fn play(&self, video: &Video) -> Result<(), String> {
-        let program = self.find(PROGRAM).ok_or("Playing videos needs mpv")?;
-        if !self.has_desktop {
+        let program = self
+            .programs
+            .find(PROGRAM)
+            .ok_or("Playing videos needs mpv")?;
+        if !self.programs.has_desktop {
             // It could take over the whole screen here.
             return Err("Playing videos needs a desktop with windows".into());
         }
@@ -157,11 +139,11 @@ impl StandIn {
     }
 
     pub fn player(&self) -> Player {
-        Player::new(self.folders(), true)
+        Player::new(self.programs())
     }
 
-    pub fn folders(&self) -> Vec<PathBuf> {
-        vec!["/nowhere".into(), self.dir.0.clone()]
+    pub fn programs(&self) -> Programs {
+        Programs::new(vec!["/nowhere".into(), self.dir.0.clone()], true)
     }
 
     /// Makes it end with a code.

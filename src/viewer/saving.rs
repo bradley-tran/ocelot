@@ -17,7 +17,8 @@ impl Viewer {
     fn watch_download(&mut self, started: Result<Download, String>) {
         match started {
             Ok(download) => {
-                self.message = Some(format!("Saving {} {}", download.name, self.in_folder()));
+                let folder = in_folder(download.folder());
+                self.message = Some(format!("Saving {} {folder}", download.name));
                 self.downloads.push(download);
             }
             Err(message) => self.message = Some(message),
@@ -37,9 +38,13 @@ impl Viewer {
     }
 
     /// Tells the user about the end of a download.
-    pub(super) fn saved(&mut self, result: Result<String, Failure>) {
+    pub(super) fn saved(&mut self, result: Result<PathBuf, Failure>) {
         self.message = Some(match result {
-            Ok(name) => format!("Saved {name} {}", self.in_folder()),
+            Ok(file) => {
+                let text = self.saved_text(&file);
+                self.saved_file = Some(file);
+                text
+            }
             Err(failure) => {
                 self.unfinished.extend(failure.start.map(|start| *start));
                 failure.message
@@ -47,10 +52,50 @@ impl Viewer {
         });
     }
 
-    /// Says where files go, such as `in ~/Downloads`.
-    pub(super) fn in_folder(&self) -> String {
-        let folder = self.folder.as_deref().map(files::readable);
-        format!("in {}", shorten_middle(&folder.unwrap_or_default(), 24))
+    fn saved_text(&self, file: &Path) -> String {
+        // In a text field, the key would be a part of the text.
+        let can_open = matches!(self.mode, Mode::Normal)
+            && self.programs.opener().is_ok()
+            && external::is_program(file).is_ok_and(|is_program| !is_program);
+        let key = if can_open { "  (S: open it)" } else { "" };
+        /// The position on the page is beside it, and how far other files are.
+        const POSITION: usize = 7;
+        let beside = POSITION + width(&self.saved_part());
+        let space = self
+            .cols
+            .saturating_sub(width(" Saved ") + width(key) + beside);
+        let mut folder = format!(" {}", in_folder(file.parent().unwrap_or(file)));
+        if space < SHORTEST_NAME + width(&folder) {
+            folder.clear();
+        }
+        let space = space.saturating_sub(width(&folder)).max(SHORTEST_NAME);
+        let name = shorten_middle(&name_of(file), space);
+        format!("Saved {name}{folder}{key}")
+    }
+
+    /// Opens the file that was saved last in another program.
+    pub(super) fn open_saved_file(&mut self) {
+        let Some(file) = self.saved_file.clone() else {
+            self.message = Some(match self.downloads.is_empty() {
+                true => "No file has been saved yet".into(),
+                false => format!(
+                    "{} {} not saved yet",
+                    self.unsaved(LONGEST_NAME),
+                    self.are()
+                ),
+            });
+            return;
+        };
+        let name = shorten_middle(&name_of(&file), LONGEST_NAME);
+        match external::is_program(&file) {
+            Ok(false) => self.export = Some(Box::pin(self.programs.clone().show(file))),
+            Ok(true) => {
+                self.message = Some(format!(
+                    "{name} can run commands, so Ocelot does not open it"
+                ));
+            }
+            Err(error) => self.message = Some(format!("Could not open {name}: {error}")),
+        }
     }
 
     /// Whether files are on their way that would not arrive if the user quits now.
@@ -67,6 +112,13 @@ impl Viewer {
         }
     }
 
+    fn are(&self) -> &'static str {
+        match self.downloads.len() {
+            1 => "is",
+            _ => "are",
+        }
+    }
+
     pub(super) fn stop_text(&self, cols: usize) -> String {
         let rest = format!("?{YES_OR_NO}");
         let space = cols.saturating_sub(width("Stop saving ") + width(&rest));
@@ -75,8 +127,7 @@ impl Viewer {
 
     /// Asks whether to quit, and says what would not be done then.
     pub(super) fn quit_text(&self, forgets: bool, cols: usize) -> String {
-        let count = self.downloads.len();
-        let are = if count == 1 { "is" } else { "are" };
+        let (count, are) = (self.downloads.len(), self.are());
         // Everything can come to its end while the user thinks about it.
         let rest = match self.sent() {
             Some(percent) if count == 0 => format!("The upload is at {percent}%. Quit anyway?"),
@@ -119,6 +170,15 @@ impl Viewer {
             count => format!(" ↓ {amount} of {count} files{waits}"),
         }
     }
+}
+
+/// Says where files go, such as `in ~/Downloads`.
+pub fn in_folder(folder: &Path) -> String {
+    format!("in {}", shorten_middle(&files::readable(folder), 24))
+}
+
+fn name_of(file: &Path) -> String {
+    file.file_name().unwrap_or_default().display().to_string()
 }
 
 /// Asks whether to add the rest to a file.

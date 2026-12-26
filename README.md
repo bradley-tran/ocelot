@@ -29,6 +29,7 @@ cargo run -- news.ycombinator.com
 | `c` | Copy the address of the page |
 | `C` | Label the links and videos, then type a label to copy the address of one |
 | `y` | Save the picture that you have opened by itself |
+| `S` | Open the file that you have saved last in another program |
 | `H` `L` | Go back or forward |
 | `F` | Label the links, then type a label to open one in a new tab behind the page |
 | `T` | Open an address or search the web in a new tab |
@@ -207,6 +208,10 @@ Files go to your downloads folder, which is the one in `~/.config/user-dirs.dirs
 that names none. A file never replaces another one: the second `report.pdf` becomes `report (1).pdf`.
 Until a file is complete, `.part` is added to its name. If you stop it with `Esc`, Ocelot deletes what is
 there.
+
+When a file is complete, press `S` to open it in the program that your desktop uses for such files. Ocelot
+does not do this with files that can run commands, such as scripts, programs and `.desktop` files, whatever
+they are called.
 
 If the connection breaks, the status bar says `waiting`, and Ocelot asks the server for the rest for several
 minutes. After that, or if you quit in between, the incomplete file stays. The next time you start Ocelot, it

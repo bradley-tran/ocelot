@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,8 +56,8 @@ pub struct Job {
 }
 
 impl Job {
-    /// Saves the whole file, and gives its name. Asks for whatever is not in the `body`.
-    pub async fn run(mut self, mut body: Option<Body>) -> Result<String, String> {
+    /// Saves the whole file, and tells where it is. Asks for whatever is not in the `body`.
+    pub async fn run(mut self, mut body: Option<Body>) -> Result<PathBuf, String> {
         let mut tries = 0;
         let mut most = self.saved();
         loop {
@@ -212,17 +213,17 @@ impl Job {
         Ok(())
     }
 
-    async fn finish(self) -> std::io::Result<String> {
+    async fn finish(self) -> std::io::Result<PathBuf> {
         // Some disks only say now that they are full, and slow ones need a while for it.
         let file = self.file.try_clone()?;
         let sync = tokio::task::spawn_blocking(move || file.sync_all()).await;
         sync.unwrap_or_else(|error| Err(error.into()))?;
-        let name = self.place.finish()?;
+        let path = self.place.finish()?;
         // The file stays locked until this is done, so that no other window adds anything to it.
         if let Some(kept) = lock(&self.progress).kept.take() {
             self.shelf.forget(&kept);
         }
-        Ok(name)
+        Ok(path)
     }
 }
 

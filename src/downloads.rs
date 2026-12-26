@@ -2,7 +2,7 @@
 
 use std::fmt::Display;
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
@@ -114,7 +114,7 @@ pub struct Download {
     progress: Arc<Mutex<Progress>>,
     place: Arc<Place>,
     shelf: Arc<Shelf>,
-    task: JoinHandle<Result<String, String>>,
+    task: JoinHandle<Result<PathBuf, String>>,
 }
 
 impl Drop for Download {
@@ -204,6 +204,11 @@ impl Download {
         self.progress().size
     }
 
+    /// The folder of the file.
+    pub fn folder(&self) -> &Path {
+        &self.place.dir
+    }
+
     /// Whether the connection is broken, so that the rest has to wait.
     pub fn is_waiting(&self) -> bool {
         self.progress().is_waiting
@@ -250,8 +255,8 @@ fn could_not_save(name: &str, error: impl Display) -> String {
     format!("Could not save {name}: {error}")
 }
 
-/// Waits for the end of any download and takes it out of the list. Gives the name of the new file.
-pub async fn finished(all: &mut Vec<Download>) -> Result<String, Failure> {
+/// Waits for the end of any download and takes it out of the list. Tells where the new file is.
+pub async fn finished(all: &mut Vec<Download>) -> Result<PathBuf, Failure> {
     std::future::poll_fn(|cx| {
         for index in 0..all.len() {
             if let Poll::Ready(result) = Pin::new(&mut all[index].task).poll(cx) {

@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::future::poll_fn;
 use std::io;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ use crate::address::{self, Wish};
 use crate::bookmarks::Bookmarks;
 use crate::downloads::parts::{Shelf, Unfinished};
 use crate::downloads::{self, Download, Failure, Offer, size_text};
-use crate::external::{self, Exports};
+use crate::external::{self, Exports, Programs};
 use crate::files;
 use crate::find::{self, Found};
 use crate::forms::{self, Choice, Control};
@@ -110,9 +110,11 @@ pub struct Viewer {
     moved: Instant,
     press: Option<Press>,
     pointer: Option<Pointer>,
-    /// An image on its way to another program.
+    /// An image or a file on its way to another program.
     export: Option<Work<()>>,
     exports: Rc<RefCell<Exports>>,
+    /// The other programs of the user.
+    programs: Programs,
     player: Player,
     /// Where files go that the user saves.
     folder: Option<PathBuf>,
@@ -123,6 +125,8 @@ pub struct Viewer {
     /// Files that the user has not been asked about yet.
     offers: VecDeque<Box<Offer>>,
     downloads: Vec<Download>,
+    /// The file that was saved last.
+    saved_file: Option<PathBuf>,
     /// Files of which only the start is here.
     shelf: Arc<Shelf>,
     /// Those that the user has not been asked about yet.
@@ -337,7 +341,8 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     let unfinished = files::data_dir().ok().map(|dir| dir.join("downloads"));
     viewer.shelf = Arc::new(Shelf::open(unfinished));
     viewer.unfinished = viewer.shelf.free().into();
-    viewer.player = Player::open();
+    viewer.programs = Programs::open();
+    viewer.player = Player::new(viewer.programs.clone());
     viewer.settings = files::config_dir().ok().map(|dir| dir.join("settings"));
     let settings = Settings::read(viewer.settings.as_deref());
     if !settings.as_ref().is_ok_and(|settings| !settings.mouse) {
@@ -577,12 +582,14 @@ impl Viewer {
             pointer: None,
             export: None,
             exports: Rc::default(),
-            player: Player::new(Vec::new(), false),
+            programs: Programs::default(),
+            player: Player::new(Programs::default()),
             folder: None,
             settings: None,
             source: "~/".into(),
             offers: VecDeque::new(),
             downloads: Vec::new(),
+            saved_file: None,
             shelf: Arc::default(),
             unfinished: VecDeque::new(),
             bookmarks: Bookmarks::open(None),
@@ -768,6 +775,7 @@ impl Viewer {
             KeyCode::Char('i') => self.show_hints(Hint::Image),
             KeyCode::Char('v') if !control => self.play_here(),
             KeyCode::Char('y') if !control => self.save_picture(),
+            KeyCode::Char('S') => self.open_saved_file(),
             KeyCode::Tab => self.next_field(None, false),
             KeyCode::BackTab => self.next_field(None, true),
             _ => {}
@@ -1523,11 +1531,11 @@ impl Viewer {
     }
 
     fn export(&mut self, bytes: impl Future<Output = Result<Vec<u8>, String>> + 'static) {
-        let exports = self.exports.clone();
+        let (exports, programs) = (self.exports.clone(), self.programs.clone());
         self.export = Some(Box::pin(async move {
             let bytes = bytes.await?;
             let path = exports.borrow_mut().save(&bytes)?;
-            external::open(path).await
+            programs.show(path).await
         }));
     }
 
@@ -2013,7 +2021,8 @@ impl Viewer {
             Some(_) => "  (y: yes, n: no, v: play it)",
             None => KEYS,
         };
-        let rest = format!("{} {}?{keys}", size.unwrap_or_default(), self.in_folder());
+        let folder = saving::in_folder(self.folder.as_deref().unwrap_or(Path::new("")));
+        let rest = format!("{} {folder}?{keys}", size.unwrap_or_default());
         let space = cols.saturating_sub(width("Save ") + width(&rest));
         format!(
             "Save {}{rest}",
@@ -2685,7 +2694,7 @@ impl Viewer {
         } else if let Some(url) = self.frame_on_its_way() {
             format!("Loading {}  (Esc to stop)", address::readable(&url))
         } else if self.export.is_some() {
-            "Opening the image in another program".into()
+            "Opening it in another program".into()
         } else if let (Mode::Normal, Some(Some(text))) = (&self.mode, self.next(next_text)) {
             text
         } else if let Mode::Hints(hints) = &self.mode {

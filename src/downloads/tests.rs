@@ -177,15 +177,15 @@ fn files_never_replace_others() {
     let started: Vec<_> = all.iter().map(|download| download.name.clone()).collect();
     assert_eq!(started, ["a.txt", "a (1).txt", "a (2).txt"]);
     while !all.is_empty() {
-        let name = runtime.block_on(finished(&mut all)).unwrap();
-        assert_eq!(fs::read(dir.0.join(name)).unwrap(), b"content");
+        let file = runtime.block_on(finished(&mut all)).unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"content");
     }
     assert_eq!(names(&dir.0), ["a (1).txt", "a (2).txt", "a.txt"]);
 
     // Another program can take the name in the meantime.
     let (place, _) = Place::find(&dir.0, "b.txt").unwrap();
     fs::write(dir.0.join("b.txt"), "other").unwrap();
-    assert_eq!(place.finish().unwrap(), "b (1).txt");
+    assert_eq!(place.finish().unwrap(), dir.0.join("b (1).txt"));
     place.give_up();
     assert_eq!(fs::read(dir.0.join("b.txt")).unwrap(), b"other");
     assert_eq!(names(&dir.0).len(), 5);
@@ -243,15 +243,16 @@ fn servers_do_not_have_to_wait_for_an_answer() {
         let mut offer = Offer::new(response.unwrap(), Some(origin));
         offer.since -= time;
         let mut all = vec![Download::start(offer, &dir.0, &Arc::default()).unwrap()];
-        let name = runtime.block_on(finished(&mut all)).unwrap();
-        fs::read_to_string(dir.0.join(name)).unwrap()
+        let file = runtime.block_on(finished(&mut all)).unwrap();
+        fs::read_to_string(file).unwrap()
     });
     assert_eq!(saved, ["0", "2"]);
     // The answer to a form cannot be asked for again.
     let mut offer = offer("b.txt");
     offer.since -= FRESH * 2;
     let mut all = vec![Download::start(offer, &dir.0, &Arc::default()).unwrap()];
-    assert_eq!(runtime.block_on(finished(&mut all)).unwrap(), "b.txt");
+    let file = runtime.block_on(finished(&mut all)).unwrap();
+    assert_eq!(file, dir.0.join("b.txt"));
 }
 
 #[test]

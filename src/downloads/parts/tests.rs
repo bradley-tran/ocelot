@@ -159,7 +159,7 @@ fn files_that_are_complete_stay_as_they_are() {
         shelf.take(&one).err().unwrap(),
         "another window is saving it"
     );
-    assert_eq!(place.finish().unwrap(), "a.pdf");
+    assert_eq!(place.finish().unwrap(), temp.0.join("a.pdf"));
     shelf.forget(&one);
     drop(file);
     fs::hard_link(temp.0.join("a.pdf"), one.part()).unwrap();

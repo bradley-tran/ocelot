@@ -1,3 +1,4 @@
+use super::tex;
 use crate::tests::render;
 
 /// Elements as `mfrac( mi:x mn:2 )`, separated by spaces. An underscore is a space in a text.
@@ -73,6 +74,45 @@ fn fractions_powers_and_roots_keep_their_meaning() {
         ("msup( mi:f mo:′ ) mo:( mi:x mo:)", "f′(x)"),
         ("msup( mn:90 mo:∘ )", "90°"),
         ("msqrt( mn:2 ) mi:x", "√2 x"),
+        ("mfrac( msqrt( mi:x ) mn:2 )", "√x/2"),
+        ("mfrac( mn:1 mrow( mo:| mi:x mo:| ) )", "1/|x|"),
+        (
+            "mfrac( mrow( mo:| mi:x mo:| mi:y mo:| mi:z mo:| ) mn:2 )",
+            "|x|y|z|/2",
+        ),
+        ("msqrt( mo:| mi:x mo:| mi:y mo:| mi:z mo:| )", "√(|x|y|z|)"),
+        (
+            "mfrac( mrow( mi:a mo:( mi:b mo:+ mi:c mo:) ) mn:2 )",
+            "a(b + c)/2",
+        ),
+        (
+            "mfrac( mrow( mo:( mi:b mo:+ mi:c msup( mo:) mn:2 ) mi:a ) mn:2 )",
+            "(b + c)^2 a/2",
+        ),
+        (
+            "mfrac( mn:1 mrow( mo:( mi:b mo:+ mi:c msup( mo:) mn:2 ) ) )",
+            "1/(b + c)^2",
+        ),
+        (
+            "mfrac( mn:1 msup( mrow( mo:| mi:b mo:| ) mn:2 ) )",
+            "1/|b|^2",
+        ),
+        (
+            "mfrac( mi:a mi:c ) msup( mrow( mo:| mi:b mo:| ) mn:2 )",
+            "(a/c)|b|^2",
+        ),
+        (
+            "mover( mrow( mi:f mo:( mi:x mo:) ) mo:→ )",
+            "f\u{20d7}(\u{20d7}x\u{20d7})\u{20d7}",
+        ),
+        (
+            "mfrac( mrow( mi:a mo:( mi:b mo:) mo:+ mi:c ) mn:2 )",
+            "(a(b) + c)/2",
+        ),
+        ("mfrac( mrow( mo:{ mi:b mo:+ mi:c ) mn:2 )", "({b + c)/2"),
+        ("msub( mi:f msub( mrow( ) mi:x ) )", "f_(_x)"),
+        ("msub( mrow( mi:f mo:( mi:x mo:) mo:| ) mn:0 )", "f(x)|_0"),
+        ("msup( mrow( mo:| mi:x mo:| ) mn:2 )", "|x|^2"),
         ("msqrt( mi:x mo:+ mn:1 )", "√(x + 1)"),
         (
             "mroot( mi:x mn:3 ) mo:+ mroot( mi:x mn:4 ) mo:+ mroot( mi:x mi:n )",
@@ -91,6 +131,15 @@ fn signs_have_the_space_they_need() {
         ("mi:x mo:= mo:− mn:1 mo:− mi:y", "x = −1 − y"),
         ("mo:| mo:− mn:1 mo:| mo:= mn:1", "|−1| = 1"),
         ("mo:| mi:x mo:| mo:− mn:1", "|x| − 1"),
+        ("mi:N mspace( ) mo:| mi:x mo:|", "N |x|"),
+        ("mi:N mspace( ) mo:| mspace( ) mi:x", "N | x"),
+        ("mo:| mi:x mspace( ) mo:| mi:y", "|x|y"),
+        ("mi:p mo:∣ mi:q", "p ∣ q"),
+        ("mi:A mo:≍ mo:, mi:b", "A ≍, b"),
+        ("mfrac( mi:a mi:b ) mi:.", "a/b."),
+        ("mi:a mo:, mo:. mo:. mo:. mo:, mi:b", "a, ..., b"),
+        ("mi:a mo:, mo:... mo:, mi:b", "a, ..., b"),
+        ("munder( mo:lim_sup mi:x ) mi:y", "lim sup_x y"),
         ("mo:( mi:x mspace( ) mo:)", "(x)"),
         ("mn:1 mn:2 mi:x", "1 2x"),
         ("mi:log msqrt( mn:2 )", "log √2"),
@@ -130,6 +179,10 @@ fn signs_have_the_space_they_need() {
         ("mphantom( mi:a ) mi:b", "b"),
         ("maction( mi:a mi:b )", "a"),
         ("semantics( mrow( mi:a ) annotation:TeX )", "a"),
+        (
+            "semantics( mtable( mtr( mtd( mi:a ) ) mtr( mtd( ) ) mtr( mtd( mi:b ) ) ) annotation:TeX )",
+            "a\nb",
+        ),
     ]);
 }
 
@@ -176,7 +229,7 @@ fn formulas_of_libraries_are_there_once() {
     assert_eq!(shown(&old), "so 1/2 + x, and");
     let new = "so <mjx-container><mjx-math data-latex='\\frac 12'>1 2</mjx-math></mjx-container>, and \
         <mjx-container><mjx-math>3</mjx-math></mjx-container>";
-    assert_eq!(shown(new), "so \\frac 12, and 3");
+    assert_eq!(shown(new), "so 1/2, and 3");
 }
 
 #[test]
@@ -187,8 +240,8 @@ fn pictures_of_formulas_are_text() {
         ))
     };
     for (attributes, text) in [
-        ("class=latex alt='\\zeta(s) = 0'", "\\zeta(s) = 0"),
-        ("class=latex alt='{\\displaystyle {x}^{2}}'", "{x}^{2}"),
+        ("class=latex alt='\\zeta(s) = 0'", "ζ(s) = 0"),
+        ("class=latex alt='{\\displaystyle {x}^{n+1}}'", "x^(n+1)"),
         (
             "class='a mwe-math-image' alt='\\displaystyle{ x^2 }'",
             "x^2",
@@ -198,7 +251,17 @@ fn pictures_of_formulas_are_text() {
             "\\displaystyles + \\{ 1 \\}",
         ),
         ("class=numberedequation alt='\\[ x + y \\]'", "x + y"),
-        ("class=math alt='{a\\} \\{b}'", "a\\} \\{b"),
+        ("class=math alt='{a\\} \\{b}'", "a}{b"),
+        ("class=math alt='{a'", "{a"),
+        (
+            "class=math alt='sum_(n=1)^(infty)1/n'",
+            "sum_(n=1)^(infty)1/n",
+        ),
+        ("class=math alt='mu in U_{211d}'", "mu in U_{211d}"),
+        ("class=math alt='span{a,0<b}'", "span{a,0<b}"),
+        ("class=math alt='sigma ^{2} = 4'", "sigma^2 = 4"),
+        ("alt='\\frac{a}{b}'", "a/b"),
+        ("alt='\\alpha\\\\\\beta'", "α\nβ"),
         ("class=tex alt='\\(x + y\\)'", "x + y"),
         ("alt='$ x^2 + y $'", "x^2 + y"),
     ] {
@@ -211,6 +274,8 @@ fn pictures_of_formulas_are_text() {
         "class=latex",
         "class='latex hidden' alt='x^2 + y^2' hidden",
         "alt='$10 or more'",
+        "alt='C:\\alpha\\Users'",
+        "alt='one \\ two'",
     ] {
         let text = picture(attributes);
         let words: Vec<_> = text.split_whitespace().collect();
@@ -224,4 +289,179 @@ fn pictures_of_formulas_are_text() {
     // It can be anywhere in a line, and wraps like the rest of it.
     let html = "<p style='width:80px'>The<a href=/a><img class=latex alt='a + b + c + d'></a>.</p>";
     assert_eq!(shown(html), "Thea + b +\nc + d.");
+}
+
+#[track_caller]
+fn assert_tex(cases: &[(&str, &str)]) {
+    for (tex, text) in cases {
+        assert_eq!(tex::written(tex).as_deref(), Some(*text), "{tex}");
+    }
+}
+
+#[test]
+fn tex_is_the_same_as_other_formulas() {
+    assert_tex(&[
+        (
+            r"\frac{a+b}{2} + \dfrac12 + \tfrac{1}{x^2}",
+            "(a + b)/2 + 1/2 + 1/x^2",
+        ),
+        (
+            r"{a+1 \over b} {n \choose k} {a \atop b}",
+            "((a + 1)/b)(n; k)a; b",
+        ),
+        (
+            r"\binom{n}{k}, x^{n+1}_i, x^12, x_\alpha",
+            "(n; k), x_i^(n+1), x^1 2, x_α",
+        ),
+        (r"{ab}^2 {}^{14}C a_{b_c}", "(ab)^2^14 Ca_(b_c)"),
+        (r"\sqrt2 \sqrt[3]{x+1} \sqrt[n]{x}", "√2 ∛(x + 1)x^(1/n)"),
+        (
+            r"f'(x) + f''_1{}^2 + 90^\circ + f^* + {}^\circ C",
+            "f′(x) + f″_1^2 + 90° + f∗ + °C",
+        ),
+        (
+            r"\sum\limits_{n=1}^\infty \int_0^1 x \, dx",
+            "∑_(n=1)^∞ ∫_0^1 x dx",
+        ),
+        (
+            r"2 \sin x + \log_b(x) + \max_i a_i + \limsup x",
+            "2 sin x + log_b(x) + max_i a_i + lim sup x",
+        ),
+        (
+            r"\operatorname{Hom}(A,B) \operatorname*{arg\,max}_x f",
+            "Hom(A, B) arg max_x f",
+        ),
+        (r"\mathrm{PSL}(2) \mathrm d x {\rm ab} c", "PSL(2)dx ab c"),
+        (
+            r"x \text{ if } y \mbox{or $z^{n+1}$ 5\% \} {c}}",
+            "x if y or z^(n+1) 5% } c",
+        ),
+        (
+            r"3.14 \cdot 1,000{,}000 \cdot .5 + 1234,567.",
+            "3.14 ⋅ 1,000,000 ⋅ .5 + 1234, 567.",
+        ),
+        (r"a-b*c~d := e", "a − b ∗ c d := e"),
+        (r"^\circ C, ..., x^{3.14}", "°C, …, x^3.14"),
+        (r"a \not= b \not\in C \not\sim d", "a ≠ b ∉ C ≁ d"),
+        (r"a \pmod n, a \bmod n", "a (mod n), a mod n"),
+        (
+            r"A \stackrel{f}{\to} B \xrightarrow[a]{b+c} C \underset{x}{\max} y",
+            "A →^f B →_a^(b+c) C max_x y",
+        ),
+        (
+            r"\bar x \hat{y} \overline{ab} \vec v \underline{z} \underbrace{c}_n",
+            "x̅y\u{302}a̅b̅v⃗z̲c_n",
+        ),
+        (
+            r"\color{red} a \textcolor{blue}{b} \label{e:1} \vphantom| c \hspace{1em} d",
+            "abc d",
+        ),
+        (r"\Gamma\backslash G \# \{x\}", "Γ\\G#{x}"),
+    ]);
+}
+
+#[test]
+fn tex_has_letters_in_other_styles() {
+    assert_tex(&[
+        (
+            r"\mathbb{R}^n \mathbb{CP}^2 \mathbb E \mathbb{1}",
+            "ℝ^n ℂℙ^2 𝔼𝟙",
+        ),
+        (
+            r"\mathbf{x}_1 \boldsymbol{\sigma\Omega} \mathbf{0}+",
+            "𝐱_1 𝛔𝛀𝟎 +",
+        ),
+        (
+            r"\mathcal{FAo} \mathfrak{gC} {\cal L} {\bf v} w \mathcal{\alpha}",
+            "ℱ𝒜ℴ 𝔤ℭ ℒ𝐯wα",
+        ),
+    ]);
+    // Every letter has a character of its own.
+    for command in ["mathbb", "mathbf", "mathcal", "mathfrak"] {
+        let letters: String = ('A'..='Z').chain('a'..='z').collect();
+        let text = tex::written(&format!("\\{command}{{{letters}}}")).unwrap();
+        let characters: std::collections::HashSet<_> = text.chars().collect();
+        assert_eq!(characters.len(), 52, "{command}");
+        assert!(text.chars().all(|c| c.is_alphabetic() && !c.is_ascii()));
+    }
+}
+
+#[test]
+fn tex_has_parentheses_of_all_sizes() {
+    assert_tex(&[
+        (
+            r"\left( \frac{a}{b} \right)^2 \left. f(x) \right|_0 + \left|x\right|^2",
+            "(a/b)^2 f(x)|_0 + |x|^2",
+        ),
+        (
+            r"\left\{ x \,\middle|\, y \right\} \left< a, b \right>",
+            "{x | y}⟨a, b⟩",
+        ),
+        (
+            r"\bigl( x \bigr) \Big| y \Big| \biggl| z \biggr|",
+            "(x)|y||z|",
+        ),
+        (
+            r"\lvert x \rvert + \|y\| + \lfloor z \rfloor",
+            "|x| + ‖y‖ + ⌊z⌋",
+        ),
+        (r"[0,1) \frac{1}{\left|x\right|}", "[0, 1)(1/|x|)"),
+    ]);
+}
+
+#[test]
+fn tex_can_have_rows() {
+    assert_tex(&[
+        (
+            "\\begin{align*}\na &= b \\\\[2pt]\n &= c \\\\\n\\end{align*}",
+            "a = b\n= c",
+        ),
+        (r"a \\ b", "a\nb"),
+        (r"\begin{matrix} a \\ b \end{matrix}, c", "a; b, c"),
+        (
+            r"\begin{array}{cc} a & b \\ \hline c & d \end{array}",
+            "a b\nc d",
+        ),
+        (r"\begin{alignat}{2} a &= b \end{alignat}", "a = b"),
+        (
+            r"A = \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}",
+            "A = (1 2; 3 4)",
+        ),
+        (
+            r"\begin{bmatrix} 1 \end{bmatrix} \begin{vmatrix} 2 \end{vmatrix}",
+            "[1]|2|",
+        ),
+        (
+            r"\begin{cases} x & y > 0 \\ 0 & \text{otherwise} \end{cases}",
+            "{x y > 0; 0 otherwise",
+        ),
+        (r"\sum_{\substack{p \le x \\ q}} p", "∑_(p≤x; q) p"),
+    ]);
+}
+
+#[test]
+fn tex_that_is_not_known_stays() {
+    let deep = |count: usize| format!("{}x{}", "{".repeat(count), "}".repeat(count));
+    let commands = |count: usize| format!("{}x", "\\sqrt".repeat(count));
+    let over = |count: usize| "a \\over ".repeat(count) + "b";
+    assert!(tex::written(&deep(30)).is_some());
+    for tex in [
+        r"\newcommand{x}",
+        r"\frac{a}",
+        r"\frac{a",
+        r"a}",
+        r"a & b \end{align}",
+        r"\left( a",
+        r"\begin{align} a \end{array}",
+        r"\begin{tikzpicture} a \end{tikzpicture}",
+        r"x^",
+        r"a \",
+        r"50 % b",
+        r"\text{\foo}",
+        &deep(100_000),
+        &commands(100_000),
+        &over(100_000),
+    ] {
+        assert_eq!(tex::written(tex), None, "{:.40}", tex);
+    }
 }

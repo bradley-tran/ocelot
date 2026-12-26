@@ -237,8 +237,8 @@ what belongs together:
 | `∑_(n=1)^∞ 1/n^2` | A sum with `n=1` below the sign and `∞` above it |
 | `(n; k)`, `(1 0; 0 1)` | Things above each other, as in a matrix. `;` starts the next row |
 
-Some sites only have pictures of their formulas. Then you see the text that the site has for the picture,
-which often is TeX, such as `\frac{a}{b}`.
+Some sites only have pictures of their formulas, and TeX as the text for them. Ocelot writes these the same
+way. If it does not know a command in one, you see all of the TeX, such as `\foo{a}{b}`.
 
 Raised and lowered text elsewhere on a page gets the same marks where it would say something else without
 them: `3 × 10^2`, `km^2`, `1010_2`. Text such as `17th`, `H2O` and `[1]` stays as it is. Numbers of footnotes

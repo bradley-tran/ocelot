@@ -159,20 +159,21 @@ fn said(
             }
         } else if tag(node) == "mjx-container" {
             if let Some(text) = formulas::drawn(doc, node) {
-                formulas.insert(node.id, text.to_owned());
+                formulas.insert(node.id, text);
             }
         } else if tag(node) == "img" {
             // Where there are pictures, one that stands for a sign is drawn or has its text in the same place.
             let sign = attr(node, "alt").map(str::trim).filter(|text| {
                 !has_pictures && !text.is_empty() && !text.contains(char::is_alphanumeric)
             });
+            let sign = sign.map(str::to_owned);
             let is_hidden = node
                 .primary_styles()
                 .is_none_or(|style| style.clone_display().is_none());
             if let Some(text) = formulas::pictured(node).or(sign)
                 && (!is_hidden || !has_pictures || attr(node, SAID).is_some())
             {
-                pictures.insert(node.id, text.to_owned());
+                pictures.insert(node.id, text);
             }
         }
     }

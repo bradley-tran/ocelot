@@ -5,6 +5,7 @@
 
 #[cfg(test)]
 mod tests;
+mod tex;
 
 use blitz_dom::{BaseDocument, Node, NodeData};
 
@@ -84,13 +85,11 @@ pub fn written(doc: &BaseDocument, math: &Node) -> String {
         [table] if tag(table) == "mtable" => writer.rows(table, false),
         _ => vec![writer.group(math, false).text],
     };
-    let lines = lines.iter().map(|line| line.trim());
-    let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
     lines.join("\n")
 }
 
 /// The formula that MathJax has drawn in an element, if it says so and has not added it as a `math` element.
-pub fn drawn<'a>(doc: &'a BaseDocument, container: &'a Node) -> Option<&'a str> {
+pub fn drawn(doc: &BaseDocument, container: &Node) -> Option<String> {
     let parts = container.children.iter().filter_map(|id| doc.get_node(*id));
     let mut formula = None;
     for part in parts {
@@ -99,11 +98,12 @@ pub fn drawn<'a>(doc: &'a BaseDocument, container: &'a Node) -> Option<&'a str> 
         }
         formula = formula.or(attr(part, "data-latex"));
     }
-    formula.map(bare).filter(|formula| !formula.is_empty())
+    let formula = bare(formula?);
+    (!formula.is_empty()).then(|| readable(formula))
 }
 
 /// The formula that a picture shows, if it is one and the page says which.
-pub fn pictured(image: &Node) -> Option<&str> {
+pub fn pictured(image: &Node) -> Option<String> {
     let formula = attr(image, "alt")?.trim();
     let is_tex = formula.starts_with('$') && formula.ends_with('$');
     let is_known = || {
@@ -115,8 +115,41 @@ pub fn pictured(image: &Node) -> Option<&str> {
             matches!(&*name, "tex" | "math") || ends.iter().any(|end| name.ends_with(end))
         })
     };
-    let formula = (is_tex || is_known()).then(|| bare(formula))?;
-    (!formula.is_empty()).then_some(formula)
+    // Nothing else has such commands.
+    let has_commands = || {
+        let is_name = |text: &str| text.starts_with(|c: char| c.is_ascii_alphabetic());
+        formula.split('\\').skip(1).any(is_name) && tex::written(formula).is_some()
+    };
+    let formula = (is_tex || is_known() || has_commands()).then(|| bare(formula))?;
+    (!formula.is_empty()).then(|| readable(formula))
+}
+
+/// Writes TeX as the other formulas, if all of it is known. Some pages write formulas in another way, also
+/// with braces, and these stay as they are.
+fn readable(formula: &str) -> String {
+    let has_scripts = formula.contains("_{") || formula.contains("^{");
+    let is_tex = formula.contains('\\') || has_scripts && !has_words(formula);
+    let text = is_tex.then(|| tex::written(formula)).flatten();
+    match text {
+        // Unlike a line feed, this also starts a line where spaces are not kept.
+        Some(text) if !text.is_empty() => text.replace('\n', "\u{2028}"),
+        _ => formula.to_owned(),
+    }
+}
+
+/// Whether a text has words with a space between them. In TeX these would be letters without spaces.
+fn has_words(text: &str) -> bool {
+    let mut words = text.split(' ').peekable();
+    while let Some(word) = words.next() {
+        let is_word = word.chars().count() > 1 && word.chars().all(char::is_alphabetic);
+        let is_followed = words
+            .peek()
+            .is_some_and(|next| next.starts_with(char::is_alphabetic));
+        if is_word && is_followed {
+            return true;
+        }
+    }
+    false
 }
 
 /// Leaves out what only says how to set a formula.
@@ -183,21 +216,31 @@ impl<'a> Writer<'a> {
         let parts = children.filter(|child| child.element_data().is_some());
         // The others say the same in another way.
         let most = match tag(node) {
-            "maction" => 1,
+            "maction" | "semantics" => 1,
             _ => usize::MAX,
         };
         parts.take(most).collect()
     }
 
-    /// What is in an element, as one term. It has no spaces if it is small.
+    /// An element as one term. It has no spaces if it is small.
     fn group(&self, node: &'a Node, is_small: bool) -> Term {
         let mut terms = Vec::new();
-        if is_group(node) || matches!(tag(node), "msqrt" | "mtd") {
-            for part in self.parts(node) {
-                self.collect(part, is_small, &mut terms);
-            }
-        } else {
-            self.collect(node, is_small, &mut terms);
+        self.collect(node, is_small, &mut terms);
+        join(terms, is_small)
+    }
+
+    /// What something is raised or lowered beside. The parts before it are added to the list.
+    fn base(&self, node: &'a Node, is_small: bool, terms: &mut Vec<Term>) -> Term {
+        let mut inner = Vec::new();
+        self.collect(node, is_small, &mut inner);
+        split_base(inner, is_small, terms)
+    }
+
+    /// What is in an element, as one term.
+    fn inside(&self, node: &'a Node, is_small: bool) -> Term {
+        let mut terms = Vec::new();
+        for part in self.parts(node) {
+            self.collect(part, is_small, &mut terms);
         }
         join(terms, is_small)
     }
@@ -220,17 +263,7 @@ impl<'a> Writer<'a> {
                 None => return,
             },
             ("mtext", _) => {
-                let text = self.text(node);
-                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                let space =
-                    |is_there: bool| is_there.then(|| Term::new(" ", Bond::Sum, Kind::Space));
-                terms.extend(space(text.starts_with(char::is_whitespace)));
-                if !words.is_empty() {
-                    let is_word = !words.contains(' ');
-                    let bond = if is_word { Bond::Single } else { Bond::Sum };
-                    terms.push(Term::new(words, bond, Kind::Text));
-                }
-                terms.extend(space(text.ends_with(char::is_whitespace)));
+                words(&self.text(node), terms);
                 return;
             }
             ("mspace", _) => {
@@ -243,41 +276,25 @@ impl<'a> Writer<'a> {
                 let (over, under) = (part(0, is_small), part(1, is_small));
                 let line = attr(node, "linethickness").unwrap_or_default();
                 if line.trim().starts_with('0') {
-                    // Two things above each other, as in the numbers of combinations.
-                    let text = format!("{}; {}", over.text, under.text);
-                    Term::new(text, Bond::Sum, Kind::Operand)
+                    one_above_the_other(&over, &under)
                 } else {
-                    let over = match over.kind {
-                        Kind::Fraction => over.within(Bond::Script),
-                        _ => over.within(Bond::Product),
-                    };
-                    let under = match under.bond {
-                        Bond::Signed => under.within(Bond::Single),
-                        _ => under.within(Bond::Script),
-                    };
-                    Term::new(format!("{over}/{under}"), Bond::Product, Kind::Fraction)
+                    fraction(over, under)
                 }
             }
-            ("msqrt", _) => {
-                let text = format!("√{}", self.group(node, is_small).within(Bond::Single));
-                Term::new(text, Bond::Script, Kind::Operand)
-            }
-            ("mroot", 2) => {
-                let (inner, degree) = (part(0, is_small), part(1, true));
-                let text = match &*degree.text {
-                    "3" => format!("∛{}", inner.within(Bond::Single)),
-                    "4" => format!("∜{}", inner.within(Bond::Single)),
-                    _ => {
-                        let degree = degree.within(Bond::Single);
-                        format!("{}^(1/{degree})", inner.within(Bond::Single))
-                    }
+            ("msqrt", _) => root(&self.inside(node, is_small), None),
+            ("mroot", 2) => root(&part(0, is_small), Some(&part(1, true))),
+            ("msub" | "msup" | "msubsup" | "munder" | "mover" | "munderover", 2..=3) => {
+                // Marks such as arrows are above all of it.
+                let base = match tag(node) {
+                    "msub" | "msup" | "msubsup" => self.base(parts[0], is_small, terms),
+                    _ => part(0, is_small),
                 };
-                Term::new(text, Bond::Script, Kind::Operand)
-            }
-            ("msub" | "munder", 2) => with_scripts(part(0, is_small), Some(part(1, true)), None),
-            ("msup" | "mover", 2) => with_scripts(part(0, is_small), None, Some(part(1, true))),
-            ("msubsup" | "munderover", 3) => {
-                with_scripts(part(0, is_small), Some(part(1, true)), Some(part(2, true)))
+                let (below, above) = match tag(node) {
+                    "msub" | "munder" => (Some(part(1, true)), None),
+                    "msup" | "mover" => (None, Some(part(1, true))),
+                    _ => (Some(part(1, true)), Some(part(2, true))),
+                };
+                with_scripts(base, below, above)
             }
             ("mmultiscripts", 1..) => {
                 let scripts: Vec<_> = parts[1..].iter().collect();
@@ -319,10 +336,10 @@ impl<'a> Writer<'a> {
             // The first cell of such a row is the number of the equation.
             let start = usize::from(tag(row) == "mlabeledtr");
             let cells = self.parts(row).into_iter().skip(start);
-            let cells = cells.map(|cell| self.group(cell, is_small).text);
-            cells.collect::<Vec<_>>().join(" ")
+            let cells = cells.map(|cell| self.inside(cell, is_small).text);
+            cells.collect::<Vec<_>>().join(" ").trim().to_owned()
         });
-        rows.collect()
+        rows.filter(|row| !row.is_empty()).collect()
     }
 
     fn text(&self, node: &'a Node) -> String {
@@ -342,17 +359,22 @@ impl<'a> Writer<'a> {
 fn token(tag: &str, text: &str) -> Option<Term> {
     let is_shown =
         |c: &char| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{2060}'..='\u{2064}');
-    let text: String = text.chars().filter(is_shown).collect();
+    let is_in_name = |c: char| c.is_alphabetic() || c.is_whitespace();
+    let text = if text.chars().all(is_in_name) {
+        // Such as "lim sup".
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        text.chars().filter(is_shown).collect()
+    };
     let mut chars = text.chars();
     let first = chars.next()?;
-    let is_name = text.chars().all(char::is_alphabetic) && chars.next().is_some();
+    let is_name = text.chars().all(is_in_name) && chars.next().is_some();
     let kind = match (tag, first) {
         ("mn", _) => Kind::Number,
         ("mo", _) if is_name => Kind::Large,
         (_, _) if is_name => Kind::Word,
         ("mo", _) if text.ends_with('=') => Kind::Relation,
-        ("mo", _) => kind_of_sign(first),
-        _ => Kind::Operand,
+        _ => kind_of_sign(first),
     };
     Some(Term::new(text, Bond::Single, kind))
 }
@@ -363,7 +385,7 @@ fn kind_of_sign(sign: char) -> Kind {
         ')' | ']' | '}' | '⟩' | '⌉' | '⌋' | '!' | '%' | '.' | '\'' | '′'..='‴' => {
             Kind::Close
         }
-        '|' | '‖' | '∣' | '∥' => Kind::Fence,
+        '|' | '‖' => Kind::Fence,
         ',' | ';' | ':' => Kind::Comma,
         '/' | '∕' => Kind::Slash,
         '+' | '-' | '−' | '±' | '×' | '÷' | '·' | '*' | '∓'..='∙' | '∧'..='∪' | '≀' => {
@@ -380,6 +402,64 @@ fn kind_of_sign(sign: char) -> Kind {
         '∏'..='∑' | '∫'..='∳' | '⋀'..='⋃' | '⨀'..='⨜' => Kind::Large,
         _ => Kind::Operand,
     }
+}
+
+/// Adds words, and the spaces beside them.
+fn words(text: &str, terms: &mut Vec<Term>) {
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let space = |is_there: bool| is_there.then(|| Term::new(" ", Bond::Sum, Kind::Space));
+    terms.extend(space(text.starts_with(char::is_whitespace)));
+    if !words.is_empty() {
+        let is_word = !words.contains(' ');
+        let bond = if is_word { Bond::Single } else { Bond::Sum };
+        terms.push(Term::new(words, bond, Kind::Text));
+    }
+    terms.extend(space(text.ends_with(char::is_whitespace)));
+}
+
+fn fraction(over: Term, under: Term) -> Term {
+    let over = match over.kind {
+        Kind::Fraction => over.within(Bond::Script),
+        _ => over.within(Bond::Product),
+    };
+    let under = match under.bond {
+        Bond::Signed => under.within(Bond::Single),
+        _ => under.within(Bond::Script),
+    };
+    Term::new(format!("{over}/{under}"), Bond::Product, Kind::Fraction)
+}
+
+/// Two things without a line between them, as in the numbers of combinations.
+fn one_above_the_other(over: &Term, under: &Term) -> Term {
+    let text = format!("{}; {}", over.text, under.text);
+    Term::new(text, Bond::Sum, Kind::Operand)
+}
+
+/// A root, which is a square root if there is no degree.
+fn root(inner: &Term, degree: Option<&Term>) -> Term {
+    let inner = inner.within(Bond::Single);
+    let text = match degree.map(|degree| (&*degree.text, degree)) {
+        None | Some(("", _)) => format!("√{inner}"),
+        Some(("3", _)) => format!("∛{inner}"),
+        Some(("4", _)) => format!("∜{inner}"),
+        Some((_, degree)) => format!("{inner}^(1/{})", degree.within(Bond::Single)),
+    };
+    Term::new(text, Bond::Script, Kind::Operand)
+}
+
+/// Joins what something is raised or lowered beside. If it ends with a parenthesis or a line, that is only
+/// this end, as in `f(x)|₀`. What is before it is added to the list.
+fn split_base(mut terms: Vec<Term>, is_small: bool, before: &mut Vec<Term>) -> Term {
+    let is_fence = |term: &Term| term.kind == Kind::Fence;
+    if let Some((last, rest)) = terms.split_last()
+        && (last.kind == Kind::Close || is_fence(last) && !rest.iter().any(is_fence))
+        && last.text.chars().all(is_end)
+    {
+        let base = terms.split_off(terms.len() - 1);
+        before.append(&mut terms);
+        return join(base, is_small);
+    }
+    join(terms, is_small)
 }
 
 /// Adds what is below and above something.
@@ -439,6 +519,9 @@ fn accent(sign: &str) -> Option<Option<char>> {
 fn join(mut terms: Vec<Term>, is_small: bool) -> Term {
     terms.retain(|term| !term.text.is_empty());
     let count = terms.iter().filter(|term| term.kind != Kind::Space).count();
+    if count == 0 {
+        return Term::new("", Bond::Single, Kind::Operand);
+    }
     if count == 1 {
         terms.retain(|term| term.kind != Kind::Space);
         return terms.remove(0);
@@ -452,6 +535,9 @@ fn join(mut terms: Vec<Term>, is_small: bool) -> Term {
     let mut before: Option<(&Term, Kind)> = None;
     let mut has_space = false;
     let mut signs = 0;
+    let mut is_in_fence = false;
+    // How many parentheses are open. What is in them is already held together.
+    let mut depth = 0_usize;
     for (index, term) in terms.iter().enumerate() {
         let is_after_operand =
             before.is_some_and(|(_, kind)| is_operand(kind) || kind == Kind::Close);
@@ -460,26 +546,37 @@ fn join(mut terms: Vec<Term>, is_small: bool) -> Term {
                 has_space = true;
                 continue;
             }
+            Kind::Fence if is_after_operand && has_space && !is_in_fence => Kind::Open,
             Kind::Fence if is_after_operand => Kind::Close,
             Kind::Fence => Kind::Open,
+            // Several dots stand for something.
+            Kind::Close if term.text.starts_with('.') && !is_after_operand => Kind::Operand,
             kind => kind,
         };
+        if term.kind == Kind::Fence {
+            is_in_fence = kind == Kind::Open;
+        }
         let mut shown = term.text.clone();
         let space = if is_small { "" } else { " " };
         match kind {
             Kind::Joint if !is_after_operand => signs += 1,
             Kind::Joint | Kind::Relation => {
-                bond = Bond::Sum;
                 shown = format!("{space}{shown}{space}");
                 has_space = false;
             }
             Kind::Comma => {
-                bond = Bond::Sum;
                 shown.push_str(space);
                 has_space = false;
             }
-            Kind::Close | Kind::Slash => has_space = false,
-            Kind::Text => bond = Bond::Sum,
+            Kind::Open => depth += 1,
+            Kind::Close => {
+                has_space = false;
+                // It can have a power.
+                if term.text.starts_with(is_end) {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            Kind::Slash => has_space = false,
             Kind::Fraction => {
                 let after = terms[index + 1..].iter().find(|it| it.kind != Kind::Space);
                 let goes_on = after.is_some_and(|it| {
@@ -495,6 +592,14 @@ fn join(mut terms: Vec<Term>, is_small: bool) -> Term {
                 }
             }
             _ => {}
+        }
+        let is_loose = matches!(
+            kind,
+            Kind::Joint | Kind::Relation | Kind::Comma | Kind::Text
+        );
+        let is_sign = kind == Kind::Joint && !is_after_operand;
+        if depth == 0 && (is_loose && !is_sign || term.bond == Bond::Sum) {
+            bond = Bond::Sum;
         }
         if let Some((before, before_kind)) = before {
             let is_word = |c: char| c.is_alphanumeric() || matches!(c, '√'..='∜');
@@ -516,6 +621,9 @@ fn join(mut terms: Vec<Term>, is_small: bool) -> Term {
         }
         if text.is_empty() || text.ends_with(' ') {
             shown = shown.trim_start().to_owned();
+            if matches!(kind, Kind::Close | Kind::Comma) {
+                text.truncate(text.trim_end().len());
+            }
         } else if has_space && !shown.starts_with(' ') {
             text.push(' ');
         }
@@ -523,30 +631,44 @@ fn join(mut terms: Vec<Term>, is_small: bool) -> Term {
         has_space = false;
         before = Some((term, kind));
     }
-    if is_enclosed(&terms) {
-        bond = Bond::Single;
+    if depth > 0 {
+        bond = Bond::Sum;
+    }
+    if let Some(enclosed) = enclosed(&terms) {
+        bond = enclosed;
     } else if count == 2 && signs == 1 && terms.iter().all(|term| term.bond == Bond::Single) {
         bond = Bond::Signed;
     }
     Term::new(text.trim_end(), bond, Kind::Operand)
 }
 
-/// Whether the first and the last term are parentheses that belong together.
-fn is_enclosed(terms: &[Term]) -> bool {
+/// What holds terms together if the first and the last are parentheses that belong together. The last can
+/// have a power.
+fn enclosed(terms: &[Term]) -> Option<Bond> {
+    let (last, rest) = terms.split_last()?;
+    let bond = if last.text.chars().all(is_end) {
+        Bond::Single
+    } else {
+        Bond::Script
+    };
+    if last.kind == Kind::Fence {
+        let is_fence = |term: &Term| term.kind == Kind::Fence;
+        return (is_fence(rest.first()?) && !rest[1..].iter().any(is_fence)).then_some(bond);
+    }
     let mut depth = 0;
     for (index, term) in terms.iter().enumerate() {
         match term.kind {
             Kind::Open => depth += 1,
-            Kind::Close if is_end(&term.text) => depth -= 1,
+            Kind::Close if term.text.starts_with(is_end) => depth -= 1,
             _ => {}
         }
         if depth == 0 {
-            return index > 0 && index + 1 == terms.len();
+            return (index > 0 && index == rest.len()).then_some(bond);
         }
     }
-    false
+    None
 }
 
-fn is_end(sign: &str) -> bool {
-    matches!(sign, ")" | "]" | "}" | "⟩" | "⌉" | "⌋")
+fn is_end(sign: char) -> bool {
+    matches!(sign, ')' | ']' | '}' | '⟩' | '⌉' | '⌋' | '|' | '‖')
 }

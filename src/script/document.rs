@@ -31,7 +31,7 @@ use crate::dom::{DRAWN, around, attr, inside, tag};
 use crate::drawing::{Drawings, Memory, scale_in};
 use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
-use crate::page::{guarded, lay_out, viewport};
+use crate::page::{NO_TRANSITIONS, guarded, lay_out, viewport};
 use crate::paint::{self, Ground, Painting, Scripted};
 use crate::reading::Reading;
 use crate::unfold::{FrameRows, Unfolded, place};
@@ -133,11 +133,12 @@ const REPLACED: &str = "ocelot-replaced";
 /// More than this at once can only be decoration.
 const MAX_MOTIONS: usize = 1000;
 
-/// An animation that has started or ended.
+/// An animation or a transition that has started or ended.
 pub struct Motion {
     pub node: NodeId,
     /// What the event for it is called.
     pub kind: &'static str,
+    /// The animation, or the property that has changed.
     pub name: String,
     pub seconds: f32,
     /// The part of the element that it belongs to, such as `::before`.
@@ -188,7 +189,7 @@ pub struct Document {
     has_hidden_drawing: bool,
     /// Whether the last layout may be out of date.
     is_stale: bool,
-    /// What scripts have to learn about animations.
+    /// What scripts have to learn about animations and transitions.
     motions: Vec<Motion>,
     /// What [`float_places`] gave at the last drawing.
     float_places: Vec<u64>,
@@ -317,22 +318,35 @@ impl Document {
         }
     }
 
-    /// Notes which animations the last layout has started. They have ended there as well if they ever do.
+    /// Notes which animations and transitions the last layout has started. They have ended there as well
+    /// if they ever do.
     fn notice_motions(&mut self) {
         while let Some(event) = self.doc.pop_pending_event() {
-            let (kind, motion) = match event.data {
-                DomEventData::AnimationStart(motion) => ("animationstart", motion),
-                DomEventData::AnimationEnd(motion) => ("animationend", motion),
-                DomEventData::AnimationCancel(motion) => ("animationcancel", motion),
+            let kind = event.data.name();
+            let (name, seconds, pseudo) = match event.data {
+                DomEventData::AnimationStart(motion)
+                | DomEventData::AnimationEnd(motion)
+                | DomEventData::AnimationCancel(motion) => (
+                    motion.animation_name,
+                    motion.elapsed_time,
+                    motion.pseudo_element,
+                ),
+                DomEventData::TransitionRun(motion)
+                | DomEventData::TransitionStart(motion)
+                | DomEventData::TransitionEnd(motion) => (
+                    motion.property_name,
+                    motion.elapsed_time,
+                    motion.pseudo_element,
+                ),
                 _ => continue,
             };
             if self.motions.len() < MAX_MOTIONS {
                 self.motions.push(Motion {
                     node: event.target,
                     kind,
-                    name: motion.animation_name,
-                    seconds: motion.elapsed_time,
-                    pseudo: motion.pseudo_element,
+                    name,
+                    seconds,
+                    pseudo,
                 });
             }
         }
@@ -1645,7 +1659,13 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
                 "after" => node.after(),
                 _ => None,
             };
-            Some(it.doc.resolved_style_value(node?, &name.0))
+            let node = node?;
+            Some(match name.0.as_ref() {
+                // Scripts that want to wait for a transition look at these first.
+                "transition" | "transition-property" => "none".to_owned(),
+                "transition-duration" | "transition-delay" => "0s".to_owned(),
+                name => it.doc.resolved_style_value(node, name),
+            })
         };
         style_names = |_it| blitz_dom::resolved_style_property_names()
             .iter()
@@ -1682,6 +1702,8 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         has_styles = |it| it.has_styles();
         // The stylesheets that scripts add do not hold up anything.
         start_layout = |it| it.doc.stop_waiting_for_critical_resources();
+        lay_out = |it| it.lay_out();
+        allow_transitions = |it| it.doc.remove_user_agent_stylesheet(&NO_TRANSITIONS);
 
         rect = |it, id: Id| it.rect_list(id, |doc| {
             doc.get_client_bounding_rect(id.0).into_iter().collect()

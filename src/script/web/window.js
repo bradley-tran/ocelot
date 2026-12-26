@@ -466,6 +466,7 @@ const frame = () => {
   }
   checkSizes();
   checkViews();
+  lookAgain();
 };
 /** Whether a drawn page can matter to scripts. */
 const isWatching = () => resizeObservers.size > 0 || viewObservers.size > 0;
@@ -507,11 +508,38 @@ const tellScrolled = (elements, hasPage) => {
 };
 /** The same after the user has scrolled. */
 const scrolled = (ids, hasPage) => tellScrolled(ids.map(wrap), hasPage);
-/** Tells the page about its animations. Those that end are over as soon as they start. */
+/** Until when the last animations and transitions of elements would really go on, and which timers wait for that. */
+const endings = new WeakMap();
+/** Tells the page about its animations and transitions. Those that end are over as soon as they start. */
 const animated = (motions) => {
-  for (const [id, type, animationName, elapsedTime, pseudoElement] of motions) {
-    dispatch(wrap(id), new AnimationEvent(type, { bubbles: true, animationName, elapsedTime, pseudoElement }));
+  for (const [id, type, name, elapsedTime, pseudoElement] of motions) {
+    const el = wrap(id), isTransition = type.startsWith("transition");
+    const init = { bubbles: true, elapsedTime, pseudoElement };
+    const event = isTransition ? new TransitionEvent(type, { ...init, propertyName: name }) : new AnimationEvent(type, { ...init, animationName: name });
+    if (!endings.has(el)) endings.set(el, new Map());
+    const all = endings.get(el), key = `${isTransition} ${name} ${pseudoElement}`, now = host.now();
+    const last = all.get(key) ?? { start: 0, time: 0, timer: null, rounds: 0 };
+    // What starts now takes the place of what has not ended yet.
+    if (timers.delete(last.timer)) last.time = last.start;
+    if (!type.endsWith("end")) { dispatch(el, event); continue; }
+    // Some scripts start the same thing again whenever it ends, and would keep the page busy without a break.
+    const rounds = last.time > now ? last.rounds + 1 : 0, start = rounds > 3 ? last.time : now;
+    const timer = start > now ? setTimer(() => dispatch(el, event), start - now, false, []) : null;
+    all.set(key, { start, time: start + Math.max(elapsedTime * 1000, 1000), timer, rounds });
+    if (!timer) dispatch(el, event);
   }
+};
+let nextLook = 0;
+/**
+ * Brings the styles up to date, as other browsers do for each frame. Without that, what a script adds and
+ * changes a moment later would never have looked different, so there would be no transition.
+ */
+const lookAgain = () => {
+  const start = host.now();
+  if (!hearsTransitions || start < nextLook) return;
+  host.lay_out();
+  const end = host.now();
+  nextLook = end + Math.max(3 * (end - start), 10);
 };
 /** Scrolls everything around an element that can, so that the element is at a place on screen. */
 const showElement = (el, place = "start") => {

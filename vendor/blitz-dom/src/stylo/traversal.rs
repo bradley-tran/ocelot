@@ -37,8 +37,9 @@ static PARALLEL_TRAVERSAL_LOCK: Mutex<()> = Mutex::new(());
 impl crate::document::BaseDocument {
     pub fn resolve_stylist(&mut self, now: f64) {
         self.restyle(now);
-        // Changed for Ocelot: animations are over at once. The end of one can start others.
-        for _ in 0..3 {
+        // Changed for Ocelot: animations and transitions are over at once. What elements inherit can start
+        // others in them, so this takes as many steps as such elements are in each other.
+        for _ in 0..200 {
             if !skip_to_end(&self.animations, now) {
                 break;
             }

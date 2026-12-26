@@ -89,6 +89,7 @@ const start = async () => {
   const all = [...document.querySelectorAll("script")].filter((el) => !el.closest("svg,template"));
   for (const el of all) if (host.attr(el[ID], "type") === "importmap") { el[HAS_RUN] = true; addImports(el); }
   for (const id of host.find_all(document[ID], "[id]")) nameGlobally(host.attr(id, "id"));
+  if (host.find_all(document[ID], "[ontransitionend]").length) listen(document, "transitionend");
   const first = [], last = [], whenever = [];
   for (const el of all) {
     if (el[HAS_RUN]) continue;
@@ -325,6 +326,6 @@ const endSweep = () => {
 
 return {
   start, stopped, answered, arriving, sending, hear, heed, part: checkParts, modules: checkModules, rejected, problem: makeProblem, failed: (error) => reportError(error, "microtask"), frame, isWatching,
-  next_timer: () => nextTimer()?.time ?? -1, run_timer: runTimer,
+  next_timer: () => nextTimer()?.time ?? -1, run_timer: () => { lookAgain(); runTimer(); },
   click, type, leave, pick, attach, visit, showPage, resized, scrolled, animated, frameLoaded, frameWaits, posted, stored, glimpse, startSweep, endSweep,
 };

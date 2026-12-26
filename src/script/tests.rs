@@ -2597,3 +2597,223 @@ fn the_log_shows_errors_inside_of_objects() {
         assert!(log[0].contains(part), "{log:?}");
     }
 }
+
+/// A page that logs what it hears about its transitions.
+const CHANGING: &str = "<style>
+        .box { transition: opacity .3s, visibility 0s 1s } .gone { opacity: 0 } .off { visibility: hidden }
+        #p::before { content: 'x'; color: red; transition: color 1s } #p.on::before { color: blue }
+        .deep, .deep * { transition: color .5s } .deep.on { color: blue }
+    </style>
+    <script>
+        for (const type of ['transitionrun', 'transitionstart', 'transitionend', 'transitioncancel']) {
+            document.addEventListener(type, (e) => console.log(type, e.target.id, e.propertyName, e.elapsedTime.toFixed(1), e.pseudoElement, e instanceof TransitionEvent));
+        }
+    </script>";
+
+#[test]
+fn scripts_learn_that_transitions_are_over() {
+    let log = logged(&format!(
+        "{CHANGING}<p id=a class='box off'>1</p><p id=p>2</p><p id=c>3</p>\
+         <script>
+             onload = () => {{
+                 a.className = 'box gone';
+                 p.className = c.className = 'on';
+                 const style = getComputedStyle(a);
+                 console.log('now a', style.opacity, style.visibility, style.transitionDuration, style.transitionProperty);
+                 console.log('now p', getComputedStyle(p, '::before').color);
+             }};
+         </script>"
+    ));
+    let of = |id: &str, name: &str| -> Vec<&str> {
+        let lines = log.iter().map(String::as_str);
+        let is_wanted = |line: &&str| {
+            let mut words = line.split(' ').skip(1);
+            words.next() == Some(id) && words.next() == Some(name)
+        };
+        lines.filter(is_wanted).collect()
+    };
+    let steps = |id: &str, name: &str, seconds: &str, part: &str| {
+        ["run 0.0", "start 0.0", &format!("end {seconds}")].map(|step| {
+            let (step, seconds) = step.split_once(' ').unwrap();
+            format!("transition{step} {id} {name} {seconds} {part} true")
+        })
+    };
+    assert_eq!(of("a", "opacity"), steps("a", "opacity", "0.3", ""));
+    // This one has no length, and only starts later.
+    assert_eq!(of("a", "visibility"), steps("a", "visibility", "0.0", ""));
+    assert_eq!(of("p", "color"), steps("p", "color", "1.0", "::before"));
+    // The page looks at once like it does in the end. Scripts that ask how long that takes need not wait.
+    assert!(log.contains(&"now a 0 visible 0s none".to_owned()));
+    assert!(log.contains(&"now p rgb(0, 0, 255)".to_owned()));
+    assert_eq!(log.len(), 11, "{log:?}");
+}
+
+#[test]
+fn what_waits_for_a_transition_goes_on() {
+    let mut page = Running::start(
+        "<style>.box { transition: opacity .3s } .gone { opacity: 0 }</style>
+         <div id=box class=box>Dialog</div><p id=log></p>
+         <button onclick=\"box.ontransitionend = () => box.remove(); box.classList.add('gone')\">Close</button>
+         <script>
+             const add = (name, wait) => {
+                 const el = document.createElement('i');
+                 el.className = 'box gone';
+                 el.addEventListener('transitionend', () => log.append(name + ' '));
+                 document.body.append(el);
+                 wait(() => el.classList.remove('gone'));
+             };
+             add('frames', (show) => requestAnimationFrame(() => requestAnimationFrame(show)));
+             add('timer', (show) => setTimeout(show, 20));
+             const early = document.createElement('i');
+             early.className = 'box';
+             early.addEventListener('transitionend', () => log.append('load '));
+             document.body.append(early);
+             onload = () => early.classList.add('gone');
+         </script>",
+    );
+    for text in ["Dialog", "frames", "timer", "load"] {
+        assert!(page.text().contains(text), "{text}: {}", page.text());
+    }
+    page.click("Close");
+    page.catch_up();
+    assert!(!page.text().contains("Dialog"), "{}", page.text());
+}
+
+#[test]
+fn transitions_start_while_nobody_looks_at_the_page() {
+    for wait in ["requestAnimationFrame", "((next) => setTimeout(next, 20))"] {
+        let mut page = Running::start(&format!(
+            "<style>i {{ transition: opacity .3s }} .gone {{ opacity: 0 }}</style>
+             <button onclick=start()>Start</button>
+             <script>
+                 const start = () => {{
+                     document.body.append('drawn');
+                     const el = document.createElement('i');
+                     el.className = 'gone';
+                     el.ontransitionend = () => console.log('over');
+                     const steps = [() => {{}}, () => document.body.append(el), () => el.classList.remove('gone')];
+                     const go = () => {{ steps.shift()(); if (steps.length) {wait}(go); }};
+                     {wait}(go);
+                 }};
+             </script>"
+        ));
+        page.tell(ToPage::Click(page.find("Start")));
+        // The page is only drawn again once it has heard that the last drawing was seen.
+        thread::sleep(Duration::from_millis(400));
+        page.catch_up();
+        assert_eq!(page.log, ["log: over"], "{wait}");
+    }
+}
+
+#[test]
+fn transitions_reach_what_is_deep_inside() {
+    let page = Running::start(&format!(
+        "{CHANGING}<style>#d {{ visibility: hidden }} #d.on {{ visibility: visible }} #d * {{ transition: all 1s }}</style>\
+         <div id=d class=deep>{}<p>Bottom</p>{}</div><script>onload = () => {{ d.classList.add('on') }}</script>",
+        "<div>".repeat(60),
+        "</div>".repeat(60),
+    ));
+    assert!(page.text().contains("Bottom"), "{}", page.text());
+}
+
+#[test]
+fn endless_transitions_and_animations_leave_the_page_in_peace() {
+    let mut page = Running::start(
+        "<style>
+             @keyframes in { from { opacity: 0 } } .a { animation: in .01s } .b { animation: in .02s }
+             #t { transition: opacity .01s }
+         </style><p id=t>1</p><p id=a class=a>2</p>
+         <script>
+             const counts = { t: 0, a: 0 };
+             t.ontransitionend = () => { counts.t++; t.style.opacity = t.style.opacity === '0.5' ? 1 : 0.5 };
+             a.onanimationend = () => { counts.a++; a.className = ''; a.offsetWidth; a.className = 'a' };
+             onload = () => { t.style.opacity = 0.5 };
+             setTimeout(() => console.log(counts.t, counts.a), 1500);
+         </script>",
+    );
+    // It has settled, although both go on all the time.
+    while page.log.is_empty() {
+        page.next();
+    }
+    let counts: Vec<u32> = page.log[0]
+        .trim_start_matches("log: ")
+        .split(' ')
+        .map(|count| count.parse().unwrap())
+        .collect();
+    assert!(
+        counts.iter().all(|count| (3..12).contains(count)),
+        "{counts:?}"
+    );
+}
+
+#[test]
+fn only_the_last_of_many_transitions_ends() {
+    let mut page = Running::start(
+        "<style>#a { transition: opacity .2s } #a.gone { opacity: 0 }</style><p id=a>1</p>
+         <script>
+             a.ontransitionend = () => console.log('end', a.className);
+             const wait = (time) => new Promise((resolve) => setTimeout(resolve, time));
+             onload = async () => {
+                 for (let i = 1; i < 10; i++) { a.className = i % 2 ? 'gone ' + i : i; a.offsetWidth; await wait(5); }
+                 await wait(2300);
+                 console.log('over');
+             };
+         </script>",
+    );
+    while !page.log.contains(&"log: over".to_owned()) {
+        page.next();
+    }
+    // The first ones are over at once.
+    let ends = [
+        "end gone 1",
+        "end 2",
+        "end gone 3",
+        "end 4",
+        "end gone 9",
+        "over",
+    ];
+    assert_eq!(page.log, ends.map(|end| format!("log: {end}")));
+}
+
+#[test]
+fn drawings_do_not_start_transitions() {
+    let text = "The margay is a small wild cat that lives in the forests of Central America. ";
+    let mut page = Running::start(&format!(
+        "{CHANGING}<style>* {{ transition: all 1s }} nav {{ height: 64px; overflow: auto; width: 200px }}</style>\
+         <nav>{}</nav><div id=text>{}</div><button onclick=text.append('more')>more</button>\
+         <button onclick=\"text.style.opacity = 0.5\">change</button>",
+        "<p>Menu</p>".repeat(20),
+        format!("<p>{}</p>", text.repeat(3)).repeat(5)
+    ));
+    for is_wanted in [true, false, true, false] {
+        page.tell(ToPage::Read(is_wanted));
+        page.catch_up();
+    }
+    page.click("more");
+    page.catch_up();
+    assert_eq!(page.log, Vec::<String>::new());
+    page.click("change");
+    page.catch_up();
+    assert_eq!(page.log.len(), 3, "{:?}", page.log);
+}
+
+#[test]
+fn scripts_can_ask_for_transitions_in_several_ways() {
+    let page = |attribute: &str, script: &str| {
+        logged(&format!(
+            "<style>#a {{ transition: opacity 1s }}</style><p id=a {attribute}>1</p>
+             <script>{script}; onload = () => {{ a.style.opacity = 0.5 }}</script>"
+        ))
+    };
+    let told = "console.log('told')";
+    assert_eq!(page(&format!("ontransitionend={told}"), ""), ["told"]);
+    assert_eq!(
+        page("", &format!("a.ontransitionend = () => {told}")),
+        ["told"]
+    );
+    let listener = format!("addEventListener('transitionend', () => {told})");
+    assert_eq!(page("", &listener), ["told"]);
+    // By then, styles have been looked at without them.
+    let later = format!("a.offsetWidth; {listener}; a.offsetWidth");
+    assert_eq!(page("", &later), ["told"]);
+}

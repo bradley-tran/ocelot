@@ -248,26 +248,31 @@ impl AnimationDriver {
     }
 }
 
-/// Added for Ocelot, where nothing can move: goes to the end of the animations that have one. The next
-/// style traversal then gives elements the styles which they keep. Tells whether there is a need for that.
+/// Added for Ocelot, where nothing can move: goes to the end of the transitions, and of the animations that
+/// have one. The next style traversal then gives elements the styles which they keep. Tells whether there is
+/// a need for that.
 pub(super) fn skip_to_end(animations: &DocumentAnimationSet, now: f64) -> bool {
     /// The driver goes through all iterations of an animation.
     const MOST_ITERATIONS: f64 = 1000.0;
-    let mut sets = animations.sets.write();
-    let animations = sets.values_mut().flat_map(|set| &mut set.animations);
+    let is_going =
+        |state: &AnimationState| matches!(state, AnimationState::Pending | AnimationState::Running);
     let mut has_skipped = false;
-    for animation in animations {
-        let is_going = matches!(
-            animation.state,
-            AnimationState::Pending | AnimationState::Running
-        );
-        if let KeyframesIterationState::Finite(_, count) = animation.iteration_state
-            && is_going
-            && count <= MOST_ITERATIONS
-        {
-            // The time of one more iteration makes up for rounding.
-            animation.started_at = now - (count + 1.0) * animation.duration;
-            has_skipped = true;
+    for set in animations.sets.write().values_mut() {
+        for animation in &mut set.animations {
+            if let KeyframesIterationState::Finite(_, count) = animation.iteration_state
+                && is_going(&animation.state)
+                && count <= MOST_ITERATIONS
+            {
+                // The time of one more iteration makes up for rounding.
+                animation.started_at = now - (count + 1.0) * animation.duration;
+                has_skipped = true;
+            }
+        }
+        for transition in &mut set.transitions {
+            if is_going(&transition.state) {
+                transition.start_time = now - 2.0 * transition.property_animation.duration;
+                has_skipped = true;
+            }
         }
     }
     has_skipped

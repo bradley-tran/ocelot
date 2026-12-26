@@ -406,8 +406,9 @@ their pictures that way, so the part of Blitz that keeps the page is a changed c
 goes to the end of animations.
 
 Nothing moves on a page. An animation that ends is shown the way it ends, so text that would fade in is there
-from the start, and scripts that wait for the end go on at once. One that never ends, such as a ticker,
-stays at its start. Ocelot also tells pages that you prefer less motion, and many then leave such effects out.
+from the start, and scripts that wait for the end go on at once. The same goes for changes that a page wants
+to be gradual, such as a dialog that fades out before it is closed. An animation that never ends, such as a
+ticker, stays at its start. Ocelot also tells pages that you prefer less motion, and many then leave such effects out.
 
 Some sites hide all of a page for up to five seconds, while a service picks a variant of it or fonts load.
 Ocelot shows the page right away. If a script changes the text later, you see that as well.

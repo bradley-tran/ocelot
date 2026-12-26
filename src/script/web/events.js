@@ -89,7 +89,7 @@ const ProgressEvent = eventClass("ProgressEvent", Event, { lengthComputable: fal
 const SubmitEvent = eventClass("SubmitEvent", Event, { submitter: null });
 eventClass("StorageEvent", Event, { key: null, oldValue: null, newValue: null, url: "", storageArea: null });
 const AnimationEvent = eventClass("AnimationEvent", Event, { animationName: "", elapsedTime: 0, pseudoElement: "" });
-eventClass("TransitionEvent", Event, { propertyName: "", elapsedTime: 0, pseudoElement: "" });
+const TransitionEvent = eventClass("TransitionEvent", Event, { propertyName: "", elapsedTime: 0, pseudoElement: "" });
 eventClass("ClipboardEvent", Event, { clipboardData: null });
 const PageTransitionEvent = eventClass("PageTransitionEvent", Event, { persisted: false });
 eventClass("BeforeUnloadEvent", Event, {});
@@ -229,6 +229,16 @@ const removeEntry = (target, type, entry) => {
   if (at >= 0) all.splice(at, 1);
 };
 const CLICKS = new Set(["click", "mousedown", "mouseup", "pointerdown", "pointerup"]);
+/** Whether scripts want to hear of transitions. */
+let hearsTransitions = false;
+/** Notes what scripts want to hear of. */
+const listen = (target, type) => {
+  if (CLICKS.has(type) && isNode(target) && target[KIND] === 1) host.listen(target[ID]);
+  if (hearsTransitions || !type.startsWith("transition")) return;
+  hearsTransitions = true;
+  // Workers have none.
+  host.allow_transitions?.();
+};
 
 class EventTarget {
   addEventListener(type, callback, options) {
@@ -245,7 +255,7 @@ class EventTarget {
     const entry = { callback, isCapturing, isOnce: !!options.once, isPassive: !!options.passive, isRemoved: false };
     all.push(entry);
     options.signal?.addEventListener("abort", () => removeEntry(target, type, entry), { once: true });
-    if (CLICKS.has(type) && isNode(target) && target[KIND] === 1) host.listen(target[ID]);
+    listen(target, type);
   }
   removeEventListener(type, callback, options) {
     const target = this ?? g;
@@ -273,7 +283,7 @@ const handlers = (proto, types) => {
         if (!Object.hasOwn(this, HANDLERS)) hide(this, { [HANDLERS]: new Map() });
         run = typeof run === "function" || (typeof run === "object" && run) ? run : null;
         this[HANDLERS].set(type, { run });
-        if (run && CLICKS.has(type) && isNode(this) && this[KIND] === 1) host.listen(this[ID]);
+        if (run) listen(this, type);
       },
     });
   }

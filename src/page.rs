@@ -8,7 +8,7 @@ use std::future::poll_fn;
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -75,8 +75,6 @@ pub const MAX_FORWARDS: usize = 10;
 ///
 /// Columns are off because they would have to be read by scrolling down and back up, and because
 /// Blitz loses text in columns beside a float.
-///
-/// Transitions are off because time stands still on a page, so they would never get anywhere.
 const CELL_CSS: &str = r#"
 @namespace svg url("http://www.w3.org/2000/svg");
 *, *::before, *::after, *::marker {
@@ -86,7 +84,6 @@ const CELL_CSS: &str = r#"
     word-spacing: normal !important;
     column-count: auto !important;
     column-width: auto !important;
-    transition: none !important;
 }
 :root :not(svg|*), :root :not(svg|*) > svg|svg,
 :root *::before, :root *::after, :root *::marker {
@@ -1872,6 +1869,12 @@ pub fn viewport(cols: usize, rows: usize) -> Viewport {
     Viewport::new(width as u32, height as u32, 1.0, ColorScheme::Light)
 }
 
+/// Turns transitions off. They are over at once, so only scripts can notice them, and they take a lot of
+/// time where all elements have some. Documents for which they matter can do without this stylesheet.
+pub static NO_TRANSITIONS: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
+    UserAgentStylesheet::parse("*, *::before, *::after, *::marker { transition: none !important }")
+});
+
 /// Builds a document that still has to be laid out with one of its `resolve` methods. Takes a
 /// stylesheet that hides ads.
 pub fn parse(
@@ -1894,6 +1897,7 @@ pub fn parse(
             UserAgentStylesheet::default_sheet(),
             UserAgentStylesheet::parse(CELL_CSS),
             UserAgentStylesheet::parse(hiding),
+            NO_TRANSITIONS.clone(),
         ],
         net_provider,
         font_ctx: Some(cell_fonts()),

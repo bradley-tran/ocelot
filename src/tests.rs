@@ -2080,3 +2080,12 @@ fn pages_are_never_hidden_as_a_whole() {
     assert_eq!(lines(html, 40)[0], "Text");
     assert!(!lines(html, 40).concat().contains(['C', 'H']));
 }
+
+#[test]
+fn pages_without_scripts_have_no_transitions() {
+    let html = "<style>* { transition: all 1s !important }</style><p id=a>1";
+    let mut doc = page::parse(&html.to_owned().into(), 40, 40, None, None, "");
+    doc.resolve_at_time_origin();
+    let node = doc.get_element_by_id("a").unwrap();
+    assert_eq!(doc.resolved_style_value(node, "transition-duration"), "0s");
+}

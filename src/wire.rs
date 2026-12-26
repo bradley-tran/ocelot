@@ -86,6 +86,8 @@ pub enum ToPage {
     },
     /// The last [`View`] was used, so the page may send another one.
     Seen,
+    /// Whether the user wants to see only the article of the page.
+    Read(bool),
     /// The user has scrolled, so that this row is the first one on screen.
     Scroll(usize),
     Click(#[serde(with = "crate::dom::id")] NodeId),
@@ -397,6 +399,23 @@ pub struct View {
     /// How many things that the user did the page has handled so far. They are the messages for
     /// which [`ToPage::is_input`] says yes.
     pub handled: u32,
+    pub extent: Extent,
+}
+
+/// How much of a page is in a drawing.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Extent {
+    Whole,
+    /// Only its article, as the user wants it.
+    Article,
+    /// Everything, because it has no article.
+    NoArticle,
+}
+
+impl Extent {
+    pub fn is_article(self) -> bool {
+        self == Self::Article
+    }
 }
 
 /// Which text field the page wants the user to type in.

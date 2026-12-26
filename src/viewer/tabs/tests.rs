@@ -913,6 +913,45 @@ fn tabs_come_back_the_next_time() {
     }
 }
 
+const STORY: &[(&str, &str)] = &[(
+    "/",
+    "<title>Cat</title><nav><p>Menu</p></nav><style>p { margin: 0; height: 320px }</style>\
+     <p>One. The margay is a small wild cat that lives in the forests of Central and South America. It hunts at night.</p>\
+     <p>Two. The margay is a small wild cat that lives in the forests of Central and South America. It hunts at night.</p>\
+     <p>Three. The margay is a small wild cat that lives in the forests of Central and South America. It hunts at night.</p>\
+     <p>Four. The margay is a small wild cat that lives in the forests of Central and South America. It hunts at night.</p>\
+     <p>Five. The margay is a small wild cat that lives in the forests of Central and South America. It hunts at night.</p>",
+)];
+
+#[test]
+fn the_reading_view_comes_back_the_next_time() {
+    let server = serve_pages(STORY);
+    for has_scripts in [false, true] {
+        let temp = files::Temp::new(&format!("reading-{has_scripts}"));
+        let mut session = start(&temp.0, None, has_scripts);
+        session.press(server.as_str());
+        session.press("\n");
+        session.until_shown("Menu");
+        session.press("a");
+        session.until("the article", Viewer::shows_article);
+        session.press("jjj");
+        session.viewer.scroll_by(56);
+        quit(session, 'q');
+
+        let mut session = start(&temp.0, None, has_scripts);
+        session.until("the article", Viewer::shows_article);
+        assert_eq!(session.viewer.tab.history[0].scroll, 59);
+        assert!(screen(&session.viewer).contains("Four."));
+        session.press("a");
+        session.until("the page", |viewer| !viewer.shows_article());
+        assert!(screen(&session.viewer).contains("Four."));
+        quit(session, 'q');
+        let mut session = start(&temp.0, None, has_scripts);
+        session.until_shown("Four.");
+        assert!(!session.viewer.shows_article());
+    }
+}
+
 #[test]
 fn problems_are_shown_before_the_note_about_the_tabs() {
     let server = serve_pages(LONG);
@@ -1007,6 +1046,7 @@ fn only_what_can_be_loaded_again_is_remembered() {
         is_noted: true,
         state: 0,
         frames: Vec::new(),
+        is_article: false,
     };
     let saved = |history: Vec<Entry>, current| {
         let tab = Tab {
@@ -1018,7 +1058,7 @@ fn only_what_can_be_loaded_again_is_remembered() {
         let saved = tab.to_saved()?;
         let places = saved.places.iter();
         let places: Vec<_> = places
-            .map(|(row, url)| format!("{row}{}", url.path()))
+            .map(|place| format!("{}{}", place.row, place.url.path()))
             .collect();
         Some((saved.title, places.join(" "), saved.current))
     };

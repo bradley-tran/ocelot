@@ -14,7 +14,7 @@ use super::ties::Opening;
 use super::*;
 use crate::page::{Caller, MAX_FORWARDS};
 use crate::policy::Stance;
-use crate::session::{Saved, SavedTab};
+use crate::session::{Saved, SavedPlace, SavedTab};
 use crate::storage::Memory;
 use crate::visited;
 
@@ -112,14 +112,15 @@ impl Tab {
     /// A tab that the user had open the last time. Its page is loaded when they go there.
     fn from_saved(saved: SavedTab) -> Self {
         let places = saved.places.into_iter();
-        let history = places.map(|(scroll, url)| Entry {
-            url,
+        let history = places.map(|place| Entry {
+            url: place.url,
             page: None,
-            scroll,
+            scroll: place.row,
             is_answer: false,
             is_noted: true,
             state: 0,
             frames: Vec::new(),
+            is_article: place.is_article,
         });
         Self {
             history: history.collect(),
@@ -131,7 +132,7 @@ impl Tab {
 
     /// What is needed to load the pages again. Gives nothing if there is nothing to load.
     fn to_saved(&self) -> Option<SavedTab> {
-        let mut places: Vec<(usize, Url)> = Vec::new();
+        let mut places: Vec<SavedPlace> = Vec::new();
         let mut current = 0;
         for (index, entry) in self.history.iter().enumerate() {
             // Nobody wants to send a form again by accident.
@@ -139,7 +140,7 @@ impl Tab {
                 continue;
             }
             // Something has changed in a frame there.
-            let is_same = places.last().is_some_and(|(_, url)| *url == entry.url);
+            let is_same = places.last().is_some_and(|place| place.url == entry.url);
             if is_same && index <= self.current {
                 places.pop();
             } else if is_same || places.len() > current + MOST_AFTER {
@@ -148,7 +149,11 @@ impl Tab {
             if index <= self.current {
                 current = places.len();
             }
-            places.push((entry.scroll, entry.url.clone()));
+            places.push(SavedPlace {
+                url: entry.url.clone(),
+                row: entry.scroll,
+                is_article: entry.is_article,
+            });
         }
         let extra = places.len().saturating_sub(MOST_PLACES);
         places.drain(..extra);
@@ -156,13 +161,17 @@ impl Tab {
         if self.history.is_empty()
             && let Some(loading) = &self.loading
         {
-            places.push((0, loading.url.clone()));
+            places.push(SavedPlace {
+                url: loading.url.clone(),
+                row: 0,
+                is_article: false,
+            });
         }
         let entry = self.history.get(self.current);
         let is_current = entry.is_some_and(|entry| {
             places
                 .get(current)
-                .is_some_and(|(_, url)| *url == entry.url)
+                .is_some_and(|place| place.url == entry.url)
         });
         (!places.is_empty()).then(|| SavedTab {
             title: if is_current {
@@ -205,6 +214,7 @@ impl Tab {
             is_noted: false,
             state: 0,
             frames: Vec::new(),
+            is_article: false,
         };
         match target {
             Target::Back => {
@@ -216,7 +226,12 @@ impl Tab {
                 if old.url == entry.url {
                     entry.scroll = old.scroll;
                 }
-                entry.is_noted = old.is_noted && is_same_place(&old.url, &entry.url);
+                let is_same = is_same_place(&old.url, &entry.url);
+                entry.is_noted = old.is_noted && is_same;
+                entry.is_article = old.is_article && is_same;
+                if let Some(page) = entry.page.as_ref().filter(|_| entry.is_article) {
+                    page.borrow_mut().open_article(entry.scroll);
+                }
                 self.history[index] = entry;
                 self.visit(index);
             }
@@ -316,8 +331,20 @@ impl Tab {
             is_answer: false,
             state,
             frames: Vec::new(),
+            is_article: before.is_article,
         });
         true
+    }
+
+    /// Notes whether the user wants to see only the article of the current page.
+    pub fn note_article(&mut self, is_wanted: bool) {
+        let current = self.page();
+        for entry in &mut self.history {
+            let page = entry.page.as_ref().zip(current.as_ref());
+            if page.is_some_and(|(page, current)| Rc::ptr_eq(page, current)) {
+                entry.is_article = is_wanted;
+            }
+        }
     }
 
     /// Adds an entry after the current one, replacing everything that came after it.

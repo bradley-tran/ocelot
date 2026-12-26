@@ -42,15 +42,20 @@ use crate::live::{self, Live, Scripts};
 use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time};
 use crate::paint::{self, Field, Ground, Painting, Start};
 use crate::policy::{Asker, Gate, Stance, Ties};
+use crate::reading::Reading;
 use crate::refresh::{Next, Refresh, of_markup};
 use crate::storage::{Memory, Sites, Storage};
 use crate::unfold::{FrameRows, Unfolded};
 use crate::uploads::Uploads;
 use crate::vector;
-use crate::wire::{FileWish, Framing, FromPage, Kind, Opener, Reuse, ToPage, Upload, View, Window};
+use crate::wire::{
+    Extent, FileWish, Framing, FromPage, Kind, Opener, Reuse, ToPage, Upload, View, Window,
+};
 use frames::{FrameId, Frames, World, next_id};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The user waits this long at most for the article of a page that goes on loading.
+const ARTICLE_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
 /// Pictures that take longer than this are not shown, but can still be saved.
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Asks for a page to read. Some servers answer "not found" to anything that does not say this,
@@ -203,6 +208,62 @@ audio[controls] {
     grid-template-rows: none !important;
     grid-auto-rows: auto !important;
 }
+/* Shows only the article of a page, in one column. See `reading.rs`. */
+:root [ocelot-read~="out"][ocelot-read~="out"] {
+    display: none !important;
+}
+[ocelot-read~="way"], [ocelot-read~="part"], [ocelot-read~="held"] {
+    position: relative !important;
+    inset: auto !important;
+    float: none !important;
+    transform: none !important;
+    width: auto !important;
+    min-width: 0 !important;
+}
+[ocelot-read~="way"], [ocelot-read~="part"] {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    border-width: 0 !important;
+}
+[ocelot-read~="way"], [ocelot-read~="stack"] {
+    display: block !important;
+}
+[ocelot-read~="way"] {
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+}
+/* Text that has no element of its own cannot be hidden in another way. */
+body[ocelot-read~="way"], body [ocelot-read~="way"] {
+    font-size: 0 !important;
+}
+[ocelot-read~="way"]::before, [ocelot-read~="way"]::after {
+    display: none !important;
+}
+body[ocelot-read~="way"] {
+    padding: 0 8px !important;
+}
+[ocelot-read~="part"] {
+    max-width: 640px !important;
+    margin-left: auto !important;
+    margin-right: auto !important;
+    padding-left: 0 !important;
+    padding-right: 0 !important;
+}
+[ocelot-read~="top"] {
+    margin-top: 0 !important;
+    padding-top: 0 !important;
+}
+[ocelot-read~="held"] {
+    box-sizing: border-box !important;
+    max-width: 100% !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+    padding-left: 0 !important;
+    padding-right: 0 !important;
+}
 /* What is too wide for its area or for the page wraps or gets narrower. See `fit.rs`. */
 [ocelot-fit~="text"], [ocelot-fit~="text"] * {
     text-wrap-mode: wrap !important;
@@ -306,6 +367,13 @@ pub struct Page {
     has_view: bool,
     /// Whether the page has stopped changing.
     is_settled: bool,
+    /// Whether the user wants to see only its article, and what they see.
+    wants_article: bool,
+    extent: Extent,
+    /// When the user asked for the article, or when there first was something to see after that.
+    asked_at: Option<Instant>,
+    /// The row of the article that has to be at the top of the screen when it comes.
+    starts_at: Option<usize>,
     frames: Frames,
 }
 
@@ -334,6 +402,8 @@ struct Still {
     used: usize,
     /// How tall its frames were then.
     rows: FrameRows,
+    /// Set if it only shows its article.
+    reading: Option<Reading>,
 }
 
 impl Page {
@@ -373,9 +443,14 @@ impl Page {
                 counts: Arc::default(),
                 used: 0,
                 rows: FrameRows::default(),
+                reading: None,
             })),
             has_view: true,
             is_settled: true,
+            wants_article: false,
+            extent: Extent::Whole,
+            asked_at: None,
+            starts_at: None,
             frames: Frames::default(),
         })
     }
@@ -398,6 +473,10 @@ impl Page {
             source: Source::Live(Box::new(live)),
             has_view: false,
             is_settled: false,
+            wants_article: false,
+            extent: Extent::Whole,
+            asked_at: None,
+            starts_at: None,
             frames: Frames::default(),
         }
     }
@@ -493,17 +572,71 @@ impl Page {
     /// gives the row that should be there afterwards.
     pub fn show(&mut self, view: View, top: usize) -> usize {
         // At its start, a page stays there even if something is added above.
+        let is_start = view.extent.is_article() && self.starts_at.take() == Some(top);
         let row = view.scroll.unwrap_or_else(|| match top {
+            _ if is_start => top,
             0 => 0,
-            _ => self.follow_row(top, &view.painting),
+            _ => self.follow_row(top, &view.painting, view.extent),
         });
+        let has_other_rows = view.extent.is_article() != self.shows_article();
         self.title = view.title;
+        self.extent = view.extent;
+        self.asked_at.get_or_insert_with(Instant::now);
         (self.has_view, self.is_settled) = (true, false);
         self.set_painting(view.painting);
         if let Some(live) = self.as_live() {
             live.tell(ToPage::Seen);
+            if has_other_rows {
+                live.start_at(row);
+            }
         }
         row
+    }
+
+    /// Shows only the article of the page, or all of it again. A page without scripts needs a
+    /// [`Page::refit`] afterwards.
+    pub fn read(&mut self, is_wanted: bool) {
+        self.wants_article = is_wanted;
+        self.asked_at = self.has_view.then(Instant::now);
+        if let Some(live) = self.as_live() {
+            live.tell(ToPage::Read(is_wanted));
+            self.is_settled = false;
+        }
+    }
+
+    /// The same for a page that has just loaded, and that starts at a row of its article.
+    pub fn open_article(&mut self, row: usize) {
+        self.read(true);
+        self.starts_at = Some(row);
+        if !self.is_live() {
+            let (cols, rows) = self.size();
+            // If this fails, the user sees the whole page.
+            let _ = self.refit(cols, rows, 0);
+        }
+    }
+
+    /// Whether the user wants to see only the article of the page.
+    pub fn wants_article(&self) -> bool {
+        self.wants_article
+    }
+
+    pub fn shows_article(&self) -> bool {
+        self.extent.is_article()
+    }
+
+    /// Whether the article may still come.
+    pub fn awaits_article(&self) -> bool {
+        self.wants_article && !self.shows_article()
+    }
+
+    /// Whether the user wants to see the article of a page that has none. Scripts can still add one until
+    /// the page has loaded, but some pages never stop loading.
+    pub fn lacks_article(&self) -> bool {
+        let is_late = || {
+            self.asked_at
+                .is_some_and(|at| at.elapsed() >= ARTICLE_PATIENCE)
+        };
+        self.wants_article && self.extent == Extent::NoArticle && (self.is_settled || is_late())
     }
 
     /// Lays the page out again, for another terminal size or with resources that have arrived.
@@ -530,16 +663,28 @@ impl Page {
             let doc = &mut still.doc;
             let painting = guarded(|| {
                 still.unfolded.fold(doc);
+                if let Some(reading) = still.reading.take() {
+                    reading.undo(doc);
+                }
                 doc.set_viewport(viewport(cols, rows));
                 fixes::refit(doc);
+                if self.wants_article {
+                    still.reading = Reading::new(doc);
+                }
                 still.unfolded = Unfolded::new(doc, &frame_rows);
                 paint::paint(doc, &still.entered, None, &still.unfolded, still.ground)
             })?;
+            let extent = match still.reading {
+                Some(_) => Extent::Article,
+                None if self.wants_article => Extent::NoArticle,
+                None => Extent::Whole,
+            };
             still.used = used;
             if let Some(picture) = &mut self.picture {
                 picture.rows = rows;
             }
-            top = self.follow_row(top, &painting);
+            top = self.follow_row(top, &painting, extent);
+            self.extent = extent;
             self.set_painting(painting);
             if self.frames.rows() == frame_rows {
                 break;
@@ -552,10 +697,13 @@ impl Page {
         Ok(top)
     }
 
-    /// Whether the page is laid out for this terminal size. Only pictures depend on its height.
+    /// Whether the page is laid out for this terminal size and shows what the user wants to see. Only pictures
+    /// depend on the height.
     pub fn fits(&self, cols: usize, rows: usize) -> bool {
         let picture = self.picture.as_ref();
-        self.painting.grid.cols == cols && picture.is_none_or(|picture| picture.rows == rows)
+        let is_right = self.is_live() || self.wants_article == self.shows_article();
+        let has_rows = picture.is_none_or(|picture| picture.rows == rows);
+        self.painting.grid.cols == cols && has_rows && is_right
     }
 
     /// How many columns and rows a page without scripts is laid out for.
@@ -710,7 +858,7 @@ impl Page {
     }
 
     /// Finds the row in a new painting that shows what is in the given row now.
-    fn follow_row(&self, row: usize, new: &Painting) -> usize {
+    fn follow_row(&self, row: usize, new: &Painting, extent: Extent) -> usize {
         let new_rows = new.rows.iter().map(|start| (start.node, start.row));
         let new_rows: HashMap<NodeId, usize> = new_rows.collect();
         let moved = self
@@ -725,7 +873,8 @@ impl Page {
             .max_by_key(|(old, _)| *old)
             .unwrap_or((0, 0));
         let inside = row - old;
-        if new.grid.cols == self.painting.grid.cols {
+        let has_same_width = extent.is_article() == self.shows_article();
+        if has_same_width && new.grid.cols == self.painting.grid.cols {
             return new_row + inside;
         }
         // Text has wrapped differently, so go equally far towards the next element.

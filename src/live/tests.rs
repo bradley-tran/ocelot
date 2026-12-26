@@ -7,7 +7,7 @@ use super::*;
 use crate::grid::Grid;
 use crate::page::Loader;
 use crate::paint::{Area, Field, Painting};
-use crate::wire::{Credentials, Focus, Kind, Purpose, Store, View, Window};
+use crate::wire::{Credentials, Extent, Focus, Kind, Purpose, Store, View, Window};
 
 #[test]
 #[ignore = "this is the program that runs pages for the other tests"]
@@ -91,6 +91,7 @@ fn view(painting: Painting) -> FromPage {
         focus: Focus::Same,
         scroll: None,
         handled: 0,
+        extent: Extent::Whole,
     }))
 }
 

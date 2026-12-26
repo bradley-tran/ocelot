@@ -366,9 +366,14 @@ impl Live {
 
     pub fn scroll(&mut self, row: usize) {
         if self.row != row {
-            self.row = row;
-            self.tell(ToPage::Scroll(row));
+            self.start_at(row);
         }
+    }
+
+    /// The same for a drawing that has other rows than the last one.
+    pub fn start_at(&mut self, row: usize) {
+        self.row = row;
+        self.tell(ToPage::Scroll(row));
     }
 
     /// Goes to an address that the page has added to the history.

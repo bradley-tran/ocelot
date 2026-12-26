@@ -5,6 +5,7 @@ mod canvas;
 mod crew;
 mod document;
 mod engine;
+mod excerpt;
 mod news;
 mod packing;
 mod programs;
@@ -288,6 +289,11 @@ impl Running {
                 self.stage.page.borrow_mut().resize(cols, rows);
                 self.call("resized");
             }
+            ToPage::Read(is_wanted) => {
+                let mut page = self.stage.page.borrow_mut();
+                page.reads = is_wanted;
+                page.has_changed = true;
+            }
             ToPage::Scroll(row) => {
                 let moved = self.stage.page.borrow_mut().follow(row);
                 if let Some((areas, has_page)) = moved {
@@ -520,6 +526,7 @@ impl Running {
             }),
             scroll,
             handled: self.handled,
+            extent: page.extent,
         };
         drop(page);
         self.shared.outbox.send(&FromPage::View(Box::new(view)));

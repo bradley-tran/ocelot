@@ -287,6 +287,7 @@ const setHtml = (node, html) => {
   refill(node, () => host.set_html(node[ID], String(html)));
   const within = node[NAME] === "template" ? host.contents(node[ID]) : node[ID];
   const isShown = host.is_shown(node[ID]);
+  if (/\sid\s*=/i.test(html)) for (const id of host.find_all(within, "[id]")) nameGlobally(host.attr(id, "id"));
   for (const id of host.special(within)) {
     const el = wrap(id);
     if (el === node) continue;

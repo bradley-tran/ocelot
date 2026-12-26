@@ -694,7 +694,7 @@ fn scroll_of(node: &Node) -> Vec2 {
 }
 
 /// Where an element is on the page.
-fn place(doc: &BaseDocument, node: &Node) -> Rect {
+pub fn place(doc: &BaseDocument, node: &Node) -> Rect {
     let mut place = border_box(node, Point::ZERO);
     let mut outer = node.containing_block();
     while let Some(node) = outer.and_then(|id| doc.get_node(id)) {

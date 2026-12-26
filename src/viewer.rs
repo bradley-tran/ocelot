@@ -54,6 +54,8 @@ use ties::awake_news;
 const KEYS: &str = "f:pick  F:in tab  Tab:type  /:find  o:open  s:scripts  H:back  q:quit";
 /// The same if there are several tabs.
 const TAB_KEYS: &str = "f:pick  F:in tab  J K:switch  x:close  /:find  o:open  H:back  q:quit";
+/// The same while the user sees only the article of a page.
+const ARTICLE_KEYS: &str = "a:whole page  f:pick  F:in tab  /:find  o:open  H:back  q:quit";
 /// The same for a picture that the user has opened by itself.
 const PICTURE_KEYS: &str = "y:save  i:image viewer  H:back  q:quit";
 /// Black on light yellow, for the field or menu that the user is working in.
@@ -167,6 +169,8 @@ struct Entry {
     state: u32,
     /// Where the frames of the page were when the user left this entry.
     frames: Vec<FramePlace>,
+    /// Whether the user wants to see only the article of the page.
+    is_article: bool,
 }
 
 enum Mode {
@@ -400,7 +404,8 @@ async fn browse(
         let uploads = viewer.loader.uploads();
         let has_progress = viewer.is_busy()
             || viewer.is_searching_frames()
-            || viewer.next(|next| next.is_same) == Some(false);
+            || viewer.next(|next| next.is_same) == Some(false)
+            || viewer.awaits_article();
         let is_idle = viewer.is_idle();
         let save_at = unsaved.map(|since| (Instant::now() + CALM).min(since + LONGEST_UNSAVED));
         let mut is_saved = false;
@@ -444,7 +449,7 @@ async fn browse(
                 viewer.saved(result);
             }
             problem = viewer.player.problem(), if can_notice => viewer.message = Some(problem),
-            () = sleep(PROGRESS), if has_progress => {}
+            () = sleep(PROGRESS), if has_progress => viewer.check_article(),
             () = uploads.started() => {}
             (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
             (tab, frame, news) = awake_news(awake) => {
@@ -724,6 +729,7 @@ impl Viewer {
             KeyCode::Char('u') => self.scroll_by(self.rows as isize / -2),
             KeyCode::Char(' ') | KeyCode::PageDown => self.scroll_by(page),
             KeyCode::Char('b') | KeyCode::PageUp => self.scroll_by(-page),
+            KeyCode::Char('a') if !control => self.toggle_article(),
             KeyCode::Char('g') | KeyCode::Home => self.scroll_to(0),
             KeyCode::Char('G') | KeyCode::End => self.scroll_to(usize::MAX),
             KeyCode::Char('H') | KeyCode::Backspace => self.go(-1),
@@ -992,6 +998,7 @@ impl Viewer {
             is_noted: entry.is_noted,
             state: entry.state,
             frames: Vec::new(),
+            is_article: entry.is_article,
         };
         let place = |page: &Page| {
             let part = page.part(frame).filter(|part| !part.is_live())?;
@@ -1594,11 +1601,16 @@ impl Viewer {
             return self.load(request, Target::New, Reuse::Allowed);
         };
         let (page, is_answer, is_noted) = (entry.page.clone(), entry.is_answer, entry.is_noted);
-        match page
-            .as_ref()
-            .and_then(|page| fragment_row(&page.borrow(), &url))
-        {
+        let find = || fragment_row(&page.as_ref()?.borrow(), &url);
+        let mut row = find();
+        if row.is_none() && self.shows_article() {
+            // It can be in the rest of the page.
+            self.show_article(false);
+            row = find();
+        }
+        match row {
             Some(row) => self.push(Entry {
+                is_article: self.shows_article(),
                 url,
                 page,
                 scroll: row,
@@ -1712,6 +1724,44 @@ impl Viewer {
         }
     }
 
+    /// Shows only the article of the page, or all of it again.
+    fn toggle_article(&mut self) {
+        match self.page() {
+            Some(page) => {
+                let is_wanted = !page.borrow().wants_article();
+                self.show_article(is_wanted);
+            }
+            None => self.message = Some("There is no page here".into()),
+        }
+    }
+
+    fn show_article(&mut self, is_wanted: bool) {
+        let Some(page) = self.page() else { return };
+        self.tab.note_article(is_wanted);
+        page.borrow_mut().read(is_wanted);
+        self.fit_page();
+    }
+
+    fn shows_article(&self) -> bool {
+        self.page()
+            .is_some_and(|page| page.borrow().shows_article())
+    }
+
+    fn awaits_article(&self) -> bool {
+        self.page()
+            .is_some_and(|page| page.borrow().awaits_article())
+    }
+
+    /// Goes back to the whole page if it turns out that it has no article.
+    fn check_article(&mut self) {
+        let Some(page) = self.page() else { return };
+        if page.borrow().lacks_article() {
+            self.tab.note_article(false);
+            page.borrow_mut().read(false);
+            self.message = Some("Ocelot finds no article on this page".into());
+        }
+    }
+
     /// Deals with what has happened to the page or in one of its frames.
     fn take_news(&mut self, frame: FrameId, news: News) {
         let Some(page) = self.page() else { return };
@@ -1735,6 +1785,7 @@ impl Viewer {
             }
             Some(News::Arrived | News::Next(_)) | None => self.scroll_by(0),
         }
+        self.check_article();
         let is_here = |now| Rc::ptr_eq(&page, &now);
         if self.page().is_some_and(is_here) && page.borrow().is_finished() {
             self.tab.came = None;
@@ -2226,6 +2277,7 @@ impl Viewer {
         if self.page().is_some_and(is_unfit) {
             self.refresh();
         }
+        self.check_article();
         self.scroll_by(0);
     }
 
@@ -2660,13 +2712,16 @@ impl Viewer {
         // The keys are only worth showing if they leave enough room for the title.
         let is_live = self.page().is_some_and(|page| page.borrow().is_live());
         let scripts = if is_live { " JS" } else { "" };
+        let is_article = self.shows_article();
+        let article = if is_article { " Article" } else { "" };
         let sent = self.sent().map(|percent| format!(" ↑ {percent}%"));
         let progress = self.saved_part() + &sent.unwrap_or_default();
         let count = self.count_text();
-        let mut right = format!(" {count}{progress}{scripts} {position:>4} ");
+        let mut right = format!(" {count}{progress}{article}{scripts} {position:>4} ");
         let is_asking = matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_));
         let (keys, enough) = match self.picture(|_| ()) {
             Some(()) => (PICTURE_KEYS, 80),
+            None if is_article => (ARTICLE_KEYS, 110),
             None if self.has_bar() => (TAB_KEYS, 110),
             None => (KEYS, 110),
         };
@@ -2707,6 +2762,8 @@ impl Viewer {
                 _ => "Enter to send  (Tab: next field, Esc: done)",
             }
             .into()
+        } else if self.awaits_article() {
+            "Looking for the article  (a to stop)".into()
         } else if let Some(entry) = entry {
             let title = self
                 .page()
@@ -2820,6 +2877,8 @@ mod tabs;
 mod ties;
 mod videos;
 
+#[cfg(test)]
+mod article_tests;
 #[cfg(test)]
 mod frame_tests;
 #[cfg(test)]

@@ -19,7 +19,7 @@ mod media;
 mod vector;
 mod wide;
 
-fn open(html: &str, cols: usize) -> Page {
+pub fn open(html: &str, cols: usize) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
     let url = Url::parse("https://example.com/dir/page").unwrap();
     let mut doc = page::parse(&html.into(), cols, 40, Some(url.to_string()), None, "");

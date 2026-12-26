@@ -2477,3 +2477,17 @@ fn only_players_with_sound_ask_to_be_played() {
     let removed = "const w = v; w.remove(); w.play().catch(() => {});";
     assert_eq!(wants(removed), 0);
 }
+
+#[test]
+fn ids_are_names_for_scripts_however_elements_come_in() {
+    let log = logged(
+        "<p id=first>1</p><div id=box></div><script>
+            box.innerHTML = '<p id=second>2</p>';
+            box.insertAdjacentHTML('beforeend', '<p ID = third>3</p><p id=console>4</p>');
+            console.log(first.textContent, second.textContent, third.textContent, typeof console.log);
+            third.remove();
+            console.log(typeof third, typeof fourth);
+        </script>",
+    );
+    assert_eq!(log, ["1 2 3 function", "undefined undefined"]);
+}

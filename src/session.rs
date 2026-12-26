@@ -24,10 +24,36 @@ pub struct Saved {
 #[derive(Clone, PartialEq, Debug)]
 pub struct SavedTab {
     pub title: String,
-    /// The addresses that the user has been to there, each with the row that was at the top.
-    pub places: Vec<(usize, Url)>,
+    /// Where the user has been there.
+    pub places: Vec<SavedPlace>,
     /// Position of the one that the user was at.
     pub current: usize,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct SavedPlace {
+    pub url: Url,
+    /// The one that was at the top.
+    pub row: usize,
+    /// Whether the user saw only the article of the page, which has other rows.
+    pub is_article: bool,
+}
+
+impl SavedPlace {
+    fn to_text(&self) -> String {
+        let article = if self.is_article { "article " } else { "" };
+        format!("{article}{} {}", self.row, self.url)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let article = text.strip_prefix("article ");
+        let (row, url) = article.unwrap_or(text).split_once(' ')?;
+        Some(Self {
+            url: Url::parse(url).ok()?,
+            row: row.parse::<u32>().ok()? as usize,
+            is_article: article.is_some(),
+        })
+    }
 }
 
 impl Saved {
@@ -38,9 +64,9 @@ impl Saved {
             let kind = if index == self.front { "front" } else { "tab" };
             out.push_str(format!("{kind} {}", one_line(&tab.title)).trim_end());
             out.push('\n');
-            for (index, (row, url)) in tab.places.iter().enumerate() {
+            for (index, place) in tab.places.iter().enumerate() {
                 let kind = if index == tab.current { "here" } else { "page" };
-                out.push_str(&format!("{kind} {row} {url}\n"));
+                out.push_str(&format!("{kind} {}\n", place.to_text()));
             }
         }
         out
@@ -63,9 +89,7 @@ impl Saved {
                     });
                 }
                 "page" | "here" => {
-                    let place = rest.split_once(' ').and_then(|(row, url)| {
-                        Some((row.parse::<u32>().ok()? as usize, Url::parse(url).ok()?))
-                    });
+                    let place = SavedPlace::parse(rest);
                     if let (Some(tab), Some(place)) = (saved.tabs.last_mut(), place) {
                         if kind == "here" {
                             tab.current = tab.places.len();
@@ -248,7 +272,11 @@ mod tests {
         SavedTab {
             title: title.into(),
             places: places
-                .map(|(index, url)| (index * 7, Url::parse(url).unwrap()))
+                .map(|(index, url)| SavedPlace {
+                    url: Url::parse(url).unwrap(),
+                    row: index * 7,
+                    is_article: index == 1,
+                })
                 .collect(),
             current,
         }
@@ -278,7 +306,7 @@ mod tests {
                 tab("", &["file:///tmp/x"], 0),
             ],
         };
-        let text = "tab Hà Nội\npage 0 https://a.test/\nhere 7 https://a.test/b#c\n\
+        let text = "tab Hà Nội\npage 0 https://a.test/\nhere article 7 https://a.test/b#c\n\
                     front\nhere 0 file:///tmp/x\n";
         assert_eq!(saved.to_text(), text);
         assert_eq!(Saved::parse(text), saved);
@@ -294,7 +322,8 @@ mod tests {
     fn nonsense_is_left_out() {
         assert_eq!(Saved::parse("").tabs, []);
         let text = "page 0 https://lost.test/\ntab empty\ntab bad\nhere x https://a.test/\nhere 1 nowhere\n\
-                    here -1 https://a.test/\nfront good\nwhat\npage 5 https://b.test/\nhere\n";
+                    here -1 https://a.test/\npage article\npage article https://a.test/\nfront good\nwhat\n\
+                    page 5 https://b.test/\nhere\n";
         let saved = Saved::parse(text);
         assert_eq!((saved.front, titles(&saved)), (0, vec!["good"]));
         assert_eq!(saved.tabs[0].places.len(), 1);

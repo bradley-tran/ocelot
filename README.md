@@ -22,6 +22,7 @@ cargo run -- news.ycombinator.com
 | `g` `G` | Go to the top or bottom |
 | `/` | Search for text on the page |
 | `n` `N` | Go to the next or previous place that has the text |
+| `a` | Show [only the article](#reading-view) of the page, or the whole page again |
 | `f` | Label the links, fields and buttons on screen, then type a label to pick one |
 | `Tab` | Type in the next text field |
 | `i` | Label the images on screen, then type a label to open one in another program |
@@ -93,6 +94,24 @@ cargo run -- --dump --color news.ycombinator.com | less -R
 
 Hold `Shift` to select text with the mouse, as in any program that uses it. If you would rather select text
 without that, turn the mouse off in the [settings](#settings).
+
+### Reading view
+
+`a` shows only the article of a page, in a column of 80 characters. Menus, sidebars, comments, lists of other
+pages and everything that stays on screen while you scroll are gone. `a` brings the whole page back, at the
+same place in the text. The status bar says `Article` while you see only that.
+
+Links, the search, pictures and videos work as before. The page's scripts do not notice the change, and
+pictures that wait until you come near still load. A link to a part of the page that is not in the article
+shows the whole page again.
+
+Every page has its own setting. It stays when you load the page again, go back to it, or start Ocelot the
+next time.
+
+No page says for sure what its article is, so Ocelot guesses from where the long paragraphs are and from the
+names that the page gives to its parts. Press `a` again if something is missing. Pages that mostly consist of
+links have no article, and Ocelot says so. If the scripts of a page have not brought its article yet, Ocelot
+waits for it for up to 10 seconds.
 
 ### Tabs
 

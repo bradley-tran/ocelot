@@ -30,6 +30,7 @@ mod player;
 mod policy;
 mod prompt;
 mod reach;
+mod reading;
 mod refresh;
 mod sandbox;
 mod screen;
@@ -85,6 +86,7 @@ Keys:
   g G                Go to the top or bottom
   /                  Search for text on the page
   n N                Go to the next or previous place that has the text
+  a                  Show only the article of the page, or the whole page again
   f                  Label the links, fields and buttons on screen, then type a label to pick one
   Tab                Type in the next text field
   i                  Label the images on screen, then type a label to open one in another program

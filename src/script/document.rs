@@ -32,11 +32,13 @@ use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
 use crate::page::{guarded, lay_out, viewport};
 use crate::paint::{self, Ground, Painting, Scripted};
-use crate::unfold::{FrameRows, Unfolded};
-use crate::wire::{FileWish, Upload};
+use crate::reading::Reading;
+use crate::unfold::{FrameRows, Unfolded, place};
+use crate::wire::{Extent, FileWish, Upload};
 
 use super::canvas::Sheet;
 use super::engine::bytes_of;
+use super::excerpt::Excerpt;
 use super::scroll::Areas;
 use super::shapes::{self, Shapes};
 use super::stage::Stage;
@@ -185,6 +187,13 @@ pub struct Document {
     has_scrolled: bool,
     /// The areas that are open in the last drawing.
     areas: Areas,
+    /// Whether the user wants to see only the article.
+    pub reads: bool,
+    /// What the last drawing shows, and which parts of the page are in it if that is only the article.
+    pub extent: Extent,
+    excerpt: Option<Excerpt>,
+    /// Whether the rows mean something else since the user has scrolled to `row`.
+    has_other_rows: bool,
     /// How tall the content of its frames is.
     pub frame_rows: FrameRows,
     /// The pages that scripts have put in frames.
@@ -219,6 +228,10 @@ impl Document {
             scroll: 0.0,
             has_scrolled: false,
             areas: Areas::default(),
+            reads: false,
+            extent: Extent::Whole,
+            excerpt: None,
+            has_other_rows: false,
             frame_rows: FrameRows::default(),
             frame_pages: HashMap::new(),
         }
@@ -361,6 +374,11 @@ impl Document {
             for drawing in page.drawings.values() {
                 drawing.borrow_mut().is_new = false;
             }
+            if page.reads {
+                // What Blitz keeps of the last layout is wrong beside floating boxes that have moved.
+                page.doc.set_incremental_layout(false);
+            }
+            let reading = page.reads.then(|| Reading::new(&mut page.doc)).flatten();
             let mut unfolded = Unfolded::new(&mut page.doc, &page.frame_rows);
             let mut clickable = HashSet::new();
             if let Some(root) = page.doc.try_root_element() {
@@ -374,8 +392,28 @@ impl Document {
             };
             let (doc, entered) = (&page.doc, &page.entered);
             let painting = paint::paint(doc, entered, Some(scripted), &unfolded, ground);
-            unfolded.undo(&mut page.doc);
-            let row = page.find_row(unfolded, painting.grid.height());
+            let extent = match reading {
+                Some(_) => Extent::Article,
+                None if page.reads => Extent::NoArticle,
+                None => Extent::Whole,
+            };
+            page.has_other_rows |= extent.is_article() != page.extent.is_article();
+            page.extent = extent;
+            let row = if let Some(reading) = reading {
+                unfolded.fold(&mut page.doc);
+                reading.undo(&mut page.doc);
+                lay_out(&mut page.doc);
+                reading.restore(&mut page.doc);
+                page.excerpt = Some(Excerpt::new(&page.doc, reading.article, &painting.rows));
+                page.find_excerpt_row()
+            } else {
+                unfolded.undo(&mut page.doc);
+                page.excerpt = None;
+                page.find_row(unfolded, painting.grid.height())
+            };
+            if page.reads {
+                page.doc.set_incremental_layout(true);
+            }
             (painting, row)
         })
     }
@@ -386,6 +424,10 @@ impl Document {
         let areas = Areas::new(unfolded, rows as f64 * CELL_H, window);
         let last = std::mem::replace(&mut self.areas, areas);
         let has_scrolled = std::mem::take(&mut self.has_scrolled);
+        if self.has_other_rows && !has_scrolled {
+            // The user has scrolled these in the article, and Ocelot finds the row for that.
+            return None;
+        }
         let top = self.row as f64 * CELL_H;
         let wanted = self.areas.find_moved(&last, top, self.scroll);
         let wanted = wanted.or_else(|| has_scrolled.then(|| self.areas.find(self.scroll)));
@@ -394,18 +436,39 @@ impl Document {
         Some(row)
     }
 
+    /// The same for a drawing of the article only.
+    fn find_excerpt_row(&mut self) -> Option<usize> {
+        let has_scrolled = std::mem::take(&mut self.has_scrolled);
+        let excerpt = self.excerpt.as_ref().filter(|_| has_scrolled)?;
+        let article = excerpt.article;
+        let mut top = self.scroll;
+        for area in self.scrollers(article) {
+            let area = self.doc.get_node(area)?;
+            top = top.max(place(&self.doc, area).y0);
+        }
+        self.row = self.excerpt.as_ref()?.row_at(&self.doc, top)?;
+        Some(self.row)
+    }
+
     /// Scrolls to a row of the last drawing, as the user has done. Gives the areas that have scrolled
     /// with it, and whether the page has.
     pub fn follow(&mut self, row: usize) -> Option<(Vec<NodeId>, bool)> {
-        if std::mem::replace(&mut self.row, row) == row {
+        let has_other_rows = std::mem::take(&mut self.has_other_rows);
+        if std::mem::replace(&mut self.row, row) == row && !has_other_rows {
             // The user has gone where scripts wanted, which they know.
             return None;
         }
         self.has_new_drawing |= self.has_hidden_drawing;
         self.lay_out();
         let before = self.scroll;
-        self.scroll = self.areas.follow(row as f64 * CELL_H);
         let mut moved = Vec::new();
+        if let Some(excerpt) = &self.excerpt {
+            if let Some((node, place)) = excerpt.place_of(&self.doc, row) {
+                moved = self.scroll_up_to(node, place);
+            }
+            return Some((moved, self.scroll != before));
+        }
+        self.scroll = self.areas.follow(row as f64 * CELL_H);
         for area in &self.areas.list {
             let offset =
                 |doc: &BaseDocument| doc.get_node(area.id).map(|node| *node.scroll_offset());
@@ -416,6 +479,35 @@ impl Document {
             }
         }
         Some((moved, self.scroll != before))
+    }
+
+    /// Scrolls the page and the areas around an element so that a place in it is as far up as it can be.
+    /// Gives the areas that have moved.
+    fn scroll_up_to(&mut self, node: NodeId, mut top: f64) -> Vec<NodeId> {
+        let mut moved = Vec::new();
+        for id in self.scrollers(node) {
+            let Some(area) = self.doc.get_node(id) else {
+                continue;
+            };
+            let (start, before) = (place(&self.doc, area).y0, *area.scroll_offset());
+            let wanted = before.y + top - start;
+            self.doc
+                .scroll_to(id, before.x, wanted, ScrollBehavior::Instant);
+            let now = self.doc.get_node(id).map(|area| *area.scroll_offset());
+            if let Some(now) = now.filter(|now| *now != before) {
+                top -= now.y - before.y;
+                moved.push(id);
+            }
+        }
+        let window = f64::from(self.doc.viewport().window_size.1);
+        self.scroll = top.min(self.height() - window).max(0.0);
+        moved
+    }
+
+    /// The areas around an element that scroll by themselves, starting with the closest one.
+    fn scrollers(&mut self, node: NodeId) -> Vec<NodeId> {
+        let first = self.scroller(Id(node));
+        std::iter::successors(first, |id| self.scroller(Id(*id))).collect()
     }
 
     /// Collects the elements that do something when they are picked because of the page's scripts.
@@ -1008,6 +1100,11 @@ impl Document {
             .node(id)
             .is_some_and(|node| *node.scroll_offset() != before);
         self.has_changed |= has_moved;
+        // Those in the article do not move it.
+        let article = self.excerpt.as_ref().map(|excerpt| excerpt.article);
+        if let Some(article) = article.filter(|_| has_moved) {
+            self.has_scrolled |= self.scrollers(article).contains(&id.0);
+        }
         has_moved
     }
 

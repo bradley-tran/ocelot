@@ -1,6 +1,7 @@
 //! Areas that scroll are open in drawings, but not for scripts.
 
 use super::*;
+use crate::wire::Extent;
 
 /// Runs a page with a header, two areas beside each other that scroll, and a footer.
 fn app(more: &str) -> Running {
@@ -392,4 +393,155 @@ fn areas_stay_scrolled_to_the_side() {
     assert_eq!(click(&mut page, "draw").1, ["160 id"]);
     assert_eq!(words(&page), 120);
     assert_eq!(scroll_to(&mut page, 20), ["160 id"]);
+}
+
+/// The row that has a text.
+fn row(page: &Running, text: &str) -> Option<usize> {
+    page.text().lines().position(|line| line.contains(text))
+}
+
+/// A page with a menu, an article of 40 parts and something below it. The user sees only the article.
+fn read(style: &str) -> Running {
+    let mut page = Running::start(&format!(
+        "<style>* {{ margin: 0 }} nav, footer {{ height: 480px }} #text p {{ height: 32px }} {style}</style>
+        <nav>Menu</nav><div id=main><div id=text></div></div><footer>Imprint</footer>
+        <script>
+            for (let i = 0; i < 40; i++) {{
+                const p = document.createElement('p');
+                p.id = `part${{i}}`;
+                p.textContent = `Part${{i}}. The margay is a small wild cat that lives in the forests of Central and South America.`;
+                text.append(p);
+            }}
+            part0.insertAdjacentHTML('beforeend', ' <a onclick=part20.scrollIntoView()>jump</a> <a onclick=window.scrollTo(0,0)>top</a> <a onclick=main.firstChild.prepend(this.title) title=Cats>name</a>');
+            const say = () => console.log(scrollY, main.scrollTop, document.documentElement.scrollHeight, text.offsetTop);
+            onscroll = main.onscroll = say;
+        </script>"
+    ));
+    page.log.clear();
+    page.tell(ToPage::Read(true));
+    page.catch_up();
+    assert_eq!(page.view().extent, Extent::Article);
+    assert!(!page.text().contains("Menu") && !page.text().contains("Imprint"));
+    assert_eq!((page.view().scroll, page.log.len()), (None, 0));
+    page
+}
+
+#[test]
+fn scripts_learn_which_part_of_the_article_is_on_screen() {
+    // The article starts below the menu, and each part has 32 pixels there.
+    let mut page = read("");
+    let whole = 480 + 40 * 32 + 480;
+    let expect = |scroll: usize| vec![format!("{scroll} 0 {whole} 480")];
+    // Going to its start tells them that the menu is not on screen.
+    assert_eq!(scroll_to(&mut page, 0), expect(480));
+    let part = row(&page, "Part10.").unwrap();
+    assert_eq!(scroll_to(&mut page, part), expect(480 + 320));
+    assert_eq!(scroll_to(&mut page, part + 1), expect(480 + 336));
+    // It starts again below the menu when the whole page comes back.
+    page.tell(ToPage::Read(false));
+    page.catch_up();
+    assert_eq!(page.view().extent, Extent::Whole);
+    assert_eq!(page.view().scroll, None);
+    let part = row(&page, "Part10.").unwrap();
+    assert_eq!(scroll_to(&mut page, part), expect(480 + 320));
+}
+
+#[test]
+fn scripts_can_scroll_the_article() {
+    for style in [
+        "",
+        "body { height: 100vh } #main { height: 200px; overflow: auto }",
+    ] {
+        let mut page = read(style);
+        page.tell(ToPage::Scroll(3));
+        page.catch_up();
+        let (scroll, _) = click(&mut page, "jump");
+        assert_eq!(scroll, row(&page, "Part20."), "{style}");
+        let (scroll, _) = click(&mut page, "top");
+        // The area stays where it is.
+        let expected = match style {
+            "" => Some(0),
+            _ => row(&page, "Part20."),
+        };
+        assert_eq!(scroll, expected, "{style}");
+    }
+}
+
+#[test]
+fn text_above_the_first_part_belongs_to_it() {
+    let mut page = read("");
+    page.click("name");
+    page.catch_up();
+    assert_eq!(row(&page, "Cats"), Some(0));
+    page.tell(ToPage::Scroll(9));
+    page.catch_up();
+    assert_eq!(click(&mut page, "top").0, Some(0));
+}
+
+#[test]
+fn areas_in_the_article_scroll_with_it() {
+    let mut page = read("#main { height: 200px; overflow: auto }");
+    let part = row(&page, "Part10.").unwrap();
+    let log = scroll_to(&mut page, part);
+    // The area is as far up as it can be, and its part is at its top.
+    assert_eq!(log, ["480 320 1152 480", "480 320 1152 480"]);
+    page.tell(ToPage::Read(false));
+    page.catch_up();
+    assert_eq!(page.view().scroll, None);
+}
+
+#[test]
+fn drawing_the_article_changes_nothing_for_scripts() {
+    let mut page = Running::start(&format!(
+        "<style>#box {{ height: 100px; overflow: auto }} #float {{ float: right; width: 300px }}</style>
+        <nav>Menu</nav><div id=around><p>{0}</p><div id=box><p>{0}</p><p>{0}</p></div><div id=float>Beside</div>\
+        <p>{0}</p></div><button onclick=go()>go</button>
+        <script>
+            box.scrollTop = 20;
+            const places = () => [...document.querySelectorAll('*')].map((el) => JSON.stringify([el.getBoundingClientRect(), el.attributes.length, getComputedStyle(el).display])).join('');
+            const before = places();
+            const seen = [];
+            new MutationObserver((all) => seen.push(all.length)).observe(document, {{ attributes: true, childList: true, subtree: true }});
+            new ResizeObserver((all) => seen.push(all.length)).observe(around);
+            const go = () => console.log(box.scrollTop, places() === before, seen.join());
+        </script>",
+        "The margay is a small wild cat that lives in the forests of Central and South America. ".repeat(4)
+    ));
+    let whole = page.text();
+    for is_wanted in [true, false, true, false] {
+        page.tell(ToPage::Read(is_wanted));
+        page.catch_up();
+        page.log.clear();
+        assert_eq!(page.text() == whole, !is_wanted);
+        let button = page.view().painting.actions.len();
+        assert!(button > 0 || is_wanted);
+    }
+    page.log.clear();
+    page.click("go");
+    page.catch_up();
+    assert_eq!(page.log, ["log: 20 true 1"]);
+}
+
+#[test]
+fn floating_boxes_leave_the_same_room_with_scripts() {
+    let text =
+        "The margay is a small wild cat that lives in the forests of Central and South America. ";
+    let text = format!("<p>{}</p>", text.repeat(3));
+    let html = format!(
+        "<nav>Menu</nav><div>{text}<div style='float:left;width:500px'>Beside</div>{text}{text}</div>"
+    );
+    let mut page = Running::start(&format!("{html}<script></script>"));
+    let whole = page.text();
+    let cols = page.view().painting.grid.cols;
+    let mut still = crate::tests::open(&html, cols);
+    still.read(true);
+    still.refit(cols, 30, 0).unwrap();
+    for _ in 0..2 {
+        page.tell(ToPage::Read(true));
+        page.catch_up();
+        assert_eq!(page.text(), still.painting.grid.to_text());
+        page.tell(ToPage::Read(false));
+        page.catch_up();
+        assert_eq!(page.text(), whole);
+    }
 }

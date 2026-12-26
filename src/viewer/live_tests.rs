@@ -60,7 +60,7 @@ impl Session {
                         viewer.export = None;
                         viewer.message = result.err();
                     }
-                    () = sleep(PROGRESS) => {}
+                    () = sleep(PROGRESS) => viewer.check_article(),
                     (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
                     (tab, frame, news) = awake_news(awake) => {
                         viewer.take_awake_news(tab, frame, news);

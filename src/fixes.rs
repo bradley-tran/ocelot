@@ -16,6 +16,7 @@ use crate::cell_font::CELL_W;
 use crate::dom::{attr, inside, tag};
 use crate::forms::{self, Control};
 use crate::formulas;
+use crate::raised;
 use crate::screen::width;
 
 /// Marks names that are written from top to bottom. The styles in `page.rs` use it.
@@ -28,8 +29,8 @@ const SAID: &str = "ocelot-said";
 /// The text that was added to a page to correct it. The page's scripts must not see it.
 pub struct Fixes {
     has_pictures: bool,
-    /// Spaces beside inline elements and text for pictures, with whether they are before the element or
-    /// after it.
+    /// Spaces and marks beside inline elements and text for pictures, with whether they are before the
+    /// element or after it.
     spaces: HashMap<(NodeId, bool), Added>,
     /// What gives form controls their size, and what formulas say.
     labels: HashMap<NodeId, Added>,
@@ -267,11 +268,12 @@ impl Fixes {
     /// Turns horizontal margins and padding on inline elements into spaces, because Blitz's text
     /// layout leaves them out. Without this, words that a page separates only with a margin run
     /// together.
-    /// Also puts the text for pictures before them.
+    /// Also puts the text for pictures before them, and marks beside raised and lowered text.
     fn space_inline_elements(&mut self, doc: &mut BaseDocument, pictures: HashMap<NodeId, String>) {
         let mut needed = spaces(doc, self);
         let pictures = pictures.into_iter();
         needed.extend(pictures.map(|(image, text)| ((image, true), text)));
+        needed.extend(raised::marks(doc, |node| self.is_added(node)));
         // Leave alone what is still right, so that a small change does not lay out everything.
         let is_in_place = |(element, is_before): (NodeId, bool), space: NodeId| {
             let parent = doc.get_node(element)?.parent?;
@@ -642,7 +644,7 @@ fn needed_width(doc: &BaseDocument, node: &Node) -> f32 {
     if hides_rest { 0.0 } else { end + inset.right }
 }
 
-fn is_out_of_flow(node: &Node) -> bool {
+pub fn is_out_of_flow(node: &Node) -> bool {
     node.primary_styles()
         .is_some_and(|style| style.get_box().position.is_absolutely_positioned())
 }

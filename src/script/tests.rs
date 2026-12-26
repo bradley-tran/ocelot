@@ -1185,6 +1185,41 @@ fn rules_inside_of_others_can_be_read() {
 }
 
 #[test]
+fn scripts_do_not_see_the_marks_of_raised_text() {
+    let mut page = Running::start(
+        r#"<p id=p>So 10<sup>2</sup> and CO<sub>2</sub>.</p>
+        <button onclick="change()">Go</button>
+        <script>
+            const p = document.getElementById('p'), [raised, lowered] = p.children;
+            const steps = [
+                () => { raised.previousSibling.data = 'So m'; lowered.textContent = 'n+1'; },
+                () => { raised.textContent = '[1]'; lowered.textContent = '2'; lowered.after('', '5'); },
+                () => { raised.textContent = '3'; raised.style.display = 'block'; lowered.remove(); },
+            ];
+            const change = () => { steps.shift()(); console.log(p.textContent, '|', p.childNodes.length); };
+        </script>"#,
+    );
+    let words = |page: &Running| {
+        let text = page.text();
+        let words: Vec<_> = text
+            .split_whitespace()
+            .take_while(|word| *word != "Go")
+            .collect();
+        words.join(" ")
+    };
+    assert_eq!(words(&page), "So 10^2 and CO2.");
+    for (text, log) in [
+        ("So m^2 and CO_(n+1).", "So m2 and COn+1. | 5"),
+        ("So m[1] and CO2 5.", "So m[1] and CO25. | 7"),
+        ("So m 3 and CO5.", "So m3 and CO5. | 6"),
+    ] {
+        page.click("Go");
+        assert_eq!(words(&page), text);
+        assert_eq!(page.log.last().unwrap(), &format!("log: {log}"));
+    }
+}
+
+#[test]
 fn scripts_do_not_see_the_text_for_formulas() {
     let mut page = Running::start(
         r#"<p id=p>So <img class=latex alt="x^2" width=32> and <math><mfrac><mn>1</mn><mn>2</mn></mfrac></math>.</p>

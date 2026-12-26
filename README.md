@@ -240,6 +240,10 @@ what belongs together:
 Some sites only have pictures of their formulas. Then you see the text that the site has for the picture,
 which often is TeX, such as `\frac{a}{b}`.
 
+Raised and lowered text elsewhere on a page gets the same marks where it would say something else without
+them: `3 × 10^2`, `km^2`, `1010_2`. Text such as `17th`, `H2O` and `[1]` stays as it is. Numbers of footnotes
+without brackets look like powers: `in 2019^3`.
+
 ### Pictures and other files
 
 A link to a picture shows it as large as the screen allows. The status bar says how large it really is.

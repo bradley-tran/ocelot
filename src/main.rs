@@ -30,6 +30,7 @@ mod picture;
 mod player;
 mod policy;
 mod prompt;
+mod raised;
 mod reach;
 mod reading;
 mod refresh;

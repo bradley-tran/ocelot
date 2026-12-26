@@ -32,9 +32,9 @@ use crate::drawing::Memory;
 use crate::net::{decode_data, for_layout};
 use crate::page::guarded;
 use crate::wire::{
-    Answer, Change, Connect, Content, Credentials, DATABASE_LIMIT, DatabaseReply, DatabaseWish,
-    Fetch, FromPage, Goodbye, Kind, Listen, MAX_SENT, MOST_UNREAD, MOST_UNSENT, More, Purpose,
-    Refusal, Reuse, SocketMessage, ToPage,
+    Answer, Broadcast, Change, Connect, Content, Credentials, DATABASE_LIMIT, DatabaseReply,
+    DatabaseWish, Fetch, FromPage, Goodbye, Kind, Listen, MAX_SENT, MOST_UNREAD, MOST_UNSENT, More,
+    Purpose, Refusal, Reuse, SocketMessage, ToPage,
 };
 
 /// Sends messages for a thread, and remembers what it is waiting for.
@@ -929,9 +929,13 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
         };
         tell_port = |it, port: u32, parcel: Parcel| it.outbox.crew.say_to_port(port, parcel);
         tell_channel = |it, name: Text, parcel: Parcel| {
-            it.outbox.crew.say_to_channel(it.outbox.me, &name.0, &parcel);
+            it.outbox.crew.say_to_channel(Some(it.outbox.me), &name.0, &parcel);
+            let Parcel { text, bytes, .. } = parcel;
+            if text.len() + bytes.len() <= MAX_SENT {
+                let said = Broadcast { name: name.0, text, bytes };
+                it.outbox.send(&FromPage::Broadcast(said));
+            }
         };
-        has_company = |it| it.outbox.crew.has_workers();
         new_ports = |it| it.outbox.crew.new_ports(it.outbox.me);
         close_port = |it, port: u32| it.outbox.crew.close_port(port);
         drop_file = |it, url: Text| it.outbox.crew.drop_file(&url.0);

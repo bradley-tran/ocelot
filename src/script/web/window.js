@@ -299,28 +299,47 @@ expose({ Location, History, history: Object.create(History.prototype) });
 // === Storage ===
 const STORAGE_LIMIT = 5 << 20;
 class Storage { constructor() { illegal(); } }
+/** How many changes this page has told Ocelot of. */
+let changes = 0;
 const storage = (isLasting, pairs) => {
   const kept = new Map();
   let size = 0;
-  for (let i = 0; i < pairs.length; i += 2) { kept.set(pairs[i], pairs[i + 1]); size += pairs[i].length + pairs[i + 1].length; }
-  const change = (key, value) => {
+  const put = (key, value) => {
     const old = kept.get(key);
-    if (value === old) return;
-    const added = (value === undefined ? -key.length : value.length + (old === undefined ? key.length : 0)) - (old?.length ?? 0);
-    if (added > 0 && size + added > STORAGE_LIMIT) throw new DOMException("There is no more room", "QuotaExceededError");
-    size += added;
+    size += (value === undefined ? 0 : key.length + value.length) - (old === undefined ? 0 : key.length + old.length);
     if (value === undefined) kept.delete(key);
     else kept.set(key, value);
-    host.store(isLasting, key, value);
+  };
+  for (let i = 0; i < pairs.length; i += 2) put(pairs[i], pairs[i + 1]);
+  /** The numbers of the last changes of this page for each key, and of the last one for all of them. */
+  const own = new Map();
+  let ownClear = 0;
+  const tell = (key, value) => { host.store(isLasting, key, value); return ++changes; };
+  const change = (key, value) => {
+    const old = kept.get(key), before = size;
+    if (value === old) return;
+    put(key, value);
+    if (size > before && size > STORAGE_LIMIT) { put(key, old); throw new DOMException("There is no more room", "QuotaExceededError"); }
+    own.set(key, tell(key, value));
+  };
+  /** Another page has changed something. Ocelot had heard of the first `after` changes of this one by then. */
+  const hear = (key, value, after, url) => {
+    for (const [name, number] of own) if (number <= after) own.delete(name);
+    // What this page has done since then is newer.
+    if (ownClear > after || own.has(key)) return;
+    const old = kept.get(key), names = key === null ? [...kept.keys()].filter((name) => !own.has(name)) : [key];
+    if (key === null ? !names.length : value === old) return;
+    for (const name of names) put(name, value);
+    dispatch(g, new StorageEvent("storage", { key, oldValue: old ?? null, newValue: value ?? null, url, storageArea: area }));
   };
   const members = {
     getItem: (key) => kept.get(String(key)) ?? null,
     setItem: (key, value) => change(String(key), String(value)),
     removeItem: (key) => { change(String(key), undefined); },
-    clear: () => { if (kept.size) host.store(isLasting, undefined, undefined); kept.clear(); size = 0; },
+    clear: () => { if (kept.size) ownClear = tell(); kept.clear(); size = 0; },
     key: (index) => [...kept.keys()][index] ?? null,
   };
-  return new Proxy(Object.create(Storage.prototype), {
+  const area = new Proxy(Object.create(Storage.prototype), {
     get: (target, key) => (key === "length" ? kept.size : Object.hasOwn(members, key) ? members[key] : typeof key === "string" && kept.has(key) ? kept.get(key) : target[key]),
     set: (_, key, value) => { change(String(key), String(value)); return true; },
     has: (target, key) => kept.has(key) || key in members || key === "length" || key in target,
@@ -328,9 +347,12 @@ const storage = (isLasting, pairs) => {
     ownKeys: () => [...kept.keys()],
     getOwnPropertyDescriptor: (_, key) => (kept.has(key) ? { value: kept.get(key), writable: true, enumerable: true, configurable: true } : undefined),
   });
+  return { area, hear };
 };
+const lasting = storage(true, host.local), ofTab = storage(false, host.session);
+const stored = (isLasting, key, value, after, url) => (isLasting ? lasting : ofTab).hear(key ?? null, value ?? undefined, after, url);
 for (const name of ["getItem", "setItem", "removeItem", "clear", "key"]) hide(Storage.prototype, { [name](...args) { return this[name](...args); } });
-expose({ Storage, localStorage: storage(true, host.local), sessionStorage: storage(false, host.session) });
+expose({ Storage, localStorage: lasting.area, sessionStorage: ofTab.area });
 
 // === How the page was loaded ===
 class PerformanceNavigationTiming extends PerformanceEntry {}

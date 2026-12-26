@@ -29,7 +29,7 @@ use url::Url;
 use crate::dom::plain_text;
 use crate::page;
 use crate::paint::Ground;
-use crate::wire::{self, Focus, FromPage, ToPage, View, Window};
+use crate::wire::{self, Focus, FromPage, Stored, ToPage, View, Window};
 use crew::{Crew, Facts, News, PAGE};
 use document::{Document, Files, text_field};
 use engine::{Engine, Limits, Outbox, Resources, Shared, nothing};
@@ -363,6 +363,19 @@ impl Running {
                 self.was_settled = false;
                 return;
             }
+            ToPage::Stored(Stored { store, url, after }) => {
+                self.engine.call::<_, ()>("stored", |ctx| {
+                    Ok(vec![
+                        store.is_lasting.into_js(ctx)?,
+                        store.key.into_js(ctx)?,
+                        store.value.into_js(ctx)?,
+                        after.into_js(ctx)?,
+                        url.into_js(ctx)?,
+                    ])
+                });
+                self.was_settled = false;
+                return;
+            }
             ToPage::Glimpse { window, glimpse } => {
                 let (kind, name) = match window {
                     Window::Opened(name) => ("opened", name),
@@ -387,6 +400,7 @@ impl Running {
             | ToPage::More { .. }
             | ToPage::Sent { .. }
             | ToPage::Socket { .. }
+            | ToPage::Broadcast(_)
             | ToPage::Start(_)
             | ToPage::Database { .. }
             | ToPage::Cookies(_)

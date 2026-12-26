@@ -282,7 +282,8 @@ fn workers_can_have_workers_and_channels() {
             inner.onmessage = (e) => postMessage('outer ' + e.data);
             inner.postMessage(21);`);
         outer.onmessage = (e) => { console.log(e.data); };
-        document.write('<button onclick=\"channel.postMessage(`end`)\">End</button>');",
+        const other = new BroadcastChannel('all');
+        document.write('<button onclick=\"channel.postMessage(`end`)\">End</button> <button onclick=\"other.close(); try { other.postMessage(1); } catch (e) { console.log(e.name); }\">Close</button>');",
         &[],
     );
     page.log.sort();
@@ -293,6 +294,9 @@ fn workers_can_have_workers_and_channels() {
             r#"log: page {"from":"inner"} https://a.test"#
         ]
     );
+    page.log.clear();
+    page.click("Close");
+    assert_eq!(page.log, ["log: InvalidStateError"]);
     page.click("End");
     let mut gone = Vec::new();
     loop {

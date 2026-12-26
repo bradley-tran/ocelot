@@ -2,29 +2,59 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use url::{Origin, Url};
 
 use crate::files;
-use crate::wire::Store;
+use crate::net::lock;
 
 /// How much a site can store. This is the same in all browsers.
 const LIMIT: usize = 5 << 20;
 /// Pages often store many things in a row, which are written to the disk together.
 const WRITE_PAUSE: Duration = Duration::from_millis(200);
 
+/// A key and its value.
+pub type Pair = (String, String);
 type Pairs = BTreeMap<String, String>;
 
 /// What sites keep in the browser. Each one only gets to see its own.
 #[derive(Default)]
 pub struct Storage {
-    /// What is gone when Ocelot quits.
-    session: Mutex<HashMap<String, Pairs>>,
+    /// What cannot be written down.
+    memory: Memory,
     lasting: Option<Lasting>,
+}
+
+/// What sites keep until Ocelot quits. Each tab has one of these.
+#[derive(Default)]
+pub struct Memory {
+    pairs: Mutex<HashMap<String, Pairs>>,
+}
+
+impl Memory {
+    pub fn pairs(&self, page: &Url) -> Vec<Pair> {
+        let sites = lock(&self.pairs);
+        let pairs = sites.get(&owner(page)).into_iter().flatten();
+        pairs
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
+    /// Without a key, it removes everything, and without a value only this key.
+    pub fn change(&self, page: &Url, key: Option<String>, value: Option<String>) {
+        let mut sites = lock(&self.pairs);
+        apply(sites.entry(owner(page)).or_default(), key, value);
+    }
+
+    /// The same things for another tab, where they can change independently.
+    pub fn copy(&self) -> Self {
+        let pairs = Mutex::new(lock(&self.pairs).clone());
+        Self { pairs }
+    }
 }
 
 struct Lasting {
@@ -49,7 +79,7 @@ impl Storage {
     pub fn open(dir: PathBuf) -> Self {
         let (orders, receiver) = channel();
         Self {
-            session: Mutex::default(),
+            memory: Memory::default(),
             lasting: Some(Lasting {
                 dir,
                 orders: Some(orders),
@@ -58,7 +88,7 @@ impl Storage {
         }
     }
 
-    pub fn lasting(&self, page: &Url) -> Vec<(String, String)> {
+    pub fn lasting(&self, page: &Url) -> Vec<Pair> {
         let file = self.lasting.as_ref().and_then(|lasting| {
             let file = lasting.file(page)?;
             let (sender, done) = channel();
@@ -67,50 +97,29 @@ impl Storage {
             Some(file)
         });
         let Some(file) = file else {
-            return self.session(&format!("lasting {}", owner(page)));
+            return self.memory.pairs(page);
         };
         // Whatever is wrong with the file, the page can do without it.
         let pairs = files::read(&file).ok().flatten().map(parse);
         pairs.unwrap_or_default().into_iter().collect()
     }
 
-    pub fn for_session(&self, page: &Url) -> Vec<(String, String)> {
-        self.session(&owner(page))
-    }
-
-    fn session(&self, owner: &str) -> Vec<(String, String)> {
-        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        let pairs = session.get(owner).into_iter().flatten();
-        pairs
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect()
-    }
-
-    pub fn change(&self, page: &Url, store: Store) {
-        let Store {
-            is_lasting,
-            key,
-            value,
-        } = store;
-        let mut owner = owner(page);
-        if is_lasting {
-            if let Some(lasting) = &self.lasting
-                && let Some(file) = lasting.file(page)
-            {
-                if let Some(orders) = &lasting.orders {
-                    let _ = orders.send(Order::Change { file, key, value });
-                }
-                return;
-            }
-            owner.insert_str(0, "lasting ");
+    /// Without a key, it removes everything, and without a value only this key.
+    pub fn change(&self, page: &Url, key: Option<String>, value: Option<String>) {
+        let Some(lasting) = &self.lasting else {
+            return self.memory.change(page, key, value);
+        };
+        let Some(file) = lasting.file(page) else {
+            return self.memory.change(page, key, value);
+        };
+        if let Some(orders) = &lasting.orders {
+            let _ = orders.send(Order::Change { file, key, value });
         }
-        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        apply(session.entry(owner).or_default(), key, value);
     }
 }
 
 /// Who a page's things belong to. A local file only shares them with itself.
-fn owner(page: &Url) -> String {
+pub fn owner(page: &Url) -> String {
     match page.origin() {
         Origin::Opaque(_) => page.path().to_owned(),
         origin @ Origin::Tuple(..) => origin.ascii_serialization(),
@@ -282,13 +291,9 @@ mod tests {
         Url::parse(url).unwrap()
     }
 
-    fn store(storage: &Storage, page: &str, is_lasting: bool, key: &str, value: Option<&str>) {
-        let store = Store {
-            is_lasting,
-            key: (!key.is_empty()).then(|| key.to_owned()),
-            value: value.map(str::to_owned),
-        };
-        storage.change(&url(page), store);
+    fn store(storage: &Storage, page: &str, key: &str, value: Option<&str>) {
+        let key = (!key.is_empty()).then(|| key.to_owned());
+        storage.change(&url(page), key, value.map(str::to_owned));
     }
 
     fn pairs(pairs: &[(String, String)]) -> String {
@@ -301,25 +306,25 @@ mod tests {
         let temp = Temp::new("storage");
         let storage = Storage::open(temp.0.clone());
         let (one, two) = ("https://a.test/x", "https://b.test/x");
-        store(&storage, one, true, "b", Some("2"));
-        store(&storage, one, true, "a", Some("1"));
-        store(&storage, one, false, "s", Some("3"));
+        store(&storage, one, "b", Some("2"));
+        store(&storage, one, "a", Some("1"));
+        let tab = Memory::default();
+        tab.change(&url(one), Some("s".into()), Some("3".into()));
         assert_eq!(pairs(&storage.lasting(&url("https://a.test/y"))), "a=1 b=2");
-        assert_eq!(pairs(&storage.for_session(&url(one))), "s=3");
+        assert_eq!(pairs(&tab.pairs(&url(one))), "s=3");
         for other in [two, "http://a.test/x", "https://a.test:81/", "file:///a"] {
             assert_eq!(storage.lasting(&url(other)), []);
-            assert_eq!(storage.for_session(&url(other)), []);
+            assert_eq!(tab.pairs(&url(other)), []);
         }
-        store(&storage, one, true, "a", None);
+        store(&storage, one, "a", None);
         // Everything is written before Ocelot quits.
         drop(storage);
         let storage = Storage::open(temp.0.clone());
         assert_eq!(pairs(&storage.lasting(&url(one))), "b=2");
-        assert_eq!(storage.for_session(&url(one)), []);
-        store(&storage, one, true, "", None);
+        store(&storage, one, "", None);
         assert_eq!(storage.lasting(&url(one)), []);
         // Local files keep nothing on the disk.
-        store(&storage, "file:///a", true, "f", Some("1"));
+        store(&storage, "file:///a", "f", Some("1"));
         assert_eq!(pairs(&storage.lasting(&url("file:///a"))), "f=1");
         assert_eq!(storage.lasting(&url("file:///b")), []);
         assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 2);
@@ -329,9 +334,9 @@ mod tests {
     fn sites_cannot_fill_the_disk() {
         let storage = Storage::default();
         let large = "x".repeat(2 * LIMIT);
-        store(&storage, "https://a.test/", true, "a", Some(&large));
-        store(&storage, "https://a.test/", true, "b", Some(&large));
-        store(&storage, "https://a.test/", true, "c", Some("1"));
+        store(&storage, "https://a.test/", "a", Some(&large));
+        store(&storage, "https://a.test/", "b", Some(&large));
+        store(&storage, "https://a.test/", "c", Some("1"));
         let keys = storage.lasting(&url("https://a.test/"));
         let keys: Vec<_> = keys.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(keys, ["a", "c"]);

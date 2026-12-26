@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::engine::{Inbox, Outbox};
 use super::worker;
-use crate::wire::{self, FromPage, More, SocketNews, ToPage};
+use crate::wire::{self, Broadcast, FromPage, More, SocketNews, ToPage};
 
 /// The number of the page's own thread. Those of workers are never used again.
 pub const PAGE: u32 = 0;
@@ -209,6 +209,10 @@ impl Crew {
 
     /// Gives what Ocelot says to the thread that it is for.
     pub fn hand_out(&self, message: ToPage) {
+        if let ToPage::Broadcast(Broadcast { name, text, bytes }) = message {
+            let ports = Vec::new();
+            return self.say_to_channel(None, &name, &Parcel { text, bytes, ports });
+        }
         let (id, is_last) = match &message {
             ToPage::Answer { id, result } => {
                 let is_whole = result.as_ref().is_ok_and(|answer| answer.is_whole);
@@ -278,10 +282,11 @@ impl Crew {
         }
     }
 
-    /// Says something to all other threads. Ports cannot be in more than one of them.
-    pub fn say_to_channel(&self, me: u32, name: &str, parcel: &Parcel) {
+    /// Says something to all threads, or to all others if one of them says it. Ports cannot be in more
+    /// than one of them.
+    pub fn say_to_channel(&self, me: Option<u32>, name: &str, parcel: &Parcel) {
         let mut others: Vec<_> = lock(&self.members).keys().copied().collect();
-        others.retain(|other| *other != me);
+        others.retain(|other| Some(*other) != me);
         for other in others {
             let parcel = Parcel {
                 text: parcel.text.clone(),
@@ -290,10 +295,6 @@ impl Crew {
             };
             self.say(other, Word::Channel(name.to_owned(), parcel));
         }
-    }
-
-    pub fn has_workers(&self) -> bool {
-        lock(&self.members).len() > 1
     }
 
     /// Whether a worker has something to do that may change the page.

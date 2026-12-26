@@ -86,8 +86,10 @@ const channels = new Set();
 class BroadcastChannel extends EventTarget {
   constructor(name) { super(); this.name = String(name); channels.add(this); }
   postMessage(data) {
+    if (!channels.has(this)) throw new DOMException("The channel is closed", "InvalidStateError");
     for (const other of channels) if (other !== this && other.name === this.name) { const copy = copyValue(data); later(() => tellMessage(other, { data: copy })); }
-    if (host.has_company()) ship(data, [], (parcel) => host.tell_channel(this.name, parcel));
+    // This goes to the workers of the page, and to the other pages of the site with theirs.
+    ship(data, [], (parcel) => host.tell_channel(this.name, parcel));
   }
   close() { channels.delete(this); }
 }

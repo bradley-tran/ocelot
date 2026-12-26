@@ -223,8 +223,21 @@ other way around. Otherwise, a login page that looks real could wait for you whe
 When you open an address or a bookmark in one of the two tabs, they no longer have anything to do with each
 other. Servers can ask for the same (`Cross-Origin-Opener-Policy`). Links never connect two pages.
 
-Logins that need more than messages do not work yet, for example if the pages share what they have stored
-while both are open.
+Some logins use what [the pages of a site share](#pages-of-a-site-in-several-tabs) instead of messages between
+two pages. That works too.
+
+### Pages of a site in several tabs
+
+If pages of the same site are open in several tabs, they share what they have stored (`localStorage`), and
+they can say something to all others (`BroadcastChannel`). So if you log out in one tab, the others notice,
+and settings change everywhere. A tab that stands still gets all of this when you go there.
+
+What a site stores for a single tab (`sessionStorage`) stays there, also when you load the page again or go
+to another one, but it is gone when you quit. Only a tab that a script opens starts with a copy.
+
+Pages in frames take part if they belong to the same site as the page around them. All others are on their
+own, so that nobody can follow you from site to site like this. In several windows of Ocelot, pages find what
+was stored in another window when they load.
 
 ### Pages in frames
 

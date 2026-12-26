@@ -22,6 +22,7 @@ mod live;
 mod net;
 mod page;
 mod paint;
+mod peers;
 mod picker;
 mod picture;
 mod policy;

@@ -15,6 +15,7 @@ use super::*;
 use crate::page::{Caller, MAX_FORWARDS};
 use crate::policy::Stance;
 use crate::session::{Saved, SavedTab};
+use crate::storage::Memory;
 
 /// How many tabs beside the one that the user sees keep pages with scripts, each of which needs a
 /// process of its own. The others load them again.
@@ -79,6 +80,8 @@ pub struct Tab {
     pub opening: Option<Opening>,
     /// The page that it shows or has shown last.
     pub stance: Option<Stance>,
+    /// What its pages have stored for as long as it is there.
+    pub session: Arc<Memory>,
     /// When the user was here, or when it was opened.
     seen: Instant,
 }
@@ -100,6 +103,7 @@ impl Tab {
             opener: None,
             opening: None,
             stance: None,
+            session: Arc::default(),
             seen: Instant::now(),
         }
     }
@@ -243,7 +247,8 @@ impl Tab {
             let page = std::mem::replace(&mut loading.page, Box::pin(pending()));
             let is_new = loading.target != Target::Back;
             let caller = loading.caller.clone();
-            let page = load_unseen(loader.clone(), page, is_new, manner, caller, wanted);
+            let loader = loader.in_tab(&self.session);
+            let page = load_unseen(loader, page, is_new, manner, caller, wanted);
             loading.page = Box::pin(page);
         }
     }
@@ -604,6 +609,10 @@ impl Viewer {
         }
         let mut tab = Tab::new();
         tab.opener = is_shown.then_some(self.tab.id);
+        if opening.as_ref().is_some_and(|opening| opening.is_tied) {
+            // The new page starts with the same things, but from then on, each has its own.
+            tab.session = Arc::new(self.tab.session.copy());
+        }
         tab.opening = opening;
         tab.loading = Some(self.loading(&tab, request, Target::New, Reuse::Allowed));
         tab.load_on(&self.loader, self.manner(Reuse::Allowed));

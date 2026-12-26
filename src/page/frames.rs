@@ -635,6 +635,7 @@ impl Loader {
         Self {
             gate,
             scripts: Arc::new(scripts),
+            session: Arc::default(),
         }
     }
 

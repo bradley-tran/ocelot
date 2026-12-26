@@ -570,7 +570,7 @@ fn problems_in_the_background_do_not_get_in_the_way() {
 
     session.pick_with("F", "Missing");
     load(&mut session);
-    assert!(!screen(&session.viewer).contains("404"));
+    assert!(!screen(&session.viewer).contains("answered 404"));
     session.press("J");
     session.until_shown("no such page");
     assert!(screen(&session.viewer).contains("The server answered 404"));

@@ -75,6 +75,10 @@ pub enum ToPage {
     FrameWaits(#[serde(with = "crate::dom::id")] NodeId),
     /// A script in another window has sent a message.
     Posted(Posted),
+    /// Another page of the site has changed something that both have stored.
+    Stored(Stored),
+    /// Another page of the site has said something to whoever listens to a channel.
+    Broadcast(Broadcast),
     /// Something has changed about the page in another window.
     Glimpse {
         window: Window,
@@ -333,6 +337,8 @@ pub enum FromPage {
     Cookies,
     SetCookie(String),
     Store(Store),
+    /// Says something to the other pages of the site.
+    Broadcast(Broadcast),
     /// Wants something with the databases of the page's site, and waits for the answer.
     Database {
         /// Zero for the page itself. Each of its workers has another number, because it knows other
@@ -533,7 +539,7 @@ pub enum Credentials {
 }
 
 /// A change to what a page has stored.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Store {
     /// Whether it is kept when Ocelot quits.
     pub is_lasting: bool,
@@ -541,6 +547,27 @@ pub struct Store {
     pub key: Option<String>,
     /// Nothing removes it.
     pub value: Option<String>,
+}
+
+/// A change that another page has made.
+#[derive(Serialize, Deserialize)]
+pub struct Stored {
+    pub store: Store,
+    /// The address of that page.
+    pub url: String,
+    /// How many changes the page that gets this had made before. The later ones have replaced this one.
+    pub after: u32,
+}
+
+/// A message to all pages of a site and their workers.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Broadcast {
+    /// The channel that they have to listen to.
+    pub name: String,
+    /// What it says, as `web/workers.js` packs it.
+    pub text: String,
+    #[serde(with = "bytes")]
+    pub bytes: Vec<u8>,
 }
 
 /// What a page can do with a database, which is given by its name.

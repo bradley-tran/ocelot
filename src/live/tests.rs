@@ -30,14 +30,21 @@ impl Hostage {
         let (page, ours) = UnixStream::pair().unwrap();
         let (to, told) = mpsc::channel();
         let (sender, messages) = channel(WAITING);
+        let (scripts, url) = (Loader::forgetful().scripts, Url::parse(url).unwrap());
+        let mail = Arc::new(Mail::new(to.clone()));
+        let start = |_, _| ToPage::Seen;
+        let peer = scripts
+            .peers
+            .join(&url, Arc::default(), mail.clone(), start);
+        told.recv().unwrap();
         let office = Arc::new(Office {
-            scripts: Loader::forgetful().scripts,
-            asker: Mutex::new(Asker::new(Url::parse(url).unwrap(), false, Reuse::Allowed)),
-            sockets: Sockets::new(to.clone()),
-            to,
+            scripts,
+            asker: Mutex::new(Asker::new(url, false, Reuse::Allowed)),
+            sockets: Sockets::new(to),
+            mail,
+            peer,
             requests: Mutex::default(),
             runtime: runtime.handle().clone(),
-            waiting: AtomicUsize::new(0),
         });
         let reader = office.clone();
         thread::spawn(move || reader.listen(ours, &sender));
@@ -197,13 +204,13 @@ fn pages_only_get_what_belongs_to_their_site() {
     assert_eq!(cookies, "mine=1");
     assert_eq!(jar.for_scripts(&url("https://b.test/")), "theirs=1");
     page.say(&FromPage::Store(Store {
-        is_lasting: false,
+        is_lasting: true,
         key: Some("k".into()),
         value: Some("v".into()),
     }));
     page.say(&FromPage::Cookies);
     page.answer();
-    let kept = |address: &str| scripts.storage.for_session(&url(address)).len();
+    let kept = |address: &str| scripts.peers.storage().lasting(&url(address)).len();
     assert_eq!((kept("https://a.test/x"), kept("https://b.test/")), (1, 0));
     // What it asks for goes through the rules, whatever it says.
     page.say(&FromPage::Fetch(Fetch {

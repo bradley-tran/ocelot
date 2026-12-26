@@ -14,7 +14,8 @@ use crate::files::Temp;
 use crate::paint::{Action, WHITE};
 use crate::wire::{
     self, Answer, Connect, Fetch, FileWish, Focus, FromPage, Goodbye, Listen, MOST_UNHEARD,
-    MOST_UNREAD, More, SocketMessage, SocketNews, Start, ToPage, Typed, Upload, View,
+    MOST_UNREAD, More, SocketMessage, SocketNews, Start, Store, Stored, ToPage, Typed, Upload,
+    View,
 };
 
 mod canvas;
@@ -996,6 +997,88 @@ fn scripts_follow_the_base_of_the_page() {
         _ => None,
     });
     assert_eq!(opened, Some("https://b.test/x/next"));
+}
+
+#[test]
+fn pages_keep_up_with_what_others_store() {
+    let mut page = Running::start(
+        "<script>
+            addEventListener('storage', (e) => {
+                const area = e.storageArea === localStorage ? 'local' : e.storageArea === sessionStorage ? 'session' : '?';
+                console.log(area, e.key, e.oldValue, e.newValue, e.url, JSON.stringify(localStorage));
+            });
+            onstorage = () => { document.title = 'heard'; };
+            localStorage.mine = '1'; localStorage.mine = '2'; sessionStorage.mine = '3';
+        </script><button onclick=\"localStorage.clear(); localStorage.late = '4'\">Clear</button>",
+    );
+    let store = |is_lasting, key: Option<&str>, value: Option<&str>, after| {
+        let store = Store {
+            is_lasting,
+            key: key.map(str::to_owned),
+            value: value.map(str::to_owned),
+        };
+        let url = "https://a.test/other".into();
+        ToPage::Stored(Stored { store, url, after })
+    };
+    // These are older than what the page has done, except for one.
+    page.tell(store(true, Some("mine"), Some("old"), 1));
+    page.tell(store(false, Some("mine"), Some("old"), 2));
+    page.tell(store(true, Some("kept"), Some("no"), 1));
+    // This key is in both areas, and only one of its changes is newer.
+    page.tell(store(true, Some("mine"), Some("new"), 2));
+    page.tell(store(true, None, None, 1));
+    // Nothing has changed here.
+    page.tell(store(true, Some("mine"), Some("new"), 3));
+    page.tell(store(true, Some("none"), None, 3));
+    page.tell(store(false, Some("mine"), None, 3));
+    page.catch_up();
+    assert_eq!(page.view().title, "heard");
+    let log = std::mem::take(&mut page.log);
+    let there = "https://a.test/other";
+    assert_eq!(
+        log,
+        [
+            format!(r#"log: local kept yes no {there} {{"kept":"no","mine":"2"}}"#),
+            format!(r#"log: local mine 2 new {there} {{"kept":"no","mine":"new"}}"#),
+            format!("log: local null null null {there} {{}}"),
+            format!(r#"log: local mine null new {there} {{"mine":"new"}}"#),
+            format!(r#"log: session mine 3 null {there} {{"mine":"new"}}"#),
+        ]
+    );
+    page.click("Clear");
+    // The page has removed these since then, and stored something after that.
+    page.tell(store(true, Some("mine"), Some("again"), 3));
+    page.tell(store(true, None, None, 4));
+    page.tell(store(true, Some("big"), Some(&"x".repeat(5 << 20)), 5));
+    page.tell(store(true, None, None, 5));
+    page.catch_up();
+    let log: Vec<_> = page.log.iter().map(|line| line.len() > 1000).collect();
+    assert_eq!(log, [true, false], "{:.200}", page.log.join(";"));
+    assert!(page.log[1].ends_with("null null null https://a.test/other {}"));
+}
+
+#[test]
+fn sites_only_have_so_much_room() {
+    let page = Running::start(
+        "<script>
+            const large = 'x'.repeat(3 << 20);
+            const put = (name, value) => { try { localStorage[name] = value; } catch (e) { console.log(name, e.name, localStorage[name]?.length); } };
+            for (const [name, value] of [['b', 'short'], ['one', large], ['two', large], ['b', large], ['b', 'longer']]) put(name, value);
+            console.log(localStorage.b, localStorage.length);
+            localStorage.clear();
+            put('one', large); put('one', `${large}x`); put('one', 'end'); put('two', large);
+            console.log(localStorage.one, localStorage.length);
+        </script>",
+    );
+    assert_eq!(
+        page.log,
+        [
+            "log: two QuotaExceededError undefined",
+            "log: b QuotaExceededError 5",
+            "log: longer 3",
+            "log: end 2",
+        ]
+    );
 }
 
 #[test]

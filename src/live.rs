@@ -9,7 +9,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::pin::pin;
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll};
 use std::thread;
@@ -27,11 +27,12 @@ use crate::forms;
 use crate::net::{USER_AGENT, lock};
 use crate::page::{Markup, Place};
 use crate::paint::Ground;
+use crate::peers::{Mail, Peer, Peers};
 use crate::policy::{Arriving, Asker, Gate};
 use crate::sandbox;
 use crate::script;
 use crate::sockets::{Backlog, Sockets};
-use crate::storage::{Sites, Storage};
+use crate::storage::{Memory, Sites, Storage};
 use crate::uploads::Sent;
 use crate::wire::{
     self, Answer, DatabaseWish, Fetch, Framing, FromPage, Glimpse, MOST_UNREAD, More, Open, Opener,
@@ -51,7 +52,8 @@ const MAX_READERS: usize = 200;
 /// Everything that pages with scripts share.
 pub struct Scripts {
     pub gate: Arc<Gate>,
-    storage: Storage,
+    /// Those that are open, and what they have stored.
+    peers: Peers,
     databases: Databases,
     /// Where the user has turned scripts on.
     pub sites: Mutex<Sites>,
@@ -61,7 +63,7 @@ impl Scripts {
     pub fn new(gate: Arc<Gate>, storage: Storage, databases: Databases, sites: Sites) -> Self {
         Self {
             gate,
-            storage,
+            peers: Peers::new(storage),
             databases,
             sites: Mutex::new(sites),
         }
@@ -98,12 +100,12 @@ pub struct Live {
 struct Office {
     scripts: Arc<Scripts>,
     asker: Mutex<Asker>,
-    to: mpsc::Sender<ToPage>,
+    mail: Arc<Mail>,
+    /// The page as others of its site know it.
+    peer: Arc<Peer>,
     requests: Mutex<HashMap<u32, Running>>,
     sockets: Arc<Sockets>,
     runtime: Handle,
-    /// How many bytes of messages from other pages it has not got yet.
-    waiting: AtomicUsize,
 }
 
 /// A request that has no answer yet, or not all of it.
@@ -120,6 +122,8 @@ pub struct Source {
     pub hiding: String,
     /// The page as others know it.
     pub asker: Asker,
+    /// What the pages of the tab have stored.
+    pub session: Arc<Memory>,
     pub ground: Ground,
     pub rows: usize,
     pub framing: Option<Framing>,
@@ -135,6 +139,7 @@ impl Live {
             markup,
             hiding,
             asker,
+            session,
             ground,
             rows,
             framing,
@@ -168,15 +173,17 @@ impl Live {
 
         let (to, outgoing) = mpsc::channel();
         let (sender, messages) = channel(WAITING);
-        let start = Start {
-            url: asker.page.to_string(),
+        let mail = Arc::new(Mail::new(to.clone()));
+        let page = asker.page.clone();
+        let start = |local, session| Start {
+            url: page.to_string(),
             markup,
             hiding,
             referrer,
             cols,
             rows,
-            local: scripts.storage.lasting(&asker.page),
-            session: scripts.storage.for_session(&asker.page),
+            local,
+            session,
             user_agent: USER_AGENT.into(),
             time_zone: time_zone().unwrap_or_default(),
             shows_log,
@@ -184,30 +191,28 @@ impl Live {
             framing,
             opener,
         };
+        let start = |local, session| ToPage::Start(Box::new(start(local, session)));
+        let peer = scripts.peers.join(&page, session, mail.clone(), start);
         let office = Arc::new(Office {
             scripts,
             asker: Mutex::new(asker),
-            sockets: Sockets::new(to.clone()),
-            to,
+            sockets: Sockets::new(to),
+            mail: mail.clone(),
+            peer,
             requests: Mutex::default(),
             runtime: Handle::current(),
-            waiting: AtomicUsize::new(0),
         });
-        office.tell(ToPage::Start(Box::new(start)));
         // Both threads end when the connection closes.
         let mut writing = ours.try_clone().map_err(explain)?;
         // The other one keeps the office, which has what this waits for.
-        let writer = Arc::downgrade(&office);
+        let mail = Arc::downgrade(&mail);
         thread::spawn(move || {
             while let Ok(message) = outgoing.recv() {
                 if wire::write(&mut writing, &message).is_err() {
                     break;
                 }
-                if let ToPage::Posted(posted) = &message
-                    && let Some(office) = writer.upgrade()
-                {
-                    let weight = posted.text.len() + posted.bytes.len() + 64;
-                    office.waiting.fetch_sub(weight, Ordering::Relaxed);
+                if let Some(mail) = mail.upgrade() {
+                    mail.arrived(&message);
                 }
             }
         });
@@ -337,15 +342,10 @@ impl Live {
         self.touched.is_some_and(|time| time.elapsed() < RECENT)
     }
 
-    /// Passes on a message from another page. That page can send more than this one has time for, so
-    /// what is too much gets lost.
+    /// Passes on a message from another page.
     pub fn post(&mut self, posted: Posted) {
-        const MOST_WAITING: usize = 64 << 20;
-        let weight = posted.text.len() + posted.bytes.len() + 64;
-        let waiting = &self.office.waiting;
-        if waiting.load(Ordering::Relaxed) + weight <= MOST_WAITING {
-            waiting.fetch_add(weight, Ordering::Relaxed);
-            self.tell(ToPage::Posted(posted));
+        if self.office.mail.post(ToPage::Posted(posted)) {
+            self.told_of_frames = self.told_of_frames.wrapping_add(1);
         }
     }
 
@@ -359,6 +359,7 @@ impl Live {
         if self.is_shown != is_shown {
             self.is_shown = is_shown;
             self.tell(ToPage::Shown(is_shown));
+            self.office.peer.set_shown(is_shown);
             self.office.sockets.set_shown(is_shown);
         }
     }
@@ -413,8 +414,7 @@ impl Drop for Live {
 
 impl Office {
     fn tell(&self, message: ToPage) {
-        // A page that has ended does not need to know.
-        let _ = self.to.send(message);
+        self.mail.send(message);
     }
 
     /// Handles what the page says until it ends.
@@ -453,7 +453,8 @@ impl Office {
                 FromPage::HangUp { id, goodbye } => self.sockets.hang_up(id, goodbye),
                 FromPage::Cookies => self.tell(ToPage::Cookies(jar.for_scripts(&page))),
                 FromPage::SetCookie(cookie) => jar.set_for_script(&page, &cookie),
-                FromPage::Store(store) => self.scripts.storage.change(&page, store),
+                FromPage::Store(store) => self.scripts.peers.store(&self.peer, &page, store),
+                FromPage::Broadcast(said) => self.scripts.peers.broadcast(&self.peer, &said),
                 FromPage::Database { asker, wish } => {
                     if readers.len() >= MAX_READERS && !readers.contains_key(&asker) {
                         return;

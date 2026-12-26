@@ -1551,6 +1551,7 @@ impl Viewer {
     /// Loads a page for a tab.
     fn loading(&self, tab: &Tab, request: Request, target: Target, reuse: Reuse) -> Loading {
         let (manner, caller) = (self.manner(reuse), self.caller_of(tab));
+        let loader = self.loader.in_tab(&tab.session);
         Loading {
             url: request.url.clone(),
             label: if request.method == Method::POST {
@@ -1559,7 +1560,7 @@ impl Viewer {
                 "Loading"
             },
             target,
-            page: Box::pin(self.loader.clone().visit(request, manner, caller.clone())),
+            page: Box::pin(loader.visit(request, manner, caller.clone())),
             wanted: None,
             caller,
         }
@@ -2723,6 +2724,8 @@ mod ties;
 mod frame_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod peer_tests;
 #[cfg(test)]
 mod refresh_tests;
 #[cfg(test)]

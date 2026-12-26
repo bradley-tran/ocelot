@@ -43,7 +43,7 @@ use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock,
 use crate::paint::{self, Field, Ground, Painting, Start};
 use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::refresh::{Next, Refresh, of_markup};
-use crate::storage::{Sites, Storage};
+use crate::storage::{Memory, Sites, Storage};
 use crate::unfold::{FrameRows, Unfolded};
 use crate::uploads::Uploads;
 use crate::vector;
@@ -813,6 +813,8 @@ impl<'a> Place<'a> {
 pub struct Loader {
     gate: Arc<Gate>,
     pub scripts: Arc<Scripts>,
+    /// What the pages of the tab have stored.
+    session: Arc<Memory>,
 }
 
 /// Which pages may run scripts.
@@ -973,6 +975,15 @@ impl Loader {
         Self {
             scripts: Arc::new(Scripts::new(gate.clone(), storage, databases, sites)),
             gate,
+            session: Arc::default(),
+        }
+    }
+
+    /// The same for the pages of a tab with its own things.
+    pub fn in_tab(&self, session: &Arc<Memory>) -> Self {
+        Self {
+            session: session.clone(),
+            ..self.clone()
         }
     }
 
@@ -1208,6 +1219,7 @@ impl Loader {
             markup: html.markup.clone(),
             hiding: html.hiding.clone(),
             asker: html.asker.clone(),
+            session: self.session.clone(),
             ground,
             rows: manner.rows,
             framing,

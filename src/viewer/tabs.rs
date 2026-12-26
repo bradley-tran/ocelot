@@ -16,6 +16,7 @@ use crate::page::{Caller, MAX_FORWARDS};
 use crate::policy::Stance;
 use crate::session::{Saved, SavedTab};
 use crate::storage::Memory;
+use crate::visited;
 
 /// How many tabs beside the one that the user sees keep pages with scripts, each of which needs a
 /// process of its own. The others load them again.
@@ -116,6 +117,7 @@ impl Tab {
             page: None,
             scroll,
             is_answer: false,
+            is_noted: true,
             state: 0,
             frames: Vec::new(),
         });
@@ -200,6 +202,7 @@ impl Tab {
             page: Some(Rc::new(RefCell::new(page))),
             scroll: row,
             is_answer,
+            is_noted: false,
             state: 0,
             frames: Vec::new(),
         };
@@ -213,6 +216,7 @@ impl Tab {
                 if old.url == entry.url {
                     entry.scroll = old.scroll;
                 }
+                entry.is_noted = old.is_noted && is_same_place(&old.url, &entry.url);
                 self.history[index] = entry;
                 self.visit(index);
             }
@@ -303,10 +307,12 @@ impl Tab {
             (entry.url, entry.state) = (url, state);
             return false;
         }
+        let before = &self.history[self.current];
         self.push(Entry {
+            is_noted: before.is_noted && is_same_place(&before.url, &url),
             url,
             page: Some(page.clone()),
-            scroll: self.history[self.current].scroll,
+            scroll: before.scroll,
             is_answer: false,
             state,
             frames: Vec::new(),
@@ -361,6 +367,36 @@ impl Tab {
         }
     }
 
+    /// Notes that the user has been to the current page. It does not count if it could not be loaded, or if
+    /// going there again would give something else.
+    fn note_visit(&mut self, visited: &mut Visited) {
+        let entry = self.history.get(self.current);
+        if let Some(entry) = entry.filter(|entry| !entry.is_noted && !entry.is_answer)
+            && let Some(page) = entry.page.clone()
+            && page.borrow().problem.is_none()
+        {
+            let url = entry.url.clone();
+            visited.add(&url, &page.borrow().title, visited::now());
+            // The user can have been to several parts of it by now.
+            for entry in &mut self.history {
+                let other = entry.page.as_ref();
+                entry.is_noted |= other.is_some_and(|other| Rc::ptr_eq(other, &page))
+                    && is_same_place(&entry.url, &url);
+            }
+        }
+        self.note_title(visited);
+    }
+
+    /// Notes what the current page is called now. Scripts can change that at any time until the user leaves.
+    fn note_title(&self, visited: &mut Visited) {
+        let entry = self.history.get(self.current);
+        if let Some(entry) = entry.filter(|entry| entry.is_noted)
+            && let Some(page) = &entry.page
+        {
+            visited.rename(&entry.url, &page.borrow().title);
+        }
+    }
+
     fn title(&self) -> String {
         let page = self.page();
         page.map_or_else(|| self.title.clone(), |page| page.borrow().title.clone())
@@ -380,6 +416,11 @@ impl Tab {
         let name = title.or_else(address).unwrap_or_default();
         (name, loading.is_some())
     }
+}
+
+/// Whether two addresses are for the same page in the list of visited ones.
+fn is_same_place(one: &Url, other: &Url) -> bool {
+    visited::address(one) == visited::address(other)
 }
 
 /// Which tabs the bar shows, and how many cells each of them has.
@@ -566,6 +607,27 @@ impl Viewer {
         if let Err(problem) = self.session.save(&saved) {
             self.unread = Some(problem);
         }
+        self.note_visits();
+        if let Err(problem) = self.visited.save() {
+            self.unread = Some(problem);
+        }
+    }
+
+    /// Notes where the user has been before scripts give the page another address. If the user has done nothing
+    /// since the last one, they do that by themselves, and only the last one counts.
+    pub(super) fn note_moved(&mut self) {
+        if self.last_key > self.moved {
+            self.tab.note_visit(&mut self.visited);
+        }
+        self.moved = Instant::now();
+    }
+
+    /// Notes which pages the user has been to. Pages count once they stay for a moment, because some only
+    /// lead to others, and scripts often say what a page is called a little later.
+    pub(super) fn note_visits(&mut self) {
+        for tab in self.others.iter_mut().chain([&mut self.tab]) {
+            tab.note_visit(&mut self.visited);
+        }
     }
 
     /// Tells the user what is gone if they quit now, although the pages may come back. A single page is
@@ -740,6 +802,7 @@ impl Viewer {
         if tab.history.is_empty() {
             return;
         }
+        tab.note_visit(&mut self.visited);
         tab.presence = Presence::Asleep;
         tab.visit(tab.current);
         tab.forget_pages();

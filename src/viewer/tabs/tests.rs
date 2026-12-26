@@ -958,9 +958,13 @@ fn a_quick_look_is_not_remembered() {
     session.press("x");
     session.until_shown("front page");
     quit(session, 'q');
-    let session = start(&temp.0, None, false);
+    let mut session = start(&temp.0, None, false);
     assert_eq!(session.viewer.count(), 1);
     assert!(screen(&session.viewer).contains("This page is from last time"));
+    // The user has been there before, and not again.
+    session.until("the page", |viewer| viewer.tab.loading.is_none());
+    session.viewer.remember();
+    assert!(session.viewer.visited.all().is_empty());
     quit(session, 'Q');
     assert_eq!(count(), 0);
 }
@@ -1000,6 +1004,7 @@ fn only_what_can_be_loaded_again_is_remembered() {
         page: None,
         scroll,
         is_answer: false,
+        is_noted: true,
         state: 0,
         frames: Vec::new(),
     };

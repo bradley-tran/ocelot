@@ -1,7 +1,8 @@
 use super::*;
+use crate::cell_font::char_width;
 use crate::page;
 
-fn page(url: &str, html: &str, cols: usize) -> Page {
+pub fn page(url: &str, html: &str, cols: usize) -> Page {
     let base = Some(url.to_owned());
     let mut doc = page::parse(&html.to_owned().into(), cols, 9, base, None, "");
     doc.resolve_at_time_origin();
@@ -34,7 +35,7 @@ pub fn show(viewer: &mut Viewer, url: &str, html: &str) {
 }
 
 /// What happens when a page has loaded.
-fn arrive(viewer: &mut Viewer, page: Page) {
+pub fn arrive(viewer: &mut Viewer, page: Page) {
     viewer.loaded(Ok(Visit::Page(Box::new(page))));
 }
 
@@ -48,6 +49,32 @@ pub fn press(viewer: &mut Viewer, keys: &str) {
         };
         assert_eq!(viewer.event(Event::Key(code.into())), Flow::Continue);
     }
+}
+
+/// What the cells of the screen show, as a terminal would draw it.
+pub fn cells(viewer: &Viewer) -> Vec<Vec<char>> {
+    let mut cells = vec![vec![' '; viewer.cols]; viewer.height];
+    let (mut row, mut col) = (0, 0);
+    let frame = viewer.frame();
+    let mut chars = frame.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            assert_eq!(chars.next(), Some('['));
+            let mut text = String::new();
+            while !text.ends_with(|c: char| c.is_ascii_alphabetic()) {
+                text.push(chars.next().unwrap());
+            }
+            if let Some(place) = text.strip_suffix('H') {
+                let (y, x) = place.split_once(';').unwrap();
+                (row, col) = (y.parse().unwrap(), x.parse().unwrap());
+                (row, col) = (row - 1, col - 1);
+            }
+        } else {
+            cells[row][col] = c;
+            col += char_width(c);
+        }
+    }
+    cells
 }
 
 pub fn scroll(viewer: &Viewer) -> usize {

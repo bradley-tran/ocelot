@@ -19,6 +19,8 @@ pub struct Settings {
     pub mouse: bool,
     /// Whether the tabs come back the next time.
     pub remember: bool,
+    /// Whether to keep a list of the pages that the user has been to.
+    pub history: bool,
 }
 
 impl Settings {
@@ -39,6 +41,7 @@ impl Settings {
             search: SEARCH.into(),
             mouse: true,
             remember: true,
+            history: true,
         };
         for (index, line) in content.lines().enumerate() {
             let line = line.trim();
@@ -57,6 +60,9 @@ impl Settings {
                 ("remember", "on") => settings.remember = true,
                 ("remember", "off") => settings.remember = false,
                 ("remember", _) => return Err(explain("remember can be on or off")),
+                ("history", "on") => settings.history = true,
+                ("history", "off") => settings.history = false,
+                ("history", _) => return Err(explain("history can be on or off")),
                 _ => return Err(explain("there is no such setting")),
             }
             if settings.search_for("x").is_err() || !settings.search.contains("%s") {
@@ -140,6 +146,13 @@ mod tests {
                 .unwrap_err()
                 .starts_with("remember can be")
         );
+        let history = |content| Settings::parse(content).map(|settings| settings.history);
+        assert_eq!(
+            (history(""), history("history = off")),
+            (Ok(true), Ok(false))
+        );
+        let problem = "history can be on or off in line 1".to_owned();
+        assert_eq!(history("history = 5"), Err(problem));
     }
 
     #[test]

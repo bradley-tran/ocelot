@@ -36,12 +36,14 @@ mod session;
 mod settings;
 mod sockets;
 mod storage;
+mod suggest;
 #[cfg(test)]
 mod tests;
 mod unfold;
 mod uploads;
 mod vector;
 mod viewer;
+mod visited;
 mod wire;
 
 use std::future::poll_fn;

@@ -41,8 +41,10 @@ use crate::screen::{Screen, first_shown, fit, shorten_middle, width};
 use crate::session::Session;
 use crate::settings::Settings;
 use crate::storage::site_name;
+use crate::visited::Visited;
 use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View, Window};
 use mouse::Press;
+use suggestions::Suggestions;
 use tabs::{Presence, Tab, unseen_loaded};
 use ties::awake_news;
 
@@ -101,6 +103,8 @@ pub struct Viewer {
     last_find: String,
     /// When the user last pressed a key or used the mouse.
     last_key: Instant,
+    /// When the page on screen came, or when its scripts last gave it another address.
+    moved: Instant,
     press: Option<Press>,
     /// An image on its way to another program.
     export: Option<Work<()>>,
@@ -115,6 +119,7 @@ pub struct Viewer {
     offers: VecDeque<Box<Offer>>,
     downloads: Vec<Download>,
     bookmarks: Bookmarks,
+    visited: Visited,
     /// Keeps the tabs for the next time.
     session: Session,
     /// Whether the user has started Ocelot for a look at one page. That is only worth keeping if there are
@@ -143,6 +148,8 @@ struct Entry {
     scroll: usize,
     /// Whether the page is a server's answer to a form, which must not be sent again unasked.
     is_answer: bool,
+    /// Whether the list of visited pages has this one.
+    is_noted: bool,
     /// What the page's scripts call this entry. The one that the page started with is zero.
     state: u32,
     /// Where the frames of the page were when the user left this entry.
@@ -160,6 +167,7 @@ enum Mode {
         prompt: Prompt,
         /// Whether to open it in a new tab.
         in_tab: bool,
+        suggestions: Suggestions,
     },
     /// Typing what to search for on the page.
     Find {
@@ -198,6 +206,8 @@ enum Mode {
 enum Confirm {
     Save(Box<Offer>),
     StopSaving,
+    /// Forgets which pages the user has been to.
+    Forget,
     Quit {
         /// Whether to forget the tabs.
         forgets: bool,
@@ -324,10 +334,16 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
         let dir = files::data_dir().ok().map(|dir| dir.join("tabs"));
         viewer.session = Session::new(dir);
     }
+    // Without knowing what the user wants, it is better not to write down where they go.
+    if settings.as_ref().is_ok_and(|settings| settings.history) {
+        let file = files::data_dir().ok().map(|dir| dir.join("history"));
+        viewer.visited = Visited::open(file);
+    }
     viewer.unread = settings.err();
     viewer.start(url);
     let result = browse(&mut viewer, &screen, &mut events).await;
     viewer.remember();
+    viewer.visited.finish();
     result
 }
 
@@ -527,6 +543,7 @@ impl Viewer {
             mode: Mode::Normal,
             last_find: String::new(),
             last_key: Instant::now(),
+            moved: Instant::now(),
             press: None,
             export: None,
             exports: Rc::default(),
@@ -536,6 +553,7 @@ impl Viewer {
             offers: VecDeque::new(),
             downloads: Vec::new(),
             bookmarks: Bookmarks::open(None),
+            visited: Visited::open(None),
             session: Session::default(),
             is_quick: false,
             has_entered: false,
@@ -568,6 +586,7 @@ impl Viewer {
                 }
                 self.tell_text("", before);
                 self.find_typed();
+                self.suggest();
             }
             Event::Resize(cols, rows) => {
                 self.resize(cols, rows);
@@ -611,7 +630,11 @@ impl Viewer {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => return self.normal_key(key),
             Mode::Hints { kind, hints, typed } => self.hint_key(key, kind, hints, typed),
-            Mode::Address { prompt, in_tab } => self.address_key(key, prompt, in_tab),
+            Mode::Address {
+                prompt,
+                in_tab,
+                suggestions,
+            } => self.address_key(key, prompt, in_tab, suggestions),
             Mode::Find { prompt, scroll } => self.find_key(key, prompt, scroll),
             Mode::Edit { field, prompt } => self.edit_key(key, field, prompt),
             Mode::Choose(menu) => self.menu_key(key, menu),
@@ -687,6 +710,7 @@ impl Viewer {
             }
             KeyCode::Char('m') if !control => self.toggle_bookmark(),
             KeyCode::Char('M') => self.show_bookmarks(),
+            KeyCode::Char('D') => self.ask_to_forget(),
             KeyCode::Char('/') => {
                 if let Some(entry) = self.tab.history.get(self.tab.current) {
                     self.mode = Mode::Find {
@@ -922,6 +946,7 @@ impl Viewer {
             page: Some(page.clone()),
             scroll,
             is_answer: entry.is_answer,
+            is_noted: entry.is_noted,
             state: entry.state,
             frames: Vec::new(),
         };
@@ -1117,24 +1142,6 @@ impl Viewer {
             Wish::Address(url) => Ok(url),
             Wish::Search(words) => Settings::read(self.settings.as_deref())?.search_for(&words),
         }
-    }
-
-    fn ask_address(&mut self, prompt: Prompt, in_tab: bool) {
-        self.mode = Mode::Address { prompt, in_tab };
-    }
-
-    fn address_key(&mut self, key: KeyEvent, mut prompt: Prompt, in_tab: bool) {
-        match key.code {
-            KeyCode::Esc => return,
-            KeyCode::Enter => match self.wanted(prompt.text()) {
-                Ok(url) => {
-                    return self.open_in(url, in_tab || key.modifiers.contains(KeyModifiers::ALT));
-                }
-                Err(message) => self.message = Some(message),
-            },
-            _ => prompt.key(key),
-        }
-        self.ask_address(prompt, in_tab);
     }
 
     fn find_key(&mut self, key: KeyEvent, mut prompt: Prompt, scroll: usize) {
@@ -1561,7 +1568,7 @@ impl Viewer {
         let Some(entry) = same_page else {
             return self.load(request, Target::New, Reuse::Allowed);
         };
-        let (page, is_answer) = (entry.page.clone(), entry.is_answer);
+        let (page, is_answer, is_noted) = (entry.page.clone(), entry.is_answer, entry.is_noted);
         match page
             .as_ref()
             .and_then(|page| fragment_row(&page.borrow(), &url))
@@ -1571,6 +1578,7 @@ impl Viewer {
                 page,
                 scroll: row,
                 is_answer,
+                is_noted,
                 state: 0,
                 frames: Vec::new(),
             }),
@@ -1760,6 +1768,7 @@ impl Viewer {
                 url,
                 is_replacement,
             } => {
+                self.note_moved();
                 if self.tab.enter(&page, state, &url, is_replacement) {
                     self.fit_page();
                 }
@@ -1916,6 +1925,7 @@ impl Viewer {
                     self.downloads.clear();
                 }
             }
+            (Confirm::Forget, _) => self.forget_visits(),
             (Confirm::Quit { forgets }, _) => {
                 if forgets {
                     self.session.forget();
@@ -1994,6 +2004,13 @@ impl Viewer {
         let offer = match what {
             Confirm::Save(offer) => offer,
             Confirm::StopSaving => return format!("Stop saving {}?{KEYS}", self.unsaved()),
+            Confirm::Forget => {
+                let what = match self.visited.all().len() {
+                    1 => "the page".into(),
+                    count => format!("all {count} pages"),
+                };
+                return format!("Forget {what} that you have been to?{KEYS}");
+            }
             Confirm::Quit { forgets } => {
                 let verb = if self.downloads.len() == 1 {
                     "is"
@@ -2108,6 +2125,10 @@ impl Viewer {
             return self.fit_page();
         }
         self.leave_page();
+        if loading.target == Target::New {
+            self.note_visits();
+        }
+        self.moved = Instant::now();
         self.questions = 0;
         if let Some(note) = self.about(&page) {
             self.message = Some(note);
@@ -2173,6 +2194,7 @@ impl Viewer {
             return;
         };
         self.tab.loading = None;
+        self.note_visits();
         if let Some(page) = self.tab.history[index].page.clone() {
             let is_same = self.page().is_some_and(|other| Rc::ptr_eq(&page, &other));
             if !is_same {
@@ -2396,6 +2418,7 @@ impl Viewer {
             }
         }
         self.write_found(&mut out);
+        self.write_suggestions(&mut out);
         if let (Mode::Hints { hints, typed, .. }, Some(entry)) = (&self.mode, entry) {
             for label in hints.iter().filter(|label| label.text.starts_with(typed)) {
                 label.write(&mut out, typed, entry.scroll);
@@ -2424,25 +2447,16 @@ impl Viewer {
             return None;
         };
         let shown = self.bookmarks.search(filter.text());
-        let widest = shown.iter().map(|mark| width(&mark.title)).max();
-        // Leave room for addresses, which are the only thing that some pages have.
-        let space = self.cols.saturating_sub(2);
-        let titles = widest.unwrap_or(0).min(space * 3 / 5);
+        let titles = title_cols(shown.iter().map(|mark| mark.title.as_str()), self.cols);
         let first = first_shown(*picked, self.rows);
         let rows = shown.iter().enumerate().skip(first).take(self.rows);
         let rows = rows.map(|(index, mark)| {
-            let (style, faint) = if index == *picked {
+            let style = if index == *picked {
                 (ACTIVE, "")
             } else {
                 ("\x1b[0m", "\x1b[2m")
             };
-            let address = address::readable(&mark.url);
-            let address = address.strip_prefix("https://").unwrap_or(&address);
-            let gap = if titles == 0 { 0 } else { 2 };
-            let title = fit(&icons::shorten(&mark.title, titles), titles) + &" ".repeat(gap);
-            let address = fit(address, space.saturating_sub(titles + gap));
-            let edge = fit("", (self.cols - space) / 2);
-            format!("{style}{edge}{title}{faint}{address}{edge}\x1b[0m")
+            page_row(" ", &mark.title, &mark.url, titles, self.cols, style)
         });
         Some(rows.collect())
     }
@@ -2573,13 +2587,17 @@ impl Viewer {
         }
         let count;
         let (label, prompt, help): (String, _, _) = match &self.mode {
-            Mode::Address { prompt, in_tab } => {
+            Mode::Address {
+                prompt,
+                in_tab,
+                suggestions,
+            } => {
                 let label = if *in_tab {
                     " In a new tab: "
                 } else {
                     " Go to: "
                 };
-                (label.into(), prompt, "An address, or words to search for ")
+                (label.into(), prompt, suggestions.help())
             }
             Mode::Find { prompt, .. } => {
                 count = self.count_text();
@@ -2710,6 +2728,33 @@ impl Viewer {
     }
 }
 
+/// How many cells a list has for the titles of pages. The rest is for addresses, which are the only thing
+/// that some pages have.
+fn title_cols<'a>(titles: impl Iterator<Item = &'a str>, cols: usize) -> usize {
+    let widest = titles.map(width).max();
+    widest.unwrap_or(0).min(cols.saturating_sub(2) * 3 / 5)
+}
+
+/// A row of a list of pages, with a style for the title and what is different for the address.
+fn page_row(
+    mark: &str,
+    title: &str,
+    url: &Url,
+    titles: usize,
+    cols: usize,
+    (style, faint): (&str, &str),
+) -> String {
+    let space = cols.saturating_sub(2);
+    let address = address::readable(url);
+    let address = address.strip_prefix("https://").unwrap_or(&address);
+    let gap = if titles == 0 { 0 } else { 2 };
+    let title = fit(&icons::shorten(title, titles), titles) + &" ".repeat(gap);
+    let address = fit(address, space.saturating_sub(titles + gap));
+    let edge = (cols - space) / 2;
+    let (mark, end) = (fit(mark, edge), fit("", edge));
+    format!("{style}{mark}{title}{faint}{address}{end}\x1b[0m")
+}
+
 /// Tells the user that the page goes to another one.
 fn next_text(next: &Next) -> Option<String> {
     let address = address::readable(&next.url);
@@ -2767,6 +2812,7 @@ fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
 }
 
 mod mouse;
+mod suggestions;
 mod tabs;
 mod ties;
 

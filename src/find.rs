@@ -75,6 +75,35 @@ pub fn place_in(text: &str, part: &str) -> Option<(usize, usize)> {
     })
 }
 
+/// A text for finding something in it many times.
+#[derive(Clone, Debug)]
+pub struct Letters(Vec<char>);
+
+impl Letters {
+    pub fn new(text: &str) -> Self {
+        Self(simplify(text).collect())
+    }
+
+    pub fn starts_with(&self, part: &Self) -> bool {
+        match_length(self.0.iter().copied(), &part.0).is_some()
+    }
+
+    /// Whether this has a part. If so, tells whether one of its words starts with that.
+    pub fn place_of(&self, part: &Self) -> Option<bool> {
+        let mut found = None;
+        for start in 0..self.0.len() {
+            if match_length(self.0[start..].iter().copied(), &part.0).is_some() {
+                let before = start.checked_sub(1).map(|index| self.0[index]);
+                if before.is_none_or(|c| !c.is_alphanumeric() && char_width(c) > 0) {
+                    return Some(true);
+                }
+                found = Some(false);
+            }
+        }
+        found
+    }
+}
+
 /// The text of each paragraph and the like, with one space between words.
 fn pieces(grid: &Grid) -> HashMap<Id, Vec<Letter>> {
     let mut pieces: HashMap<Id, Vec<Letter>> = HashMap::new();

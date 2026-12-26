@@ -41,6 +41,7 @@ cargo run -- news.ycombinator.com
 | `t` | Allow or block ads and trackers on this site, and load the page again |
 | `m` | Save the page as a bookmark, or remove its bookmark |
 | `M` | Show the bookmarks |
+| `D` | Forget which pages you have been to |
 | `Esc` | Stop loading, stay on a page that wants to go on by itself, end the search, or stop saving files |
 | `q` | Quit. Your tabs come back the next time |
 | `Q` | Quit and forget the tabs |
@@ -60,6 +61,9 @@ While you type in a field, `Enter` sends the form, `Tab` and `Shift+Tab` go to t
 field, and `Esc` goes back to the page and keeps the text. In a menu, type to search, use the arrows
 to move, and press `Enter` to choose.
 
+While you type an address, Ocelot [suggests pages](#pages-you-have-been-to) that you know. `Enter` still goes
+to what you have typed.
+
 In the bookmarks, type to search titles and addresses, use the arrows to move, press `Enter` to open one
 and `Delete` to remove it.
 
@@ -77,6 +81,7 @@ cargo run -- --dump --color news.ycombinator.com | less -R
 | Middle click, `Ctrl` and click | Open a link in a new tab behind the page |
 | Click on a tab | Go to it. A middle click closes it |
 | Click on the status bar | Change the address, or do what it says there, such as `H:back` or `y: yes` |
+| Click on a suggested page | Open it. A middle click opens it in a new tab behind the page |
 | Wheel | Scroll, or move in a list |
 
 Hold `Shift` to select text with the mouse, as in any program that uses it. If you would rather select text
@@ -124,6 +129,30 @@ one that you start without an address gets the tabs of all windows that are clos
 
 To turn all of this off, write `remember = off` into the [settings](#settings).
 
+### Pages you have been to
+
+While you type after `o`, `O` or `T`, up to eight bookmarks and pages that you have been to show up above the
+prompt, if their title or address has all of your words. The best ones are at the top: first those whose
+address starts with what you type, and then those where you have been often and not long ago. `★` marks a
+bookmark.
+
+| Key | Action |
+|---|---|
+| `Down` `Up` | Pick a page, or go back to what you have typed |
+| `Enter` | Open the page, or what you have typed if you have not picked one |
+| `Alt+Enter` | The same in a new tab |
+| `Tab` | Put its address into the prompt, so that you can change it. Without a pick, this takes the first one |
+| `Delete` | Forget that you have been to the page |
+
+`D` forgets all pages after a question. Your bookmarks and tabs stay as they are.
+
+For this, Ocelot keeps a list of the last 5000 pages on your computer: their titles and addresses, when you
+were there last, and how often. It leaves out pages with errors, answers to forms, and names and passwords in
+addresses.
+
+If you write `history = off` into the [settings](#settings), Ocelot only remembers pages until you quit. That
+does not delete a list from before, so press `D` first.
+
 ### Searching the web
 
 Press `o` and type words instead of an address. When you press `Enter`, Ocelot sends them to
@@ -151,6 +180,9 @@ mouse = off
 
 # Forgets the tabs when you quit.
 remember = off
+
+# Forgets which pages you have been to when you quit.
+history = off
 ```
 
 Another search engine is used at once. The rest changes the next time you start Ocelot.
@@ -278,6 +310,7 @@ you can read them, and you can delete them at any time while Ocelot is not runni
 |---|---|
 | `bookmarks` | Your bookmarks, one per line: the address, a space and the title |
 | `cookies.json` | Logins and other cookies |
+| `history` | The pages that you have been to, one per line: when you were there last in seconds since 1970, how often, the address and the title |
 | `databases/` | The databases of each site (IndexedDB), up to 100 MB per site |
 | `script-sites` | The sites where scripts are on, one per line |
 | `tracker-sites` | The sites where ads and trackers are allowed, one per line |

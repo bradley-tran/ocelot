@@ -1,38 +1,11 @@
 //! Clicks on what is on screen, wherever that is.
 
 use super::*;
-use crate::cell_font::char_width;
 use crate::tests::serve_with;
 use crate::viewer::frame_tests::{open_plain, serve_pages};
 use crate::viewer::live_tests::Session;
 use crate::viewer::tabs::BarLayout;
-use crate::viewer::tests::{FORM, form, loading, press, press_key, scroll, show, viewer};
-
-/// What the cells of the screen show, as a terminal would draw it.
-fn cells(viewer: &Viewer) -> Vec<Vec<char>> {
-    let mut cells = vec![vec![' '; viewer.cols]; viewer.height];
-    let (mut row, mut col) = (0, 0);
-    let frame = viewer.frame();
-    let mut chars = frame.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            assert_eq!(chars.next(), Some('['));
-            let mut text = String::new();
-            while !text.ends_with(|c: char| c.is_ascii_alphabetic()) {
-                text.push(chars.next().unwrap());
-            }
-            if let Some(place) = text.strip_suffix('H') {
-                let (y, x) = place.split_once(';').unwrap();
-                (row, col) = (y.parse().unwrap(), x.parse().unwrap());
-                (row, col) = (row - 1, col - 1);
-            }
-        } else {
-            cells[row][col] = c;
-            col += char_width(c);
-        }
-    }
-    cells
-}
+use crate::viewer::tests::{FORM, cells, form, loading, press, press_key, scroll, show, viewer};
 
 /// The first place on screen that shows a text.
 fn find(viewer: &Viewer, text: &str) -> Place {
@@ -493,4 +466,30 @@ fn a_question_has_to_be_answered_first() {
     assert!(loading(&session.viewer).is_none() && session.viewer.message.is_none());
     click(&mut session.viewer, "y: yes");
     session.until_shown("1 true");
+}
+
+#[test]
+fn clicks_open_suggestions() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let mut viewer = viewer();
+    for name in ["cat", "cow"] {
+        let html = format!("<title>The {name}</title>{name}");
+        show(&mut viewer, &format!("https://b.test/{name}"), &html);
+    }
+    viewer.remember();
+    // The user can open several behind the page.
+    press(&mut viewer, "ob");
+    middle_click(&mut viewer, "The cat");
+    middle_click(&mut viewer, "The cow");
+    assert_eq!((loading(&viewer), viewer.others.len()), (None, 2));
+    assert!(matches!(viewer.mode, Mode::Address { .. }));
+    click(&mut viewer, "The cat");
+    assert_eq!(loading(&viewer), Some(("https://b.test/cat", Target::New)));
+    assert!(matches!(viewer.mode, Mode::Normal));
+    // Next to the list, the page is as usual.
+    show(&mut viewer, "https://b.test/dog", "<a href=/link>Link</a>");
+    press(&mut viewer, "obc");
+    click(&mut viewer, "Link");
+    assert_eq!(loading(&viewer), Some(("https://b.test/link", Target::New)));
 }

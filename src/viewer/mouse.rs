@@ -118,6 +118,9 @@ impl Viewer {
         }
         self.message = None;
         self.questions = 0;
+        if self.click_suggestion(place.row, in_tab) {
+            return Flow::Continue;
+        }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             // A menu closes when the user clicks somewhere else, and does nothing more.
             Mode::Choose(menu) => self.click_menu(menu, place),

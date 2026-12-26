@@ -2586,3 +2586,14 @@ fn drawings_do_not_start_animations_again() {
     }
     assert_eq!(page.log.len(), 2, "{:?}", page.log);
 }
+
+#[test]
+fn the_log_shows_errors_inside_of_objects() {
+    let log = logged(
+        "<script>console.error({ at: 1, err: new TypeError('no such cat') }, [new DOMException('gone', 'AbortError')])</script>",
+    );
+    assert_eq!(log.len(), 1);
+    for part in ["at", "TypeError: no such cat", "AbortError: gone"] {
+        assert!(log[0].contains(part), "{log:?}");
+    }
+}

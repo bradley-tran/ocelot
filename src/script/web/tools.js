@@ -76,11 +76,12 @@ const browser = {
 };
 
 const console = {};
+const isError = (value) => value instanceof Error || value instanceof DOMException;
 const showValue = (value) => {
   if (typeof value === "string") return value;
-  if (value instanceof Error || value instanceof DOMException) return describe(value);
+  if (isError(value)) return describe(value);
   if (isNode(value)) return value[KIND] === 1 ? `<${value[NAME]}>` : value.nodeName;
-  try { return typeof value === "object" && value !== null ? JSON.stringify(value).slice(0, 300) : String(value); } catch { return Object.prototype.toString.call(value); }
+  try { return typeof value === "object" && value !== null ? JSON.stringify(value, (key, part) => (isError(part) ? describe(part) : part)).slice(0, 300) : String(value); } catch { return Object.prototype.toString.call(value); }
 };
 for (const name of ["log", "info", "debug", "trace", "dir", "dirxml", "table", "group", "groupCollapsed", "groupEnd", "time", "timeEnd", "timeLog", "timeStamp", "count", "countReset", "clear", "profile", "profileEnd"]) console[name] = () => {};
 for (const name of ["error", "warn"]) console[name] = (...args) => host.report(`console.${name}: ${args.slice(0, 6).map(showValue).join(" ")}`.slice(0, 2000));

@@ -102,6 +102,11 @@ sub, sup, a, b, i, em, strong, small, span, code, label {
 :root * {
     baseline-source: last !important;
 }
+/* Sites hide all of a page until their scripts have picked a variant of it or loaded its fonts. */
+html, body {
+    opacity: 1 !important;
+    visibility: visible !important;
+}
 /* Puts the middle of these level with the middle of the text beside them. */
 input, select, button, textarea, progress, meter,
 img, svg, video, canvas, object, embed, iframe,

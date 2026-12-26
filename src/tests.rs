@@ -2062,3 +2062,21 @@ fn animations_show_how_they_end() {
         assert!(!shown(style), "{style}");
     }
 }
+
+#[test]
+fn pages_are_never_hidden_as_a_whole() {
+    for style in [
+        "body { opacity: 0 !important }",
+        "html { opacity: 0 }",
+        "body { visibility: hidden !important }",
+        "html { visibility: hidden }",
+        "@keyframes in { from { opacity: 0 } } body { animation: in 1s paused }",
+    ] {
+        let page = |body: &str| lines(&format!("<style>{style}</style>{body}<p>Text"), 40);
+        assert_eq!(page("<body>"), ["Text"], "{style}");
+    }
+    let html = "<html style='opacity: 0 !important'><body style='visibility: hidden !important'><p>Text\
+        <p style='opacity: 0'>Clear<p style='visibility: hidden'>Hidden";
+    assert_eq!(lines(html, 40)[0], "Text");
+    assert!(!lines(html, 40).concat().contains(['C', 'H']));
+}

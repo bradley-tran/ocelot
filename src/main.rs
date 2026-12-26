@@ -26,6 +26,7 @@ mod picture;
 mod policy;
 mod prompt;
 mod reach;
+mod refresh;
 mod sandbox;
 mod screen;
 mod script;
@@ -51,8 +52,9 @@ use tokio::runtime::Runtime;
 use tokio::time::{sleep, timeout};
 use url::Url;
 
+use address::readable;
 use page::frames::News;
-use page::{Allow, Manner, Page};
+use page::{Allow, MAX_FORWARDS, Manner, Page};
 use wire::{FromPage, Reuse, ToPage};
 
 /// Some pages never stop changing, so they are printed as they are after this time.
@@ -86,7 +88,7 @@ Keys:
   t                  Allow or block ads and trackers on this site, and load the page again
   m                  Save the page as a bookmark, or remove its bookmark
   M                  Show the bookmarks: type to search, Enter to open, Delete to remove
-  Esc                Stop loading, end the search, or stop saving files
+  Esc                Stop loading or going on, end the search, or stop saving files
   q                  Quit
 
 In a text field:
@@ -208,13 +210,20 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
     };
     let load = async {
         let mut request = Request::get(url);
+        let mut turns = 0;
         let mut limit = pin!(sleep(SCRIPT_TIMEOUT));
         loop {
             let mut page = loader.clone().load(request, manner).await?;
             tokio::select! {
                 next = finish(&mut page) => match next? {
                     Some(next) => request = next,
-                    None => return Ok::<_, String>(page),
+                    None => match goes_on(&page).filter(|_| turns < MAX_FORWARDS) {
+                        Some(next) => {
+                            eprintln!("ocelot: the page goes on to {}", readable(&next.url));
+                            (request, turns) = (next, turns + 1);
+                        }
+                        None => return Ok::<_, String>(page),
+                    },
                 },
                 () = &mut limit => {
                     eprintln!("ocelot: the page was not finished yet");
@@ -250,6 +259,12 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The request for another page that this one goes to after a while.
+fn goes_on(page: &Page) -> Option<Request> {
+    page.next.as_ref().filter(|next| !next.is_same)?;
+    page.next_request()
 }
 
 /// Waits until a page and everything in its frames has stopped changing. Gives a request if it goes to

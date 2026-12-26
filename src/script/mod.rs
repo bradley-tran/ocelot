@@ -124,6 +124,7 @@ pub fn run(
         ground,
         is_framed,
         has_loaded: false,
+        has_told_refresh: false,
         is_shown: true,
         is_seen: true,
         is_urgent: false,
@@ -150,6 +151,8 @@ struct Running {
     is_framed: bool,
     /// Whether Ocelot knows that the page has loaded.
     has_loaded: bool,
+    /// Whether Ocelot knows what the page wants to do by itself.
+    has_told_refresh: bool,
     /// Whether the user is looking at this page.
     is_shown: bool,
     /// Whether Ocelot has shown the last view.
@@ -408,8 +411,13 @@ impl Running {
 
     /// Whether enough of the page is there to show it for the first time.
     fn is_ready(&self) -> bool {
+        let enough = if self.stage.leaves_at_once() {
+            Progress::Loaded
+        } else {
+            Progress::Read
+        };
         self.stage.page.borrow().has_styles()
-            && (self.stage.progress.get() >= Progress::Read
+            && (self.stage.progress.get() >= enough
                 || self.shared.start.elapsed() >= START_PATIENCE)
     }
 
@@ -445,6 +453,13 @@ impl Running {
         if self.is_framed && !self.has_loaded && self.stage.progress.get() == Progress::Loaded {
             self.has_loaded = true;
             self.shared.outbox.send(&FromPage::Loaded);
+        }
+        if !self.has_told_refresh
+            && self.stage.progress.get() == Progress::Loaded
+            && let Some(refresh) = &*self.stage.refresh.borrow()
+        {
+            self.has_told_refresh = true;
+            self.shared.outbox.send(&FromPage::Refresh(refresh.clone()));
         }
         self.notice_drawings();
         if !self.stage.page.borrow().is_new() {

@@ -15,7 +15,7 @@ fn html(body: &str) -> String {
 
 /// Answers with a page for each path. In these, `NEAR` stands for the address of the server, and `FAR`
 /// for the same server as another site.
-fn serve_pages(pages: &'static [(&str, &str)]) -> Url {
+pub fn serve_pages(pages: &'static [(&str, &str)]) -> Url {
     let (server, _) = serve_with(|request| {
         let path = request.split(' ').nth(1).unwrap_or_default();
         let path = path.split('?').next().unwrap_or_default();
@@ -32,7 +32,7 @@ fn serve_pages(pages: &'static [(&str, &str)]) -> Url {
 }
 
 /// Opens a page without scripts.
-fn open_plain(server: &Url) -> Session {
+pub fn open_plain(server: &Url) -> Session {
     let viewer = Viewer::new(80, 12, Loader::forgetful());
     let runtime = Runtime::new().unwrap();
     let mut session = Session { runtime, viewer };
@@ -41,14 +41,14 @@ fn open_plain(server: &Url) -> Session {
 }
 
 /// Whether nothing is on its way anymore.
-fn is_quiet(viewer: &Viewer) -> bool {
+pub fn is_quiet(viewer: &Viewer) -> bool {
     let page = viewer.page();
     viewer.loading.is_none()
         && page.is_some_and(|page| page.borrow().is_finished() && !page.borrow().is_stale())
 }
 
 /// The whole page, also what is not on screen, with single spaces between the words.
-fn text(viewer: &Viewer) -> String {
+pub fn text(viewer: &Viewer) -> String {
     let text = viewer
         .page()
         .map(|page| page.borrow().painting.grid.to_text());
@@ -56,7 +56,7 @@ fn text(viewer: &Viewer) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn has_all(viewer: &Viewer, parts: &[&str]) -> bool {
+pub fn has_all(viewer: &Viewer, parts: &[&str]) -> bool {
     let text = text(viewer);
     parts.iter().all(|part| text.contains(part))
 }

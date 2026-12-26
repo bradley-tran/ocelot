@@ -1374,8 +1374,9 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         // What needs attention when it becomes part of the page.
         special = |it, id: Id| {
             let is_special = |node: &&Node| {
-                matches!(tag(node), "script" | "link" | "img" | "iframe" | "frame" | "style")
-                    || tag(node).contains('-')
+                const PARTS: [&str; 7] =
+                    ["script", "link", "img", "iframe", "frame", "style", "meta"];
+                PARTS.contains(&tag(node)) || tag(node).contains('-')
             };
             Ids(inside(&it.doc, id.0).filter(is_special).map(|node| node.id).collect())
         };

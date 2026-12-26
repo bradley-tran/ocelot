@@ -85,6 +85,8 @@ pub struct Live {
     pub told_of_frames: u32,
     /// When the user last clicked or typed something on the page.
     touched: Option<Instant>,
+    /// Whether the user has entered something, which would be lost if the page went away.
+    pub is_used: bool,
 }
 
 /// Does what a page asks for.
@@ -218,6 +220,7 @@ impl Live {
             told: 0,
             told_of_frames: 0,
             touched: None,
+            is_used: false,
         })
     }
 
@@ -249,6 +252,13 @@ impl Live {
         if matches!(message, ToPage::Click(_) | ToPage::Type(_)) {
             self.touched = Some(Instant::now());
         }
+        let is_entry = |message: &ToPage| {
+            matches!(
+                message,
+                ToPage::Type(_) | ToPage::Choose { .. } | ToPage::Attach { .. }
+            )
+        };
+        self.is_used |= is_entry(&message);
         self.office.tell(message);
     }
 

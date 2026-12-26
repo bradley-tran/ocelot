@@ -9,6 +9,7 @@ use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use blitz_dom::{BaseDocument, DocumentConfig, FontContext, NodeId, UserAgentStylesheet};
@@ -41,6 +42,7 @@ use crate::live::{self, Live, Scripts};
 use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time};
 use crate::paint::{self, Field, Ground, Painting, Start};
 use crate::policy::{Asker, Gate};
+use crate::refresh::{Next, Refresh, of_markup};
 use crate::storage::{Sites, Storage};
 use crate::unfold::{FrameRows, Unfolded};
 use crate::uploads::Uploads;
@@ -59,7 +61,7 @@ const ACCEPT_PAGE: HeaderValue =
 pub const RESOURCE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How many pages can send the user on before one shows something.
-const MAX_FORWARDS: usize = 10;
+pub const MAX_FORWARDS: usize = 10;
 
 /// Gives all text the size of a terminal cell. `!important` in a browser stylesheet beats anything
 /// the page says. The root element keeps its own font size, because pages use it to scale `rem`.
@@ -281,6 +283,13 @@ pub struct Page {
     pub drawings: usize,
     /// Set if this is a picture that the user has opened by itself.
     pub picture: Option<PictureFile>,
+    /// Whether this is what a server has answered to a form.
+    pub is_answer: bool,
+    /// Where the page goes by itself.
+    pub next: Option<Next>,
+    /// The page to go to if the user turns on the scripts. That one has only sent them here because
+    /// these are off.
+    pub with_scripts: Option<Url>,
     source: Source,
     /// Whether there is something to see. A page with scripts has to send it first.
     has_view: bool,
@@ -340,6 +349,9 @@ impl Page {
             painting,
             drawings: 1,
             picture: None,
+            is_answer: false,
+            next: None,
+            with_scripts: None,
             source: Source::Still(Box::new(Still {
                 entered,
                 doc,
@@ -365,6 +377,9 @@ impl Page {
             painting: Painting::empty(cols),
             drawings: 1,
             picture: None,
+            is_answer: false,
+            next: None,
+            with_scripts: None,
             source: Source::Live(Box::new(live)),
             has_view: false,
             is_settled: false,
@@ -390,6 +405,10 @@ impl Page {
         matches!(self.source, Source::Live(_))
     }
 
+    pub fn has_view(&self) -> bool {
+        self.has_view
+    }
+
     /// Whether this page has scripts that do not run, and almost nothing else.
     pub fn needs_scripts(&self) -> bool {
         /// A page with fewer letters than this has nothing to read.
@@ -406,6 +425,46 @@ impl Page {
                     .count()
                     < LITTLE
         })
+    }
+
+    /// Notes that the page wants to do something by itself. Only the first time counts.
+    pub fn plan(&mut self, refresh: Refresh) {
+        if self.next.is_none() {
+            self.next = Next::new(refresh, Place::of(&self.url));
+        }
+    }
+
+    /// The request for where the page goes by itself.
+    pub fn next_request(&self) -> Option<Request> {
+        let next = self.next.as_ref()?;
+        Some(forms::follow(&self.url, next.url.clone()))
+    }
+
+    /// Waits until the page goes somewhere by itself. It stays if the user has entered something, which
+    /// would be lost.
+    pub fn poll_next(&mut self, cx: &mut Context) -> Poll<Request> {
+        let is_used = self.is_used();
+        let Some(next) = &mut self.next else {
+            return Poll::Pending;
+        };
+        if is_used && !next.is_at_once() {
+            self.next = None;
+            return Poll::Pending;
+        }
+        if next.poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        let request = self.next_request();
+        self.next = None;
+        request.map_or(Poll::Pending, Poll::Ready)
+    }
+
+    /// Whether the user has entered something.
+    fn is_used(&self) -> bool {
+        match &self.source {
+            Source::Still(still) => !still.entered.is_empty(),
+            Source::Live(live) => live.is_used,
+        }
     }
 
     /// Shows what a page with scripts looks like now. Takes the row at the top of the screen, and
@@ -771,6 +830,8 @@ pub struct Markup {
     /// Whether it follows the rules of XML. Only what the server says matters, because many pages
     /// claim to be XHTML without following its rules.
     pub is_xml: bool,
+    /// Whether another page has written this into one of its frames, so that it has no address.
+    pub is_part: bool,
 }
 
 impl From<String> for Markup {
@@ -779,6 +840,7 @@ impl From<String> for Markup {
             text,
             charset: UTF_8,
             is_xml: false,
+            is_part: false,
         }
     }
 }
@@ -813,6 +875,33 @@ struct Html {
     hiding: String,
     /// Set if the page only shows this picture.
     picture: Option<PictureFile>,
+    /// What the server wants the page to do by itself.
+    refresh: Option<Refresh>,
+}
+
+/// The way through pages that send the user on before they show anything.
+struct Trail {
+    /// How many there have been.
+    count: usize,
+    /// Whether they may do that without scripts.
+    is_free: bool,
+    /// The first one that did it because its scripts are off.
+    with_scripts: Option<Url>,
+}
+
+impl Trail {
+    fn new(is_free: bool) -> Self {
+        Self {
+            count: 0,
+            is_free,
+            with_scripts: None,
+        }
+    }
+
+    /// Whether to stay with this page even if it sends the user on at once.
+    fn has_ended(&self) -> bool {
+        self.count >= MAX_FORWARDS
+    }
 }
 
 impl Loader {
@@ -940,7 +1029,10 @@ impl Loader {
 
     /// Loads a page, or finds a file that the user can save.
     pub async fn visit(self, mut request: Request, manner: Manner) -> Result<Visit, String> {
-        for _ in 0..MAX_FORWARDS {
+        let mut trail = Trail::new(true);
+        while !trail.has_ended() {
+            let is_form = request.method == Method::POST;
+            let asked = request.url.clone();
             let html = match self.load_html(request, manner.reuse).await? {
                 Loaded::Html(html) => *html,
                 Loaded::File(offer) => return Ok(Visit::File(offer)),
@@ -955,17 +1047,17 @@ impl Loader {
             };
             let world = World::new(self.clone(), html.asker.clone(), manner, None);
             let ground = Ground::white(manner.cols);
-            let mut page = if !is_on || html.picture.is_some() {
-                Box::new(self.show(html, manner, ground).await?)
-            } else {
-                match self.run(html, manner, ground, None).await? {
-                    Started::Page(page) => page,
-                    Started::Forward(next) => {
-                        request = *next;
-                        continue;
-                    }
+            let started = self.start(html, manner, ground, is_on, None, &mut trail);
+            let mut page = match started.await? {
+                Started::Page(page) => page,
+                Started::Forward(next) => {
+                    request = *next;
+                    continue;
                 }
             };
+            // Servers often answer a form by sending the browser on to an ordinary page.
+            page.is_answer = is_form && page.url == asked;
+            page.with_scripts = trail.with_scripts;
             page.settle_in(world);
             return Ok(Visit::Page(page));
         }
@@ -999,13 +1091,64 @@ impl Loader {
         Ok(Loaded::Html(Box::new(html)))
     }
 
-    /// Starts a page with scripts, and waits until there is something to see.
+    /// Shows a page, or finds out where it sends the user.
+    async fn start(
+        &self,
+        html: Html,
+        manner: Manner,
+        ground: Ground,
+        runs_scripts: bool,
+        framing: Option<(Framing, String)>,
+        trail: &mut Trail,
+    ) -> Result<Started, String> {
+        trail.count += 1;
+        let runs_scripts = runs_scripts && html.picture.is_none();
+        let url = html.asker.page.clone();
+        // Pages with scripts say it themselves once they have loaded.
+        let found = match &html.refresh {
+            Some(refresh) => Some((refresh.clone(), false)),
+            None if runs_scripts => None,
+            None => of_markup(&html.markup, &url),
+        };
+        let mut found = found
+            .filter(|_| trail.is_free)
+            .and_then(|(refresh, needs_no_scripts)| {
+                Some((Next::new(refresh, Place::of(&url))?, needs_no_scripts))
+            });
+        if let Some((next, needs_no_scripts)) = found.take_if(|(next, _)| next.is_at_once())
+            && !trail.has_ended()
+        {
+            if needs_no_scripts {
+                trail.with_scripts.get_or_insert_with(|| url.clone());
+            }
+            let request = forms::follow(&url, next.url);
+            return Ok(Started::Forward(Box::new(request)));
+        }
+        let next = found.map(|(next, _)| next);
+        let mut page = if runs_scripts {
+            let is_planned = next.is_some();
+            let started = self.run(html, manner, ground, framing, trail, is_planned);
+            match started.await? {
+                Started::Page(page) => page,
+                forward => return Ok(forward),
+            }
+        } else {
+            Box::new(self.show(html, manner, ground).await?)
+        };
+        page.next = next;
+        Ok(Started::Page(page))
+    }
+
+    /// Starts a page with scripts, and waits until there is something to see. What it wants to do by
+    /// itself does not matter if something `is_planned` already.
     async fn run(
         &self,
         html: Html,
         manner: Manner,
         ground: Ground,
         framing: Option<(Framing, String)>,
+        trail: &Trail,
+        is_planned: bool,
     ) -> Result<Started, String> {
         let is_framed = framing.is_some();
         let (framing, referrer) = framing.unzip();
@@ -1032,6 +1175,18 @@ impl Loader {
                 Some(FromPage::Open(open)) if is_own(&open.window) => {
                     let next = live::request(&url, open)?;
                     return Ok(Started::Forward(Box::new(next)));
+                }
+                Some(FromPage::Refresh(_)) if is_planned => {}
+                Some(FromPage::Refresh(refresh)) => {
+                    let next = Next::new(refresh.clone(), Place::of(&url));
+                    match next.filter(Next::is_at_once) {
+                        Some(_) if trail.has_ended() => {}
+                        Some(next) => {
+                            let next = forms::follow(&url, next.url);
+                            return Ok(Started::Forward(Box::new(next)));
+                        }
+                        None => early.push(FromPage::Refresh(refresh)),
+                    }
                 }
                 Some(message) => {
                     // It waits for the user to answer a question.
@@ -1070,6 +1225,7 @@ impl Loader {
             asker,
             hiding,
             mut picture,
+            ..
         } = html;
         if let Some(picture) = &mut picture {
             picture.rows = rows;
@@ -1361,6 +1517,7 @@ fn picture_page(mut response: Response, bytes: Vec<u8>, reuse: Reuse) -> Html {
             bytes: bytes.into(),
             rows: 0,
         }),
+        refresh: None,
     }
 }
 
@@ -1385,6 +1542,7 @@ fn read_answer(url: &Url, response: Response, bytes: &[u8], reuse: Reuse) -> Res
         asker: Asker::new(page, response.is_local, reuse),
         hiding: String::new(),
         picture: None,
+        refresh: response.refresh.as_deref().and_then(Refresh::parse),
     })
 }
 
@@ -1447,6 +1605,7 @@ fn to_markup(response: &Response, bytes: &[u8]) -> Option<Markup> {
             text: text.into_owned(),
             charset,
             is_xml: kind.ends_with("xml") || (kind.is_empty() && start.starts_with("<?xml")),
+            is_part: false,
         });
     }
     let escaped = escape(&text);
@@ -1454,6 +1613,7 @@ fn to_markup(response: &Response, bytes: &[u8]) -> Option<Markup> {
         text: format!("<!doctype html><pre style='white-space:pre-wrap'>\n{escaped}</pre>"),
         charset,
         is_xml: false,
+        is_part: false,
     })
 }
 

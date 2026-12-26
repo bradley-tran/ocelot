@@ -513,6 +513,11 @@ const loadPart = (el) => {
   if (el[HAS_LOADED] !== undefined) return;
   const name = el[NAME];
   if (name === "iframe" || name === "frame") return loadFrame(el);
+  if (name === "meta") {
+    const kind = host.attr(el[ID], "http-equiv") ?? "", content = host.attr(el[ID], "content") ?? null;
+    if (/^refresh$/i.test(kind) && content !== null) host.refresh(content);
+    return;
+  }
   let url = null;
   if (name === "link") {
     const rel = (host.attr(el[ID], "rel") ?? "").toLowerCase(), href = host.attr(el[ID], "href") ?? null;

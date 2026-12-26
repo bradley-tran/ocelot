@@ -11,6 +11,8 @@ use super::crew::{Parcel, lock};
 use super::document::{self, Document, Id, Text};
 use super::engine::{Shared, host_steps};
 use crate::forms;
+use crate::page::Place;
+use crate::refresh::{Next, Refresh};
 use crate::wire::{self, FromPage, MAX_SENT, Post, Start, Store, ToPage, Window};
 
 /// The page's part of the web's interfaces, which are one program in several files.
@@ -42,6 +44,8 @@ pub struct Stage {
     /// Whether scripts want to do something before the page is drawn again.
     pub wants_frame: Cell<bool>,
     pub progress: Cell<Progress>,
+    /// What the page wants to do by itself. Only the first time counts.
+    pub refresh: RefCell<Option<Refresh>>,
 }
 
 /// How far the page has come with its scripts.
@@ -61,7 +65,18 @@ impl Stage {
             focus: Cell::new(None),
             wants_frame: Cell::new(false),
             progress: Cell::new(Progress::Starting),
+            refresh: RefCell::default(),
         }
+    }
+
+    /// Whether the page goes to another one before anyone can read it.
+    pub fn leaves_at_once(&self) -> bool {
+        let refresh = self.refresh.borrow().clone();
+        refresh.is_some_and(|refresh| {
+            let page = self.page.borrow();
+            let next = Next::new(refresh, Place::of(page.doc.own_url()));
+            next.is_some_and(|next| next.is_at_once())
+        })
     }
 
     /// What addresses in the page are relative to.
@@ -107,6 +122,7 @@ pub fn define<'js>(
         host.set("places", framing.places.clone())?;
         host.set("is_nobody", framing.is_nobody)?;
     }
+    let is_part = start.markup.is_part;
     host_steps! { ctx, host, stage;
         cookies = |it| {
             it.shared.outbox.send(&FromPage::Cookies);
@@ -182,6 +198,18 @@ pub fn define<'js>(
             let wish = it.page.borrow().file_wish(field);
             if let Some(wish) = wish {
                 it.shared.outbox.send(&FromPage::Pick(wish));
+            }
+        };
+        refresh = |it, content: Text| {
+            let page = it.page.borrow();
+            let place = Place {
+                page: page.doc.own_url(),
+                base: page.doc.base_url(),
+                charset: page.charset,
+            };
+            let mut refresh = it.refresh.borrow_mut();
+            if refresh.is_none() {
+                *refresh = Refresh::read(&content.0, place, is_part);
             }
         };
         add_entry = |it, entry: u32, url: Text, is_replacement: bool| {

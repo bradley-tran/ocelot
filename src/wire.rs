@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::grid::Rgb;
 use crate::page::Markup;
 use crate::paint::Painting;
+use crate::refresh::Refresh;
 
 /// No message is larger than this. A page that asks for more is broken or up to no good.
 pub const MAX_LENGTH: usize = 128 << 20;
@@ -318,6 +319,8 @@ pub enum FromPage {
     Post(Post),
     /// Goes to another page.
     Open(Open),
+    /// Goes to another page after some time, or loads itself again. The address is complete.
+    Refresh(Refresh),
     /// Changes the address of the page without loading anything.
     Entry {
         /// Identifies the entry in [`ToPage::Visit`].

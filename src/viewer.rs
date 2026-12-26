@@ -32,6 +32,7 @@ use crate::page::{Allow, Loader, Manner, Page, PictureFile, Visit};
 use crate::paint::Action;
 use crate::picker::{Picker, Row, Step};
 use crate::prompt::Prompt;
+use crate::refresh::Next;
 use crate::screen::{Screen, fit, shorten_middle, width};
 use crate::settings::Settings;
 use crate::storage::site_name;
@@ -201,8 +202,6 @@ struct Loading {
     url: Url,
     /// Says what is going on, before the address.
     label: &'static str,
-    /// Whether this sends a form that may change something on the server.
-    is_post: bool,
     target: Target,
     page: Work<Visit>,
 }
@@ -256,7 +255,10 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
         let can_listen = page.is_some() && viewer.can_listen();
         let can_notice = viewer.can_notice();
         let uploads = viewer.loader.uploads();
-        let has_progress = viewer.is_busy() || viewer.is_searching_frames();
+        let has_progress = viewer.is_busy()
+            || viewer.is_searching_frames()
+            || viewer.next(|next| next.is_same) == Some(false);
+        let is_idle = viewer.is_idle();
         tokio::select! {
             event = events.recv() => {
                 // Handle everything that is waiting before drawing again, so that holding a key
@@ -283,7 +285,8 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
             }
             () = sleep(PROGRESS), if has_progress => {}
             () = uploads.started() => {}
-            (frame, news) = page_news(shown, can_listen) => viewer.take_news(frame, news),
+            (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
+            request = page_leaves(shown, is_idle) => viewer.go_on(request),
             () = late_images(page, refresh_at) => {
                 viewer.refresh();
                 refresh_at = Instant::now() + REFRESH;
@@ -315,6 +318,14 @@ async fn page_news(page: Option<Rc<RefCell<Page>>>, can_listen: bool) -> (FrameI
         Poll::Pending
     })
     .await
+}
+
+/// Waits until a page goes to another one by itself, as long as the user is not in the middle of something.
+async fn page_leaves(page: Option<Rc<RefCell<Page>>>, is_idle: bool) -> Request {
+    let Some(page) = page.filter(|_| is_idle) else {
+        return std::future::pending().await;
+    };
+    poll_fn(|cx| page.borrow_mut().poll_next(cx)).await
 }
 
 /// Waits until a page has images to add, but not before the given time.
@@ -460,6 +471,7 @@ impl Viewer {
                     page.borrow_mut().stop_frames();
                 }
             }
+            KeyCode::Esc if self.find.is_none() && self.next(|_| ()).is_some() => self.stay(),
             KeyCode::Esc if self.find.is_none() && !self.downloads.is_empty() => {
                 self.mode = Mode::Confirm(Confirm::StopSaving);
             }
@@ -1279,15 +1291,13 @@ impl Viewer {
             scripts: Allow::Chosen,
             reuse,
         };
-        let is_post = request.method == Method::POST;
         self.loading = Some(Loading {
             url: request.url.clone(),
-            label: if is_post {
+            label: if request.method == Method::POST {
                 "Sending the form to"
             } else {
                 "Loading"
             },
-            is_post,
             target,
             page: Box::pin(self.loader.clone().visit(request, manner)),
         });
@@ -1313,7 +1323,13 @@ impl Viewer {
         let Some(entry) = self.history.get(self.current) else {
             return;
         };
-        let (url, is_answer) = (entry.url.clone(), entry.is_answer);
+        let (mut url, mut is_answer) = (entry.url.clone(), entry.is_answer);
+        let page = entry.page.as_ref();
+        if let Switch::Scripts = switch
+            && let Some(before) = page.and_then(|page| page.borrow().with_scripts.clone())
+        {
+            (url, is_answer) = (before, false);
+        }
         let result = {
             let mut sites = lock(match switch {
                 Switch::Scripts => &self.loader.scripts.sites,
@@ -1372,7 +1388,7 @@ impl Viewer {
                 self.message =
                     Some("This page has stopped working. Press r to load it again".into());
             }
-            Some(News::Arrived) | None => self.scroll_by(0),
+            Some(News::Arrived | News::Next(_)) | None => self.scroll_by(0),
         }
     }
 
@@ -1690,6 +1706,30 @@ impl Viewer {
         matches!(self.mode, Mode::Normal | Mode::Edit { .. })
     }
 
+    /// Whether the user is only reading, so that the page may go to another one by itself.
+    fn is_idle(&self) -> bool {
+        matches!(self.mode, Mode::Normal) && self.find.is_none() && self.loading.is_none()
+    }
+
+    /// Looks at where the current page goes by itself.
+    fn next<T>(&self, look: impl Fn(&Next) -> T) -> Option<T> {
+        self.page()?.borrow().next.as_ref().map(look)
+    }
+
+    /// Goes where the current page wants to go by itself. Going back leads to the page before it, because
+    /// this one would only send the user on again.
+    fn go_on(&mut self, request: Request) {
+        self.load(request, Target::Existing(self.current), Reuse::Allowed);
+    }
+
+    /// Stops the current page from going anywhere by itself.
+    fn stay(&mut self) {
+        let next = self.page().and_then(|page| page.borrow_mut().next.take());
+        if next.is_some_and(|next| next.is_same) {
+            self.message = Some("This page no longer loads itself again".into());
+        }
+    }
+
     /// Whether the user can take notice of what a page with scripts does now.
     fn can_listen(&self) -> bool {
         matches!(
@@ -1737,15 +1777,17 @@ impl Viewer {
         let problem = page.problem.clone();
         if let Some(problem) = problem.or_else(|| self.loader.problem()) {
             self.message = Some(problem);
-        } else if page.needs_scripts() {
-            self.message = Some(format!(
-                "This page needs scripts. Press s to turn them on for {}",
-                site_name(&page.url)
-            ));
+        } else if page.needs_scripts() || page.with_scripts.is_some() {
+            // What a site has for browsers without scripts can be a poor copy.
+            let about = if page.needs_scripts() {
+                "This page needs scripts"
+            } else {
+                "For browsers without scripts"
+            };
+            let site = site_name(page.with_scripts.as_ref().unwrap_or(&page.url));
+            self.message = Some(format!("{about}. Press s to turn them on for {site}"));
         }
-        let url = page.url.clone();
-        // Servers often answer a form by sending the browser on to an ordinary page.
-        let is_answer = loading.is_post && url == loading.url;
+        let (url, is_answer) = (page.url.clone(), page.is_answer);
         let row = fragment_row(&page, &url).unwrap_or(0);
         let page = Some(Rc::new(RefCell::new(page)));
         match loading.target {
@@ -1976,6 +2018,10 @@ impl Viewer {
     }
 
     fn scroll_to(&mut self, row: usize) {
+        if self.page().is_some_and(|page| !page.borrow().has_view()) {
+            // This is where the user was when the page loaded itself again.
+            return;
+        }
         let last = self.last_scroll();
         if let Some(entry) = self.history.get_mut(self.current) {
             entry.scroll = row.min(last);
@@ -2256,6 +2302,8 @@ impl Viewer {
             format!("Loading {}  (Esc to stop)", address::readable(&url))
         } else if self.export.is_some() {
             "Opening the image in another program".into()
+        } else if let (Mode::Normal, Some(Some(text))) = (&self.mode, self.next(next_text)) {
+            text
         } else if let Mode::Hints { kind, .. } = self.mode {
             match kind {
                 Hint::Action => "Type a label to pick it  (Esc to cancel)",
@@ -2289,6 +2337,13 @@ impl Viewer {
         out.push_str("\x1b[0m");
         None
     }
+}
+
+/// Tells the user that the page goes to another one.
+fn next_text(next: &Next) -> Option<String> {
+    let address = address::readable(&next.url);
+    let seconds = next.seconds();
+    (!next.is_same).then(|| format!("Goes on in {seconds} s  (Esc to stay)  {address}"))
 }
 
 /// What the user answers, if the key is an answer.
@@ -2362,5 +2417,7 @@ fn hint_labels(count: usize) -> Vec<String> {
 mod frame_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod refresh_tests;
 #[cfg(test)]
 mod tests;

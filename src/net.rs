@@ -13,7 +13,7 @@ use encoding_rs::WINDOWS_1252;
 use reqwest::cookie::CookieStore as _;
 use reqwest::header::{
     CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER,
-    SET_COOKIE,
+    REFRESH, SET_COOKIE,
 };
 use reqwest::{Method, StatusCode, Version, redirect};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -88,6 +88,8 @@ pub struct Response {
     pub is_local: bool,
     /// What the server says about saving it, such as `attachment; filename=a.pdf`.
     pub disposition: String,
+    /// Where it sends the user after some time, such as `5; url=/new`.
+    pub refresh: Option<String>,
 }
 
 impl Response {
@@ -96,6 +98,7 @@ impl Response {
         let kind = response.headers().get(CONTENT_TYPE);
         let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
         let disposition = response.headers().get(CONTENT_DISPOSITION);
+        let refresh = response.headers().get(REFRESH);
         let status = response.status();
         Self {
             kind: essence(kind),
@@ -103,6 +106,7 @@ impl Response {
             is_local: comes_from_near(&response),
             problem: (!status.is_success()).then_some(status),
             disposition: disposition.map(any_text).unwrap_or_default(),
+            refresh: refresh.map(any_text),
             body: response.into(),
             url,
         }
@@ -211,6 +215,7 @@ impl Client {
             problem: None,
             is_local: true,
             disposition: String::new(),
+            refresh: None,
         };
         match url.scheme() {
             "data" => {

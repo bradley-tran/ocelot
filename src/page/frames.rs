@@ -21,8 +21,8 @@ use tokio::time::timeout;
 use url::{Position, Url};
 
 use super::{
-    Html, Loaded, Loader, MAX_FORWARDS, Manner, Markup, PAGE_TIMEOUT, PICTURE_TIMEOUT, Page,
-    Source, Started, Visit, is_picture, is_readable, picture_page, picture_style, read_answer,
+    Html, Loaded, Loader, Manner, Markup, PAGE_TIMEOUT, PICTURE_TIMEOUT, Page, Source, Started,
+    Trail, Visit, is_picture, is_readable, picture_page, picture_style, read_answer,
 };
 use crate::address::readable;
 use crate::cell_font::char_width;
@@ -79,6 +79,8 @@ pub enum News {
     File(Box<Offer>),
     /// Why the user does not get what they have gone to in the frame.
     Failed(String),
+    /// The page goes to another one by itself.
+    Next(Box<Request>),
     Crashed,
 }
 
@@ -502,7 +504,9 @@ impl Order {
     }
 
     async fn load(mut self, manner: Manner, ground: Ground) -> Result<Visit, String> {
-        for _ in 0..MAX_FORWARDS {
+        // Pages that may not run scripts may not do this either.
+        let mut trail = Trail::new(self.around.rights.has_scripts);
+        while !trail.has_ended() {
             let (loader, loaded) = match self.content.clone() {
                 Wanted::Page(request) => self.ask(*request, manner.reuse).await?,
                 Wanted::Markup(markup) => {
@@ -514,6 +518,7 @@ impl Order {
                         problem: None,
                         asker,
                         picture: None,
+                        refresh: None,
                     };
                     (loader, Loaded::Html(Box::new(html)))
                 }
@@ -523,24 +528,22 @@ impl Order {
                 Loaded::File(offer) => return Ok(Visit::File(offer)),
             };
             let asker = html.asker.clone();
-            let mut page = if self.runs_scripts && html.picture.is_none() {
-                let framing = Framing {
-                    name: self.around.name.clone(),
-                    around: self.around.sites(),
-                    places: self.around.places(&asker),
-                    is_nobody: asker.is_nobody,
-                };
-                let referrer = forms::referer(&self.asker.page, &asker.page);
-                let framing = (framing, referrer.unwrap_or_default());
-                match loader.run(html, manner, ground, Some(framing)).await? {
-                    Started::Page(page) => page,
-                    Started::Forward(next) => {
-                        (self.content, self.asker) = (Wanted::Page(next), asker);
-                        continue;
-                    }
+            let framing = Framing {
+                name: self.around.name.clone(),
+                around: self.around.sites(),
+                places: self.around.places(&asker),
+                is_nobody: asker.is_nobody,
+            };
+            let referrer = forms::referer(&self.asker.page, &asker.page);
+            let framing = Some((framing, referrer.unwrap_or_default()));
+            let runs_scripts = self.runs_scripts;
+            let started = loader.start(html, manner, ground, runs_scripts, framing, &mut trail);
+            let mut page = match started.await? {
+                Started::Page(page) => page,
+                Started::Forward(next) => {
+                    (self.content, self.asker) = (Wanted::Page(next), asker);
+                    continue;
                 }
-            } else {
-                Box::new(loader.show(html, manner, ground).await?)
             };
             let world = World::new(loader, asker, manner, Some(&self.around));
             page.frames.world = Some(World {
@@ -954,6 +957,7 @@ impl Page {
             text,
             charset: self.charset,
             is_xml: false,
+            is_part: true,
         })
     }
 
@@ -1106,8 +1110,11 @@ impl Page {
             return Poll::Pending;
         };
         let id = frame.id;
-        let news = page.poll_news(cx);
-        news.map(|(inner, news)| (if inner == 0 { id } else { inner }, news))
+        if let Poll::Ready((inner, news)) = page.poll_news(cx) {
+            return Poll::Ready((if inner == 0 { id } else { inner }, news));
+        }
+        let next = page.poll_next(cx);
+        next.map(|request| (id, News::Next(Box::new(request))))
     }
 
     /// Does what is only between pages. Gives back what the user has to do with.
@@ -1142,6 +1149,8 @@ impl Page {
                 self.tell_loaded(frame);
             }
             News::Message(FromPage::Post(post)) => self.pass_on(frame, post),
+            News::Message(FromPage::Refresh(refresh)) => self.part_mut(frame)?.plan(refresh),
+            News::Next(request) => self.send_frame(frame, frame, *request, false),
             // The address of a frame is nowhere to be seen, and going back always goes to a page that
             // the user has come from.
             News::Message(FromPage::Entry { url, .. }) if frame != 0 => {
@@ -1287,6 +1296,9 @@ impl Page {
     pub fn set_shown(&mut self, is_shown: bool) {
         if let Source::Live(live) = &mut self.source {
             live.set_shown(is_shown);
+        }
+        if let Some(next) = self.next.as_mut().filter(|_| !is_shown) {
+            next.stop();
         }
         let world = self.frames.world.as_ref();
         for frame in &mut self.frames.list {
@@ -1561,5 +1573,6 @@ fn read_data(url: &Url) -> Option<Markup> {
         text: text.into_owned(),
         charset,
         is_xml: false,
+        is_part: true,
     })
 }

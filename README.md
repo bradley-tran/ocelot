@@ -34,7 +34,7 @@ cargo run -- news.ycombinator.com
 | `t` | Allow or block ads and trackers on this site, and load the page again |
 | `m` | Save the page as a bookmark, or remove its bookmark |
 | `M` | Show the bookmarks |
-| `Esc` | Stop loading, end the search, or stop saving files |
+| `Esc` | Stop loading, stay on a page that wants to go on by itself, end the search, or stop saving files |
 | `q` | Quit |
 
 A search starts while you type. `Enter` keeps it, and `Esc` goes back to where you were. Capital letters
@@ -115,6 +115,22 @@ you when a page seems to need them.
 A page with scripts reacts to every key you type in a field, and decides itself what `Enter` does.
 Pages can ask you something in the status bar: answer with `y` or `n`, or type an answer and press
 `Enter`. `Esc` says no.
+
+### Pages that go on by themselves
+
+Pages that have moved often send you to their new address. Ocelot goes there right away if the page wants
+that within a second. If it gives you more time, you see the page first, and the status bar says where it
+goes and when. `Esc` keeps you there. `H` skips the pages in between.
+
+Some pages load themselves again after a while, for example until a result is ready. Ocelot does that too,
+and you stay where you are on the page. Press `Esc` to stop it. Pages wait while you search or type, and
+they stay if you have entered something, since that would be lost.
+
+Nothing happens by itself after more than 30 seconds, so news sites do not change while you read. Press `r`
+to load them again.
+
+Some sites lead you to another page because their scripts are off. The status bar says so, and `s` then
+opens the page that you wanted, with scripts.
 
 ### Pages in frames
 

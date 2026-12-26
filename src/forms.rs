@@ -276,6 +276,10 @@ enum Value<'a> {
 }
 
 impl Entered {
+    pub fn is_empty(&self) -> bool {
+        self.texts.is_empty() && self.chosen.is_empty() && self.files.is_empty()
+    }
+
     pub fn text(&self, node: &Node) -> String {
         if let Some(text) = self.texts.get(&node.id) {
             return text.clone();

@@ -354,8 +354,9 @@ fn posted_forms_are_not_sent_again_unasked() {
     let mut viewer = form("<form method=post action=/s><input name=q></form>");
     press_key(&mut viewer, KeyCode::Tab);
     press(&mut viewer, "\n");
-    assert!(viewer.loading.as_ref().unwrap().is_post);
-    arrive(&mut viewer, page("https://a.test/s", "<p id=x>done", 80));
+    let mut answer = page("https://a.test/s", "<p id=x>done", 80);
+    answer.is_answer = true;
+    arrive(&mut viewer, answer);
     press(&mut viewer, "r");
     assert_eq!(loading(&viewer), None);
     // The page also stays in memory, however far back it is, and so do links into it.
@@ -635,6 +636,7 @@ fn offer(viewer: &mut Viewer, name: &str) {
         problem: None,
         is_local: false,
         disposition: String::new(),
+        refresh: None,
     };
     viewer.loaded(Ok(Visit::File(Box::new(Offer::new(response, None)))));
     viewer.offer_file();

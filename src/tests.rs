@@ -418,6 +418,91 @@ fn tables_grow_to_fit_their_content() {
 }
 
 #[test]
+fn printed_text_has_no_more_space_than_it_needs() {
+    let html = "<div style='margin:64px 24px'><p style='margin:0'>one</p>\
+        <p style='margin:32px 8px'>two</p><p style='margin-top:160px'>\u{1f408} three</p></div>";
+    let text = "one\n\n\n two\n\n\n\u{1f408} three\n";
+    assert_eq!(render(html, 20).to_close_text(), text);
+    assert_eq!(render("<br><br>", 20).to_close_text(), "");
+}
+
+#[test]
+fn printed_articles_are_easy_to_read() {
+    let args = |args: &str| {
+        let args = format!("--dump {args} example.com");
+        let args: Vec<_> = args.split_whitespace().map(String::from).collect();
+        let mut args = crate::parse_args(args.into_iter()).unwrap().unwrap();
+        // This depends on where the tests run.
+        args.color = false;
+        args
+    };
+    let shown = |args: &crate::Args| {
+        let manner = crate::printed(args);
+        (manner.cols, manner.has_pictures)
+    };
+    assert_eq!(shown(&args("--cols 130")), (130, true));
+    assert_eq!(shown(&args("--cols 130 --article")), (80, false));
+    let mut narrow = args("--cols 60 --article");
+    assert_eq!(shown(&narrow), (60, false));
+    narrow.color = true;
+    assert_eq!(shown(&narrow), (60, true));
+}
+
+#[test]
+fn pages_can_do_without_pictures() {
+    let picture = "<img src=/cat.png style='width:160px;height:320px'>";
+    let page = format!(
+        "<!doctype html><link rel=stylesheet href=/style.css>\
+        <div class=beside>{picture}</div><p>One two three four five six seven</p>\
+        <figure class=thumb>{picture}<figcaption>A small cat in a tree</figcaption></figure>\
+        <p>Eight <img class=emoji alt=\u{1f408} src=/emoji.png style='width:1em;height:1em'> nine</p>\
+        <figure class=wide>{picture}<figcaption class=over>A cat from the side</figcaption></figure>\
+        <figure class=hidden><figcaption>Nobody sees this</figcaption></figure>\
+        <p>Ten <svg width=80 height=80><text y=20>drawn</text></svg><video width=80></video>\
+        <canvas width=80></canvas></p>"
+    );
+    let style = "body { margin: 0 } .beside { float: left }
+        .thumb { display: table; float: right }
+        .thumb figcaption { display: table-caption; caption-side: bottom }
+        .wide { position: relative; height: 320px; width: 24px; max-width: 40px; padding: 16px }
+        .over { position: absolute; top: 0; left: 0; margin: 80px; padding: 80px }
+        .hidden { display: none }";
+    let (server, requests) = serve_with(move |request| {
+        let (kind, body) = match request.split(' ').nth(1).unwrap() {
+            "/" => ("text/html", &*page),
+            "/style.css" => ("text/css", style),
+            _ => ("image/png", ""),
+        };
+        format!("200 OK\r\nContent-Type: {kind}\r\n\r\n{body}")
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let show = |has_pictures| {
+        let mut manner = manner(40);
+        manner.has_pictures = has_pictures;
+        let load = page::Loader::forgetful().load(Request::get(server.clone()), manner);
+        let page = runtime.block_on(load).unwrap();
+        let paths = requests.try_iter().map(|request| {
+            let path = request.split(' ').nth(1).unwrap();
+            path.to_owned()
+        });
+        let mut paths: Vec<_> = paths.collect();
+        paths.sort();
+        (page.painting.grid.to_text(), paths)
+    };
+    let (text, paths) = show(false);
+    assert_eq!(
+        text.trim(),
+        "One two three four five six seven\n\nA small cat in a tree\n\nEight \u{1f408} nine\n\n\
+        A cat from the side\n\nTen",
+        "{text}"
+    );
+    assert_eq!(paths, ["/", "/style.css"]);
+    let (text, paths) = show(true);
+    assert!(!text.contains("One two three four five"), "{text}");
+    assert_eq!(paths, ["/", "/cat.png", "/emoji.png", "/style.css"]);
+}
+
+#[test]
 fn cells_grow_to_fit_their_text() {
     let cell = "<th style='height:16px'>one<br>two<br>three<td>x";
     let html = format!("<table><tr style='height:16px'>{cell}<tr>{cell}</table>after");
@@ -934,6 +1019,7 @@ fn manner(cols: usize) -> page::Manner {
         patience: page::RESOURCE_TIMEOUT,
         scripts: page::Allow::None,
         reuse: crate::wire::Reuse::Allowed,
+        has_pictures: true,
     }
 }
 

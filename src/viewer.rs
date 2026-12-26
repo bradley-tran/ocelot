@@ -1635,6 +1635,7 @@ impl Viewer {
             patience: IMAGE_PATIENCE,
             scripts: Allow::Chosen,
             reuse,
+            has_pictures: true,
         }
     }
 

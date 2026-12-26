@@ -70,6 +70,8 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// How often to look for pictures that arrive late.
 const LATE_PARTS: Duration = Duration::from_millis(50);
+/// An article is no wider than this. In more columns it would have empty space on both sides.
+const ARTICLE_COLS: usize = 80;
 /// How many rows a page believes to be on screen when it is printed.
 const PAGE_ROWS: usize = 40;
 
@@ -136,6 +138,8 @@ In the list of files that a page can get from you:
   Esc                Cancel, or finish if the page takes several files
 
 Options for --dump:
+  --article    Print only the article of the page, at most 80 columns wide. Without colors, that
+               is only its text, because nobody could tell what is on the pictures
   --cols <N>   Page width in columns (default: the terminal's width, or 120)
   --color      Print colors even if the output is not a terminal
   --js         Run the page's scripts
@@ -144,6 +148,7 @@ Options for --dump:
 struct Args {
     url: Option<Url>,
     dump: bool,
+    article: bool,
     cols: usize,
     color: bool,
     js: bool,
@@ -199,6 +204,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
     let mut parsed = Args {
         url: None,
         dump: false,
+        article: false,
         cols: usize::from(terminal_cols).max(1),
         color: is_terminal,
         js: false,
@@ -208,6 +214,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
             "--dump" => parsed.dump = true,
+            "--article" => parsed.article = true,
             "--color" => parsed.color = true,
             "--js" => parsed.js = true,
             "--stats" => parsed.stats = true,
@@ -231,23 +238,36 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
     Ok(Some(parsed))
 }
 
-fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
-    let url = args.url.ok_or(USAGE)?;
-    let start = Instant::now();
-    let loader = page::Loader::open(args.stats)?;
-    let manner = Manner {
-        cols: args.cols,
+/// How to show a page that is printed.
+fn printed(args: &Args) -> Manner {
+    Manner {
+        cols: if args.article {
+            args.cols.min(ARTICLE_COLS)
+        } else {
+            args.cols
+        },
         rows: PAGE_ROWS,
         patience: page::RESOURCE_TIMEOUT,
         scripts: if args.js { Allow::All } else { Allow::None },
         reuse: Reuse::Allowed,
-    };
+        has_pictures: args.color || !args.article,
+    }
+}
+
+fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
+    let manner = printed(&args);
+    let url = args.url.ok_or(USAGE)?;
+    let start = Instant::now();
+    let loader = page::Loader::open(args.stats)?;
     let load = async {
         let mut request = Request::get(url);
         let mut turns = 0;
         let mut limit = pin!(sleep(SCRIPT_TIMEOUT));
         loop {
             let mut page = loader.clone().load(request, manner).await?;
+            if args.article {
+                page.open_article(0);
+            }
             tokio::select! {
                 next = finish(&mut page) => match next? {
                     Some(next) => request = next,
@@ -272,10 +292,15 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
     for problem in [&page.problem, &loader.problem()].into_iter().flatten() {
         eprintln!("ocelot: {problem}");
     }
+    if args.article && !page.shows_article() {
+        eprintln!("ocelot: found no article, so this is the whole page");
+    }
     let grid = &page.painting.grid;
 
     let text = if args.color {
         grid.to_ansi()
+    } else if args.article {
+        grid.to_close_text()
     } else {
         grid.to_text()
     };

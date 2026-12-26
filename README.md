@@ -80,6 +80,16 @@ To print a page as colored text instead, with `--js` to run its scripts first:
 cargo run -- --dump --color news.ycombinator.com | less -R
 ```
 
+`--article` prints only the article of the page, as in the [reading view](#reading-view). Without `--color`
+that is plain text, which you can also save:
+
+```sh
+cargo run -- --dump --article en.wikipedia.org/wiki/Margay > margay.txt
+```
+
+The text is at most 80 columns wide. It has the captions of pictures but not the pictures, and Ocelot only
+downloads those if the page's scripts run. If it finds no article, it says so and prints the whole page.
+
 ### Mouse
 
 | Mouse | Action |

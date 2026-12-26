@@ -434,6 +434,31 @@ impl Grid {
         out
     }
 
+    /// The characters alone, without the empty space around and between them. Up to two blank rows stay,
+    /// because they can have a meaning, as they do in code.
+    pub fn to_close_text(&self) -> String {
+        const MOST_BLANK: usize = 2;
+        let text = self.to_text();
+        let rows = || text.lines().filter(|row| !row.is_empty());
+        let margin = rows().map(|row| row.len() - row.trim_start_matches(' ').len());
+        let margin = margin.min().unwrap_or(0);
+        let mut close = String::new();
+        let mut blank = 0;
+        for row in text.lines() {
+            if row.is_empty() {
+                blank += 1;
+                continue;
+            }
+            if !close.is_empty() {
+                close.extend(std::iter::repeat_n('\n', blank.min(MOST_BLANK)));
+            }
+            blank = 0;
+            close.push_str(&row[margin..]);
+            close.push('\n');
+        }
+        close
+    }
+
     pub fn to_ansi(&self) -> String {
         let mut out = String::new();
         for row in 0..self.height() {

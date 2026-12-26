@@ -1007,6 +1007,19 @@ pub struct Manner {
     pub scripts: Allow,
     /// Whether the page can use files that Ocelot has kept.
     pub reuse: Reuse,
+    /// Whether to show pictures and not only text.
+    pub has_pictures: bool,
+}
+
+impl Manner {
+    /// The stylesheet that hides what nobody should see. Takes the one that hides ads.
+    fn hiding(&self, ads: String) -> String {
+        if self.has_pictures {
+            ads
+        } else {
+            ads + NO_PICTURES
+        }
+    }
 }
 
 /// The text that a page is made from.
@@ -1392,7 +1405,7 @@ impl Loader {
         let opener = caller.and_then(|caller| caller.as_opener(&html.asker, html.ties));
         let source = live::Source {
             markup: html.markup.clone(),
-            hiding: html.hiding.clone(),
+            hiding: manner.hiding(html.hiding.clone()),
             asker: html.asker.clone(),
             session: self.session.clone(),
             ground,
@@ -1473,6 +1486,7 @@ impl Loader {
         if let Some(picture) = &mut picture {
             picture.rows = rows;
         }
+        let hiding = manner.hiding(hiding);
         let url = asker.page.clone();
         let counts = Arc::new(Counts::default());
         let resources = Resources {
@@ -1480,6 +1494,7 @@ impl Loader {
             asker: Arc::new(asker),
             charset: markup.charset,
             counts: counts.clone(),
+            has_pictures: manner.has_pictures,
             picture: picture.as_ref().map(|picture| picture.bytes.clone()),
         };
         let mut doc = guarded(|| {
@@ -1535,6 +1550,7 @@ struct Resources {
     asker: Arc<Asker>,
     charset: Charset,
     counts: Arc<Counts>,
+    has_pictures: bool,
     /// The only thing on the page, which has arrived already.
     picture: Option<Bytes>,
 }
@@ -1574,6 +1590,9 @@ impl NetProvider for Resources {
         let Some(fetch) = for_layout(request) else {
             return handler.error(url.into(), "fonts are of no use here".into());
         };
+        if fetch.kind == Kind::Image && !self.has_pictures {
+            return handler.error(url.into(), "nobody would see this".into());
+        }
         self.counts.started.fetch_add(1, Ordering::SeqCst);
         let in_flight = InFlight(self.counts.clone());
         let (gate, asker, charset) = (self.gate.clone(), self.asker.clone(), self.charset);
@@ -1874,6 +1893,17 @@ pub fn viewport(cols: usize, rows: usize) -> Viewport {
 pub static NO_TRANSITIONS: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
     UserAgentStylesheet::parse("*, *::before, *::after, *::marker { transition: none !important }")
 });
+
+/// Leaves the text of a page. Emoji are a part of that, and their description is the emoji itself. Captions
+/// are often as wide as their picture, or lie on top of it, so they need a place of their own.
+const NO_PICTURES: &str = "
+    img:not(.emoji, .wp-smiley), svg, video, canvas { display: none !important }
+    figure, figcaption {
+        float: none !important; margin: 1em 0 !important; padding: 0 !important;
+        width: 100% !important; max-width: none !important; height: auto !important;
+    }
+    figcaption { position: static !important; margin: 0 !important }
+";
 
 /// Builds a document that still has to be laid out with one of its `resolve` methods. Takes a
 /// stylesheet that hides ads.

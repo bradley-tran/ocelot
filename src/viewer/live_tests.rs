@@ -41,6 +41,7 @@ impl Session {
                     break;
                 }
                 viewer.tell_scroll();
+                viewer.go_on_finding();
                 let page = viewer.changing_page();
                 let shown = viewer.page();
                 let can_listen = page.is_some() && viewer.can_listen();

@@ -180,6 +180,11 @@ const frameLoaded = (id) => {
   state.isWritten = false;
   tellFrame(el);
 };
+/** A frame is only loaded when the user gets near it, and may never be. */
+const frameWaits = (id) => {
+  const el = wrap(id);
+  if (el) frameOf(el).wish = null;
+};
 /** A script of another window has sent a message. */
 const posted = (kind, number, site, text, bytes) => {
   const source = kind === "own" ? g : kind === "inside" ? wrap(number)?.contentWindow : windowOf(kind, kind === "other" ? String(number) : "");

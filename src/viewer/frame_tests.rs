@@ -552,13 +552,14 @@ fn links_lead_to_frames_that_are_far_away() {
     let server = serve_pages(&[
         (
             "/",
-            "<iframe src=/list></iframe><iframe name=near src=/one></iframe>\
+            "<iframe src=/list></iframe><iframe name=near src=/one></iframe><iframe name=empty></iframe>\
              <div style='height:800px'>a gap</div><iframe name=far src=/one></iframe>\
              <div style='height:800px'>the rest</div>",
         ),
         (
             "/list",
-            "<a href=/two target=near>Near</a> <a href=/two target=far>Far</a>",
+            "<a href=/two target=near>Near</a> <a href=/two target=far>Far</a> \
+             <a href=/two target=empty>Empty</a>",
         ),
         ("/one", "<p>the first"),
         ("/two", "<p>the second"),
@@ -570,7 +571,7 @@ fn links_lead_to_frames_that_are_far_away() {
             Session::open(&server)
         };
         session.until("the list", |viewer| {
-            has_all(viewer, &["Far", "the first a gap", "the first the rest"]) && is_quiet(viewer)
+            has_all(viewer, &["Far", "the first a gap the rest"]) && is_quiet(viewer)
         });
         session.pick("Near");
         session.until_shown("the second");
@@ -585,6 +586,20 @@ fn links_lead_to_frames_that_are_far_away() {
         assert_eq!(shown.lines().nth(1).unwrap().trim(), "the second");
         session.press("H");
         session.until_shown("Near");
+        session.until("the far frame as before", |viewer| {
+            has_all(viewer, &["the second a gap the rest"])
+        });
+        // An empty frame has been empty before.
+        session.press("H");
+        session.until_shown("the first");
+        session.pick("Empty");
+        session.until("the empty frame", |viewer| {
+            has_all(viewer, &["Empty the first the second a gap"])
+        });
+        session.press("H");
+        session.until("nothing", |viewer| {
+            has_all(viewer, &["Empty the first a gap"]) && is_quiet(viewer)
+        });
     }
 }
 
@@ -633,20 +648,188 @@ fn hidden_frames_make_room_for_others() {
     let server = serve_pages(&[
         (
             "/",
-            "<button id=b>More</button><div id=d></div><script>
+            "<button id=b>More</button><button id=c>Back</button><div id=d></div><script>
              const add = (address) => d.append(Object.assign(document.createElement('iframe'), { src: address }));
              for (let i = 0; i < 16; i++) add('/one');
-             b.onclick = () => { for (const it of [...d.children]) it.style.display = 'none'; add('/two'); };</script>",
+             b.onclick = () => { for (const it of [...d.children]) it.style.display = 'none'; add('/two'); };
+             c.onclick = () => { d.lastChild.remove(); for (const it of d.children) it.style.display = ''; };</script>",
         ),
         ("/one", "<p>old"),
         ("/two", "<p>new"),
     ]);
     let mut session = Session::open(&server);
+    let before = format!("More Back{}", " old".repeat(16));
     session.until("the frames", |viewer| {
-        text(viewer) == format!("More{}", " old".repeat(16)) && is_quiet(viewer)
+        text(viewer) == before && is_quiet(viewer)
     });
     session.pick("More");
     session.until("the other one", |viewer| {
-        text(viewer) == "More new" && is_quiet(viewer)
+        text(viewer) == "More Back new" && is_quiet(viewer)
     });
+    // They can only be loaded again now.
+    session.pick("Back");
+    session.press("/\x1b");
+    session.until("the first ones", |viewer| text(viewer) == before);
+}
+
+#[test]
+fn frames_far_away_load_when_the_user_gets_near() {
+    let (server, requests) = serve_with(|request| {
+        let path = request.split(' ').nth(1).unwrap();
+        if path != "/" {
+            let script = "<script>parent.postMessage('hello from ' + name, '*')</script>";
+            return html(&format!("<p>content of {path}<p>needle{path}{script}"));
+        }
+        let gap = "<div style='height:800px'>gap</div>";
+        let frames = ["a", "b", "c", "d"].map(|name| {
+            let events = "onload='log(`${this.name} loaded`)'";
+            format!("<iframe name={name} src=/{name} {events}></iframe>{gap}")
+        });
+        let script = "const log = (text) => { p.textContent += ` ${text};`; };\
+                      onmessage = (e) => log(e.data);";
+        html(&format!(
+            "<p id=p>log:</p><script>{script}</script>{}",
+            frames.concat()
+        ))
+    });
+    let asked = || {
+        let paths = requests.try_iter().map(|request| {
+            let path = request.split(' ').nth(1).unwrap();
+            path.to_owned()
+        });
+        paths.collect::<Vec<_>>()
+    };
+    for plain in [true, false] {
+        let mut session = if plain {
+            open_plain(&server)
+        } else {
+            Session::open(&server)
+        };
+        session.until("the first frame", |viewer| {
+            has_all(viewer, &["content of /a needle/a gap"]) && is_quiet(viewer)
+        });
+        assert_eq!(asked(), ["/", "/a"]);
+        assert!(plain || has_all(&session.viewer, &["log: hello from a; a loaded; content"]));
+        // The next one starts 50 rows further down, and has to be there before the user is.
+        session.press("ddddd");
+        let is_there = |viewer: &Viewer| has_all(viewer, &["needle/b"]) && is_quiet(viewer);
+        session.until("the second frame", is_there);
+        assert!(!screen(&session.viewer).contains("/b"));
+        assert_eq!(asked(), ["/b"]);
+        // Searching looks everywhere, and goes on when the rest arrives.
+        session.press("g/needle/d\n");
+        session.until_shown("1 of 1");
+        assert!(screen(&session.viewer).contains("content of /d"));
+        session.until("the end", is_quiet);
+        let mut rest = asked();
+        rest.sort_unstable();
+        assert_eq!(rest, ["/c", "/d"]);
+    }
+}
+
+#[test]
+fn searches_wait_for_frames() {
+    let server = Dripping::start(
+        "<p>start<div style='height:800px'></div><iframe src=/slow></iframe><p>end",
+    );
+    let mut session = open_plain(&server.url);
+    session.until_shown("start");
+    session.press("/needle\n");
+    session.until("the request", |_| server.has_told("GET /slow HTTP/1.1"));
+    assert!(screen(&session.viewer).contains("Still loading"));
+    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n";
+    server.say(format!("{head}<p>nothing"));
+    let start = Instant::now();
+    server.stop();
+    session.until_shown("This page does not have “needle”");
+    // The page can still be making room for it when it has arrived.
+    assert!(start.elapsed() >= SETTLING);
+    assert!(session.viewer.find.is_none());
+}
+
+#[test]
+fn messages_wait_for_the_pages_in_frames() {
+    let server = serve_pages(&[
+        (
+            "/",
+            "<p id=p>log:</p><div style='height:800px'>gap</div><iframe id=f src=FAR/in></iframe><script>\
+             onmessage = (e) => { p.textContent += ` ${e.data};`; };\
+             for (let i = 0; i < 1100; i++) f.contentWindow.postMessage(i, '*');\
+             f.contentWindow.postMessage('wrong', 'NEAR');</script>",
+        ),
+        (
+            "/in",
+            "<p id=q><script>const all = [];\
+             onmessage = (e) => { all.push(e.data); q.textContent = `got ${all.length} from ${all[0]} to ${all.at(-1)}`; };\
+             parent.postMessage('ready', '*');</script>",
+        ),
+    ]);
+    let mut session = Session::open(&server);
+    session.until_shown("gap");
+    session.press("G");
+    session.until("the messages", |viewer| {
+        has_all(viewer, &["log: ready;", "got 1000 from 0 to 999"])
+    });
+}
+
+#[test]
+fn pages_do_not_wait_for_frames_that_stay_empty() {
+    let server = serve_pages(&[
+        (
+            "/",
+            "<p id=p>0<script>let count = 0; const done = () => { p.textContent = ++count; };\
+             const add = (address) => {\
+             const it = document.createElement('iframe');\
+             it.onload = done; it.height = 16; it.src = address; document.body.append(it); };\
+             for (let i = 0; i < 20; i++) add('/leaf');\
+             add('ftp://127.0.0.1/'); add('/');</script>",
+        ),
+        ("/leaf", "<p>leaf"),
+    ]);
+    let mut session = Session::open(&server);
+    session.until_shown("22");
+}
+
+#[test]
+fn frames_in_frames_load_when_the_user_gets_near() {
+    let (server, requests) = serve_with(|request| {
+        let gap = "<div style='height:1600px'>gap</div>";
+        html(&match request.split(' ').nth(1).unwrap() {
+            "/" => format!("{gap}<iframe src=/middle></iframe><p>end"),
+            "/middle" => format!("<iframe src=/near></iframe>{gap}<iframe src=/far></iframe>"),
+            path => format!("<p>content of {path}"),
+        })
+    });
+    let asked = || {
+        let requests = requests.try_iter();
+        let paths = requests.map(|it| it.split(' ').nth(1).unwrap().to_owned());
+        paths.collect::<Vec<_>>()
+    };
+    let mut session = Session::open(&server);
+    session.until("the page", |viewer| {
+        has_all(viewer, &["gap end"]) && is_quiet(viewer)
+    });
+    session.press(&"d".repeat(18));
+    session.until("the first one", |viewer| {
+        has_all(viewer, &["gap content of /near gap end"]) && is_quiet(viewer)
+    });
+    assert_eq!(asked(), ["/", "/middle", "/near"]);
+    session.press(&"d".repeat(18));
+    session.until("the second one", |viewer| {
+        has_all(viewer, &["content of /far end"])
+    });
+}
+
+#[test]
+fn pages_that_say_something_get_their_messages() {
+    let server = Dripping::start(
+        "<iframe id=f srcdoc=\"<p id=p>waiting<script>onmessage = (e) => { p.textContent = `got ${e.data}`; };\
+         parent.postMessage('ready', '*');</script><img src=/slow width=80 height=16>\"></iframe>\
+         <script>f.contentWindow.postMessage('this', '*')</script>",
+    );
+    let start = Instant::now();
+    let mut session = Session::open(&server.url);
+    session.until_shown("got this");
+    // The picture never arrives, so the page in the frame only counts as loaded after 6 seconds.
+    assert!(start.elapsed() < Duration::from_secs(5));
 }

@@ -255,6 +255,7 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
 /// Waits until a page and everything in its frames has stopped changing. Gives a request if it goes to
 /// another page instead.
 async fn finish(page: &mut Page) -> Result<Option<Request>, String> {
+    page.load_all_frames();
     loop {
         if page.is_finished() && !page.is_waiting() {
             if !page.is_stale() {

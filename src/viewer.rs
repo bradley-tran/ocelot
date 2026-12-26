@@ -27,7 +27,7 @@ use crate::forms::{self, Choice, Control};
 use crate::grid::Spot;
 use crate::icons;
 use crate::net::lock;
-use crate::page::frames::{Element, FrameId, News};
+use crate::page::frames::{Element, FrameId, FramePlace, News};
 use crate::page::{Allow, Loader, Manner, Page, PictureFile, Visit};
 use crate::paint::Action;
 use crate::picker::{Picker, Row, Step};
@@ -55,6 +55,8 @@ const REFRESH: Duration = Duration::from_millis(700);
 const NO_FOLDER: &str = "There is no folder to save this file in";
 /// How often the status bar shows how far downloads are.
 const PROGRESS: Duration = Duration::from_millis(500);
+/// How long it takes at most until the page around a frame has made room for what has arrived in there.
+const SETTLING: Duration = Duration::from_secs(1);
 /// Letters for link labels, with the ones that are easiest to reach first.
 const HINT_LETTERS: &[u8] = b"sadfjklewcmpgh";
 /// Pages further than this from the current one in the history are loaded again when visited,
@@ -76,6 +78,8 @@ pub struct Viewer {
     find: Option<Find>,
     /// What the user has searched for last, maybe on another page.
     last_find: String,
+    /// When something last arrived in a frame.
+    frame_came: Option<Instant>,
     loading: Option<Loading>,
     /// An image on its way to another program.
     export: Option<Work<()>>,
@@ -108,7 +112,7 @@ struct Entry {
     /// What the page's scripts call this entry. The one that the page started with is zero.
     state: u32,
     /// Where the frames of the page were when the user left this entry.
-    frames: Vec<(FrameId, Url)>,
+    frames: Vec<FramePlace>,
 }
 
 enum Mode {
@@ -167,6 +171,10 @@ struct Find {
     current: Option<usize>,
     /// Which drawing of the page this is about.
     drawing: usize,
+    /// The row at the top of the screen when the search started.
+    start: usize,
+    /// Whether the user wants to know what comes of it once all frames have arrived.
+    is_awaited: bool,
 }
 
 /// An open menu on the page.
@@ -241,14 +249,14 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     loop {
         viewer.offer_file();
         viewer.tell_scroll();
-        viewer.update_find(0);
+        viewer.go_on_finding();
         screen.show(&viewer.frame()).map_err(explain)?;
         let page = viewer.changing_page();
         let shown = viewer.page();
         let can_listen = page.is_some() && viewer.can_listen();
         let can_notice = viewer.can_notice();
         let uploads = viewer.loader.uploads();
-        let has_progress = viewer.is_busy();
+        let has_progress = viewer.is_busy() || viewer.is_searching_frames();
         tokio::select! {
             event = events.recv() => {
                 // Handle everything that is waiting before drawing again, so that holding a key
@@ -357,6 +365,7 @@ impl Viewer {
             mode: Mode::Normal,
             find: None,
             last_find: String::new(),
+            frame_came: None,
             loading: None,
             export: None,
             exports: Rc::default(),
@@ -488,6 +497,7 @@ impl Viewer {
                         scroll: entry.scroll,
                     };
                     self.find = None;
+                    self.load_all_frames();
                 }
             }
             KeyCode::Char('n') if !control => self.find_next(false),
@@ -950,13 +960,55 @@ impl Viewer {
     }
 
     fn start_find(&mut self, text: String) {
+        self.load_all_frames();
+        let entry = self.history.get(self.current);
         self.find = (!text.trim().is_empty()).then_some(Find {
             text,
             found: Vec::new(),
             current: None,
             drawing: 0,
+            start: entry.map_or(0, |entry| entry.scroll),
+            is_awaited: false,
         });
         self.update_find(0);
+    }
+
+    /// Loads the frames that are far away, because they can have what the user searches for.
+    fn load_all_frames(&self) {
+        if let Some(page) = self.page() {
+            page.borrow_mut().load_all_frames();
+        }
+    }
+
+    /// Whether something is about to appear in a frame.
+    fn is_loading_frames(&self) -> bool {
+        let page = self.page();
+        let is_coming = page.is_some_and(|page| page.borrow().has_frames_on_their_way());
+        is_coming
+            || self
+                .frame_came
+                .is_some_and(|when| when.elapsed() < SETTLING)
+    }
+
+    /// Whether the user waits for a search that depends on frames.
+    fn is_searching_frames(&self) -> bool {
+        let find = self.find.as_ref();
+        find.is_some_and(|find| find.is_awaited && find.found.is_empty())
+    }
+
+    /// Searches what has arrived since.
+    fn go_on_finding(&mut self) {
+        self.update_find(0);
+        let is_loading = self.is_loading_frames();
+        let scroll = self.history.get(self.current).map(|entry| entry.scroll);
+        let Some(find) = &self.find else { return };
+        if find.found.is_empty() {
+            if find.is_awaited && !is_loading {
+                self.check_found();
+            }
+        } else if find.current.is_none() && scroll == Some(find.start) {
+            self.find_step(false);
+        }
     }
 
     /// Searches the page again if it has been drawn since. Takes how many rows its content has
@@ -1039,6 +1091,11 @@ impl Viewer {
 
     /// Ends the search if the page does not have what the user searches for.
     fn check_found(&mut self) {
+        let is_loading = self.is_loading_frames();
+        if let Some(find) = self.find.as_mut().filter(|_| is_loading) {
+            find.is_awaited = true;
+            return;
+        }
         if let Some(find) = self.find.take_if(|find| find.found.is_empty()) {
             self.message = Some(format!("This page does not have “{}”", find.text.trim()));
         }
@@ -1298,6 +1355,9 @@ impl Viewer {
     fn take_news(&mut self, frame: FrameId, news: News) {
         let Some(page) = self.page() else { return };
         let is_other = matches!(news, News::Arrived | News::Crashed);
+        if matches!(news, News::Arrived) {
+            self.frame_came = Some(Instant::now());
+        }
         let rest = page.borrow_mut().take_news(frame, news);
         if is_other && self.active().is_some_and(|field| field.frame == frame) {
             // What the user was typing in is gone.
@@ -1643,7 +1703,7 @@ impl Viewer {
         if let Some(entry) = self.history.get(self.current)
             && let Some(page) = &entry.page
         {
-            page.borrow_mut().scroll(entry.scroll);
+            page.borrow_mut().look(entry.scroll, self.rows);
         }
     }
 
@@ -2103,6 +2163,7 @@ impl Viewer {
     fn write_status(&self, out: &mut String) -> Option<(usize, usize)> {
         let question;
         let count = self.find.as_ref().map(|find| match find.current {
+            _ if find.found.is_empty() && self.is_loading_frames() => "Still loading ".to_owned(),
             _ if find.found.is_empty() => "Not found ".to_owned(),
             Some(current) => format!("{} of {} ", current + 1, find.found.len()),
             None => format!("{} found ", find.found.len()),

@@ -170,6 +170,10 @@ impl Painting {
         self.images.truncate(own.images);
         self.fields.truncate(own.fields);
         let mut pieces = own.pieces;
+        for (index, opening) in self.openings.iter().enumerate() {
+            let Area { cols, rows } = &opening.area;
+            self.grid.empty_frame(index as Id, (cols, rows));
+        }
         for (index, frame, content) in frames {
             let Some(opening) = self.openings.get(index) else {
                 continue;

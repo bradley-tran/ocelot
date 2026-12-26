@@ -70,6 +70,8 @@ pub enum ToPage {
     Frames(Vec<FrameRows>),
     /// The page in a frame of this page has loaded.
     FrameLoaded(#[serde(with = "crate::dom::id")] NodeId),
+    /// A frame of this page is only loaded when the user gets near it.
+    FrameWaits(#[serde(with = "crate::dom::id")] NodeId),
     /// A script in another window has sent a message.
     Posted(Posted),
     /// The last [`View`] was used, so the page may send another one.
@@ -116,7 +118,7 @@ impl ToPage {
     pub fn is_from_frames(&self) -> bool {
         matches!(
             self,
-            Self::Frames(_) | Self::FrameLoaded(_) | Self::Posted(_)
+            Self::Frames(_) | Self::FrameLoaded(_) | Self::FrameWaits(_) | Self::Posted(_)
         )
     }
 }

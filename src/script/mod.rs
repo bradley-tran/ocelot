@@ -333,6 +333,10 @@ impl Running {
                 let frame = node.as_u64() as f64;
                 self.engine.call::<_, ()>("frameLoaded", one(frame));
             }
+            ToPage::FrameWaits(node) => {
+                let frame = node.as_u64() as f64;
+                self.engine.call::<_, ()>("frameWaits", one(frame));
+            }
             ToPage::Posted(posted) => {
                 self.engine.call::<_, ()>("posted", |ctx| {
                     let (kind, number) = match posted.from {

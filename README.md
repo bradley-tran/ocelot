@@ -125,6 +125,10 @@ that changes something further away, the screen moves there, and `H` goes back.
 Some frames have nothing to show in a terminal, such as videos and most maps, and some sites do not allow
 others to show their pages. You then see a link with a title and an address, which opens the page by itself.
 
+A frame is loaded when it is less than two screens away. Until then there is an empty space. When you
+search, the others are loaded as well. The status bar says `Still loading` as long as one of them can have
+what you search for.
+
 ### Ads and trackers
 
 Ocelot blocks what [EasyList and EasyPrivacy](https://easylist.to) name as ads and trackers. It gets
@@ -199,7 +203,7 @@ and stored data, and it forgets everything afterwards. So nobody can see on whic
 and buttons, but you are not logged in there either. Such a frame can only send you to another page after
 you have used it, and it cannot ask you anything in the status bar. Up to 16 frames are loaded, and tiny or
 hidden ones never are. Scripts can send messages to the pages in other frames, but not look into them, even
-if they belong to the same site.
+if they belong to the same site. If such a page is not loaded yet, it gets its messages later.
 
 Images are drawn with block characters, six blocks to a cell, so they work in terminals without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws

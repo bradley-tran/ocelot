@@ -231,6 +231,18 @@ impl Grid {
         }
     }
 
+    /// Removes what a frame has shown.
+    pub fn empty_frame(&mut self, frame: Id, (cols, rows): (&Range<usize>, &Range<usize>)) {
+        let rows = self.rows.iter_mut().take(rows.end).skip(rows.start);
+        let cells = rows.flat_map(|row| row.iter_mut().take(cols.end).skip(cols.start));
+        for cell in cells.filter(|cell| cell.frame == Some(frame)) {
+            *cell = Cell {
+                frame: Some(frame),
+                ..self.blank.clone()
+            };
+        }
+    }
+
     /// Draws what a frame shows where the page has left room for it. The frame starts at the given
     /// column and row, which can be outside of what can be seen of it.
     pub fn fill_frame(

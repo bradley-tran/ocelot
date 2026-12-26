@@ -16,7 +16,7 @@ use style::values::specified::FlexWrap;
 use style::values::specified::box_::{DisplayInside, Overflow};
 
 use crate::cell_font::{CELL_H, CELL_W};
-use crate::dom::{attr, tag};
+use crate::dom::{attr, is_picture, tag};
 use crate::page::lay_out;
 use crate::paint::{Sight, border_box, height, look, text_place};
 
@@ -469,11 +469,6 @@ fn direction_change(style: &ComputedValues) -> u16 {
         DisplayInside::Grid => GRID,
         _ => 0,
     }
-}
-
-fn is_picture(node: &Node) -> bool {
-    let element = node.element_data();
-    element.is_some_and(|element| element.image_data().is_some())
 }
 
 fn clips(node: &Node) -> bool {

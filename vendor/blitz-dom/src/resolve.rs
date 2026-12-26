@@ -83,7 +83,7 @@ impl BaseDocument {
         //
         // `handle_messages` above must still run so that loaded resources are ingested and
         // this state can clear.
-        if self.has_pending_critical_resources() {
+        if self.is_render_blocked() {
             return;
         }
 

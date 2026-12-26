@@ -17,6 +17,7 @@ pub const WEB: &str = concat!(
     "(host) => { 'use strict';\n",
     include_str!("web/base.js"),
     include_str!("web/events.js"),
+    include_str!("web/canvas.js"),
     include_str!("web/nodes.js"),
     include_str!("web/elements.js"),
     include_str!("web/styles.js"),
@@ -152,6 +153,20 @@ pub fn define<'js>(
             if let Ok(url) = Url::parse(&url.0) {
                 *it.shared.base.borrow_mut() = url;
             }
+        };
+        // What a canvas of the page shows.
+        canvas = |it, id: Id, width: f64, height: f64, is_solid: bool| {
+            let sheet = it.shared.sheet(width, height, is_solid);
+            it.page.borrow_mut().add_drawing(id, &sheet);
+            sheet
+        };
+        // What an image of the page shows, if the page has got that from the given address.
+        picture = |it, id: Id, url: Text| {
+            let page = it.page.borrow();
+            let image = page.image(id)?;
+            let sources = lock(&it.shared.outbox.sources);
+            let from = sources.get(&url.0).unwrap_or(&url.0);
+            it.shared.sheet_of_image(image, from)
         };
         focus = |it, id: f64| it.focus.set(Some(id as u64));
         want_frame = |it| it.wants_frame.set(true);

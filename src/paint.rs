@@ -21,11 +21,12 @@ use style::values::specified::box_::{AlignmentBaseline, DisplayOutside};
 use style::values::specified::text::TextAlignKeyword;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
-use crate::dom::{attr, tag};
+use crate::dom::{attr, is_picture, tag};
+use crate::drawing::{Drawings, Spot, readable, scale_in};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::grid::{Grid, Id, Piece, Rgb, Style, blend};
 use crate::icons;
-use crate::picture::{Picture, Placement};
+use crate::picture::{Look, Picture, Placement};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
 
@@ -118,9 +119,13 @@ pub struct Field {
     pub takes_several: bool,
 }
 
-/// Tells whether a page's scripts do something when an element is picked. Pages without scripts
-/// have nothing that can tell.
-pub type Clickable<'a> = Option<&'a dyn Fn(&Node) -> bool>;
+/// What only pages with scripts have.
+#[derive(Clone, Copy)]
+pub struct Scripted<'a> {
+    /// Tells whether scripts do something when an element is picked.
+    pub is_clickable: &'a dyn Fn(&Node) -> bool,
+    pub drawings: &'a Drawings,
+}
 
 /// What happens when the user picks something on the page.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -143,13 +148,13 @@ pub struct Area {
 pub fn paint(
     doc: &BaseDocument,
     entered: &Entered,
-    clickable: Clickable<'_>,
+    scripted: Option<Scripted<'_>>,
     cols: usize,
 ) -> Painting {
     let mut painter = Painter {
         doc,
         entered,
-        clickable,
+        scripted,
         grid: Grid::new(cols, 0, WHITE),
         markers: Vec::new(),
         actions: Vec::new(),
@@ -225,7 +230,7 @@ fn look_at(
     clip: Rect,
     see: &mut impl FnMut(&Node, Sight),
 ) {
-    let Some((element, style)) = node.element_data().zip(node.primary_styles()) else {
+    let Some((_, style)) = node.element_data().zip(node.primary_styles()) else {
         return;
     };
     let place = border_box(node, origin);
@@ -239,7 +244,7 @@ fn look_at(
     if style.get_inherited_box().visibility == Visibility::Visible {
         see(node, Sight::Box { place, clip });
         let text = text_place(node).map(|text| (text + place.origin().to_vec2()).intersect(inside));
-        let is_thing = element.image_data().is_some() || Control::of(node).is_some();
+        let is_thing = is_picture(node) || Control::of(node).is_some();
         let thing = is_thing.then(|| place.intersect(clip));
         for seen in [text, thing].into_iter().flatten() {
             if seen.width() >= SMALLEST_ICON && seen.height() >= SMALLEST_ICON {
@@ -374,7 +379,7 @@ fn canvas_color(doc: &BaseDocument, root: &Node) -> Rgb {
 struct Painter<'a> {
     doc: &'a BaseDocument,
     entered: &'a Entered,
-    clickable: Clickable<'a>,
+    scripted: Option<Scripted<'a>>,
     grid: Grid,
     /// List markers waiting for the first line of text in their item, which sets their row.
     markers: Vec<ListMarker>,
@@ -491,7 +496,11 @@ impl<'a> Painter<'a> {
                 border_box.x1 - f64::from(inset.right),
                 border_box.y1 - f64::from(inset.bottom),
             );
-            self.image(node, content_box, clip, &style);
+            if tag(node) == "canvas" {
+                self.drawing(node, content_box, clip, &style);
+            } else {
+                self.image(node, content_box, clip, &style);
+            }
             self.control(node, border_box, content_box, clip, &style);
         }
         if matches!(
@@ -997,12 +1006,6 @@ impl<'a> Painter<'a> {
         }
         let whole = fit_object(computed.clone_object_fit(), content, natural);
         let shown = whole.intersect(content);
-        let cells = |area: Rect| {
-            (
-                cell_col(area.x0)..cell_col(area.x1),
-                cell_row(area.y0)..cell_row(area.y1),
-            )
-        };
         let (cols, rows) = cells(shown);
         let (visible_cols, visible_rows) = cells(shown.intersect(clip));
         if visible_cols.is_empty() || visible_rows.is_empty() {
@@ -1023,18 +1026,7 @@ impl<'a> Painter<'a> {
                 _ => None,
             };
             if let Some(picture) = picture {
-                let scale_x = picture.width as f64 / whole.width();
-                let scale_y = picture.height as f64 / whole.height();
-                let source = Rect::new(
-                    (shown.x0 - whole.x0) * scale_x,
-                    (shown.y0 - whole.y0) * scale_y,
-                    (shown.x1 - whole.x0) * scale_x,
-                    (shown.y1 - whole.y0) * scale_y,
-                );
-                let place = Placement { cols, rows, source };
-                picture.draw(&mut self.grid, &place, |col, row| {
-                    visible_cols.contains(&col) && visible_rows.contains(&row)
-                });
+                self.picture(&picture, whole, shown, clip, &HashSet::new());
             } else {
                 self.fill(shown.intersect(clip), IMAGE_COLOR);
                 self.label(
@@ -1051,6 +1043,91 @@ impl<'a> Painter<'a> {
                 self.grid
                     .set_image(visible_cols.clone(), visible_rows.clone(), id);
             }
+        }
+        if let Some(action) = self.action_of(node) {
+            self.grid.set_action(visible_cols, visible_rows, action);
+        }
+    }
+
+    /// Draws a picture that fills the area `whole`, as far as it is shown. Some of the cells are only
+    /// there to be behind something.
+    fn picture(
+        &mut self,
+        picture: &Picture<'_>,
+        whole: Rect,
+        shown: Rect,
+        clip: Rect,
+        behind: &HashSet<(i64, i64)>,
+    ) {
+        let scale_x = picture.width as f64 / whole.width();
+        let scale_y = picture.height as f64 / whole.height();
+        let source = Rect::new(
+            (shown.x0 - whole.x0) * scale_x,
+            (shown.y0 - whole.y0) * scale_y,
+            (shown.x1 - whole.x0) * scale_x,
+            (shown.y1 - whole.y0) * scale_y,
+        );
+        let (cols, rows) = cells(shown);
+        let (visible_cols, visible_rows) = cells(shown.intersect(clip));
+        let place = Placement { cols, rows, source };
+        picture.draw(&mut self.grid, &place, |col, row| {
+            if !visible_cols.contains(&col) || !visible_rows.contains(&row) {
+                Look::Hidden
+            } else if behind.contains(&(col, row)) {
+                Look::Behind
+            } else {
+                Look::Full
+            }
+        });
+    }
+
+    /// Shows what scripts have drawn on a canvas.
+    fn drawing(&mut self, node: &Node, content: Rect, clip: Rect, computed: &ComputedValues) {
+        let drawings = self.scripted.map(|scripted| scripted.drawings);
+        let Some(drawing) = drawings.and_then(|drawings| drawings.get(&node.id)) else {
+            return;
+        };
+        let drawing = drawing.borrow();
+        let natural = Size::new(drawing.width.into(), drawing.height.into());
+        if content.is_zero_area() || natural.is_zero_area() {
+            return;
+        }
+        let whole = fit_object(computed.clone_object_fit(), content, natural);
+        drawing.scale.set(scale_in(&drawing, whole.size()));
+        let shown = whole.intersect(content);
+        let (cols, rows) = cells(shown);
+        let (visible_cols, visible_rows) = cells(shown.intersect(clip));
+        if visible_cols.is_empty() || visible_rows.is_empty() || drawing.is_empty() {
+            return;
+        }
+        drawing
+            .rows
+            .set(Some((visible_rows.start, visible_rows.end)));
+        let texts = drawing.place(whole, &cols, &rows);
+        let behind = texts.iter().flat_map(|text| &text.cells).flat_map(|spot| {
+            let end = spot.col + char_width(spot.c).max(1) as i64;
+            (spot.col..end).map(|col| (col, spot.row))
+        });
+        let behind = behind.collect();
+        if let Some(picture) = drawing.picture() {
+            let picture = Picture::from_drawing(picture);
+            self.picture(&picture, whole, shown, clip, &behind);
+        }
+        let plain = self.text_style(computed);
+        for text in texts {
+            let around = self.start_piece();
+            for Spot { col, row, c } in text.cells {
+                if visible_cols.contains(&col) && visible_rows.contains(&row) {
+                    let style = Style {
+                        fg: readable(text.label.color, self.grid.background(col, row)),
+                        bold: text.label.is_bold,
+                        italic: text.label.is_italic,
+                        ..plain
+                    };
+                    self.write(col, row, c, style, None);
+                }
+            }
+            self.piece = around;
         }
         if let Some(action) = self.action_of(node) {
             self.grid.set_action(visible_cols, visible_rows, action);
@@ -1085,8 +1162,8 @@ impl<'a> Painter<'a> {
         while let Some(node) = current {
             let is_link = tag(node) == "a" && attr(node, "href").is_some();
             let is_clickable = || {
-                self.clickable
-                    .is_some_and(|is_clickable| is_clickable(node))
+                self.scripted
+                    .is_some_and(|scripted| (scripted.is_clickable)(node))
             };
             if is_link || forms::target(self.doc, node).is_some() || is_clickable() {
                 return Some(node);
@@ -1199,10 +1276,10 @@ impl<'a> Painter<'a> {
         let href = attr(node, "href").filter(|_| tag(node) == "a");
         let control = forms::target(self.doc, node);
         let (id, action) = match (href, control) {
-            _ if let Some(is_clickable) = self.clickable => {
+            _ if let Some(scripted) = self.scripted => {
                 let kind = control.and_then(|control| Control::of(self.doc.get_node(control)?));
                 let is_field = matches!(kind, Some(Control::Text { .. } | Control::Select));
-                if href.is_none() && control.is_none() && !is_clickable(node) {
+                if href.is_none() && control.is_none() && !(scripted.is_clickable)(node) {
                     return None;
                 }
                 let action = if is_field { Action::Use } else { Action::Click };
@@ -1386,6 +1463,14 @@ fn columns(
             (col, c)
         })
     })
+}
+
+/// The columns and rows of an area.
+fn cells(area: Rect) -> (Range<i64>, Range<i64>) {
+    (
+        cell_col(area.x0)..cell_col(area.x1),
+        cell_row(area.y0)..cell_row(area.y1),
+    )
 }
 
 fn cell_col(x: f64) -> i64 {

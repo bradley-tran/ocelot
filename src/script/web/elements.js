@@ -194,7 +194,76 @@ hide(MathMLElement.prototype, everyElement);
 handlers(MathMLElement.prototype, NODE_EVENTS);
 expose({ HTMLUnknownElement, SVGElement, MathMLElement });
 const svgClasses = new Map();
+/** The steps that `transform` can have in SVG. Their places are their numbers for scripts. */
+const SVG_STEPS = ["", "matrix", "translate", "scale", "rotate", "skewX", "skewY"];
+const STEP = Symbol("step"), STEP_LIST = Symbol("list of steps");
+class SVGTransform {
+  constructor() { hide(this, { [STEP]: ["matrix", 1, 0, 0, 1, 0, 0], [STEP_LIST]: null }); }
+  get type() { return SVG_STEPS.indexOf(this[STEP][0]); }
+  get angle() { return ["rotate", "skewX", "skewY"].includes(this[STEP][0]) ? this[STEP][1] : 0; }
+  get matrix() {
+    const [kind, ...numbers] = this[STEP], [first = 0, x = 0, y = 0] = numbers;
+    if (kind === "matrix") return new DOMMatrix(numbers);
+    if (kind === "rotate") return new DOMMatrix().translate(x, y).rotate(first).translate(-x, -y);
+    return new DOMMatrix()[kind](...numbers);
+  }
+  setMatrix(matrix) { const { a, b, c, d, e, f } = matrix; setStep(this, ["matrix", a, b, c, d, e, f]); }
+  setTranslate(x, y) { setStep(this, ["translate", +x, +y]); }
+  setScale(x, y) { setStep(this, ["scale", +x, +y]); }
+  setRotate(angle, x = 0, y = 0) { setStep(this, ["rotate", +angle, +x, +y]); }
+  setSkewX(angle) { setStep(this, ["skewX", +angle]); }
+  setSkewY(angle) { setStep(this, ["skewY", +angle]); }
+}
+const setStep = (made, step) => { made[STEP] = step; made[STEP_LIST]?.write(); };
+const newStep = (step) => { const made = new SVGTransform(); made[STEP] = step; return made; };
+/** What `transform.baseVal` gives: the steps in the attribute of an element, which follows them. */
+class SVGTransformList {
+  #el; #text = null; #steps = [];
+  constructor(el) { this.#el = el; }
+  #read() {
+    const text = host.attr(this.#el[ID], "transform") ?? "";
+    if (text === this.#text) return this.#steps;
+    this.#text = text;
+    const steps = text.matchAll(/(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^)]*)\)/g);
+    this.#steps = [...steps].map(([, kind, numbers]) => this.#own(newStep([kind, ...(numbers.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) ?? []).map(Number)])));
+    return this.#steps;
+  }
+  #own(step) { step[STEP_LIST] = this; return step; }
+  #change(at, count, ...steps) {
+    const all = this.#read();
+    if (at < 0 || at + count > all.length) throw new DOMException("There is no such step", "IndexSizeError");
+    const gone = all.splice(at, count, ...steps.map((step) => this.#own(step)));
+    this.write();
+    return gone;
+  }
+  write() {
+    this.#text = this.#steps.map(({ [STEP]: [kind, ...numbers] }) => `${kind}(${numbers.join(" ")})`).join(" ");
+    setAttr(this.#el, "transform", this.#text);
+  }
+  get numberOfItems() { return this.#read().length; }
+  get length() { return this.#read().length; }
+  getItem(at) { const step = this.#read()[at]; if (!step) throw new DOMException("There is no such step", "IndexSizeError"); return step; }
+  clear() { this.#change(0, this.length); }
+  initialize(step) { this.#change(0, this.length, step); return step; }
+  appendItem(step) { this.#change(this.length, 0, step); return step; }
+  insertItemBefore(step, at) { this.#change(Math.min(at, this.length), 0, step); return step; }
+  replaceItem(step, at) { this.#change(at, 1, step); return step; }
+  removeItem(at) { return this.#change(at, 1)[0]; }
+  createSVGTransformFromMatrix(matrix) { const made = new SVGTransform(); made.setMatrix(matrix); return made; }
+  consolidate() {
+    if (!this.length) return null;
+    const whole = this.#read().reduce((all, step) => all.multiply(step.matrix), new DOMMatrix());
+    return this.initialize(this.createSVGTransformFromMatrix(whole));
+  }
+  *[Symbol.iterator]() { yield* this.#read(); }
+}
+SVG_STEPS.forEach((kind, number) => { hide(SVGTransform, { [`SVG_TRANSFORM_${kind.toUpperCase() || "UNKNOWN"}`]: number }); });
+expose({ SVGTransform, SVGTransformList });
 class SVGGraphicsElement extends SVGElement {
+  get transform() { const list = keep(this, "steps", () => new SVGTransformList(this)); return { baseVal: list, animVal: list }; }
+  createSVGTransform() { return new SVGTransform(); }
+  createSVGTransformFromMatrix(matrix) { const made = new SVGTransform(); made.setMatrix(matrix); return made; }
+  createSVGMatrix() { return new DOMMatrix(); }
   getBBox() { const { x, y, width, height } = OWN.getBoundingClientRect.call(this); return new DOMRect(x, y, width, height); }
   getCTM() { return new DOMMatrix(); }
   getScreenCTM() { return new DOMMatrix(); }
@@ -358,18 +427,72 @@ reflect(HTMLImageElement, "maybe", "crossOrigin");
 reflect(HTMLImageElement, "flag", "isMap");
 const sizeOf = (el, name, index) => {
   const number = parseInt(host.attr(el[ID], name), 10);
-  return Number.isNaN(number) ? Math.round(host.rect(el[ID])[index + 2] ?? 0) : number;
+  if (!Number.isNaN(number)) return number;
+  if (el[NAME] === "img" && !host.is_shown(el[ID])) return index ? el.naturalHeight : el.naturalWidth;
+  return Math.round(host.rect(el[ID])[index + 2] ?? 0);
 };
 const givenSize = { get width() { return sizeOf(this, "width", 0); }, set width(value) { setAttr(this, "width", value); }, get height() { return sizeOf(this, "height", 1); }, set height(value) { setAttr(this, "height", value); } };
 hide(HTMLImageElement.prototype, givenSize);
 hide(HTMLImageElement.prototype, {
   get complete() { return this[HAS_LOADED] !== false; },
-  get naturalWidth() { return host.image_size(this[ID])?.[0] ?? (this[HAS_LOADED] === true ? 1 : 0); },
-  get naturalHeight() { return host.image_size(this[ID])?.[1] ?? (this[HAS_LOADED] === true ? 1 : 0); },
+  get naturalWidth() { return naturalSize(this, 0); },
+  get naturalHeight() { return naturalSize(this, 1); },
   get currentSrc() { return this.src; },
   get x() { return this.offsetLeft; }, get y() { return this.offsetTop; },
   decode() { return Promise.resolve(); },
 });
+const PICTURE = Symbol("picture"), IS_BROKEN = Symbol("is broken");
+/**
+ * Whether the page uses pictures that it does not show. Most pages only load these ahead of time, so
+ * they are not loaded until a script draws or measures one.
+ */
+let usesPictures = false;
+const isAllowed = (el) => (host.attr(el[ID], "crossorigin") ?? null) !== null;
+/** How to ask for a picture outside of the page. With permission, scripts can also read its pixels. */
+const pictureRequest = (el, url) => ["GET", url, [], null, isAllowed(el) ? "data" : "image", /^use-credentials$/i.test(el.crossOrigin ?? "") ? "include" : "same-origin", "default"];
+/** Reads a picture. One that came with permission counts as the page's own. */
+const readPicture = (el, bytes, from) => host.read_picture(bytes, isAllowed(el) ? "" : from) ?? null;
+const localPicture = (url) => { const file = localFile(url); return file && (host.read_picture(file[BYTES], "") ?? null); };
+/** What an `<img>` shows as something to draw. Gets it now if nobody has until now. */
+const pictureOf = (el) => {
+  const src = host.attr(el[ID], "src") ?? null, url = src === null ? "" : address(src);
+  const known = el[PICTURE];
+  if (known?.url === url && known.sheet !== undefined) return known.sheet;
+  if (el[HAS_LOADED] !== true) return null;
+  const isShown = host.is_shown(el[ID]);
+  let sheet = isShown ? host.picture(el[ID], url) ?? null : null;
+  const isGood = sheet && !(isAllowed(el) && host.is_foreign(sheet));
+  if (!isGood && src !== null && (!isShown || sheet)) {
+    usesPictures = true;
+    if (/^(blob|data):/.test(url)) sheet = localPicture(url);
+    else {
+      const [error, status, from, , buffer] = host.fetch_now(...pictureRequest(el, url));
+      if (!error && status >= 200 && status < 300) sheet = readPicture(el, new Uint8Array(buffer), from);
+    }
+  }
+  hide(el, { [PICTURE]: { url, sheet } });
+  return sheet;
+};
+/** Gets a picture outside of the page, and tells the element how that went. */
+const loadPicture = (el, url) => {
+  const wish = { url, sheet: undefined };
+  hide(el, { [PICTURE]: wish });
+  const done = (sheet) => {
+    if (el[PICTURE] !== wish) return;
+    wish.sheet = sheet;
+    partDone(el, sheet !== null);
+  };
+  if (/^(blob|data):/.test(url)) later(() => done(localPicture(url)));
+  else startRequest(...pictureRequest(el, url), (error, answer) => done(!error && answer.status >= 200 && answer.status < 300 ? readPicture(el, answer.bytes, answer.url) : null));
+};
+const naturalSize = (el, index) => {
+  const size = host.image_size(el[ID]);
+  if (size) return size[index];
+  if (el[HAS_LOADED] !== true || el[IS_BROKEN]) return 0;
+  if (host.is_shown(el[ID])) return 1;
+  const sheet = pictureOf(el);
+  return sheet ? host.sheet_size(sheet)[index] : 0;
+};
 const HTMLIFrameElement = elementKind("HTMLIFrameElement", "iframe frame");
 reflect(HTMLIFrameElement, "url", "src");
 reflect(HTMLIFrameElement, "text", "srcdoc name width height allow loading referrerPolicy frameBorder scrolling");
@@ -381,6 +504,7 @@ hide(HTMLIFrameElement.prototype, { get contentWindow() { return null; }, get co
 const awaitedParts = new Map();
 const partDone = (el, isGood) => {
   el[HAS_LOADED] = true;
+  hide(el, { [IS_BROKEN]: !isGood });
   dispatch(el, new Event(isGood ? "load" : "error"));
 };
 /** Tells an element when what it shows or uses has arrived. */
@@ -398,7 +522,10 @@ const loadPart = (el) => {
     const src = host.attr(el[ID], "src") ?? null;
     if (src === null && !el.hasAttribute("srcset")) return;
     url = src === null ? null : address(src);
-    if (!host.is_shown(el[ID])) url = null;
+    if (!host.is_shown(el[ID])) {
+      if (url !== null && (usesPictures || /^(blob|data):/.test(url))) { el[HAS_LOADED] = false; return loadPicture(el, url); }
+      url = null;
+    }
   } else if (name === "style") scopeStyle(el);
   el[HAS_LOADED] = false;
   const state = url === null ? 2 : host.part_state(url);
@@ -413,8 +540,12 @@ const checkParts = (url, isGood) => {
   awaitedParts.delete(url);
   for (const el of all ?? []) partDone(el, isGood);
 };
-const NOTICED = new Set(["src", "href", "srcset", "open"]);
+const NOTICED = new Set(["src", "href", "srcset", "open", "width", "height"]);
 const attrChanged = (el, name, value) => {
+  if (name === "width" || name === "height") {
+    if (el[NAME] === "canvas") emptyCanvas(el);
+    return;
+  }
   if (name === "open") {
     if (el[NAME] !== "details") return;
     const [oldState, newState] = value === null ? ["open", "closed"] : ["closed", "open"];
@@ -430,40 +561,46 @@ const attrChanged = (el, name, value) => {
 const HTMLCanvasElement = elementKind("HTMLCanvasElement", "canvas");
 reflect(HTMLCanvasElement, "number", "width", 300);
 reflect(HTMLCanvasElement, "number", "height", 150);
-/** Lets pages draw without showing it, since most of them only decorate. */
 class CanvasRenderingContext2D { constructor() { illegal(); } }
-const gradient = { addColorStop() {} };
-const drawing = {
-  measureText(text) { return { width: String(text).length * 8, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2, fontBoundingBoxAscent: 8, fontBoundingBoxDescent: 2, actualBoundingBoxLeft: 0, actualBoundingBoxRight: String(text).length * 8 }; },
-  createLinearGradient() { return gradient; }, createRadialGradient() { return gradient; }, createConicGradient() { return gradient; }, createPattern() { return null; },
-  createImageData(width, height) { return new ImageData(width, height); },
-  getImageData(x, y, width, height) { return new ImageData(width, height); },
-  getLineDash() { return []; }, getTransform() { return new DOMMatrix(); }, isPointInPath() { return false; }, isPointInStroke() { return false; },
-  getContextAttributes() { return {}; },
+canDraw(CanvasRenderingContext2D);
+expose({ CanvasRenderingContext2D });
+const canvasSize = (el) => [Math.max(0, el.width), Math.max(0, el.height)];
+/** Setting the size of a canvas empties it, also if it stays the same. */
+const emptyCanvas = (el) => {
+  if (!el[KEPT]?.sheet) return;
+  host.resize_sheet(el[KEPT].sheet, ...canvasSize(el));
+  if (el[KEPT].pen) startPen(el[KEPT].pen);
 };
-for (const name of "arc arcTo beginPath bezierCurveTo clearRect clip closePath drawImage ellipse fill fillRect fillText lineTo moveTo putImageData quadraticCurveTo rect reset resetTransform restore rotate roundRect save scale setLineDash setTransform stroke strokeRect strokeText transform translate drawFocusIfNeeded".split(" ")) drawing[name] = () => {};
-hide(CanvasRenderingContext2D.prototype, drawing);
-class ImageData {
-  constructor(first, second, third) {
-    const isMade = typeof first === "number";
-    this.width = isMade ? first : second;
-    this.height = isMade ? second : third ?? first.length / 4 / second;
-    this.data = isMade ? new Uint8ClampedArray(Math.max(0, first * second * 4)) : first;
-    this.colorSpace = "srgb";
-  }
+for (const name of ["width", "height"]) {
+  const { get, set } = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, name);
+  Object.defineProperty(HTMLCanvasElement.prototype, name, {
+    get, configurable: true, enumerable: true,
+    // Many do this for each picture of an animation. The page does not have to be laid out again then.
+    set(value) { if (host.attr(this[ID], name) === String(Math.trunc(Number(value)) || 0)) emptyCanvas(this); else set.call(this, value); },
+  });
 }
-class Path2D { addPath() {} }
-for (const name of ["arc", "arcTo", "bezierCurveTo", "closePath", "ellipse", "lineTo", "moveTo", "quadraticCurveTo", "rect", "roundRect"]) hide(Path2D.prototype, { [name]() {} });
-expose({ CanvasRenderingContext2D, ImageData, Path2D, CanvasGradient: emptyClass("CanvasGradient"), CanvasPattern: emptyClass("CanvasPattern") });
 hide(HTMLCanvasElement.prototype, {
-  getContext(kind) {
-    if (kind !== "2d") return null;
-    return keep(this, "context", () => Object.assign(Object.create(CanvasRenderingContext2D.prototype), { canvas: this, fillStyle: "#000000", strokeStyle: "#000000", font: "10px sans-serif", globalAlpha: 1, lineWidth: 1, textAlign: "start", textBaseline: "alphabetic", globalCompositeOperation: "source-over" }));
+  get [SHEET]() { return keep(this, "sheet", () => host.canvas(this[ID], ...canvasSize(this), false)); },
+  [FIND_SCALE]() { host.find_scale(this[ID]); },
+  getContext(kind, options) {
+    if (kind === "bitmaprenderer") return this[KEPT]?.pen ? null : keep(this, "bitmaps", () => makeBitmapRenderer(this));
+    if (kind !== "2d" || this[KEPT]?.bitmaps) return null;
+    const isSolid = options?.alpha === false;
+    if (isSolid && !this[KEPT]?.pen) keep(this, "sheet", () => host.canvas(this[ID], ...canvasSize(this), true));
+    return keep(this, "pen", () => makePen(CanvasRenderingContext2D, this, isSolid));
   },
-  toDataURL() { return "data:,"; },
-  toBlob(callback) { later(() => callback(null)); },
+  toDataURL(kind, quality) {
+    const file = fileOf(this, kind, quality);
+    return file ? dataUrlOf(file) : "data:,";
+  },
+  toBlob(callback, kind, quality) {
+    const file = fileOf(this, kind, quality);
+    later(() => callback(file));
+  },
   captureStream() { throw new DOMException("There is no video", "NotSupportedError"); },
 });
+hide(HTMLImageElement.prototype, { get [SHEET]() { return pictureOf(this); } });
+
 const HTMLMediaElement = elementKind("HTMLMediaElement", "");
 reflect(HTMLMediaElement, "url", "src");
 reflect(HTMLMediaElement, "text", "preload");
@@ -481,7 +618,7 @@ for (const [name, value] of Object.entries({ volume: 1, currentTime: 0, playback
 }
 const HTMLVideoElement = elementKind("HTMLVideoElement", "video", HTMLMediaElement);
 hide(HTMLVideoElement.prototype, givenSize);
-hide(HTMLVideoElement.prototype, { get videoWidth() { return 0; }, get videoHeight() { return 0; }, requestVideoFrameCallback() { return 0; }, cancelVideoFrameCallback() {} });
+hide(HTMLVideoElement.prototype, { [SHEET]: null, get videoWidth() { return 0; }, get videoHeight() { return 0; }, requestVideoFrameCallback() { return 0; }, cancelVideoFrameCallback() {} });
 reflect(HTMLVideoElement, "url", "poster");
 reflect(HTMLVideoElement, "flag", "playsInline");
 elementKind("HTMLAudioElement", "audio", HTMLMediaElement);

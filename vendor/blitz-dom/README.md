@@ -32,6 +32,9 @@ What is different from the original:
   paper. The attribute `ocelot-parts` says how, and `src/mutator.rs` notices when it changes. Cells that
   are in more than one part have `SpecialElementData::CopyOf` in `src/node/element.rs`, and Ocelot draws
   them again there.
+- `stop_waiting_for_critical_resources` in `src/document.rs` ends the time in which nothing is laid out
+  because stylesheets are missing. The original also waits for those that scripts add later, and until
+  then everything is 0 pixels wide for scripts. Other browsers only wait for the ones of the page itself.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a
 new copy with the same changes, unless it does this itself. These tests fail without them:
@@ -41,4 +44,5 @@ new copy with the same changes, unless it does this itself. These tests fail wit
 `what_boxes_cut_off_does_not_make_pages_longer`,
 `the_height_of_a_page_follows_what_boxes_cut_off`, `rows_do_not_need_a_table`,
 `scripts_can_change_rows_without_a_table`, `wide_tables_are_split_like_on_paper`,
-`split_tables_keep_cells_that_span_others` and `scripts_can_change_tables_that_are_too_wide`.
+`split_tables_keep_cells_that_span_others`, `scripts_can_change_tables_that_are_too_wide` and
+`areas_stay_open_while_scripts_add_styles`.

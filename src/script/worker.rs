@@ -18,6 +18,7 @@ const WEB: &str = concat!(
     "(host) => { 'use strict';\n",
     include_str!("web/base.js"),
     include_str!("web/events.js"),
+    include_str!("web/canvas.js"),
     include_str!("web/network.js"),
     include_str!("web/tools.js"),
     include_str!("web/programs.js"),

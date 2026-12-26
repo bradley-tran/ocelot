@@ -18,8 +18,9 @@ use rquickjs::{
     Array, CatchResultExt, Context, Ctx, Error, Exception, FromJs, Function, IntoJs, Module,
     Object, Persistent, Result, Runtime, TypedArray, Value,
 };
-use url::Url;
+use url::{Origin, Url};
 
+use super::canvas;
 use super::crew::{Crew, Job, News, PAGE, Parcel, Status, Word, lock};
 use super::document::Text;
 use super::news::answer_values;
@@ -27,6 +28,7 @@ use super::packing::Packing;
 use super::programs::{self, Programs};
 use super::stream::Stream;
 use crate::charset::{self, Charset};
+use crate::drawing::Memory;
 use crate::net::{decode_data, for_layout};
 use crate::page::guarded;
 use crate::wire::{
@@ -46,6 +48,8 @@ pub struct Outbox {
     waiting: Mutex<HashMap<u32, Waiting>>,
     /// The stylesheets and images that the page has asked for, and how that went.
     pub parts: Mutex<HashMap<String, Option<bool>>>,
+    /// Where those of them came from that the servers have sent elsewhere.
+    pub sources: Mutex<HashMap<String, String>>,
 }
 
 enum Waiting {
@@ -73,6 +77,7 @@ impl Outbox {
             is_finishing: AtomicBool::new(false),
             waiting: Mutex::default(),
             parts: Mutex::default(),
+            sources: Mutex::default(),
         }
     }
 
@@ -117,11 +122,20 @@ impl NetProvider for Resources {
         let Some(fetch) = for_layout(request) else {
             return handler.error(url, "fonts are of no use here".into());
         };
-        if address.scheme() == "data" {
-            let data = decode_data(&address);
+        let data = match address.scheme() {
+            "data" => Some(decode_data(&address).map(|(_, body)| body)),
+            // The page has made these itself.
+            "blob" => {
+                let file = self.0.crew.file(&url);
+                let body = file.map(|(_, body)| body.to_vec());
+                Some(body.ok_or_else(|| "this file is gone".into()))
+            }
+            _ => None,
+        };
+        if let Some(data) = data {
             lock(&self.0.parts).insert(url.clone(), Some(data.is_ok()));
             match data {
-                Ok((_, body)) => handler.bytes(url, body.into()),
+                Ok(body) => handler.bytes(url, body.into()),
                 Err(error) => handler.error(url, error),
             }
             return;
@@ -207,6 +221,10 @@ pub struct Shared {
     /// Short names for modules, from the page's import maps.
     pub imports: RefCell<Vec<(String, String)>>,
     pub base: RefCell<Url>,
+    /// The site that the scripts belong to.
+    pub origin: Origin,
+    /// The memory of canvases and the like.
+    pub drawings: Memory,
     /// The connections that stay open, by their number.
     pub lines: RefCell<HashMap<u32, Line>>,
     /// The answers that scripts get in parts, by the number of the request.
@@ -260,7 +278,9 @@ impl Shared {
             was_stopped: Cell::new(false),
             modules: RefCell::default(),
             imports: RefCell::default(),
+            origin: base.origin(),
             base: RefCell::new(base),
+            drawings: Memory::default(),
             lines: RefCell::default(),
             arriving: RefCell::default(),
             web: RefCell::new(None),
@@ -409,6 +429,9 @@ impl Shared {
                 lock(&self.outbox.parts).insert(url.clone(), Some(is_good));
                 match result {
                     Ok(answer) => {
+                        if answer.url != url {
+                            lock(&self.outbox.sources).insert(url.clone(), answer.url.clone());
+                        }
                         handler.bytes(answer.url.clone(), usable_part(answer, self.charset));
                     }
                     Err(error) => handler.error(url.clone(), error),
@@ -1124,6 +1147,7 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
     set("decoder", Function::new(ctx.clone(), decoder)?)?;
     set("packing", Function::new(ctx.clone(), packing)?)?;
     programs::define(ctx, host, shared)?;
+    canvas::define(ctx, host, shared)?;
     set(
         "random",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, count: usize| {
@@ -1275,6 +1299,7 @@ fn wanted<'js>(ctx: &Ctx<'js>, args: Vec<Value<'js>>) -> Result<Fetch> {
     }
     let (purpose, kind) = match text(next())?.as_str() {
         "script" => (Purpose::Part, Kind::Script),
+        "image" => (Purpose::Part, Kind::Image),
         "notice" => (Purpose::Notice, Kind::Notice),
         _ => (Purpose::Data, Kind::Data),
     };

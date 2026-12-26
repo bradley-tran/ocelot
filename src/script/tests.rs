@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blitz_dom::NodeId;
 use url::Url;
@@ -17,6 +17,7 @@ use crate::wire::{
     MOST_UNREAD, More, SocketMessage, SocketNews, Start, ToPage, Typed, Upload, View,
 };
 
+mod canvas;
 mod packing;
 mod programs;
 mod scroll;
@@ -216,7 +217,9 @@ impl Running {
     /// Waits until the page has stopped changing.
     fn settle(&mut self) {
         self.is_settled = false;
+        let start = Instant::now();
         while !self.is_settled {
+            assert!(start.elapsed() < Duration::from_secs(60), "never settles");
             self.next();
         }
     }
@@ -1329,6 +1332,26 @@ fn scripts_can_read_every_character_set() {
         "да",
     ];
     assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn scripts_can_move_parts_of_drawings() {
+    let log = js("
+        const g = document.createElementNS('http://www.w3.org/2000/svg', 'g'), list = g.transform.baseVal;
+        g.setAttribute('transform', 'translate(10 -2.5),rotate(90, 1, 1) scale(2)');
+        console.log(list.numberOfItems, [...list].map((step) => step.type).join(), list.getItem(1).angle);
+        const { a, b, e, f } = list.consolidate().matrix;
+        console.log([a, b, e, f].map(Math.round).join(), g.getAttribute('transform').slice(0, 7));
+        list.clear();
+        const step = list.createSVGTransformFromMatrix(new DOMMatrix());
+        list.appendItem(step); step.setTranslate(3, 4);
+        console.log(g.getAttribute('transform'), list.numberOfItems, step.type === SVGTransform.SVG_TRANSFORM_TRANSLATE);
+        try { list.removeItem(5); } catch (e) { console.log(e.name); }
+    ");
+    assert_eq!(
+        log,
+        "3 2,4,3 90\n0,2,12,-2 matrix(\ntranslate(3 4) 1 true\nIndexSizeError"
+    );
 }
 
 #[test]

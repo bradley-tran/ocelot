@@ -226,7 +226,7 @@ fn scripts_can_move_things_sideways() {
 }
 
 #[test]
-fn areas_stay_open_while_styles_arrive() {
+fn areas_stay_open_while_scripts_add_styles() {
     let mut page = app("<button onclick='add()'>add</button><script>
         const foot = document.querySelector('footer');
         foot.append(document.querySelector('button'));
@@ -235,6 +235,8 @@ fn areas_stay_open_while_styles_arrive() {
             link.rel = 'stylesheet'; link.href = '/held.css';
             document.head.append(link);
             row1.textContent = 'changed';
+            // Browsers do not wait for these stylesheets either.
+            console.log(row1.offsetHeight, main.scrollTop);
         };
     </script>");
     scroll_to(&mut page, 40);
@@ -247,14 +249,11 @@ fn areas_stay_open_while_styles_arrive() {
             break fetch.id;
         }
     };
-    // Nothing can be laid out now, so the page should not be drawn either.
-    page.page
-        .set_read_timeout(Some(Duration::from_millis(400)))
-        .unwrap();
-    assert!(wire::read::<FromPage>(&mut page.page).is_err());
-    page.page
-        .set_read_timeout(Some(Duration::from_secs(12)))
-        .unwrap();
+    while !page.text().contains("changed") {
+        page.next();
+    }
+    assert_eq!(page.view().painting.grid.height(), 64);
+    assert_eq!(page.log.pop().unwrap(), "log: 16 640");
     page.tell(ToPage::Answer {
         id,
         result: Ok(Answer {

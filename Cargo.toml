@@ -18,6 +18,8 @@ chardetng = "1"
 cookie_store = "0.22"
 crc32fast = "1"
 crossterm = "0.29"
+# Reads the colors that scripts draw with. Blitz and stylo need it for all other styles.
+cssparser = "0.38"
 data-url = "0.3"
 encoding_rs = { version = "0.8", features = ["serde"] }
 flate2 = "1"
@@ -39,6 +41,7 @@ serde = { version = "1", features = ["derive"] }
 stylo = "0.26"
 stylo_dom = "0.26"
 stylo_static_prefs = "0.26"
+stylo_traits = "0.26"
 taffy = { version = "0.17", default-features = false }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false }

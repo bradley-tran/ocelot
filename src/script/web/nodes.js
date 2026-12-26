@@ -770,11 +770,7 @@ class DOMRectReadOnly {
   static fromRect({ x, y, width, height } = {}) { return new this(x, y, width, height); }
 }
 class DOMRect extends DOMRectReadOnly {}
-class DOMPointReadOnly { constructor(x = 0, y = 0, z = 0, w = 1) { Object.assign(this, { x, y, z, w }); } }
-class DOMPoint extends DOMPointReadOnly {}
-class DOMMatrixReadOnly { constructor() { Object.assign(this, { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0, m11: 1, m12: 0, m21: 0, m22: 1, m41: 0, m42: 0, is2D: true, isIdentity: true }); } }
-class DOMMatrix extends DOMMatrixReadOnly {}
-expose({ DOMRectReadOnly, DOMRect, DOMPointReadOnly, DOMPoint, DOMMatrixReadOnly, DOMMatrix, WebKitCSSMatrix: DOMMatrix });
+expose({ DOMRectReadOnly, DOMRect, WebKitCSSMatrix: DOMMatrix });
 
 // === Walking through the page ===
 const NodeFilter = { SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_FRAGMENT: 1024, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 };

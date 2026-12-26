@@ -224,4 +224,11 @@ Databases (IndexedDB) stay when you close a page, so sites can keep a login or a
 have the same site open in several windows, they take turns when they change something. Pages that you
 open from your own disk only have their databases until they are closed.
 
-What scripts cannot use yet includes canvas and video.
+What scripts draw (canvas) is shown like a picture, such as charts, maps and small games. The texts in it
+become real text of the terminal, so that you can read the numbers beside a chart. If two of them need the
+same place, the one that was drawn last gets it. Thin lines are made stronger, because they would hardly
+be visible in blocks of this size. As in other browsers, a page cannot read what it has drawn with the
+pictures of another site, unless that site allows it. Shadows, blurring and 3D (WebGL) are left out, and
+so are the texts when a page saves its drawing as a file.
+
+What scripts cannot use yet includes video.

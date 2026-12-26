@@ -123,6 +123,7 @@ const start = async () => {
     const check = () => { if (host.has_styles()) resolve(); else setTimer(check, 10, false, []); };
     check();
   }));
+  host.start_layout();
   const extra = Promise.all(whenever.map(run));
   for (const job of first) await run(job);
   changeReadiness("interactive");

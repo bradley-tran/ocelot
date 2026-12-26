@@ -437,6 +437,8 @@ pub struct BaseDocument {
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
     pub(crate) pending_critical_resources: HashSet<usize>,
+    /// Whether styles and layout wait for those.
+    pub(crate) waits_for_critical_resources: bool,
 
     // Service providers
     /// Network provider. Can be used to fetch assets.
@@ -615,6 +617,7 @@ impl BaseDocument {
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
+            waits_for_critical_resources: true,
             controls_to_form: HashMap::new(),
             net_provider,
             navigation_provider,
@@ -1752,6 +1755,18 @@ impl BaseDocument {
     /// Whether the Document has pending requests for "critical" resources (that should block rendering)
     pub fn has_pending_critical_resources(&self) -> bool {
         !self.pending_critical_resources.is_empty()
+    }
+
+    /// From now on, styles and layout don't wait for "critical" resources. This is for when the
+    /// stylesheets of the document itself have loaded: those that scripts insert don't block
+    /// rendering.
+    pub fn stop_waiting_for_critical_resources(&mut self) {
+        self.waits_for_critical_resources = false;
+    }
+
+    /// Whether resolving does nothing because of missing "critical" resources
+    pub fn is_render_blocked(&self) -> bool {
+        self.waits_for_critical_resources && self.has_pending_critical_resources()
     }
 
     pub fn load_resource(&mut self, res: ResourceLoadResponse) {

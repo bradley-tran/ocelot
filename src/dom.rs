@@ -16,6 +16,15 @@ pub fn tag(node: &Node) -> &str {
         .map_or("", |element| &*element.name.local)
 }
 
+/// Marks canvases that scripts have drawn on.
+pub const DRAWN: &str = "ocelot-drawn";
+
+/// Whether an element shows a picture.
+pub fn is_picture(node: &Node) -> bool {
+    let element = node.element_data();
+    element.is_some_and(|element| element.image_data().is_some()) || attr(node, DRAWN).is_some()
+}
+
 /// The element and everything inside it, in page order.
 pub fn inside(doc: &BaseDocument, node: NodeId) -> impl Iterator<Item = &Node> {
     TreeTraverser::new_with_root(doc, node).filter_map(|id| doc.get_node(id))

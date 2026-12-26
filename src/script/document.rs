@@ -26,14 +26,16 @@ use url::Url;
 
 use crate::cell_font::CELL_H;
 use crate::charset::Charset;
-use crate::dom::{around, attr, inside, tag};
+use crate::dom::{DRAWN, around, attr, inside, tag};
+use crate::drawing::{Drawings, Memory, scale_in};
 use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
 use crate::page::{guarded, lay_out, viewport};
-use crate::paint::{self, Painting};
+use crate::paint::{self, Painting, Scripted};
 use crate::unfold::Unfolded;
 use crate::wire::{FileWish, Upload};
 
+use super::canvas::Sheet;
 use super::engine::bytes_of;
 use super::scroll::Areas;
 use super::stage::Stage;
@@ -158,13 +160,21 @@ pub struct Document {
     loose: HashSet<NodeId>,
     /// How many of these there were after the last cleaning up.
     in_use: usize,
+    /// What scripts have drawn on canvases.
+    drawings: Drawings,
+    /// The memory of everything that they have drawn, and how much of it was in use after the last
+    /// cleaning up.
+    memory: (Memory, usize),
+    /// Whether one of them has changed that the user can see now, and whether another one has.
+    has_new_drawing: bool,
+    has_hidden_drawing: bool,
     /// Whether the last layout may be out of date.
     is_stale: bool,
     /// What [`float_places`] gave at the last drawing.
     float_places: Vec<u64>,
     /// How long the page is, if someone has asked since the last layout.
     height: Option<f64>,
-    /// Whether the user may be looking at something that is out of date.
+    /// Whether anything but the drawings has changed since the page was last drawn.
     pub has_changed: bool,
     /// Which row of the last drawing is at the top of the screen.
     row: usize,
@@ -177,7 +187,7 @@ pub struct Document {
 }
 
 impl Document {
-    pub fn new(mut doc: BaseDocument, charset: Charset) -> Self {
+    pub fn new(mut doc: BaseDocument, charset: Charset, memory: Memory) -> Self {
         // Scripts often measure something after each change, which is only bearable if that does
         // not lay out the whole page again.
         doc.set_incremental_layout(true);
@@ -192,6 +202,10 @@ impl Document {
             listening: HashSet::new(),
             loose: HashSet::new(),
             in_use: 0,
+            drawings: Drawings::new(),
+            memory: (memory, 0),
+            has_new_drawing: false,
+            has_hidden_drawing: false,
             is_stale: true,
             float_places: Vec::new(),
             height: None,
@@ -225,13 +239,6 @@ impl Document {
         !self.doc.has_pending_critical_resources()
     }
 
-    /// Whether drawing the page now would change open areas and the like back. Nothing can be laid out
-    /// while a stylesheet is on its way.
-    pub fn needs_styles(&self) -> bool {
-        let is_open = !self.areas.list.is_empty() || !self.areas.moved.is_empty();
-        is_open && !self.has_styles()
-    }
-
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.doc.set_viewport(viewport(cols, rows));
         self.touch();
@@ -242,8 +249,8 @@ impl Document {
         if self.is_stale {
             self.mark_replaced();
             lay_out(&mut self.doc);
-            // It does nothing while stylesheets are missing.
-            self.is_stale = self.doc.has_pending_critical_resources();
+            // It does nothing while the page's own stylesheets are missing.
+            self.is_stale = self.doc.is_render_blocked();
         }
     }
 
@@ -316,13 +323,21 @@ impl Document {
             page.wrap_beside_floats();
             page.is_stale = false;
             page.has_changed = false;
+            (page.has_new_drawing, page.has_hidden_drawing) = (false, false);
+            for drawing in page.drawings.values() {
+                drawing.borrow_mut().is_new = false;
+            }
             let mut unfolded = Unfolded::new(&mut page.doc);
             let mut clickable = HashSet::new();
             if let Some(root) = page.doc.try_root_element() {
                 page.find_clickable(root, false, &mut clickable);
             }
             let is_clickable = |node: &Node| clickable.contains(&node.id);
-            let painting = paint::paint(&page.doc, &page.entered, Some(&is_clickable), cols);
+            let scripted = Scripted {
+                is_clickable: &is_clickable,
+                drawings: &page.drawings,
+            };
+            let painting = paint::paint(&page.doc, &page.entered, Some(scripted), cols);
             unfolded.undo(&mut page.doc);
             let row = page.find_row(unfolded, painting.grid.height());
             (painting, row)
@@ -356,6 +371,7 @@ impl Document {
             // The user has gone where scripts wanted, which they know.
             return None;
         }
+        self.has_new_drawing |= self.has_hidden_drawing;
         self.lay_out();
         let before = self.scroll;
         self.scroll = self.areas.follow(row as f64 * CELL_H);
@@ -490,7 +506,72 @@ impl Document {
 
     /// Whether there are enough nodes outside the page to look for ones that nobody needs.
     pub fn needs_sweep(&self) -> bool {
-        self.loose.len() > self.in_use * 2 + 5_000
+        // Canvases are nodes too, and a few large ones need more than many other nodes.
+        const MUCH: usize = 64 << 20;
+        let (memory, in_use) = &self.memory;
+        self.loose.len() > self.in_use * 2 + 5_000 || memory.used() > in_use * 2 + MUCH
+    }
+
+    /// Notices what scripts have drawn. Tells whether the user can see any of it.
+    pub fn notice_drawings(&mut self) -> bool {
+        // The user can scroll before the next drawing is there.
+        let rows = f64::from(self.doc.viewport().window_size.1) / CELL_H;
+        let (top, rows) = (self.row as i64, rows as i64);
+        let near = top - rows..top + rows * 2;
+        let mut is_seen = false;
+        for (id, drawing) in &self.drawings {
+            let mut drawing = drawing.borrow_mut();
+            if !std::mem::take(&mut drawing.is_new) || !self.is_shown(*id) {
+                continue;
+            }
+            // If it has not been shown yet, nobody knows where it will be.
+            let is_near = drawing
+                .rows
+                .get()
+                .is_none_or(|(start, end)| start < near.end && end > near.start);
+            is_seen |= is_near;
+            self.has_hidden_drawing |= !is_near;
+        }
+        self.has_new_drawing |= is_seen;
+        is_seen
+    }
+
+    /// Whether the user may be looking at something that is out of date.
+    pub fn is_new(&self) -> bool {
+        self.has_changed || self.has_new_drawing
+    }
+
+    /// What a canvas shows. It is empty at first.
+    pub fn add_drawing(&mut self, id: Id, sheet: &Sheet) {
+        if self.node(id).is_some() {
+            self.set_attr(id, DRAWN, "");
+            self.drawings.insert(id.0, sheet.0.clone());
+        }
+    }
+
+    /// The picture that an element shows, once it has been loaded.
+    pub fn image(&self, id: Id) -> Option<&ImageData> {
+        self.node(id).and_then(Node::element_data)?.image_data()
+    }
+
+    /// Finds out how large the pixels of a canvas are shown.
+    fn find_scale(&mut self, id: Id) {
+        if !self.drawings.contains_key(&id.0) || !self.is_shown(id.0) {
+            return;
+        }
+        self.lay_out();
+        if let Some(node) = self.node(id).filter(|_| self.has_box(id.0))
+            && let Some(drawing) = self.drawings.get(&id.0)
+        {
+            let layout = node.unrounded_layout();
+            let inset = layout.border + layout.padding;
+            let shown = kurbo::Size::new(
+                (layout.size.width - inset.left - inset.right).into(),
+                (layout.size.height - inset.top - inset.bottom).into(),
+            );
+            let drawing = drawing.borrow();
+            drawing.scale.set(scale_in(&drawing, shown));
+        }
     }
 
     fn insert(&mut self, parent: Id, nodes: Vec<NodeId>, before: Id) {
@@ -948,6 +1029,8 @@ impl Document {
         self.listening.retain(|id| doc.get_node(*id).is_some());
         self.checks.retain(|id, _| doc.get_node(*id).is_some());
         self.hidden.retain(|id| doc.get_node(*id).is_some());
+        self.drawings.retain(|id, _| doc.get_node(*id).is_some());
+        self.memory.1 = self.memory.0.used();
         self.entered.forget(doc);
     }
 }
@@ -1388,6 +1471,8 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             it.doc.set_stylesheet_disabled(sheet.0, is_off);
         };
         has_styles = |it| it.has_styles();
+        // The stylesheets that scripts add do not hold up anything.
+        start_layout = |it| it.doc.stop_waiting_for_critical_resources();
 
         rect = |it, id: Id| it.rect_list(id, |doc| {
             doc.get_client_bounding_rect(id.0).into_iter().collect()
@@ -1421,8 +1506,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             it.scroll = y;
         };
         image_size = |it, id: Id| {
-            let image = it.node(id).and_then(Node::element_data)?.image_data()?;
-            match image {
+            match it.image(id)? {
                 ImageData::Raster(image) => Some(vec![f64::from(image.width), image.height.into()]),
                 ImageData::Svg(image) => {
                     let (width, height) = image.intrinsic_size();
@@ -1431,6 +1515,8 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
                 ImageData::None => None,
             }
         };
+
+        find_scale = |it, id: Id| it.find_scale(id);
 
         value = |it, id: Id| it.node(id).map_or(String::new(), |node| it.entered.text(node));
         set_value = |it, id: Id, text: Text| {

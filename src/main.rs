@@ -7,6 +7,7 @@ mod charset;
 mod databases;
 mod dom;
 mod downloads;
+mod drawing;
 mod external;
 mod files;
 mod find;

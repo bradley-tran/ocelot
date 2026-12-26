@@ -20,7 +20,7 @@ use style::shared_lock::Locked;
 use style::values::specified::box_::{DisplayInside, Overflow};
 
 use crate::cell_font::{CELL_H, CELL_W};
-use crate::dom::{around, inside, tag};
+use crate::dom::{around, inside, is_picture, tag};
 use crate::fit::Fitted;
 use crate::forms::Control;
 use crate::page::lay_out;
@@ -515,10 +515,7 @@ fn has_more(doc: &BaseDocument, area: &Node) -> bool {
             return false;
         };
         let size = node.unrounded_layout().size;
-        let is_thing = node
-            .element_data()
-            .is_some_and(|it| it.image_data().is_some())
-            || Control::of(node).is_some();
+        let is_thing = is_picture(node) || Control::of(node).is_some();
         let thing = is_thing.then(|| Rect::new(0.0, 0.0, size.width.into(), size.height.into()));
         let is_visible =
             style.get_inherited_box().visibility == style::computed_values::visibility::T::Visible;

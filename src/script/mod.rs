@@ -1,6 +1,7 @@
 //! Runs a page with its scripts. This happens in a process of its own, which can do nothing but
 //! talk to Ocelot. See [`crate::wire`] for what they say to each other.
 
+mod canvas;
 mod crew;
 mod document;
 mod engine;
@@ -55,6 +56,9 @@ const START_PATIENCE: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_millis(100);
 /// The same if it has timers that keep going off.
 const QUIET_WITH_TIMERS: Duration = Duration::from_millis(800);
+/// Charts often grow for a moment, which is worth waiting for. What goes on for longer than this never
+/// ends.
+const ANIMATION: Duration = Duration::from_secs(3);
 
 /// Runs a page until Ocelot closes it.
 pub fn run(
@@ -96,7 +100,10 @@ pub fn run(
             &start.hiding,
         )
     })?;
-    let stage = Rc::new(Stage::new(shared.clone(), Document::new(doc, charset)));
+    let stage = Rc::new(Stage::new(
+        shared.clone(),
+        Document::new(doc, charset, shared.drawings.clone()),
+    ));
     let engine = Engine::new(shared.clone(), stage::WEB, &LIMITS, |ctx, host| {
         stage::define(ctx, host, &stage, &start)
     })?;
@@ -115,6 +122,8 @@ pub fn run(
         view_pause: VIEW_PAUSE,
         last_frame: Instant::now(),
         last_change: Instant::now(),
+        last_drawing: Instant::now(),
+        animated_since: Instant::now(),
     }
     .run()
 }
@@ -139,6 +148,10 @@ struct Running {
     view_pause: Duration,
     last_frame: Instant,
     last_change: Instant,
+    /// When a canvas has changed.
+    last_drawing: Instant,
+    /// The same for the first of the changes that have followed each other without a break.
+    animated_since: Instant,
 }
 
 fn one<T: for<'js> IntoJs<'js>>(
@@ -189,9 +202,9 @@ impl Running {
         if self.stage.wants_frame.get() {
             patience = patience.min(FRAME_PAUSE.saturating_sub(self.last_frame.elapsed()));
         }
-        if self.is_seen && self.stage.page.borrow().has_changed {
+        if self.is_seen && self.stage.page.borrow().is_new() {
             let pause = if self.has_view {
-                self.view_pause().saturating_sub(self.last_view.elapsed())
+                self.view_pause.saturating_sub(self.last_view.elapsed())
             } else {
                 Duration::from_millis(10)
             };
@@ -337,15 +350,6 @@ impl Running {
         self.show()
     }
 
-    /// How long to wait after the last view.
-    fn view_pause(&self) -> Duration {
-        if self.stage.page.borrow().needs_styles() {
-            START_PATIENCE
-        } else {
-            self.view_pause
-        }
-    }
-
     /// Whether enough of the page is there to show it for the first time.
     fn is_ready(&self) -> bool {
         self.stage.page.borrow().has_styles()
@@ -365,9 +369,25 @@ impl Running {
         self.last_change.elapsed() >= quiet
     }
 
+    /// Looks at what scripts have done to canvases.
+    fn notice_drawings(&mut self) {
+        if !self.stage.page.borrow_mut().notice_drawings() {
+            return;
+        }
+        let now = Instant::now();
+        if self.last_drawing.elapsed() > QUIET_WITH_TIMERS {
+            self.animated_since = now;
+        }
+        self.last_drawing = now;
+        if self.animated_since.elapsed() < ANIMATION {
+            self.last_change = now;
+        }
+    }
+
     /// Sends a drawing of the page if there is something new to see.
     fn show(&mut self) -> Result<(), String> {
-        if !self.stage.page.borrow().has_changed {
+        self.notice_drawings();
+        if !self.stage.page.borrow().is_new() {
             if !self.was_settled && self.is_settled() {
                 self.was_settled = true;
                 self.shared.outbox.send(&FromPage::Settled);
@@ -376,8 +396,7 @@ impl Running {
         }
         self.was_settled = false;
         let is_due = if self.has_view {
-            let is_urgent = self.is_urgent && !self.stage.page.borrow().needs_styles();
-            is_urgent || self.last_view.elapsed() >= self.view_pause()
+            self.is_urgent || self.last_view.elapsed() >= self.view_pause
         } else {
             self.is_ready()
         };

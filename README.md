@@ -402,7 +402,12 @@ has one correction, without which some boxes would cover the text above them.
 
 Blitz leaves out the captions of tables, and whatever is in a table but not in a cell. Many sites frame
 their pictures that way, so the part of Blitz that keeps the page is a changed copy as well, in
-[vendor/blitz-dom](vendor/blitz-dom). It also draws the charts in a page with the styles of that page.
+[vendor/blitz-dom](vendor/blitz-dom). It also draws the charts in a page with the styles of that page, and
+goes to the end of animations.
+
+Nothing moves on a page. An animation that ends is shown the way it ends, so text that would fade in is there
+from the start, and scripts that wait for the end go on at once. One that never ends, such as a ticker,
+stays at its start. Ocelot also tells pages that you prefer less motion, and many then leave such effects out.
 
 Many sites have areas that scroll by themselves, such as a list of chapters beside the text, a box with
 code, or everything between a header and a footer. Here only the page as a whole scrolls. Such an area is

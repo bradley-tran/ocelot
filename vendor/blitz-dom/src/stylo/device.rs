@@ -102,7 +102,8 @@ pub(crate) fn make_media_data(viewport: &Viewport, media_type: MediaType) -> Med
             ColorScheme::Dark => PrefersColorScheme::Dark,
         },
         prefers_contrast: PrefersContrast::NoPreference,
-        prefers_reduced_motion: PrefersReducedMotion::NoPreference,
+        // Changed for Ocelot, where nothing can move. Many pages then show at once what would fade in.
+        prefers_reduced_motion: PrefersReducedMotion::Reduce,
         prefers_reduced_transparency: PrefersReducedTransparency::NoPreference,
         primary_pointer_capabilities: PointerCapabilities::default(),
         all_pointer_capabilities: PointerCapabilities::default(),

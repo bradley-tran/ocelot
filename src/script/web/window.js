@@ -507,6 +507,12 @@ const tellScrolled = (elements, hasPage) => {
 };
 /** The same after the user has scrolled. */
 const scrolled = (ids, hasPage) => tellScrolled(ids.map(wrap), hasPage);
+/** Tells the page about its animations. Those that end are over as soon as they start. */
+const animated = (motions) => {
+  for (const [id, type, animationName, elapsedTime, pseudoElement] of motions) {
+    dispatch(wrap(id), new AnimationEvent(type, { bubbles: true, animationName, elapsedTime, pseudoElement }));
+  }
+};
 /** Scrolls everything around an element that can, so that the element is at a place on screen. */
 const showElement = (el, place = "start") => {
   const distance = (top, height) => {

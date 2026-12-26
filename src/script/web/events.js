@@ -88,7 +88,7 @@ const HashChangeEvent = eventClass("HashChangeEvent", Event, { oldURL: "", newUR
 const ProgressEvent = eventClass("ProgressEvent", Event, { lengthComputable: false, loaded: 0, total: 0 });
 const SubmitEvent = eventClass("SubmitEvent", Event, { submitter: null });
 eventClass("StorageEvent", Event, { key: null, oldValue: null, newValue: null, url: "", storageArea: null });
-eventClass("AnimationEvent", Event, { animationName: "", elapsedTime: 0, pseudoElement: "" });
+const AnimationEvent = eventClass("AnimationEvent", Event, { animationName: "", elapsedTime: 0, pseudoElement: "" });
 eventClass("TransitionEvent", Event, { propertyName: "", elapsedTime: 0, pseudoElement: "" });
 eventClass("ClipboardEvent", Event, { clipboardData: null });
 const PageTransitionEvent = eventClass("PageTransitionEvent", Event, { persisted: false });

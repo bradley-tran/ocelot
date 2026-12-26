@@ -2016,3 +2016,49 @@ fn half_covered_wide_characters_disappear() {
     assert_eq!(lines(&page(16), 10), ["\u{65e5}x \u{8a9e}"]);
     assert_eq!(lines(&page(48), 10), ["\u{65e5}\u{672c}\u{8a9e}x"]);
 }
+
+#[test]
+fn pages_know_that_nothing_moves() {
+    let html = "<style>p { display: none }\
+        @media (prefers-reduced-motion: reduce) { .still { display: block } }\
+        @media (prefers-reduced-motion: no-preference) { .moving { display: block } }</style>\
+        <p class=still>Still<p class=moving>Moving";
+    assert_eq!(lines(html, 40), ["Still"]);
+}
+
+#[test]
+fn animations_show_how_they_end() {
+    let keyframes = "@keyframes in { from { opacity: 0 } to { opacity: 1 } }\
+        @keyframes out { from { opacity: 1 } to { opacity: 0 } }\
+        @keyframes show { from { visibility: hidden } to { visibility: visible } }";
+    let shown = |style: &str| {
+        let html = format!("<style>{keyframes}</style><p>Start<p style='{style}'>Text");
+        let page = open(&html, 40);
+        page.painting.grid.to_text().contains("Text")
+    };
+    for style in [
+        "animation: in 1s",
+        "animation: in 1s both",
+        "opacity: 0; animation: in 1s forwards",
+        "opacity: 0; animation: in .2s 9s forwards",
+        "animation: show 8s steps(1, end) both",
+        "opacity: 0; animation: in 1s 3 forwards",
+        "animation: out 1s 2 alternate both",
+        "animation: out 1s",
+        // These have no end that anyone would wait for, and start with the text.
+        "animation: out 1s infinite",
+        "animation: out 1s 99999 forwards",
+        "opacity: 0; animation: out 1s paused both",
+    ] {
+        assert!(shown(style), "{style}");
+    }
+    for style in [
+        "animation: out 1s forwards",
+        "animation: out 1s 60s both",
+        "animation: in 1s 2 alternate both",
+        "animation: in 1s paused both",
+        "opacity: 0; animation: in 1s",
+    ] {
+        assert!(!shown(style), "{style}");
+    }
+}

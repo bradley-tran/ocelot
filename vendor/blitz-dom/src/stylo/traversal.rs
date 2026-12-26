@@ -24,7 +24,7 @@ use style::{
     traversal_flags::TraversalFlags,
 };
 
-use super::animations::AnimationDriver;
+use super::animations::{AnimationDriver, skip_to_end};
 use super::dom::BlitzNode;
 
 /// Serialises `Parallel` style traversals across documents. Stylo's per-worker
@@ -36,6 +36,17 @@ static PARALLEL_TRAVERSAL_LOCK: Mutex<()> = Mutex::new(());
 
 impl crate::document::BaseDocument {
     pub fn resolve_stylist(&mut self, now: f64) {
+        self.restyle(now);
+        // Changed for Ocelot: animations are over at once. The end of one can start others.
+        for _ in 0..3 {
+            if !skip_to_end(&self.animations, now) {
+                break;
+            }
+            self.restyle(now);
+        }
+    }
+
+    fn restyle(&mut self, now: f64) {
         style::thread_state::enter(ThreadState::LAYOUT);
 
         let guard = &self.guard;

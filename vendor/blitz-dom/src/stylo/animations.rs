@@ -248,6 +248,31 @@ impl AnimationDriver {
     }
 }
 
+/// Added for Ocelot, where nothing can move: goes to the end of the animations that have one. The next
+/// style traversal then gives elements the styles which they keep. Tells whether there is a need for that.
+pub(super) fn skip_to_end(animations: &DocumentAnimationSet, now: f64) -> bool {
+    /// The driver goes through all iterations of an animation.
+    const MOST_ITERATIONS: f64 = 1000.0;
+    let mut sets = animations.sets.write();
+    let animations = sets.values_mut().flat_map(|set| &mut set.animations);
+    let mut has_skipped = false;
+    for animation in animations {
+        let is_going = matches!(
+            animation.state,
+            AnimationState::Pending | AnimationState::Running
+        );
+        if let KeyframesIterationState::Finite(_, count) = animation.iteration_state
+            && is_going
+            && count <= MOST_ITERATIONS
+        {
+            // The time of one more iteration makes up for rounding.
+            animation.started_at = now - (count + 1.0) * animation.duration;
+            has_skipped = true;
+        }
+    }
+    has_skipped
+}
+
 /// Whether the element of an animation set is in the document and generates a box: it has
 /// styles (those in a `display: none` subtree don't), and they aren't `display: none`
 fn is_rendered(document: &BaseDocument, key: &AnimationSetKey) -> bool {

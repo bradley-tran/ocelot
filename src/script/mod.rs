@@ -24,6 +24,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rquickjs::convert::List;
 use rquickjs::{ArrayBuffer, Ctx, IntoJs, Result as JsResult, Value};
 use url::Url;
 
@@ -32,7 +33,7 @@ use crate::page;
 use crate::paint::Ground;
 use crate::wire::{self, Focus, FromPage, Stored, ToPage, View, Window};
 use crew::{Crew, Facts, News, PAGE};
-use document::{Document, Files, text_field};
+use document::{Document, Files, Motion, text_field};
 use engine::{Engine, Limits, Outbox, Resources, Shared, nothing};
 use news::Rest;
 use stage::{Progress, Stage};
@@ -420,6 +421,17 @@ impl Running {
     fn work(&mut self) -> Result<(), String> {
         if self.engine.next_timer().is_some_and(|wait| wait.is_zero()) {
             self.call("run_timer");
+        }
+        let motions = self.stage.page.borrow_mut().take_motions();
+        if !motions.is_empty() {
+            self.engine.call::<_, ()>("animated", |ctx| {
+                let to_values = |motion: Motion| {
+                    let (node, name) = (motion.node.as_u64() as f64, motion.name);
+                    List((node, motion.kind, name, motion.seconds, motion.pseudo))
+                };
+                let motions: Vec<_> = motions.into_iter().map(to_values).collect();
+                Ok(vec![motions.into_js(ctx)?])
+            });
         }
         if self.stage.page.borrow().needs_sweep() {
             self.call("startSweep");

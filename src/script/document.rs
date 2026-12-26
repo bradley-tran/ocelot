@@ -15,6 +15,7 @@ use blitz_dom::{
     ns, parse_media_query,
 };
 use blitz_html::{HtmlDocument, HtmlProvider};
+use blitz_traits::events::DomEventData;
 use blitz_traits::net::Request;
 use kurbo::{Affine, Point, Vec2};
 use rquickjs::{Array, Ctx, FromJs, Function, IntoJs, Object, Result, TypedArray, Value};
@@ -129,6 +130,20 @@ const OPEN_POPOVER: &str = "ocelot-open";
 /// Marks a component that shows nothing of its own content.
 const REPLACED: &str = "ocelot-replaced";
 
+/// More than this at once can only be decoration.
+const MAX_MOTIONS: usize = 1000;
+
+/// An animation that has started or ended.
+pub struct Motion {
+    pub node: NodeId,
+    /// What the event for it is called.
+    pub kind: &'static str,
+    pub name: String,
+    pub seconds: f32,
+    /// The part of the element that it belongs to, such as `::before`.
+    pub pseudo: String,
+}
+
 /// Reads the HTML that scripts put into the page.
 struct Reader;
 
@@ -173,6 +188,8 @@ pub struct Document {
     has_hidden_drawing: bool,
     /// Whether the last layout may be out of date.
     is_stale: bool,
+    /// What scripts have to learn about animations.
+    motions: Vec<Motion>,
     /// What [`float_places`] gave at the last drawing.
     float_places: Vec<u64>,
     /// How long the page is, if someone has asked since the last layout.
@@ -221,6 +238,7 @@ impl Document {
             has_new_drawing: false,
             has_hidden_drawing: false,
             is_stale: true,
+            motions: Vec::new(),
             float_places: Vec::new(),
             height: None,
             has_changed: true,
@@ -295,7 +313,35 @@ impl Document {
             lay_out(&mut self.doc);
             // It does nothing while the page's own stylesheets are missing.
             self.is_stale = self.doc.is_render_blocked();
+            self.notice_motions();
         }
+    }
+
+    /// Notes which animations the last layout has started. They have ended there as well if they ever do.
+    fn notice_motions(&mut self) {
+        while let Some(event) = self.doc.pop_pending_event() {
+            let (kind, motion) = match event.data {
+                DomEventData::AnimationStart(motion) => ("animationstart", motion),
+                DomEventData::AnimationEnd(motion) => ("animationend", motion),
+                DomEventData::AnimationCancel(motion) => ("animationcancel", motion),
+                _ => continue,
+            };
+            if self.motions.len() < MAX_MOTIONS {
+                self.motions.push(Motion {
+                    node: event.target,
+                    kind,
+                    name: motion.animation_name,
+                    seconds: motion.elapsed_time,
+                    pseudo: motion.pseudo_element,
+                });
+            }
+        }
+    }
+
+    pub fn take_motions(&mut self) -> Vec<Motion> {
+        let mut motions = std::mem::take(&mut self.motions);
+        motions.retain(|motion| self.doc.get_node(motion.node).is_some());
+        motions
     }
 
     /// How long the page is, in pixels.
@@ -414,6 +460,8 @@ impl Document {
             if page.reads {
                 page.doc.set_incremental_layout(true);
             }
+            // Animations also start again when something was hidden for the drawing.
+            while page.doc.pop_pending_event().is_some() {}
             (painting, row)
         })
     }

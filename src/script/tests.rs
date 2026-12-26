@@ -2491,3 +2491,98 @@ fn ids_are_names_for_scripts_however_elements_come_in() {
     );
     assert_eq!(log, ["1 2 3 function", "undefined undefined"]);
 }
+
+/// A page that logs what it hears about its animations.
+const MOVING: &str = "<style>
+        @keyframes in { from { opacity: 0 } to { opacity: 1 } }
+        @keyframes out { to { opacity: 0 } }
+        .in { animation: in 2s } .out { animation: out 1s 5s 2 both } .on { animation: in 1s infinite }
+        #c::before { content: 'x'; animation: in 1s }
+    </style>
+    <script>
+        for (const type of ['animationstart', 'animationend', 'animationiteration', 'animationcancel']) {
+            document.addEventListener(type, (e) => console.log(type, e.target.id, e.animationName, e.elapsedTime, e.pseudoElement, e instanceof AnimationEvent));
+        }
+    </script>";
+
+#[test]
+fn scripts_learn_that_animations_are_over() {
+    let log = logged(&format!(
+        "{MOVING}<p id=a class=in>1</p><p id=b class=out>2</p><p id=c>3</p><p id=d class=on>4</p>"
+    ));
+    let of = |id: &str| -> Vec<&str> {
+        let lines = log.iter().map(String::as_str);
+        let is_own = |line: &&str| line.split(' ').nth(1) == Some(id);
+        lines.filter(is_own).collect()
+    };
+    for (id, expected) in [
+        (
+            "a",
+            ["animationstart a in 0  true", "animationend a in 2  true"],
+        ),
+        (
+            "b",
+            ["animationstart b out 0  true", "animationend b out 2  true"],
+        ),
+        (
+            "c",
+            [
+                "animationstart c in 0 ::before true",
+                "animationend c in 1 ::before true",
+            ],
+        ),
+    ] {
+        assert_eq!(of(id), expected);
+    }
+    // This one has no end.
+    assert_eq!(of("d"), ["animationstart d in 0  true"]);
+}
+
+#[test]
+fn what_waits_for_an_animation_goes_on() {
+    let mut page = Running::start(&format!(
+        "{MOVING}<div id=box onanimationend=this.remove()>Dialog</div><button onclick=box.className='out'>Close</button>"
+    ));
+    assert!(page.text().contains("Dialog") && page.log.is_empty());
+    page.click("Close");
+    page.catch_up();
+    assert!(!page.text().contains("Dialog"), "{}", page.text());
+}
+
+#[test]
+fn scripts_learn_that_endless_animations_have_been_stopped() {
+    let mut page = Running::start(&format!(
+        "{MOVING}<p id=wait class=on>Loading</p><p id=done class=in>Done</p>\
+         <button onclick=\"wait.className = done.className = ''\">stop</button>"
+    ));
+    page.log.clear();
+    page.click("stop");
+    page.catch_up();
+    // The other one has ended, so there is nothing to stop.
+    assert_eq!(page.log, ["log: animationcancel wait in 0  true"]);
+}
+
+#[test]
+fn drawings_do_not_start_animations_again() {
+    let text = "The margay is a small wild cat that lives in the forests of Central America. ";
+    let mut page = Running::start(&format!(
+        "{MOVING}<nav class=in>Menu</nav><div id=text class=in>{}</div>\
+         <button onclick=text.append('more')>more</button><button onclick=text.className=''>stop</button>\
+         <button onclick=text.className='in'>again</button>",
+        format!("<p class=in>{}</p>", text.repeat(3)).repeat(5)
+    ));
+    assert_eq!(page.log.len(), 14);
+    page.log.clear();
+    for is_wanted in [true, false, true, false] {
+        page.tell(ToPage::Read(is_wanted));
+        page.catch_up();
+    }
+    page.click("more");
+    page.catch_up();
+    assert_eq!(page.log, Vec::<String>::new());
+    for name in ["stop", "again"] {
+        page.click(name);
+        page.catch_up();
+    }
+    assert_eq!(page.log.len(), 2, "{:?}", page.log);
+}

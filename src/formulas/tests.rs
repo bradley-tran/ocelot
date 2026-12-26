@@ -173,8 +173,14 @@ fn signs_have_the_space_they_need() {
         ("mover( mi:A mi:B )", "A^B"),
         (
             "mi:x mspace.width=-1em( ) mi:y mspace.width=1em( ) mi:z",
-            "xy z",
+            "xy   z",
         ),
+        (
+            "mi:x mo:, mspace.width=2em( ) mi:y mspace.width=0.2em( ) mi:z",
+            "x,   y z",
+        ),
+        ("mi:log mo:| mi:x mo:| mo:+ mi:y", "log|x| + y"),
+        ("mi:log mspace( ) mo:| mi:x mo:|", "log |x|"),
         ("mfenced.open=[( mi:a mi:b )", "[a, b)"),
         ("mphantom( mi:a ) mi:b", "b"),
         ("maction( mi:a mi:b )", "a"),
@@ -410,6 +416,38 @@ fn tex_has_parentheses_of_all_sizes() {
 }
 
 #[test]
+fn tex_can_name_signs_and_numbers() {
+    assert_tex(&[
+        (r"x \unicode{x2297} \unicode{945}", "x ⊗ α"),
+        (r"a = b \tag{2.1}", "a = b \u{a0} (2.1)"),
+        (r"a = b \label{x} \tag*{A}", "a = b \u{a0} A"),
+        (r"\eqref{x} \ref{y}", "(x)y"),
+        (r"x = $3.25", "x = $3.25"),
+        (r"a\kern2pt b\mkern-1.5mu c \mskip 3mu d", "a bc d"),
+        (r"{\small x} \textup{E}", "x E"),
+        (
+            r"a = b \quad\text{if } c, \qquad d",
+            "a = b \u{a0} if c, \u{a0} d",
+        ),
+        (r"x^{a \quad b}", "x^(a b)"),
+        (
+            r"\cancel{\bar{x} y + 1}",
+            "x\u{338}\u{305}y\u{338} +\u{338} 1\u{338}",
+        ),
+        (r"\log|\det A|", "log|det A|"),
+        (r"\log\big|x\big| \sin|x|", "log|x|sin|x|"),
+        (
+            r"\frac{\cancel{ab}}{\cancelto{0}{c}}",
+            "a\u{338}b\u{338}/(c\u{338} → 0)",
+        ),
+        (
+            r"\ce{2H2 + O2 <=> 2H2O} \; \ce{SO4^{2-}}, \ce{A -> B}",
+            "2H2 + O2 ⇌ 2H2O SO4^2-, A → B",
+        ),
+    ]);
+}
+
+#[test]
 fn tex_can_have_rows() {
     assert_tex(&[
         (
@@ -433,7 +471,7 @@ fn tex_can_have_rows() {
         ),
         (
             r"\begin{cases} x & y > 0 \\ 0 & \text{otherwise} \end{cases}",
-            "{x y > 0; 0 otherwise",
+            "{x \u{a0} y > 0; 0 \u{a0} otherwise",
         ),
         (r"\sum_{\substack{p \le x \\ q}} p", "∑_(p≤x; q) p"),
     ]);
@@ -457,6 +495,9 @@ fn tex_that_is_not_known_stays() {
         r"x^",
         r"a \",
         r"50 % b",
+        r"$x",
+        r"\ce{A ->[\Delta] B}",
+        r"\unicode{x}",
         r"\text{\foo}",
         &deep(100_000),
         &commands(100_000),

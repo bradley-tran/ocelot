@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use super::commands::{braced, command};
 use super::{
-    Bond, Kind, Term, fraction, join, one_above_the_other, root, split_base, token, with_scripts,
-    words,
+    Bond, GAP, Kind, Term, fraction, join, one_above_the_other, root, split_base, token,
+    with_scripts, words,
 };
+use crate::cell_font::char_width;
 
 /// Commands that stand for a sign or a letter.
 const SIGNS: &str = "
@@ -39,16 +41,25 @@ const SIGNS: &str = "
     rightrightarrows ⇉ circlearrowleft ↺ circlearrowright ↻
     sum ∑ prod ∏ coprod ∐ int ∫ iint ∬ iiint ∭ oint ∮ oiint ∯ bigcup ⋃ bigcap ⋂ bigvee ⋁ bigwedge ⋀
     bigoplus ⨁ bigotimes ⨂ bigodot ⨀ biguplus ⨄ bigsqcup ⨆
+    complement ∁ leftrightsquigarrow ↭ ldotp . cdotp ⋅ eth ð mho ℧ Finv Ⅎ Game ⅁ gimel ℷ daleth ℸ Bbbk 𝕜
+    backepsilon ∍ between ≬ pitchfork ⋔ lesseqgtr ⋚ gtreqless ⋛ lessgtr ≶ gtrless ≷ precsim ≾ succsim ≿
+    preccurlyeq ≼ succcurlyeq ≽ curlyeqprec ⋞ curlyeqsucc ⋟ lneq ⪇ gneq ⪈ nsim ≁ ncong ≇ nprec ⊀ nsucc ⊁
+    nsupseteq ⊉ sqsubset ⊏ sqsupset ⊐ Vvdash ⊪ nvdash ⊬ nvDash ⊭ eqqcolon ≕ colonequals ≔ circledast ⊛ circledcirc ⊚
+    circleddash ⊝ boxminus ⊟ boxdot ⊡ dotplus ∔ intercal ⊺ barwedge ⊼ veebar ⊻ Cap ⋒ Cup ⋓ divideontimes ⋇
+    leftleftarrows ⇇ upuparrows ⇈ downdownarrows ⇊ rightleftarrows ⇄ leftrightarrows ⇆ upharpoonright ↾
+    restriction ↾ multimap ⊸ rightarrowtail ↣ leftarrowtail ↢ Rrightarrow ⇛ Lleftarrow ⇚ lozenge ◊ blacklozenge ⧫
+    triangledown ▽ blacktriangle ▲ triangleleft ◃ triangleright ▹ bigtriangleup △ bigtriangledown ▽ bigcirc ◯
+    circledR ® yen ¥ euro € copyright © intop ∫ smallint ∫ iiiint ⨌
     langle ⟨ rangle ⟩ lfloor ⌊ rfloor ⌋ lceil ⌈ rceil ⌉ lbrace { rbrace } lbrack [ rbrack ] vert | Vert ‖
     lvert | rvert | lVert ‖ rVert ‖ colon : { { } } | ‖ # # % % & & $ $ _ _
 ";
 
 /// Functions that have a command.
-const FUNCTIONS: &str = "arccos arccot arccsc arcsec arcsin arctan arg cos cosh cot coth csc deg dim exp hom ker lg ln log sec sgn \
+const FUNCTIONS: &str = "LaTeX TeX arccos arccot arccsc arcsec arcsin arctan arg cos cosh cot coth csc deg dim exp hom ker lg ln log sec sgn \
     sin sinh tan tanh";
 
 /// The same, for those that can have something below them.
-const LIMITS: &str = "det gcd inf lim max min Pr sup";
+const LIMITS: &str = "argmax argmin det gcd inf lim max min Pr sup";
 
 static KNOWN_SIGNS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
     let parts: Vec<_> = SIGNS.split_whitespace().collect();
@@ -71,7 +82,7 @@ pub fn written(tex: &str) -> Option<String> {
     {
         return Some(rows.join("\n"));
     }
-    let rows = reader.rows(false)?;
+    let rows = reader.rows(false, " ")?;
     reader.is_at_end().then(|| rows.join("\n"))
 }
 
@@ -118,20 +129,12 @@ impl<'a> Reader<'a> {
     fn next(&mut self) -> Option<Token<'a>> {
         self.rest = self.rest.trim_start();
         let first = self.rest.chars().next()?;
-        let Some(name) = self.rest.strip_prefix('\\') else {
+        if first != '\\' {
             self.rest = &self.rest[first.len_utf8()..];
             return Some(Token::Char(first));
-        };
-        let letters = name.len()
-            - name
-                .trim_start_matches(|c: char| c.is_ascii_alphabetic())
-                .len();
-        let length = match letters {
-            0 => name.chars().next()?.len_utf8(),
-            letters => letters,
-        };
+        }
         let name;
-        (name, self.rest) = self.rest[1..].split_at(length);
+        (name, self.rest) = command(self.rest)?;
         Some(Token::Command(name))
     }
 
@@ -160,7 +163,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The text of the rows that are here, up to the end of the table.
-    fn rows(&mut self, is_small: bool) -> Option<Vec<String>> {
+    fn rows(&mut self, is_small: bool, gap: &str) -> Option<Vec<String>> {
         let manner = Manner {
             is_small,
             has_names: false,
@@ -170,7 +173,7 @@ impl<'a> Reader<'a> {
             let cell = join(self.list(manner, End::Cell)?, is_small).text;
             let row = rows.last_mut()?;
             if !row.is_empty() && !cell.is_empty() {
-                row.push(' ');
+                row.push_str(gap);
             }
             row.push_str(&cell);
             let before = *self;
@@ -303,25 +306,9 @@ impl<'a> Reader<'a> {
 
     /// What is in braces, as it is there.
     fn raw(&mut self) -> Option<&'a str> {
-        self.skip('{').then_some(())?;
-        let mut depth = 1;
-        let mut is_escaped = false;
-        for (index, c) in self.rest.char_indices() {
-            match c {
-                _ if is_escaped => is_escaped = false,
-                '\\' => is_escaped = true,
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                _ => {}
-            }
-            if depth == 0 {
-                let raw;
-                (raw, self.rest) = self.rest.split_at(index);
-                self.rest = &self.rest[1..];
-                return Some(raw);
-            }
-        }
-        None
+        let raw;
+        (raw, self.rest) = braced(self.rest.trim_start())?;
+        Some(raw)
     }
 
     /// The next part, without what is above and below it.
@@ -331,6 +318,9 @@ impl<'a> Reader<'a> {
             let term = match reader.next()? {
                 Token::Command(name) => return reader.command(name, manner),
                 Token::Char('{') => return reader.list(manner, End::Brace),
+                Token::Char('$') if reader.rest.starts_with(|c: char| c.is_ascii_digit()) => {
+                    token("mo", "$")
+                }
                 Token::Char('}' | '^' | '_' | '&' | '$' | '#' | '%') => return None,
                 Token::Char('~') => Some(space()),
                 Token::Char('-') => token("mo", "−"),
@@ -417,6 +407,32 @@ impl<'a> Reader<'a> {
             "dot" => self.marked("˙", manner)?,
             "ddot" => self.marked("¨", manner)?,
             "check" => self.marked("ˇ", manner)?,
+            "cancel" | "bcancel" | "xcancel" | "cancelto" => {
+                let result = match name {
+                    "cancelto" => Some(self.argument(manner)?),
+                    _ => None,
+                };
+                let mut term = self.argument(manner)?;
+                let is_mark = |c: char| c.is_whitespace() || char_width(c) == 0;
+                let struck = |c| [Some(c), (!is_mark(c)).then_some('\u{338}')];
+                term.text = term.text.chars().flat_map(struck).flatten().collect();
+                match result {
+                    Some(result) => Term::new(
+                        format!("{} → {}", term.text, result.text),
+                        Bond::Sum,
+                        Kind::Operand,
+                    ),
+                    None => term,
+                }
+            }
+            "ce" | "pu" => {
+                let text = chemistry(self.raw()?)?;
+                let bond = match text.contains(' ') {
+                    true => Bond::Sum,
+                    false => Bond::Product,
+                };
+                Term::new(text, bond, Kind::Operand)
+            }
             "underline" => {
                 let mark = Term::new("_", Bond::Single, Kind::Operand);
                 with_scripts(self.argument(manner)?, Some(mark), None)
@@ -447,7 +463,7 @@ impl<'a> Reader<'a> {
             }
             "substack" => {
                 self.skip('{').then_some(())?;
-                let rows = self.rows(is_small)?;
+                let rows = self.rows(is_small, " ")?;
                 self.skip('}').then_some(())?;
                 Term::new(rows.join("; "), Bond::Sum, Kind::Operand)
             }
@@ -465,7 +481,7 @@ impl<'a> Reader<'a> {
                 };
                 Term { text, ..sign }
             }
-            "operatorname" => {
+            "operatorname" | "operatornamewithlimits" => {
                 // With a star it can have something below it.
                 let kind = match self.skip('*') {
                     true => Kind::Large,
@@ -474,8 +490,8 @@ impl<'a> Reader<'a> {
                 Term::new(self.argument(names)?.text, Bond::Single, kind)
             }
             "mathrm" | "mathsf" | "mathtt" | "mathit" => return self.arguments(names),
-            "mathbf" | "bold" | "mathbb" | "mathcal" | "mathscr" | "mathfrak" | "boldsymbol"
-            | "bm" | "pmb" => {
+            "mathbf" | "bold" | "Bbb" | "mathds" | "mathbb" | "mathcal" | "mathscr"
+            | "mathfrak" | "boldsymbol" | "bm" | "pmb" => {
                 let is_name = !matches!(name, "boldsymbol" | "bm" | "pmb");
                 let mut terms = self.arguments(if is_name { names } else { manner })?;
                 style(name, &mut terms);
@@ -483,16 +499,51 @@ impl<'a> Reader<'a> {
             }
             "mathnormal" | "mathop" | "mathbin" | "mathrel" | "mathord" | "mathopen"
             | "mathclose" | "mathpunct" | "mathinner" | "overbrace" | "underbrace" | "smash"
-            | "boxed" => {
+            | "boxed" | "ensuremath" | "mathrlap" | "mathllap" | "mathclap" | "rlap" | "llap"
+            | "clap" => {
                 return self.arguments(manner);
             }
-            "text" | "mbox" | "hbox" | "textrm" | "textbf" | "textit" | "textsf" | "texttt"
-            | "textnormal" => return self.text(is_small),
-            "textcolor" => {
+            "text" | "mbox" | "hbox" | "intertext" | "shortintertext" | "textrm" | "textbf"
+            | "textit" | "textsf" | "texttt" | "textnormal" | "textup" | "textsc" | "textmd"
+            | "textsl" | "emph" => {
+                return self.text(is_small);
+            }
+            "tag" => {
+                // The number of an equation, which the text around it can name.
+                let is_whole = self.skip('*');
+                let number = self.raw()?;
+                let number = match is_whole {
+                    true => number.to_owned(),
+                    false => format!("({number})"),
+                };
+                let gap = Term::new(GAP, Bond::Sum, Kind::Space);
+                return Some(vec![gap, Term::new(number, Bond::Single, Kind::Text)]);
+            }
+            // The last one is for the number of a figure on the sites of LibreTexts.
+            "ref" | "eqref" | "PageIndex" => {
+                let number = self.raw()?;
+                let number = match name {
+                    "eqref" => format!("({number})"),
+                    _ => number.to_owned(),
+                };
+                Term::new(number, Bond::Single, Kind::Operand)
+            }
+            "unicode" => {
+                let code = self.raw()?.trim();
+                let code = match code.strip_prefix('x') {
+                    Some(code) => u32::from_str_radix(code, 16),
+                    None => code.parse(),
+                };
+                let sign = char::from_u32(code.ok()?)?;
+                let tag = if sign.is_alphanumeric() { "mi" } else { "mo" };
+                token(tag, sign.encode_utf8(&mut [0; 4]))?
+            }
+            "textcolor" | "class" | "cssId" | "style" | "href" | "colorbox" | "htmlClass"
+            | "htmlId" | "htmlStyle" => {
                 self.raw()?;
                 return self.arguments(manner);
             }
-            "color" | "label" | "tag" | "phantom" | "vphantom" | "hphantom" => {
+            "color" | "label" | "require" | "phantom" | "vphantom" | "hphantom" => {
                 self.skip('*');
                 if self.raw().is_none() {
                     self.arguments(manner)?;
@@ -504,6 +555,13 @@ impl<'a> Reader<'a> {
                 self.raw()?;
                 space()
             }
+            "kern" | "mkern" | "mskip" | "hskip" => {
+                let is_length = |c: char| c.is_ascii_digit() || matches!(c, '-' | '.' | ' ');
+                let length = self.rest.trim_start_matches(is_length);
+                let is_back = self.rest.trim_start().starts_with('-');
+                self.rest = length.get(2..)?;
+                return Some(if is_back { Vec::new() } else { vec![space()] });
+            }
             "pmod" => {
                 let name = Term::new("mod", Bond::Single, Kind::Word);
                 let mut inner = vec![name, space()];
@@ -513,11 +571,14 @@ impl<'a> Reader<'a> {
                 return Some(terms);
             }
             "bmod" | "mod" => Term::new("mod", Bond::Single, Kind::Large),
-            "limsup" => token("mo", "lim sup")?,
-            "liminf" => token("mo", "lim inf")?,
-            " " | "," | ":" | ";" | ">" | "quad" | "qquad" | "enspace" | "thinspace" => space(),
+            "limsup" | "varlimsup" => token("mo", "lim sup")?,
+            "liminf" | "varliminf" => token("mo", "lim inf")?,
+            " " | "," | ":" | ";" | ">" | "enspace" | "thinspace" => space(),
+            "quad" | "qquad" => Term::new(GAP, Bond::Sum, Kind::Space),
             "!" | "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle" | "hline"
-            | "nonumber" | "notag" => return Some(Vec::new()),
+            | "nonumber" | "notag" | "tiny" | "scriptsize" | "small" | "normalsize" | "large"
+            | "Large" | "LARGE" | "huge" | "Huge" | "strut" | "mathstrut" | "null" | "hfill"
+            | "allowbreak" | "nobreak" => return Some(Vec::new()),
             _ if is_in(FUNCTIONS) => token("mi", name)?,
             _ if is_in(LIMITS) => token("mo", name)?,
             _ => token("mo", KNOWN_SIGNS.get(name)?)?,
@@ -553,7 +614,7 @@ impl<'a> Reader<'a> {
                     rest: part,
                     depth: self.depth,
                 };
-                let rows = inner.inside(|inner| inner.rows(is_small))?;
+                let rows = inner.inside(|inner| inner.rows(is_small, " "))?;
                 inner.is_at_end().then_some(())?;
                 terms.push(Term::new(rows.join("; "), Bond::Sum, Kind::Operand));
                 continue;
@@ -601,7 +662,9 @@ impl<'a> Reader<'a> {
             "cases" => ["{", ""],
             _ => return None,
         };
-        let rows = self.inside(|reader| reader.rows(is_small))?;
+        // What comes second is when the first is so.
+        let gap = if sides == ["{", ""] { GAP } else { " " };
+        let rows = self.inside(|reader| reader.rows(is_small, gap))?;
         let is_whole = self.next()? == Token::Command("end") && self.raw()? == name;
         is_whole.then_some(Table { sides, rows })
     }
@@ -620,6 +683,28 @@ fn between(open: &str, mut terms: Vec<Term>, close: &str) -> Vec<Term> {
         terms.push(Term::new(close, Bond::Single, Kind::Close));
     }
     terms
+}
+
+/// Writes a formula or a reaction from chemistry. These have their own rules in TeX, and are easy to read as
+/// they are.
+fn chemistry(raw: &str) -> Option<String> {
+    let mut text = raw.to_owned();
+    for (sign, better) in [
+        ("<=>>", "⇌"),
+        ("<<=>", "⇌"),
+        ("<=>", "⇌"),
+        ("<-->", "⇄"),
+        ("<->", "↔"),
+        ("->", "→"),
+        ("<-", "←"),
+        ("*", "·"),
+        ("{", ""),
+        ("}", ""),
+    ] {
+        text = text.replace(sign, better);
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.contains(['\\', '$'])).then_some(text)
 }
 
 /// How long the number at the start of a text is.
@@ -642,7 +727,7 @@ fn number(text: &str) -> usize {
 /// A letter or a digit in the style of a command, such as bold ones. There are characters for these.
 fn styled(command: &str, letter: char) -> char {
     let (capital, small, digit) = match command {
-        "mathbb" => ('𝔸', '𝕒', '𝟘'),
+        "mathbb" | "Bbb" | "mathds" => ('𝔸', '𝕒', '𝟘'),
         "cal" | "mathcal" | "mathscr" => ('𝒜', '𝒶', '0'),
         "mathfrak" => ('𝔄', '𝔞', '0'),
         _ => ('𝐀', '𝐚', '𝟎'),

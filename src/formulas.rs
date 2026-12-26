@@ -3,6 +3,9 @@
 //! Pages have them as MathML or as pictures. Fractions, powers and roots cannot be drawn with the letters of
 //! a terminal, and without them the text would say something else: ½ would be 12.
 
+mod commands;
+mod in_text;
+mod library;
 #[cfg(test)]
 mod tests;
 mod tex;
@@ -10,6 +13,7 @@ mod tex;
 use blitz_dom::{BaseDocument, Node, NodeData};
 
 use crate::dom::{attr, tag};
+pub use in_text::write_in_text;
 
 /// How much holds a part of a formula together. What comes later needs parentheses earlier.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,6 +52,9 @@ enum Kind {
     /// Looks the same at both ends.
     Fence,
 }
+
+/// The text of a space that is wide enough to keep two formulas apart.
+const GAP: &str = " \u{a0} ";
 
 struct Term {
     text: String,
@@ -267,10 +274,13 @@ impl<'a> Writer<'a> {
                 return;
             }
             ("mspace", _) => {
-                if attr(node, "width").is_some_and(|width| width.trim().starts_with('-')) {
-                    return;
+                let width = attr(node, "width").unwrap_or_default().trim();
+                let ems = width.strip_suffix("em").and_then(|ems| ems.parse().ok());
+                match ems.unwrap_or(0.0) {
+                    _ if width.starts_with('-') => return,
+                    1.0.. => Term::new(GAP, Bond::Sum, Kind::Space),
+                    _ => Term::new(" ", Bond::Sum, Kind::Space),
                 }
-                Term::new(" ", Bond::Sum, Kind::Space)
             }
             ("mfrac", 2) => {
                 let (over, under) = (part(0, is_small), part(1, is_small));
@@ -534,6 +544,7 @@ fn join(mut terms: Vec<Term>, is_small: bool) -> Term {
     let mut bond = Bond::Product;
     let mut before: Option<(&Term, Kind)> = None;
     let mut has_space = false;
+    let mut has_gap = false;
     let mut signs = 0;
     let mut is_in_fence = false;
     // How many parentheses are open. What is in them is already held together.
@@ -541,11 +552,14 @@ fn join(mut terms: Vec<Term>, is_small: bool) -> Term {
     for (index, term) in terms.iter().enumerate() {
         let is_after_operand =
             before.is_some_and(|(_, kind)| is_operand(kind) || kind == Kind::Close);
+        let is_after_function = before.is_some_and(|(_, kind)| kind == Kind::Word);
         let kind = match term.kind {
             Kind::Space => {
                 has_space = true;
+                has_gap |= term.text == GAP && !is_small;
                 continue;
             }
+            Kind::Fence if is_after_function => Kind::Open,
             Kind::Fence if is_after_operand && has_space && !is_in_fence => Kind::Open,
             Kind::Fence if is_after_operand => Kind::Close,
             Kind::Fence => Kind::Open,
@@ -619,7 +633,11 @@ fn join(mut terms: Vec<Term>, is_small: bool) -> Term {
                 && shown.starts_with(is_word)
                 && !matches!(before_kind, Kind::Open);
         }
-        if text.is_empty() || text.ends_with(' ') {
+        if has_gap && !text.is_empty() {
+            text.truncate(text.trim_end().len());
+            text.push_str(GAP);
+            shown = shown.trim_start().to_owned();
+        } else if text.is_empty() || text.ends_with(' ') {
             shown = shown.trim_start().to_owned();
             if matches!(kind, Kind::Close | Kind::Comma) {
                 text.truncate(text.trim_end().len());
@@ -628,7 +646,7 @@ fn join(mut terms: Vec<Term>, is_small: bool) -> Term {
             text.push(' ');
         }
         text.push_str(&shown);
-        has_space = false;
+        (has_space, has_gap) = (false, false);
         before = Some((term, kind));
     }
     if depth > 0 {

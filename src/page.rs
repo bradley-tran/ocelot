@@ -38,6 +38,7 @@ use crate::external;
 use crate::files;
 use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
+use crate::formulas;
 use crate::live::{self, Live, Scripts};
 use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time};
 use crate::paint::{self, Field, Ground, Painting, Start};
@@ -1971,7 +1972,9 @@ pub fn parse(
     } else {
         HtmlDocument::from_html
     };
-    read(&markup.text, config).into_inner()
+    let mut doc = read(&markup.text, config).into_inner();
+    formulas::write_in_text(&mut doc);
+    doc
 }
 
 /// A font collection that holds only the cell font, whatever family is asked for.

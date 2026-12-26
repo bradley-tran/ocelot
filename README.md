@@ -87,6 +87,10 @@ bookmarks, `Alt+Enter` does the same. When you close such a tab with `x`, you ge
 from. `X` brings back up to ten closed tabs, one after the other, each with the pages that you can go back
 to.
 
+Some links, forms and scripts ask for a window of their own. What they lead to opens in a new tab in front of
+you, and `H` takes you back as usual: at the first page of such a tab, it closes the tab. If you are typing in
+a text field, the tab opens behind the page instead.
+
 Pages in the other tabs load while you read, and pause for a moment whenever you do something. When they have
 loaded, they stand still until you go there. If more than eight tabs that you do not see have pages with
 scripts, Ocelot ends the one that you have not visited for the longest time, and loads it again when you go
@@ -342,5 +346,9 @@ What scripts draw (canvas) is shown like a vector picture, such as charts, maps 
 that you can read. As in other browsers, a page cannot read what it has drawn with the pictures of another
 site, unless that site allows it. Shadows, blurring and 3D (WebGL) are left out, and so are the texts when
 a page saves its drawing as a file.
+
+Scripts can open a page in a new tab, but only once each time that you click or type something, so pages
+cannot flood you with ads. The two pages cannot talk to each other yet, which logins in a separate window
+need.
 
 What scripts cannot use yet includes video.

@@ -1165,8 +1165,8 @@ impl Loader {
         let (url, charset) = (html.asker.page.clone(), html.markup.charset);
         let is_own = |window: &Window| match window {
             Window::Own => true,
-            Window::Inside(_) => false,
-            _ => !is_framed,
+            Window::Parent | Window::Top => !is_framed,
+            _ => false,
         };
         let mut early = Vec::new();
         loop {

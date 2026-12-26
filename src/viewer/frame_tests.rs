@@ -327,13 +327,13 @@ fn frames_change_and_disappear() {
         let row = |text: &str| screen.lines().position(|line| line.trim() == text);
         row("3").is_some_and(|last| row("end") == Some(last + 1))
     });
+    session.until_shown("load load");
     session.pick("Hide");
     session.until("hiding", |viewer| !screen(viewer).contains("second"));
     session.pick("Hide");
     session.until_shown("second");
     session.pick("Remove");
     session.until("removing", |viewer| !screen(viewer).contains("second"));
-    assert!(screen(&session.viewer).contains("load load"));
 }
 
 #[test]

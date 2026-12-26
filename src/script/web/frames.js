@@ -84,7 +84,8 @@ const documentIn = (el) => {
 const addressAround = (kind) => host.places?.at(kind === "parent" ? 0 : kind === "top" ? -1 : host.places.length) ?? null;
 /** Another window. Unless it belongs to an empty frame, scripts only get to use a few things of it. */
 const makeWindow = (kind, name, el = null) => {
-  const isOpen = () => !el || el.isConnected, isEmpty = () => el !== null && isEmptyFrame(el);
+  let isClosed = false;
+  const isOpen = () => !isClosed && (!el || el.isConnected), isEmpty = () => el !== null && isEmptyFrame(el);
   const place = new Proxy({}, {
     get(_, key) {
       if (key === "assign" || key === "replace") return (url) => goThere(url, key === "replace", kind, name);
@@ -96,7 +97,8 @@ const makeWindow = (kind, name, el = null) => {
   });
   const members = {
     postMessage(data, options, transfer) { if (isOpen()) sendMessage(kind, name, data, options, transfer); },
-    close() {}, focus() {}, blur() {}, opener: null,
+    // The user closes the tab. They are there now, and not here.
+    close() { if (kind === "named") isClosed = true; }, focus() {}, blur() {}, opener: null,
     get closed() { return !isOpen(); },
     get location() { return place; },
     get length() { return 0; },
@@ -195,22 +197,42 @@ const posted = (kind, number, site, text, bytes) => {
 const leaveFrame = (el) => { frameOf(el).isAway = true; };
 /** The kind and the name of the window that shows what a link or form leads to. */
 const windowFor = (el) => {
-  const name = host.window_of(el[ID]);
-  const isOwn = name === "" || /^_self$/i.test(name), frame = frameNamed(name);
+  const name = host.window_of(el[ID]), frame = frameNamed(name);
   if (frame) return ["inside", String(frame[ID])];
-  // There is only one window, so a page that has it for itself is every other one that has no name.
-  return isOwn || !host.around ? ["own", ""] : ["named", name];
+  return isOwnName(name) ? ["own", ""] : ["named", name];
 };
+/** Whether a name means the window of this page. */
+const isOwnName = (name) => name === "" || name === g.name || /^_self$/i.test(name) || (!host.around && /^_(parent|top)$/i.test(name));
+const isPage = (url) => /^(https?|file):$/.test(new URL(url, document.baseURI).protocol);
 const followLink = (el, url) => {
   const [kind, name] = windowFor(el);
-  if (kind === "own" || /^javascript:/i.test(url)) go(url);
+  if (kind === "own" || !isPage(url)) go(url);
   else goThere(url, false, kind, name);
 };
-const openWindow = (url, name = "_blank") => {
-  const frame = frameNamed(String(name));
-  if (frame) { if (url) goThere(url, false, "inside", String(frame[ID])); return frame.contentWindow; }
-  if (isTrusting && url) { if (host.around) goThere(url, false, "named", String(name)); else go(url); }
-  return null;
+/** Whether the user has just done something, so that a script can open a window. That works once each time. */
+const mayOpen = () => {
+  const may = !hasOpened && (isTrusting || host.now() - actedAt < 5000);
+  if (may) hasOpened = true;
+  return may;
+};
+const openWindow = (url, name, features) => {
+  [url, name, features] = [url, name, features].map((it) => String(it ?? "").trim());
+  const frame = frameNamed(name), isBlank = name === "" || /^_blank$/i.test(name);
+  // Many scripts open an empty window while the user clicks, and find out later what belongs there.
+  const isEmpty = url === "" || /^about:blank\b/i.test(url);
+  const show = (kind, id) => {
+    if (isEmpty) return;
+    if (kind === "own" || !isPage(url)) go(url);
+    else goThere(url, false, kind, id);
+  };
+  if (frame) { show("inside", String(frame[ID])); return frame.contentWindow; }
+  if (!isBlank && isOwnName(name)) { show("own"); return g; }
+  if (!mayOpen()) return null;
+  // Scripts can only tell it from others that have no name if it gets one.
+  const id = isBlank ? `_blank ${crypto.randomUUID()}` : name;
+  show("named", id);
+  const isAlone = features.toLowerCase().split(/[\s,]+/).some((word) => /^no(opener|referrer)(=(?!0$|no$|false$).*)?$/.test(word));
+  return isAlone ? null : windowOf("named", id);
 };
 Object.defineProperty(g, "length", { get: () => host.find_all(document[ID], FRAMES).length, set(value) { Object.defineProperty(g, "length", { value, writable: true, configurable: true }); }, configurable: true });
 if (host.around) {

@@ -55,7 +55,7 @@ use tokio::time::{sleep, timeout};
 use url::Url;
 
 use address::readable;
-use page::frames::News;
+use page::frames::{Goal, News};
 use page::{Allow, MAX_FORWARDS, Manner, Page};
 use wire::{FromPage, Reuse, ToPage};
 
@@ -308,9 +308,9 @@ async fn finish(page: &mut Page) -> Result<Option<Request>, String> {
                     page.show_in(frame, *view, 0);
                 }
                 FromPage::Open(open) => match page.goal(frame, open)? {
-                    Some((0, request)) => return Ok(Some(request)),
-                    Some((to, request)) => page.send_frame(frame, to, request, false),
-                    None => {}
+                    Some((Goal::Frame(0), request)) => return Ok(Some(request)),
+                    Some((Goal::Frame(to), request)) => page.send_frame(frame, to, request, false),
+                    _ => {}
                 },
                 FromPage::Ask { .. } => page.tell(frame, ToPage::Reply(None)),
                 FromPage::Say(message) | FromPage::Report(message) => eprintln!("js: {message}"),

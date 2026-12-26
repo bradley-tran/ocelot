@@ -552,8 +552,7 @@ expose({
   confirm: function confirm(message = "") { return host.ask(String(message), undefined) !== undefined; },
   prompt: function prompt(message = "", suggestion = "") { return host.ask(String(message), String(suggestion ?? "")) ?? null; },
   print() {}, stop() {}, focus() {}, blur() {}, close() {}, moveTo() {}, moveBy() {}, resizeTo() {}, resizeBy() {},
-  // There are no tabs, so a page that a click should open in a new one replaces this one.
-  open: function open(url, name) { return openWindow(url, name); },
+  open: function open(url, name, features) { return openWindow(url, name, features); },
   postMessage: function postMessage(data, options) {
     const copy = copyValue(data), target = typeof options === "string" ? options : options?.targetOrigin ?? "/";
     if (target !== "*" && target !== "/" && !URL.canParse(target)) throw new DOMException(`Invalid target: ${target}`, "SyntaxError");

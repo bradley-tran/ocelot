@@ -58,6 +58,9 @@ pub struct Tab {
     note: Option<String>,
     /// Where the user came from, so that they get back there when they close this one.
     opener: Option<TabId>,
+    /// The tab with the page that has asked for this one, and the name that it has there. That is empty
+    /// if it has none. Nothing if the user has opened this one.
+    window: Option<(TabId, String)>,
     /// When the user was here, or when it was opened.
     seen: Instant,
 }
@@ -76,6 +79,7 @@ impl Tab {
             title: String::new(),
             note: None,
             opener: None,
+            window: None,
             seen: Instant::now(),
         }
     }
@@ -415,8 +419,8 @@ async fn complete(
                 page.show_in(frame, *view, 0);
             }
             Some(News::Message(FromPage::Open(open))) if is_new => match page.goal(frame, open) {
-                Ok(Some((0, request))) => return Some(request),
-                Ok(Some((to, request))) => page.send_frame(frame, to, request, false),
+                Ok(Some((Goal::Frame(0), request))) => return Some(request),
+                Ok(Some((Goal::Frame(to), request))) => page.send_frame(frame, to, request, false),
                 _ => {}
             },
             Some(News::Message(message)) => {
@@ -516,25 +520,16 @@ impl Viewer {
     }
 
     /// Opens a page in a new tab, next to the current one and behind those that were opened from it
-    /// before.
-    pub(super) fn open_tab(&mut self, request: Request, is_shown: bool) {
+    /// before. If the current page has asked for that, it can have a name for it.
+    pub(super) fn open_tab(&mut self, request: Request, is_shown: bool, name: Option<&str>) {
         if is_shown && self.tab.is_empty() {
             return self.load(request, Target::New, Reuse::Allowed);
         }
-        let wanted = Rc::new(Notify::new());
-        let url = request.url.clone();
-        let manner = self.manner(Reuse::Allowed);
-        let page = Box::pin(self.loader.clone().visit(request, manner));
-        let page = load_unseen(self.loader.clone(), page, true, manner, wanted.clone());
         let mut tab = Tab::new();
         tab.opener = is_shown.then_some(self.tab.id);
-        tab.loading = Some(Loading {
-            url,
-            label: "Loading",
-            target: Target::New,
-            page: Box::pin(page),
-            wanted: Some(wanted),
-        });
+        tab.window = name.map(|name| (self.tab.id, name.to_owned()));
+        tab.loading = Some(self.loading(request, Target::New, Reuse::Allowed));
+        tab.load_on(&self.loader, self.manner(Reuse::Allowed));
         self.opened += 1;
         let place = self.place + self.opened;
         self.others.insert(place - 1, tab);
@@ -544,6 +539,49 @@ impl Viewer {
             self.fit_rows();
             self.fit_page();
         }
+    }
+
+    /// Shows what the current page wants to have in a window of its own. That is a new tab, or the one
+    /// that the page has given this name before.
+    pub(super) fn open_window(&mut self, name: &str, request: Request) {
+        let is_named = |tab: &Tab, by: Option<TabId>| {
+            tab.window.as_ref().is_some_and(|(from, known)| {
+                !name.is_empty() && known == name && by.is_none_or(|by| by == *from)
+            })
+        };
+        if is_named(&self.tab, None) {
+            return self.go_to(request);
+        }
+        // What the user types must not end up somewhere else.
+        let is_free = match self.mode {
+            Mode::Normal => true,
+            Mode::Edit { .. } => self.has_entered,
+            _ => false,
+        };
+        let mut others = self.others.iter();
+        let Some(index) = others.position(|tab| is_named(tab, Some(self.tab.id))) else {
+            if is_free {
+                self.leave_mode();
+            }
+            return self.open_tab(request, is_free, Some(name));
+        };
+        let loading = self.loading(request, Target::New, Reuse::Allowed);
+        let manner = self.manner(Reuse::Allowed);
+        let tab = &mut self.others[index];
+        tab.loading = Some(loading);
+        tab.load_on(&self.loader, manner);
+        if is_free {
+            self.leave_mode();
+            self.others[index].opener = Some(self.tab.id);
+            self.show_tab(if index < self.place { index } else { index + 1 });
+        }
+    }
+
+    /// Whether the user is here because of a link on a page in another tab, and has not been anywhere else
+    /// since.
+    pub(super) fn came_by_link(&self) -> bool {
+        let is_opener = |tab: &Tab| Some(tab.id) == self.tab.opener;
+        self.tab.window.is_some() && self.others.iter().any(is_opener)
     }
 
     /// Goes to another tab because the user wants to be there.

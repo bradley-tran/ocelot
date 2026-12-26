@@ -69,6 +69,14 @@ pub struct Element {
     pub node: NodeId,
 }
 
+/// Where to show a page that another one leads to.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Goal {
+    Frame(FrameId),
+    /// A new window, or the one that has got this name before. Empty if it has none.
+    New(String),
+}
+
 /// What has happened to a page or in one of its frames.
 pub enum News {
     /// The scripts of the page want something.
@@ -1170,36 +1178,47 @@ impl Page {
         None
     }
 
-    /// Finds out where the scripts of a page want to go, and which frame shows that. Gives nothing if they
-    /// may not do that.
-    pub fn goal(
-        &mut self,
-        frame: FrameId,
-        open: Open,
-    ) -> Result<Option<(FrameId, Request)>, String> {
+    /// Finds out where the scripts of a page want to go, and what shows that. Gives nothing if they may
+    /// not do that.
+    pub fn goal(&mut self, frame: FrameId, open: Open) -> Result<Option<(Goal, Request)>, String> {
         let Some(page) = self.part(frame) else {
             return Ok(None);
         };
-        let is_touched = matches!(&page.source, Source::Live(live) if live.is_touched());
         let window = open.window.clone();
         let request = live::request(&page.url, open)?;
-        // There is only one window, so it has to show what would be in a new one.
-        let to = self.find_window(frame, &window);
-        if let (None, Window::Inside(node)) = (to, window) {
-            if let Some(page) = self.part_mut(frame) {
-                let early = &mut page.frames.early;
-                early.retain(|(other, _)| *other != node);
-                // Those that nobody ever sees could stay here for ever.
-                early.drain(..(early.len() + 1).saturating_sub(MOST_EARLY));
-                early.push((node, request));
+        let goal = match self.goal_of(frame, &window) {
+            Some(Goal::Frame(to)) => self.may_steer(frame, to).then_some(Goal::Frame(to)),
+            // Without this rule, pages could open one after the other.
+            Some(goal) => {
+                let can_open = page.rights().can_open;
+                let page = self.part_mut(frame).filter(|_| can_open);
+                let live = page.and_then(Self::as_live);
+                live.is_some_and(live::Live::take_opening).then_some(goal)
             }
-            return Ok(None);
-        }
-        let is_allowed = match to {
-            Some(to) => self.may_steer(frame, to),
-            None => frame == 0 || (page.rights().can_open && is_touched),
+            None => {
+                if let (Window::Inside(node), Some(page)) = (window, self.part_mut(frame)) {
+                    let early = &mut page.frames.early;
+                    early.retain(|(other, _)| *other != node);
+                    // Those that nobody ever sees could stay here for ever.
+                    early.drain(..(early.len() + 1).saturating_sub(MOST_EARLY));
+                    early.push((node, request));
+                }
+                return Ok(None);
+            }
         };
-        Ok(is_allowed.then_some((to.unwrap_or(0), request)))
+        Ok(goal.map(|goal| (goal, request)))
+    }
+
+    /// What a page means by one of the windows that it knows. Gives nothing if there is no such window.
+    pub fn goal_of(&self, from: FrameId, window: &Window) -> Option<Goal> {
+        match (self.find_window(from, window), window) {
+            (Some(frame), _) => Some(Goal::Frame(frame)),
+            (None, Window::Named(name)) if name.eq_ignore_ascii_case("_blank") => {
+                Some(Goal::New(String::new()))
+            }
+            (None, Window::Named(name)) => Some(Goal::New(name.clone())),
+            _ => None,
+        }
     }
 
     /// Draws everything around a frame again, because it shows something else.
@@ -1335,6 +1354,7 @@ impl Page {
                 "" | "_self" => Some(from),
                 "_parent" => self.find_window(from, &Window::Parent),
                 "_top" => Some(0),
+                "_blank" => None,
                 _ => {
                     let own = self.part(from).and_then(|page| page.named(name));
                     own.or_else(|| self.named(name))

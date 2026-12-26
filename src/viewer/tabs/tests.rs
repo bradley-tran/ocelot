@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::tests::serve_with;
-use crate::viewer::frame_tests::{open_plain, serve_pages};
+use crate::viewer::frame_tests::{has_all, is_quiet, open_plain, serve_pages};
 use crate::viewer::live_tests::{Session, screen};
 
 /// The bar with the tabs, or the last row of the page if there is none.
@@ -133,8 +133,9 @@ fn addresses_open_in_tabs_in_front() {
     assert!(screen(&session.viewer).contains("front page"));
 
     // Nothing is left of tabs that never had anything.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     session.press("T");
-    session.press(server.join("/one").unwrap().as_str());
+    session.press(&format!("http://{}/", silent.local_addr().unwrap()));
     session.press("\n\x1b");
     assert!(screen(&session.viewer).contains("front page"));
     assert_eq!(session.viewer.count(), 2);
@@ -151,6 +152,354 @@ fn addresses_open_in_tabs_in_front() {
     drop(guard);
     session.until_shown("story one");
     assert_eq!(session.viewer.count(), 3);
+}
+
+/// Opens a page with scripts or without.
+fn open_with(url: &Url, has_scripts: bool) -> Session {
+    if has_scripts {
+        Session::open(url)
+    } else {
+        open_plain(url)
+    }
+}
+
+/// The number of the tab that the user sees, and how many there are.
+fn place(session: &Session) -> (usize, usize) {
+    (session.viewer.place + 1, session.viewer.count())
+}
+
+#[test]
+fn links_can_ask_for_a_tab_in_front() {
+    let server = serve_pages(&[
+        (
+            "/",
+            "<title>Front</title><p>front page<p><a href=/one target=_BLANK>Blank</a> \
+             <a href=/two target=help>Help</a> <a href=/three target=help>More help</a> \
+             <a href=/one target=_top>Top</a> <a href=/one target=_self>Self</a> <a href=/one target=_parent>Parent</a>
+             <p><a href=mailto:x@y.test target=_blank>Mail</a> <a href=/none target=_blank>Missing</a>",
+        ),
+        (
+            "/one",
+            "<title>One</title><p>story one <a href=/more>More</a> <a href=/two target=help>Own help</a>",
+        ),
+        (
+            "/two",
+            "<title>Two</title><p>story two <a href=/more target=help>Further</a>",
+        ),
+        ("/three", "<title>Three</title><p>story three"),
+        ("/more", "<title>More</title><p>more of it"),
+    ]);
+    for has_scripts in [false, true] {
+        let mut session = open_with(&server, has_scripts);
+        session.until_shown("front page");
+        session.pick("Blank");
+        session.until_shown("story one");
+        assert_eq!(place(&session), (2, 2));
+        session.pick("More");
+        session.until_shown("more of it");
+        assert_eq!(place(&session), (2, 2));
+        // Going back works as if there was only one tab.
+        session.press("H");
+        session.until_shown("story one");
+        session.press("H");
+        assert!(screen(&session.viewer).contains("front page"));
+        assert_eq!(place(&session), (1, 1));
+        session.press("H");
+        assert!(screen(&session.viewer).contains("No page to go back to"));
+        session.press("X");
+        session.until_shown("story one");
+        assert_eq!(place(&session), (2, 2));
+        // Now the user is here because they wanted to.
+        session.press("H");
+        assert!(screen(&session.viewer).contains("No page to go back to"));
+        session.press("x");
+
+        // Those without a name are always new, and the others share a tab.
+        let steps = [
+            (2, "Blank", "story one"),
+            (3, "Blank", "story one"),
+            (4, "Help", "story two"),
+            (4, "More help", "story three"),
+        ];
+        for (count, link, text) in steps {
+            session.press("1");
+            session.pick(link);
+            session.until_shown(text);
+            assert_eq!(session.viewer.count(), count, "{link}");
+        }
+        session.press("H");
+        session.until_shown("story two");
+        // Its own name means itself.
+        session.pick("Further");
+        session.until_shown("more of it");
+        assert_eq!(session.viewer.count(), 4);
+        session.press("HH");
+        assert!(screen(&session.viewer).contains("front page"));
+        assert_eq!(place(&session), (1, 3));
+        // The name belongs to the page that has given it.
+        session.pick("Help");
+        session.until_shown("story two");
+        session.press("3");
+        session.until_shown("story one");
+        session.pick("Own help");
+        session.until_shown("story two");
+        assert_eq!(session.viewer.count(), 5);
+
+        for link in ["Top", "Self", "Parent"] {
+            session.press("1");
+            session.until_shown("front page");
+            session.pick(link);
+            session.until_shown("story one");
+            assert_eq!(place(&session), (1, 5), "{link}");
+            session.press("H");
+        }
+        session.until_shown("front page");
+        session.pick("Mail");
+        session.until("a message", |viewer| viewer.message.is_some());
+        assert_eq!(place(&session), (1, 5));
+        session.pick("Missing");
+        session.until("the tab", |viewer| viewer.count() == 6);
+        assert_eq!(place(&session), (2, 6));
+        // Nothing comes of it, so the user is back where they were.
+        session.until_shown("404");
+        assert!(screen(&session.viewer).contains("front page"));
+        assert_eq!(place(&session), (1, 5));
+    }
+}
+
+#[test]
+fn answers_to_forms_can_have_their_own_tab() {
+    for has_scripts in [false, true] {
+        let (server, requests) = serve_with(|request| {
+            let body = match request.split(' ').nth(1).unwrap_or_default() {
+                "/" => {
+                    "<title>Front</title><form action=/find target=_blank><input name=q></form>\
+                     <form action=/buy method=post><input type=hidden name=what value=milk>\
+                     <button formtarget=_blank>Buy</button><button>Stay</button></form>"
+                }
+                "/buy" => "<title>Bought</title><p>thank you",
+                _ => "<title>Found</title><p>nothing found",
+            };
+            format!("200 OK\r\nContent-Type: text/html\r\n\r\n{body}")
+        });
+        let mut session = open_with(&server, has_scripts);
+        session.until_shown("Stay");
+        session.press("\tcat\n");
+        session.until_shown("nothing found");
+        assert_eq!(place(&session), (2, 2));
+        assert_eq!(session.viewer.tab.history[0].url.query(), Some("q=cat"));
+        session.press("H");
+        session.until_shown("Stay");
+        session.press("\x1b");
+        session.pick("Buy");
+        session.until_shown("thank you");
+        assert_eq!(place(&session), (2, 2));
+        assert!(session.viewer.tab.history[0].is_answer);
+        session.press("H");
+        session.pick("Stay");
+        session.until_shown("thank you");
+        assert_eq!(place(&session), (1, 1));
+        let sent = requests.try_iter().filter(|it| it.starts_with("POST /buy"));
+        let sent: Vec<_> = sent.map(|request| request.ends_with("what=milk")).collect();
+        assert_eq!(sent, [true, true]);
+    }
+}
+
+#[test]
+fn scripts_can_open_a_tab_when_the_user_does_something() {
+    let server = serve_pages(&[
+        (
+            "/",
+            "<title>Front</title><p id=p>front page</p><select id=s><option>Choose<option value=/two>Go to two</select> \
+             <button id=g>Same one</button> <button id=h>Whole</button> <button id=a>Several</button> <button id=b>Later</button> \
+             <button id=c>Alone</button> <button id=d>Here</button> <button id=e>Named</button> <button id=f>Fallback</button>
+             <script>
+               p.textContent += ` ${open('/one')} ${document.title}`;
+               const link = Object.assign(document.createElement('a'), { href: '/one', target: '_blank' });
+               document.body.append(link);
+               link.click();
+               a.onclick = () => { p.textContent = [1, 2, 3].map(() => typeof open('/one')).join() + (open('/one') === null); link.click(); };
+               b.onclick = async () => {
+                 const w = open('', '_blank', 'width=100');
+                 p.textContent = `${w.closed} ${w === window}`;
+                 await fetch('/more');
+                 w.location.href = 'two';
+               };
+               c.onclick = () => { p.textContent = `${open('/one', '', 'noopener, width=100')} given`; };
+               d.onclick = () => { setTimeout(() => { p.textContent = open('/two', '_self') === window; }, 50); };
+               e.onclick = () => { const w = open('/one', 'help'); p.textContent = `same ${w === e.w}`; e.w = w; };
+               s.onchange = () => { open(s.value); };
+               g.onclick = () => { if (g.w) g.w.location = '/more'; else g.w = open('/one'); };
+               h.onclick = () => { p.textContent = open('/two', '_top') === window; };
+               f.onclick = () => { const w = open('/two'); if (w) { w.opener = null; w.focus(); } else location = '/more'; };
+             </script>",
+        ),
+        ("/one", "<title>One</title><p>story one"),
+        ("/two", "<title>Two</title><p>story two"),
+        ("/more", "<title>More</title><p>more of it"),
+    ]);
+    let mut session = Session::open(&server);
+    session.until_shown("front page null Front");
+    session.until("the end", is_quiet);
+    assert_eq!((place(&session), session.address()), ((1, 1), "/"));
+
+    // One click is good for one tab.
+    session.pick("Several");
+    session.until_shown("story one");
+    session.press("H");
+    session.until_shown("object,object,objecttrue");
+    session.until("the end", is_quiet);
+    assert_eq!(place(&session), (1, 1));
+
+    session.pick("Later");
+    session.until_shown("story two");
+    assert_eq!(place(&session), (2, 2));
+    session.press("H");
+    session.until_shown("false false");
+    session.pick("Alone");
+    session.until_shown("story one");
+    session.press("H");
+    session.until_shown("null given");
+
+    session.pick("Named");
+    session.until_shown("story one");
+    session.press("1");
+    session.until_shown("same false");
+    session.pick("Named");
+    session.until("the tab", |viewer| viewer.place == 1);
+    session.press("1");
+    session.until_shown("same true");
+    assert_eq!(place(&session), (1, 2));
+
+    session.pick("Same one");
+    session.until_shown("story one");
+    session.press("1");
+    session.pick("Same one");
+    session.until_shown("more of it");
+    assert_eq!(place(&session), (2, 3));
+    session.press("H");
+    session.until_shown("story one");
+    session.press("H");
+    session.pick("Choose");
+    session.press("two\n");
+    session.until_shown("story two");
+    assert_eq!(place(&session), (2, 3));
+    session.press("H");
+    session.pick("Whole");
+    session.until_shown("story two");
+    assert_eq!(place(&session), (1, 2));
+    session.press("H");
+    session.until_shown("true");
+
+    session.pick("Fallback");
+    session.until_shown("story two");
+    session.press("H");
+    session.until("the end", is_quiet);
+    assert_eq!((place(&session), session.address()), ((1, 2), "/"));
+    session.pick("Here");
+    session.until_shown("story two");
+    assert_eq!((place(&session), session.address()), ((1, 2), "/two"));
+}
+
+#[test]
+fn tabs_do_not_open_in_front_of_somebody_who_is_typing() {
+    let server = serve_pages(&[
+        (
+            "/",
+            "<title>Front</title><p>front page <button id=b>Button</button> <input id=i> <script>
+               b.onclick = () => { setTimeout(() => open('/one'), 400); };
+               i.onkeydown = (e) => { if (e.key === 'Enter') open('/one'); };</script>",
+        ),
+        ("/one", "<title>One</title><p>story one"),
+    ]);
+    let mut session = Session::open(&server);
+    let has_two = |viewer: &Viewer| viewer.count() == 2;
+    session.until_shown("front page");
+    session.pick("Button");
+    session.press("\tqu");
+    session.until("the tab", has_two);
+    session.press("x");
+    assert_eq!(place(&session), (1, 2));
+    assert!(screen(&session.viewer).contains("qux"));
+    session.press("\x1b2x");
+    // An address belongs to the tab where the user has started to type it.
+    session.pick("Button");
+    session.press("ocat");
+    let end = Instant::now() + Duration::from_millis(900);
+    session.until("some time", |_| Instant::now() >= end);
+    assert_eq!(place(&session), (1, 1));
+    assert!(screen(&session.viewer).contains("Go to: cat"));
+    session.press("\x1b");
+    session.until_shown("story one");
+    assert_eq!(place(&session), (2, 2));
+    session.press("H");
+    // Enter means that they are done.
+    session.press("\t\n");
+    session.until_shown("story one");
+    assert_eq!(place(&session), (2, 2));
+}
+
+#[test]
+fn pages_in_frames_need_permission_to_open_tabs() {
+    let server = serve_pages(&[
+        (
+            "/",
+            "<title>Front</title><iframe name=main src=/main></iframe><iframe src='/in?Free'></iframe>\
+             <iframe sandbox=allow-scripts src='/in?Locked'></iframe>\
+             <iframe sandbox='allow-scripts allow-popups' src='/in?Open'></iframe>",
+        ),
+        ("/main", "<p>main part"),
+        (
+            "/in",
+            "<button id=b></button> <a id=a href=/one target=main></a> <p id=p>-</p><script>
+               const name = location.search.slice(1);
+               [b.textContent, a.textContent] = [name, `${name} link`];
+               open('/one'); open('/one', 'main');
+               b.onclick = () => { open('/one'); p.textContent = `${name} tried`; };</script>",
+        ),
+        ("/one", "<title>One</title><p>story one"),
+    ]);
+    let mut session = Session::open(&server);
+    let all = |viewer: &Viewer| has_all(viewer, &["main part", "Free", "Locked", "Open"]);
+    session.until("everything", all);
+    session.until("the end", is_quiet);
+    assert_eq!(place(&session), (1, 1));
+    session.pick("Locked");
+    session.until("the end", |viewer| has_all(viewer, &["Locked tried"]));
+    session.until("the end", is_quiet);
+    assert_eq!(place(&session), (1, 1));
+    for name in ["Free", "Open"] {
+        session.pick(name);
+        session.until_shown("story one");
+        assert_eq!(place(&session), (2, 2));
+        session.press("H");
+    }
+    // There is a frame that has this name.
+    session.pick("Free link");
+    session.until("the frame", |viewer| {
+        has_all(viewer, &["story one"]) && !has_all(viewer, &["main part"])
+    });
+    assert_eq!(place(&session), (1, 1));
+}
+
+#[test]
+fn pages_that_nobody_sees_do_not_open_tabs() {
+    let server = serve_pages(&[
+        ("/", "<title>Front</title><p>front page <a href=/ad>Ad</a>"),
+        (
+            "/ad",
+            "<title>Ad</title><p>buy this<script>open('/more'); setTimeout(() => open('/more', 'x'), 100);</script>",
+        ),
+        ("/more", "<title>More</title><p>buy more"),
+    ]);
+    let mut session = Session::open(&server);
+    session.until_shown("front page");
+    session.pick_with("F", "Ad");
+    load(&mut session);
+    session.press("J");
+    session.until_shown("buy this");
+    session.until("the end", is_quiet);
+    assert_eq!((place(&session), session.address()), ((2, 2), "/ad"));
 }
 
 #[test]

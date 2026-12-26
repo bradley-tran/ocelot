@@ -31,7 +31,7 @@ use crate::grid::Spot;
 use crate::icons;
 use crate::labels::{self, Label};
 use crate::net::lock;
-use crate::page::frames::{Element, FrameId, FramePlace, News};
+use crate::page::frames::{Element, FrameId, FramePlace, Goal, News};
 use crate::page::{Allow, Loader, Manner, Page, PictureFile, Visit};
 use crate::paint::{Action, Area};
 use crate::picker::{Picker, Row, Step};
@@ -117,6 +117,8 @@ pub struct Viewer {
     /// Whether the user has started Ocelot for a look at one page. That is only worth keeping if there are
     /// more tabs.
     is_quick: bool,
+    /// Whether the user has pressed Enter in the text field that they are in, and nothing since.
+    has_entered: bool,
     message: Option<String>,
     /// A message that has to wait until the user is done with what they are typing.
     unread: Option<String>,
@@ -517,6 +519,7 @@ impl Viewer {
             bookmarks: Bookmarks::open(None),
             session: Session::default(),
             is_quick: false,
+            has_entered: false,
             unread: None,
             questions: 0,
             cols: 0,
@@ -722,6 +725,7 @@ impl Viewer {
             _ => prompt.key(key),
         }
         self.mode = Mode::Edit { field, prompt };
+        self.has_entered = key.code == KeyCode::Enter;
         if !self.sees_active() {
             // The user has scrolled away with the mouse.
             self.show_active();
@@ -855,6 +859,7 @@ impl Viewer {
             _ => return,
         };
         self.mode = Mode::Edit { field, prompt };
+        self.has_entered = false;
         self.show_active();
     }
 
@@ -864,21 +869,21 @@ impl Viewer {
             Ok((page.submit(control.node)?, window))
         });
         match form {
-            Some(Ok((request, window))) => match self.frame_named(control.frame, &window) {
-                Some(frame) => self.go_in_frame(control.frame, frame, request),
-                None => self.load(request, Target::New, Reuse::Allowed),
+            Some(Ok((request, window))) => match self.goal(control.frame, window) {
+                Goal::Frame(0) => self.load(request, Target::New, Reuse::Allowed),
+                Goal::Frame(frame) => self.go_in_frame(control.frame, frame, request),
+                Goal::New(name) => self.open_window(&name, request),
             },
             Some(Err(message)) => self.message = Some(message),
             None => {}
         }
     }
 
-    /// The frame that a link or form of the page in the frame `from` leads to. Nothing means the whole
-    /// window, because there is only one.
-    fn frame_named(&self, from: FrameId, name: &str) -> Option<FrameId> {
-        let window = Window::Named(name.to_owned());
-        let frame = self.page()?.borrow().find_window(from, &window);
-        frame.filter(|frame| *frame != 0)
+    /// Where a link or form of the page in the frame `from` leads to, by the name of the window.
+    fn goal(&self, from: FrameId, name: String) -> Goal {
+        let page = self.page();
+        let goal = page.and_then(|page| page.borrow().goal_of(from, &Window::Named(name)));
+        goal.unwrap_or(Goal::Frame(0))
     }
 
     /// Goes to another page in a frame. The user can come back from there.
@@ -1393,7 +1398,7 @@ impl Viewer {
     /// Opens a link in a tab for later.
     fn pick_in_tab(&mut self, spot: Spot) {
         match self.link(spot) {
-            Some(Ok(request)) => self.open_tab(request, false),
+            Some(Ok(request)) => self.open_tab(request, false, None),
             Some(Err(message)) => self.message = Some(message),
             None => {}
         }
@@ -1407,14 +1412,13 @@ impl Viewer {
             None => return,
         };
         match action {
-            Action::Open { window, .. } => {
-                match (self.link(spot), self.frame_named(frame, &window)) {
-                    (Some(Ok(request)), Some(to)) => self.go_in_frame(frame, to, request),
-                    (Some(Ok(request)), None) => self.go_to(request),
-                    (Some(Err(message)), _) => self.message = Some(message),
-                    (None, _) => {}
-                }
-            }
+            Action::Open { window, .. } => match (self.link(spot), self.goal(frame, window)) {
+                (Some(Ok(request)), Goal::Frame(0)) => self.go_to(request),
+                (Some(Ok(request)), Goal::Frame(to)) => self.go_in_frame(frame, to, request),
+                (Some(Ok(request)), Goal::New(name)) => self.open_window(&name, request),
+                (Some(Err(message)), _) => self.message = Some(message),
+                (None, _) => {}
+            },
             Action::Use(node) => self.use_control(Element { frame, node }),
             Action::Click { node, .. } => page.borrow_mut().tell(frame, ToPage::Click(node)),
         }
@@ -1469,7 +1473,7 @@ impl Viewer {
     /// Goes to an address here or in a new tab.
     fn open_in(&mut self, url: Url, in_tab: bool) {
         if in_tab {
-            self.open_tab(Request::get(url), true);
+            self.open_tab(Request::get(url), true, None);
         } else {
             self.open(url);
         }
@@ -1526,8 +1530,12 @@ impl Viewer {
     }
 
     fn load(&mut self, request: Request, target: Target, reuse: Reuse) {
+        self.tab.loading = Some(self.loading(request, target, reuse));
+    }
+
+    fn loading(&self, request: Request, target: Target, reuse: Reuse) -> Loading {
         let manner = self.manner(reuse);
-        self.tab.loading = Some(Loading {
+        Loading {
             url: request.url.clone(),
             label: if request.method == Method::POST {
                 "Sending the form to"
@@ -1537,7 +1545,7 @@ impl Viewer {
             target,
             page: Box::pin(self.loader.clone().visit(request, manner)),
             wanted: None,
-        });
+        }
     }
 
     /// Loads the current page again.
@@ -1627,7 +1635,8 @@ impl Viewer {
             }
             Some(News::Arrived | News::Next(_)) | None => self.scroll_by(0),
         }
-        if page.borrow().is_finished() {
+        let is_here = |now| Rc::ptr_eq(&page, &now);
+        if self.page().is_some_and(is_here) && page.borrow().is_finished() {
             self.tab.came = None;
         }
     }
@@ -1661,12 +1670,15 @@ impl Viewer {
                     Target::New
                 };
                 match goal {
-                    Ok(Some((0, request))) => self.load(request, target, Reuse::Allowed),
+                    Ok(Some((Goal::Frame(0), request))) => {
+                        self.load(request, target, Reuse::Allowed);
+                    }
                     // Frames can change all the time without the user having a part in it.
-                    Ok(Some((to, request))) if is_replacement || !is_touched => {
+                    Ok(Some((Goal::Frame(to), request))) if is_replacement || !is_touched => {
                         page.borrow_mut().send_frame(frame, to, request, false);
                     }
-                    Ok(Some((to, request))) => self.go_in_frame(frame, to, request),
+                    Ok(Some((Goal::Frame(to), request))) => self.go_in_frame(frame, to, request),
+                    Ok(Some((Goal::New(name), request))) => self.open_window(&name, request),
                     Ok(None) => {}
                     Err(message) => self.message = Some(message),
                 }
@@ -2090,6 +2102,9 @@ impl Viewer {
             .checked_add_signed(by)
             .filter(|i| *i < self.tab.history.len());
         let Some(index) = target else {
+            if by < 0 && self.came_by_link() {
+                return self.close_tab();
+            }
             self.message = Some(
                 if by < 0 {
                     "No page to go back to"

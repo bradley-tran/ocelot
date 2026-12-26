@@ -249,7 +249,10 @@ impl Live {
         } else if message.is_from_frames() {
             self.told_of_frames = self.told_of_frames.wrapping_add(1);
         }
-        if matches!(message, ToPage::Click(_) | ToPage::Type(_)) {
+        if matches!(
+            message,
+            ToPage::Click(_) | ToPage::Type(_) | ToPage::Choose { .. }
+        ) {
             self.touched = Some(Instant::now());
         }
         let is_entry = |message: &ToPage| {
@@ -277,7 +280,15 @@ impl Live {
         is_touched
     }
 
-    /// The same without using it up.
+    /// Whether the page may open a window. It can also do that once, and it has more time, because many
+    /// ask a server first. The user sees what comes of it anyway.
+    pub fn take_opening(&mut self) -> bool {
+        const PATIENCE: Duration = Duration::from_secs(30);
+        let touched = self.touched.take();
+        touched.is_some_and(|time| time.elapsed() < PATIENCE)
+    }
+
+    /// Whether the user has just done something, without using that up.
     pub fn is_touched(&self) -> bool {
         const RECENT: Duration = Duration::from_secs(5);
         self.touched.is_some_and(|time| time.elapsed() < RECENT)

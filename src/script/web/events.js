@@ -2,6 +2,8 @@
 const STATE = Symbol("state"), LISTENERS = Symbol("listeners"), HANDLERS = Symbol("handlers");
 /** Whether the event being made stands for something the user did. */
 let isTrusting = false;
+/** When the user last did something, and whether a script has opened a window since. */
+let actedAt = -Infinity, hasOpened = false;
 
 class Event {
   constructor(type, init) {

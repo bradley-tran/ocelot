@@ -184,7 +184,7 @@ impl Viewer {
     }
 
     /// Ends what the user has been typing, because they do something else now.
-    fn leave_mode(&mut self) {
+    pub(super) fn leave_mode(&mut self) {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Edit { field, prompt } => self.keep_text(field, &prompt),
             Mode::Find { .. } => self.keep_found(),
@@ -231,7 +231,7 @@ impl Viewer {
         let stays = in_tab && !self.tab.history.is_empty();
         match url {
             Some(url) if !stays => return self.open(url),
-            Some(url) => self.open_tab(Request::get(url), false),
+            Some(url) => self.open_tab(Request::get(url), false, None),
             None => {}
         }
         self.mode = Mode::Bookmarks { filter, picked };

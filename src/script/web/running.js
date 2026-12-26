@@ -157,7 +157,8 @@ const dispatchLoad = () => {
 let pointed = null;
 const trusted = (act) => {
   isTrusting = true;
-  try { act(); } finally { isTrusting = false; }
+  hasOpened = false;
+  try { act(); } finally { [isTrusting, actedAt] = [false, host.now()]; }
 };
 const pathOf = (el) => { const path = []; for (; el; el = el.parentNode ?? el[SHADOW_HOST]) if (el[KIND] === 1) path.push(el); return path; };
 const point = (el, init) => {

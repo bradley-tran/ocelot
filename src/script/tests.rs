@@ -1363,6 +1363,28 @@ fn formulas_look_the_same_before_scripts_draw_them() {
 }
 
 #[test]
+fn titles_with_formulas_are_readable() {
+    for library in ["", "<script src='/mathjax@4/tex-chtml.js'></script>"] {
+        let mut page = Running::start(&format!(
+            r"<title>On $$x^{{10}}$$ and
+            $\mathcal{{H}}$-spaces</title>{library}<button>Go</button>
+            <script>
+                console.log(document.title);
+                document.querySelector('button').onclick = () => document.title = '(1) \\(\\frac12\\) or $5';
+            </script>"
+        ));
+        assert_eq!(page.view().title, "On x^10 and ℋ-spaces");
+        let title = match library {
+            "" => "log: On x^10 and ℋ-spaces",
+            _ => r"log: On $$x^{10}$$ and $\mathcal{H}$-spaces",
+        };
+        assert_eq!(page.log.last().unwrap(), title);
+        page.click("Go");
+        assert_eq!(page.view().title, "(1) 1/2 or $5");
+    }
+}
+
+#[test]
 fn formulas_in_scripts_are_there_once() {
     // This is how the second version of MathJax works.
     let draw = |class: &str, preview: &str| {

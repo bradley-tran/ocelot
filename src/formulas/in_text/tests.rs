@@ -334,4 +334,6 @@ fn titles_can_have_formulas() {
     let title = |title: &str| open(&format!("<title>{title}</title>{LIBRARY}"), 40).title;
     assert_eq!(title(r"On $\mathcal{H}$-spaces"), "On ℋ-spaces");
     assert_eq!(title("On $$x^{10}$$, or $5"), "On x^10, or $5");
+    let title = format!(r"<title>\$5 for $x$ or \$6</title>{DOLLARS}");
+    assert_eq!(open(&title, 40).title, "$5 for x or $6");
 }

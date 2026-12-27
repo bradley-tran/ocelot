@@ -15,7 +15,7 @@ use blitz_dom::{BaseDocument, Node, NodeData, NodeId};
 
 use crate::dom::{attr, tag};
 pub use drafts::{Drafts, WRITTEN};
-pub use in_text::{draft_in_text, write_in_text};
+pub use in_text::{TextWriter, draft_in_text, write_in_text};
 
 /// How much holds a part of a formula together. What comes later needs parentheses earlier.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

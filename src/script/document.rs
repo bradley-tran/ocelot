@@ -31,7 +31,7 @@ use crate::dom::{DRAWN, around, attr, inside, tag};
 use crate::drawing::{Drawings, Memory, scale_in};
 use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
-use crate::formulas::{self, Drafts};
+use crate::formulas::{self, Drafts, TextWriter};
 use crate::page::{NO_TRANSITIONS, guarded, lay_out, viewport};
 use crate::paint::{self, Ground, Painting, Scripted};
 use crate::reading::Reading;
@@ -172,6 +172,7 @@ pub struct Document {
     fixes: Fixes,
     /// The formulas that are shown until scripts have drawn them.
     drafts: Drafts,
+    writer: TextWriter,
     /// Nodes that scripts must not come across. See [`SHADOW`].
     hidden: HashSet<NodeId>,
     /// Boxes that were checked or cleared before they became part of the page.
@@ -223,7 +224,8 @@ pub struct Document {
 
 impl Document {
     pub fn new(
-        (mut doc, drafts): (BaseDocument, Drafts),
+        mut doc: BaseDocument,
+        (drafts, writer): (Drafts, TextWriter),
         charset: Charset,
         memory: Memory,
         has_pictures: bool,
@@ -238,6 +240,7 @@ impl Document {
             entered: Entered::default(),
             fixes: Fixes::new(has_pictures),
             drafts,
+            writer,
             hidden: HashSet::new(),
             checks: HashMap::new(),
             listening: HashSet::new(),
@@ -423,6 +426,13 @@ impl Document {
                 self.remove_attr(host, REPLACED);
             }
         }
+    }
+
+    /// The title of the page for people. Scripts find the TeX of the formulas in it.
+    pub fn title(&mut self) -> String {
+        let title = self.doc.find_title_node().map(Node::text_content);
+        let title = self.writer.title(&title.unwrap_or_default());
+        title.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     /// Draws the page. The drawing also has the corrections that pages without scripts get. Tells

@@ -7,7 +7,7 @@ mod tests;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use blitz_dom::{BaseDocument, NodeData, NodeId};
+use blitz_dom::{BaseDocument, Node, NodeData, NodeId};
 
 use super::commands::{braced, command, end};
 use super::drafts::{Draft, Drafts, Part, preview};
@@ -16,7 +16,7 @@ use super::{Rows, tex};
 use crate::dom::{attr, inside, tag};
 
 /// Whether the scripts of a page draw the formulas in its text. They need the TeX for that.
-fn are_drawn(doc: &BaseDocument) -> bool {
+fn are_drawn((addresses, texts): &(Vec<String>, Vec<String>)) -> bool {
     // MathJax has these since version 3. Older ones often need more than ten seconds. They can only look for
     // formulas in the text themselves, so nothing is wrong if they find fewer.
     const NEWER: [&str; 8] = [
@@ -29,8 +29,7 @@ fn are_drawn(doc: &BaseDocument) -> bool {
         "katex",
         "KaTeX",
     ];
-    let (addresses, texts) = library_parts(doc);
-    let mut parts = addresses.iter().chain(&texts);
+    let mut parts = addresses.iter().chain(texts);
     parts.any(|part| NEWER.iter().any(|name| part.contains(name)))
 }
 
@@ -64,26 +63,36 @@ fn library_parts(doc: &BaseDocument) -> (Vec<String>, Vec<String>) {
 /// Writes the formulas in a page's text as the others. This is for a page that has just been read and whose
 /// scripts do not run. What is not known stays as it is.
 pub fn write_in_text(doc: &mut BaseDocument) {
-    draft(doc).keep(doc);
+    let places = collect(doc);
+    let title = doc.find_title_node().map(Node::text_content);
+    if places.is_empty() && !title.is_some_and(|title| has_signs(&title)) {
+        return;
+    }
+    let (drafts, mut writer) = draft(doc, places, &library_parts(doc));
+    drafts.keep(doc);
+    writer.write_title(doc);
 }
 
 /// The same for a page whose scripts run. If they draw formulas themselves, they find the TeX of all of them.
-pub fn draft_in_text(doc: &mut BaseDocument) -> Drafts {
-    let is_drawn = are_drawn(doc);
-    let drafts = draft(doc);
-    if is_drawn { drafts } else { drafts.keep(doc) }
+/// The writer is for the titles that the page gets later.
+pub fn draft_in_text(doc: &mut BaseDocument) -> (Drafts, TextWriter) {
+    let (places, parts) = (collect(doc), library_parts(doc));
+    let (drafts, mut writer) = draft(doc, places, &parts);
+    if are_drawn(&parts) {
+        return (drafts, writer);
+    }
+    writer.write_title(doc);
+    (drafts.keep(doc), writer)
 }
 
-fn draft(doc: &mut BaseDocument) -> Drafts {
+fn draft(
+    doc: &mut BaseDocument,
+    places: Vec<Place>,
+    (addresses, scripts): &(Vec<String>, Vec<String>),
+) -> (Drafts, TextWriter) {
     let mut drafts = Drafts::default();
-    let mut places = Vec::new();
-    collect(doc, &mut places);
-    if places.is_empty() {
-        return drafts;
-    }
-    let (addresses, scripts) = library_parts(doc);
     let has_library = !addresses.is_empty() || !scripts.is_empty();
-    let mut writer = Writer {
+    let mut writer = TextWriter {
         library: Library::new(scripts.iter().map(String::as_str)),
         has_library,
         numbers: if has_library {
@@ -94,7 +103,9 @@ fn draft(doc: &mut BaseDocument) -> Drafts {
         wasted: 0,
     };
     // One that is certain says that the page has them.
+    let title = doc.find_title_node().map(Node::text_content);
     writer.has_library = has_library
+        || title.is_some_and(|title| !writer.find(&title, false).is_empty())
         || places.iter().any(|place| match place {
             Place::Text { pieces, .. } => !writer.find(&whole(pieces), false).is_empty(),
             _ => false,
@@ -124,7 +135,7 @@ fn draft(doc: &mut BaseDocument) -> Drafts {
         }
         drafts.push(doc, draft);
     }
-    drafts
+    (drafts, writer)
 }
 
 /// The equations that a text names, by their names in the TeX.
@@ -219,7 +230,12 @@ fn whole(pieces: &[Piece]) -> String {
     pieces.iter().map(Piece::text).collect()
 }
 
-fn collect(doc: &BaseDocument, places: &mut Vec<Place>) {
+/// Whether there can be a formula in a text.
+fn has_signs(text: &str) -> bool {
+    text.contains(['$', '\\'])
+}
+
+fn collect(doc: &BaseDocument) -> Vec<Place> {
     /// What the elements around a text say about it.
     #[derive(Clone, Copy, Default)]
     struct Around {
@@ -227,6 +243,7 @@ fn collect(doc: &BaseDocument, places: &mut Vec<Place>) {
         is_left_alone: bool,
         is_code: bool,
     }
+    let mut places = Vec::new();
     let mut open = vec![(doc.root_node().id, Around::default())];
     while let Some((id, around)) = open.pop() {
         let Some(node) = doc.get_node(id) else {
@@ -277,8 +294,8 @@ fn collect(doc: &BaseDocument, places: &mut Vec<Place>) {
                 }
                 continue;
             }
-            "style" | "textarea" | "select" | "option" | "math" | "svg" | "mjx-container"
-            | "template" => continue,
+            "title" | "style" | "textarea" | "select" | "option" | "math" | "svg"
+            | "mjx-container" | "template" => continue,
             "pre" | "code" => around.is_code = true,
             "math-renderer" => around.is_known = true,
             _ => {}
@@ -295,8 +312,8 @@ fn collect(doc: &BaseDocument, places: &mut Vec<Place>) {
         }
         let mut pieces = Vec::new();
         let mut add = |pieces: Vec<Piece>| {
-            let has_signs = |piece: &Piece| piece.text().contains(['$', '\\']);
-            if !around.is_left_alone && !around.is_code && pieces.iter().any(has_signs) {
+            let mut texts = pieces.iter().map(Piece::text);
+            if !around.is_left_alone && !around.is_code && texts.any(has_signs) {
                 places.push(Place::Text {
                     pieces,
                     is_known: around.is_known,
@@ -322,6 +339,7 @@ fn collect(doc: &BaseDocument, places: &mut Vec<Place>) {
         add(pieces);
         open.extend(node.children.iter().rev().map(|id| (*id, around)));
     }
+    places
 }
 
 /// The mark that a text starts with, if nothing else comes right after it.
@@ -337,7 +355,7 @@ struct Found {
     is_apart: bool,
 }
 
-struct Writer {
+pub struct TextWriter {
     library: Library,
     /// Whether there can be formulas that nothing else shows to be one.
     has_library: bool,
@@ -353,7 +371,7 @@ enum Number {
     Name,
 }
 
-impl Writer {
+impl TextWriter {
     fn written(&mut self, tex: &str) -> Option<Rows> {
         let tex = self.with_numbers(tex, true);
         let tex = self.library.commands.write_out(&tex)?;
@@ -482,6 +500,42 @@ impl Writer {
         is_formula.then_some((length, inner, marks.is_apart))
     }
 
+    /// The text beside formulas.
+    fn plain(&self, text: &str) -> String {
+        let text = self.with_numbers(text, false);
+        let has_escapes = self.library.marks.iter().any(|marks| {
+            // Pages with these around their formulas have to write it like this for an amount of money.
+            marks.open == "$" && marks.is_named
+        });
+        match has_escapes {
+            true => text.replace("\\$", "$"),
+            false => text,
+        }
+    }
+
+    /// The title of a page, which is only text.
+    pub fn title(&mut self, text: &str) -> String {
+        let (mut title, mut at) = (String::new(), 0);
+        for found in self.find(text, self.has_library) {
+            title.push_str(&self.plain(&text[at..found.place.start]));
+            title.push_str(&found.formula.text());
+            at = found.place.end;
+        }
+        title + &self.plain(&text[at..])
+    }
+
+    fn write_title(&mut self, doc: &mut BaseDocument) {
+        let title = doc
+            .find_title_node()
+            .and_then(|title| title.children.first());
+        if let Some(text) = title.and_then(|id| doc.get_node(*id))
+            && let Some(data) = text.text_data()
+        {
+            let (id, title) = (text.id, self.title(&data.content));
+            doc.mutate().set_node_text(id, &title);
+        }
+    }
+
     fn write_text(
         &mut self,
         doc: &mut BaseDocument,
@@ -491,17 +545,6 @@ impl Writer {
     ) {
         let text = whole(pieces);
         let found = self.find(&text, self.has_library || is_known);
-        let has_escapes = self.library.marks.iter().any(|marks| {
-            // Pages with these around their formulas have to write it like this for an amount of money.
-            marks.open == "$" && marks.is_named
-        });
-        let plain = |text: &str| {
-            let text = self.with_numbers(text, false);
-            match has_escapes {
-                true => text.replace("\\$", "$"),
-                false => text,
-            }
-        };
         let mut found = found.into_iter().peekable();
         let mut start = 0;
         // Where the text goes on that is not part of a formula.
@@ -510,7 +553,9 @@ impl Writer {
             let end = start + piece.text().len();
             let mut parts = Vec::new();
             while let Some(formula) = found.next_if(|formula| formula.place.start < end) {
-                parts.push(Part::Text(plain(&text[at.max(start)..formula.place.start])));
+                parts.push(Part::Text(
+                    self.plain(&text[at.max(start)..formula.place.start]),
+                ));
                 parts.push(Part::formula(formula.formula, formula.is_apart));
                 at = formula.place.end;
             }
@@ -519,7 +564,7 @@ impl Writer {
                     draft.cover(doc, piece.node);
                 }
             } else {
-                parts.push(Part::Text(plain(&text[at.clamp(start, end)..end])));
+                parts.push(Part::Text(self.plain(&text[at.clamp(start, end)..end])));
                 draft.put(doc, piece.node, parts);
             }
             start = end;

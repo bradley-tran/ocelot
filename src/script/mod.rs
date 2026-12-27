@@ -28,7 +28,6 @@ use rquickjs::convert::List;
 use rquickjs::{ArrayBuffer, Ctx, IntoJs, Result as JsResult, Value};
 use url::Url;
 
-use crate::dom::plain_text;
 use crate::formulas;
 use crate::page;
 use crate::paint::Ground;
@@ -95,7 +94,7 @@ pub fn run(
     let charset = start.markup.charset;
     let shared = Rc::new(Shared::new(base, charset, Some(PATIENCE), outbox, inbox));
     let resources = Arc::new(Resources(shared.outbox.clone()));
-    let (doc, drafts) = page::guarded(|| {
+    let (doc, formulas) = page::guarded(|| {
         let mut doc = page::parse(
             &start.markup,
             start.cols,
@@ -104,8 +103,8 @@ pub fn run(
             Some(resources),
             &start.hiding,
         );
-        let drafts = formulas::draft_in_text(&mut doc);
-        (doc, drafts)
+        let formulas = formulas::draft_in_text(&mut doc);
+        (doc, formulas)
     })?;
     let ground = Ground {
         cols: start.cols,
@@ -115,7 +114,8 @@ pub fn run(
     let stage = Rc::new(Stage::new(
         shared.clone(),
         Document::new(
-            (doc, drafts),
+            doc,
+            formulas,
             charset,
             shared.drawings.clone(),
             start.has_pictures,
@@ -536,10 +536,10 @@ impl Running {
         let start = Instant::now();
         let mut page = self.stage.page.borrow_mut();
         let (painting, scroll) = page.paint(self.ground)?;
-        let title = page.doc.find_title_node().map(plain_text);
+        let title = page.title();
         let focus = self.stage.focus.take();
         let view = View {
-            title: title.unwrap_or_default(),
+            title,
             painting,
             focus: focus.map_or(Focus::Same, |id| {
                 text_field(&page, id).map_or(Focus::Nothing, Focus::Field)

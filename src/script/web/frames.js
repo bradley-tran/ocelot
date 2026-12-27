@@ -262,3 +262,14 @@ if (host.opener) {
   g.opener = windowOf("opener");
   if (!host.window_name.startsWith("_blank")) g.name = host.window_name;
 }
+// Everywhere else, functions of the window give these. Some libraries take those functions and use them
+// later, so a plain value would not do.
+{
+  const texts = ["name", "status"], replaceable = ["opener", "origin", "screen", "visualViewport", "devicePixelRatio", "performance"];
+  for (const name of [...texts, ...replaceable, "closed", "frameElement", "isSecureContext", "crossOriginIsolated", "navigator", "history", "customElements", "localStorage", "sessionStorage", "indexedDB", "crypto"]) {
+    let value = g[name];
+    const replace = (value) => { Object.defineProperty(g, name, { value, writable: true, configurable: true, enumerable: true }); };
+    const set = texts.includes(name) ? (text) => { value = String(text); } : replaceable.includes(name) ? replace : undefined;
+    Object.defineProperty(g, name, { configurable: true, enumerable: true, get: () => value, set });
+  }
+}

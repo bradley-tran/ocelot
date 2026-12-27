@@ -64,17 +64,17 @@ class HTMLOptionsCollection extends HTMLCollection {
   set length(length) { this[KEPT].length = length; }
 }
 const indexOf = (key) => (typeof key === "string" && /^(0|[1-9]\d*)$/.test(key) ? Number(key) : -1);
+const namedIn = (list, key) => (typeof key === "string" ? (list.namedItem ?? list.getNamedItem)?.call(list, key) : null);
 const liveMembers = {
   get(target, key) {
     const index = indexOf(key);
     if (index >= 0) return target[LIST]()[index];
-    if (key in target || typeof key !== "string" || !target.namedItem) return Reflect.get(target, key, target);
-    return target.namedItem(key) ?? undefined;
+    return key in target ? Reflect.get(target, key, target) : namedIn(target, key) ?? undefined;
   },
   set(target, key, value) { return Reflect.set(target, key, value, target); },
   has(target, key) {
     const index = indexOf(key);
-    return index >= 0 ? index < target[LIST]().length : key in target || (typeof key === "string" && !!target.namedItem?.(key));
+    return index >= 0 ? index < target[LIST]().length : key in target || !!namedIn(target, key);
   },
   ownKeys(target) { return [...target[LIST]().keys()].map(String).concat(Reflect.ownKeys(target)); },
   getOwnPropertyDescriptor(target, key) {
@@ -195,7 +195,7 @@ class CustomElementRegistry {
     const definition = { name, constructor, observed: new Set([...(constructor.observedAttributes ?? [])].map(String)) };
     definitions.set(name, definition);
     constructors.set(constructor, definition);
-    for (const el of wrapAll(host.find_all(document[ID], name))) connect(el);
+    for (const el of wrapAll(host.named(name))) connect(el);
     awaited.get(name)?.resolve(constructor);
     awaited.delete(name);
   }
@@ -520,32 +520,68 @@ class ShadowRoot extends DocumentFragment {
 expose({ Node, CharacterData, Text, CDATASection, Comment, ProcessingInstruction, DocumentFragment, ShadowRoot });
 
 // === Attributes ===
+/** Counts changes to attributes. */
+let attrVersion = 0;
+const ATTR_PREFIX = /^(xlink|xml|xmlns):/;
 class Attr extends Node {
   get nodeType() { return 2; }
   get name() { return this[STATE].name; }
-  get localName() { return this.name.replace(/^.*:/, ""); }
-  get prefix() { return this.name.includes(":") ? this.name.split(":")[0] : null; }
+  get localName() { return this.name.replace(ATTR_PREFIX, ""); }
+  get prefix() { return ATTR_PREFIX.exec(this.name)?.[1] ?? null; }
   get namespaceURI() { return null; }
   get specified() { return true; }
   get ownerElement() { return this[STATE].owner; }
-  get value() { const { owner, name, value } = this[STATE]; return owner ? owner.getAttribute(name) ?? "" : value; }
-  set value(value) { const state = this[STATE]; if (state.owner) state.owner.setAttribute(state.name, value); else state.value = String(value); }
+  get value() { const { owner, name, value } = this[STATE]; return owner ? host.attr(owner[ID], name) ?? "" : value; }
+  set value(value) { const state = this[STATE]; if (state.owner) setAttr(state.owner, state.name, value); else state.value = String(value); }
   get nodeValue() { return this.value; }
   set nodeValue(value) { this.value = value; }
   get textContent() { return this.value; }
   set textContent(value) { this.value = value; }
 }
 const makeAttr = (name, owner) => hide(Object.create(Attr.prototype), { [STATE]: { name, owner, value: "" } });
+/** The objects that scripts have for the attributes of an element. */
+const attrsOf = (el) => keep(el, "attribute objects", () => []);
+/** The object for an attribute that is there. It stays the same until the attribute is removed. */
+const attrOf = (el, name) => {
+  const made = attrsOf(el), known = made.find((attr) => attr[STATE].name === name);
+  if (known) return known;
+  const attr = makeAttr(name, wrap(el[ID]));
+  made.push(attr);
+  return attr;
+};
+/** Lets the object for an attribute that is gone keep its last value. */
+const freeAttr = (el, name, value) => {
+  const made = el[KEPT]?.["attribute objects"], at = made ? made.findIndex((attr) => attr[STATE].name === name) : -1;
+  if (at >= 0) Object.assign(made.splice(at, 1)[0][STATE], { owner: null, value });
+};
+/** The attributes of an element. This always shows what is there now. */
 class NamedNodeMap {
   constructor() { illegal(); }
-  item(index) { return this[index] ?? null; }
-  getNamedItem(name) { return this[STATE].getAttributeNode(name); }
-  setNamedItem(attr) { return this[STATE].setAttributeNode(attr); }
-  removeNamedItem(name) { const attr = this.getNamedItem(name); this[STATE].removeAttribute(name); return attr; }
+  get length() { return this[LIST]().length; }
+  item(index) { return this[LIST]()[index >>> 0] ?? null; }
+  getNamedItem(name) { return OWN.getAttributeNode.call(this[STATE], name); }
+  setNamedItem(attr) { return OWN.setAttributeNode.call(this[STATE], attr); }
+  removeNamedItem(name) {
+    const attr = this.getNamedItem(name);
+    if (!attr) throw new DOMException(`There is no attribute "${name}"`, "NotFoundError");
+    return OWN.removeAttributeNode.call(this[STATE], attr);
+  }
   getNamedItemNS(_, name) { return this.getNamedItem(name); }
+  setNamedItemNS(attr) { return this.setNamedItem(attr); }
   removeNamedItemNS(_, name) { return this.removeNamedItem(name); }
-  *[Symbol.iterator]() { for (let i = 0; i < this.length; i++) yield this[i]; }
 }
+hide(NamedNodeMap.prototype, { [Symbol.iterator]: Array.prototype.values });
+const attributesOf = (el) => {
+  let list = [], seen = -1;
+  const map = hide(Object.create(NamedNodeMap.prototype), {
+    [STATE]: el,
+    [LIST]() {
+      if (seen !== attrVersion) { list = host.attrs(el[ID]).map((name) => attrOf(el, name)); seen = attrVersion; }
+      return list;
+    },
+  });
+  return new Proxy(map, liveMembers);
+};
 class DOMTokenList {
   constructor() { illegal(); }
   get value() { const { el, name } = this[STATE]; return el.getAttribute(name) ?? ""; }
@@ -597,6 +633,7 @@ const setAttr = (el, name, value) => {
   const isObserved = el[DEFINITION]?.observed.has(name);
   const oldValue = isObserved || watchers.size ? host.attr(el[ID], name) ?? null : null;
   host.set_attr(el[ID], name, value);
+  attrVersion++;
   if (watchers.size) record("attributes", el, { attributeName: name, oldValue });
   if (isObserved) react(el, "attributeChangedCallback", name, oldValue, value, null);
   if (name === "id" || name === "name" || name === "class") version++;
@@ -605,8 +642,10 @@ const setAttr = (el, name, value) => {
 };
 const removeAttr = (el, name) => {
   const oldValue = host.attr(el[ID], name) ?? null;
+  attrVersion++;
   if (oldValue === null) return;
   host.remove_attr(el[ID], name);
+  freeAttr(el, name, oldValue);
   if (watchers.size) record("attributes", el, { attributeName: name, oldValue });
   if (el[DEFINITION]?.observed.has(name)) react(el, "attributeChangedCallback", name, oldValue, null, null);
   if (name === "id" || name === "name" || name === "class") version++;
@@ -656,22 +695,28 @@ class Element extends Node {
   }
   removeAttributeNS(_, name) { removeAttr(this, String(name)); }
   hasAttributeNS(_, name) { return (host.attr(this[ID], String(name)) ?? null) !== null; }
-  getAttributeNode(name) { return OWN.hasAttribute.call(this, name) ? makeAttr(attrName(this, name), this) : null; }
+  getAttributeNode(name) { return OWN.hasAttribute.call(this, name) ? attrOf(this, attrName(this, name)) : null; }
   getAttributeNodeNS(_, name) { return OWN.getAttributeNode.call(this, name); }
-  setAttributeNode(attr) { const old = OWN.getAttributeNode.call(this, attr.name); OWN.setAttribute.call(this, attr.name, attr.value); attr[STATE].owner = this; return old; }
-  setAttributeNodeNS(attr) { return OWN.setAttributeNode.call(this, attr); }
-  removeAttributeNode(attr) { const { value } = attr; OWN.removeAttribute.call(this, attr.name); Object.assign(attr[STATE], { owner: null, value }); return attr; }
-  get attributes() {
-    const names = host.attrs(this[ID]);
-    const map = Object.create(NamedNodeMap.prototype);
-    hide(map, { [STATE]: this, length: names.length });
-    names.forEach((name, index) => {
-      const attr = makeAttr(name, this);
-      map[index] = attr;
-      if (!(name in map)) hide(map, { [name]: attr });
-    });
-    return map;
+  setAttributeNode(attr) {
+    if (!(attr instanceof Attr)) throw new TypeError("This is not an attribute");
+    const { name, owner, value } = attr[STATE];
+    if (owner && owner[ID] === this[ID]) return attr;
+    if (owner) throw new DOMException("The attribute belongs to another element", "InUseAttributeError");
+    const oldValue = host.attr(this[ID], name) ?? null, old = oldValue === null ? null : attrOf(this, name);
+    if (old) freeAttr(this, name, oldValue);
+    attrsOf(this).push(attr);
+    attr[STATE].owner = wrap(this[ID]);
+    setAttr(this, name, value);
+    return old;
   }
+  setAttributeNodeNS(attr) { return OWN.setAttributeNode.call(this, attr); }
+  removeAttributeNode(attr) {
+    if (!(attr instanceof Attr)) throw new TypeError("This is not an attribute");
+    if (attr[STATE].owner?.[ID] !== this[ID]) throw new DOMException("The attribute belongs to another element", "NotFoundError");
+    removeAttr(this, attr[STATE].name);
+    return attr;
+  }
+  get attributes() { return keep(this, "attributes", () => attributesOf(this)); }
 
   get innerHTML() { return host.html(this[ID], false); }
   set innerHTML(html) { setHtml(this, html ?? ""); }

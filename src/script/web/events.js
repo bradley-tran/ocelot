@@ -193,9 +193,12 @@ const invoke = (target, event, isCapturing) => {
 /** Who else hears of an event that is not about an element. */
 const EVENT_PARENT = Symbol("event parent");
 
+/** The event that scripts hear of right now. Old ones ask the window for it. */
+let currentEvent;
+
 /** Sends an event to its target and everything around it. Gives whether nobody objected. */
 const dispatch = (target, event) => {
-  const state = event[STATE], path = [target];
+  const state = event[STATE], path = [target], before = currentEvent;
   if (isNode(target)) {
     let node = target;
     while ((node = node.parentNode ?? node[SHADOW_HOST])) path.push(node);
@@ -208,6 +211,7 @@ const dispatch = (target, event) => {
   const isClick = state.type === "click" && event instanceof MouseEvent;
   const actor = isClick ? path.find((node, index) => (index === 0 || state.bubbles) && isActive(node)) : null;
   const undo = actor ? beforeClick(actor) : null;
+  currentEvent = event;
   for (let i = path.length - 1; i >= 0 && !state.isStopped; i--) {
     state.eventPhase = i ? 1 : 2;
     invoke(path[i], event, true);
@@ -216,6 +220,7 @@ const dispatch = (target, event) => {
     state.eventPhase = i ? 3 : 2;
     if (i === 0 || state.bubbles) invoke(path[i], event, false);
   }
+  currentEvent = before;
   Object.assign(state, { eventPhase: 0, currentTarget: null, isStopped: false, isEnded: false });
   if (state.isPrevented) undo?.();
   else if (actor) afterClick(actor, target, event);

@@ -495,29 +495,32 @@ const copyBody = (from, to) => {
   hide(to, { [STATE]: { ...to[STATE], bytes: state.bytes, stream, isUsed: false, most: state.most } });
   return to;
 };
+const VALUES = Symbol("values");
+/** Sets values of a request or an answer. Scripts read them through its class, and cannot change them. */
+const setValues = (target, values) => hide(target, { [VALUES]: { ...target[VALUES], ...values } });
+const readable = (kind, names) => {
+  for (const name of names.split(" ")) Object.defineProperty(kind.prototype, name, { configurable: true, enumerable: true, get() { return this[VALUES][name]; } });
+};
 const STATUS_TEXTS = { 200: "OK", 201: "Created", 202: "Accepted", 204: "No Content", 206: "Partial Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 410: "Gone", 422: "Unprocessable Content", 429: "Too Many Requests", 500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout" };
 class Response extends Body {
   constructor(body = null, init = {}) {
     super();
     const status = init.status ?? 200;
     if (status !== 0 && (status < 200 || status > 599)) throw new RangeError("This is not a valid status");
-    Object.defineProperties(this, Object.fromEntries(Object.entries({ status, statusText: init.statusText ?? "", headers: new Headers(init.headers), type: "default", url: "", redirected: false }).map(([name, value]) => [name, { value, configurable: true, enumerable: true }])));
+    setValues(this, { status, statusText: String(init.statusText ?? ""), headers: new Headers(init.headers), type: "default", url: "", redirected: false });
     setBody(this, body);
   }
   get ok() { return this.status >= 200 && this.status < 300; }
   clone() {
     const { url, type, redirected } = this;
     const copy = new Response(null, { status: this.status || 200, statusText: this.statusText, headers: this.headers });
-    return copyBody(this, describeResponse(copy, { url, type, redirected, status: this.status }));
+    return copyBody(this, setValues(copy, { url, type, redirected, status: this.status }));
   }
   static json(value, init = {}) { const headers = new Headers(init.headers); if (!headers.has("content-type")) headers.set("content-type", "application/json"); return new Response(JSON.stringify(value), { ...init, headers }); }
-  static error() { return describeResponse(new Response(), { status: 0, type: "error" }); }
+  static error() { return setValues(new Response(), { status: 0, type: "error" }); }
   static redirect(url, status = 302) { return new Response(null, { status, headers: { location: new URL(url, baseUrl()).href } }); }
 }
-const describeResponse = (response, values) => {
-  for (const [name, value] of Object.entries(values)) Object.defineProperty(response, name, { value, configurable: true, enumerable: true });
-  return response;
-};
+readable(Response, "status statusText headers type url redirected");
 class Request extends Body {
   constructor(input, init = {}) {
     super();
@@ -530,13 +533,14 @@ class Request extends Body {
       headers: new Headers(init.headers ?? from?.headers), signal: init.signal ?? from?.signal ?? new AbortController().signal, referrer: "about:client",
     };
     for (const [name, value] of Object.entries({ mode: "cors", credentials: "same-origin", cache: "default", redirect: "follow", referrerPolicy: "", integrity: "", keepalive: false, destination: "", duplex: "half", priority: "auto" })) values[name] = init[name] ?? from?.[name] ?? value;
-    describeResponse(this, values);
+    setValues(this, values);
     if ((init.body ?? null) !== null && (this.method === "GET" || this.method === "HEAD")) throw new TypeError(`${this.method} requests cannot have a body`);
     setBody(this, init.body ?? null);
     if (from && init.body === undefined) copyBody(from, this);
   }
   clone() { return new Request(this); }
 }
+readable(Request, "url method headers signal referrer mode credentials cache redirect referrerPolicy integrity keepalive destination duplex priority");
 expose({ Headers, FormData, Response, Request });
 
 // === Requests ===
@@ -620,7 +624,7 @@ const fetch = async (input, init) => {
   if (/^(blob|data):/.test(url)) {
     const file = localFile(url);
     if (!file) throw new TypeError(`Could not load ${url.slice(0, 100)}`);
-    return describeResponse(new Response(file, { headers: { "content-type": file.type, "content-length": file.size } }), { url, type: "basic" });
+    return setValues(new Response(file, { headers: { "content-type": file.type, "content-length": file.size } }), { url, type: "basic" });
   }
   const hasBody = request[STATE].bytes !== null || request[STATE].stream !== null;
   const body = hasBody ? await request.bytes() : null;
@@ -638,7 +642,7 @@ const fetch = async (input, init) => {
       if (!isEmpty && !answer.isWhole) ({ stream: content, take, fail } = arrivingBody(id));
       const response = new Response(content, { status: answer.status || 200, statusText: STATUS_TEXTS[answer.status] ?? "", headers: headersOf(answer.headers) });
       response[STATE].most = MOST_BODY;
-      resolve(describeResponse(response, { url: isOpaque ? "" : answer.url, type: isOpaque ? "opaque" : new URL(answer.url).origin === g.origin ? "basic" : "cors", redirected: isRedirect, status: answer.status }));
+      resolve(setValues(response, { url: isOpaque ? "" : answer.url, type: isOpaque ? "opaque" : new URL(answer.url).origin === g.origin ? "basic" : "cors", redirected: isRedirect, status: answer.status }));
     }, { arriving: (part, error) => take?.(part, error && problem(error)) });
     signal.addEventListener("abort", () => { forgetRequest(id); reject(signal.reason); fail?.(signal.reason); }, { once: true });
   });
@@ -661,10 +665,12 @@ const textSoFar = ({ arrival, mime, got }) => {
 class XMLHttpRequest extends XMLHttpRequestEventTarget {
   constructor() {
     super();
-    hide(this, { [REQUEST]: { state: 0, id: 0, type: "", bytes: null, response: undefined, status: 0, url: "", got: new Headers(), arrival: null, upload: new XMLHttpRequestUpload(), unsent: null, mime: null } });
-    this.timeout = 0;
-    this.withCredentials = false;
+    hide(this, { [REQUEST]: { state: 0, id: 0, type: "", bytes: null, response: undefined, status: 0, url: "", got: new Headers(), arrival: null, upload: new XMLHttpRequestUpload(), unsent: null, timeout: 0, withCredentials: false, mime: null } });
   }
+  get timeout() { return this[REQUEST].timeout; }
+  set timeout(time) { this[REQUEST].timeout = Math.max(0, +time || 0); }
+  get withCredentials() { return this[REQUEST].withCredentials; }
+  set withCredentials(isWanted) { this[REQUEST].withCredentials = !!isWanted; }
   get readyState() { return this[REQUEST].state; }
   get status() { return this[REQUEST].status; }
   get statusText() { return STATUS_TEXTS[this.status] ?? ""; }

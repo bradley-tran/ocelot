@@ -29,6 +29,7 @@ const writeStyle = (style, name, value, isImportant = false) => {
   if (isFixed) return;
   const oldValue = watchers.size ? host.attr(el[ID], "style") ?? null : null;
   host.set_style(el[ID], name, value === null || value === undefined ? "" : String(value), isImportant);
+  attrVersion++;
   if (watchers.size && oldValue !== (host.attr(el[ID], "style") ?? null)) record("attributes", el, { attributeName: "style", oldValue });
 };
 const SHORT_NAMES = "all animation background border border-block border-block-end border-block-start border-bottom border-color border-image border-inline border-inline-end border-inline-start border-left border-radius border-right border-style border-top border-width column-rule columns contain-intrinsic-size container flex flex-flow font font-variant gap grid grid-area grid-column grid-row grid-template inset inset-block inset-inline list-style margin margin-block margin-inline mask offset outline overflow overscroll-behavior padding padding-block padding-inline place-content place-items place-self scroll-margin scroll-padding text-decoration text-emphasis transition".split(" ");
@@ -37,7 +38,7 @@ for (const name of new Set([...host.style_names(), ...SHORT_NAMES])) {
   const access = { configurable: true, enumerable: true, get() { return readStyle(this, name); }, set(value) { writeStyle(this, name, value); } };
   const camel = name.replace(/^-/, "").replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
   Object.defineProperty(CSSStyleDeclaration.prototype, name === "float" ? "cssFloat" : name.startsWith("-webkit-") ? "webkit" + camel.slice(6) : camel, access);
-  if (name.includes("-")) Object.defineProperty(CSSStyleDeclaration.prototype, name, { ...access, enumerable: false });
+  if (name.includes("-") || name === "float") Object.defineProperty(CSSStyleDeclaration.prototype, name, { ...access, enumerable: false });
 }
 const styleOf = (el) => hide(Object.create(CSSStyleDeclaration.prototype), { [STATE]: { el, part: "", isFixed: false } });
 expose({

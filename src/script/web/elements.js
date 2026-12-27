@@ -183,10 +183,82 @@ class SVGElement extends Element {
   get ownerSVGElement() { return this.parentElement?.closest("svg") ?? null; }
   get viewportElement() { return this.ownerSVGElement; }
   // These are objects in SVG. Pages use the plain attribute to get or set the text.
-  get className() { return { baseVal: host.attr(this[ID], "class") ?? "", animVal: host.attr(this[ID], "class") ?? "" }; }
+  get className() { return movable(SVGAnimatedString, this, "class"); }
   set className(value) { setAttr(this, "class", value); }
-  get href() { const value = OWN.getAttribute.call(this, "href") ?? OWN.getAttribute.call(this, "xlink:href") ?? ""; return { baseVal: value, animVal: value }; }
+  get href() { return movable(SVGAnimatedString, this, "href"); }
 }
+/** What an SVG element gives for an attribute that could be animated. Here nothing ever is. */
+const movable = (kind, el, name) => keep(el, "animated " + name, () => hide(Object.create(kind.prototype), { [STATE]: { el, name } }));
+class SVGAnimatedString {
+  constructor() { illegal(); }
+  get baseVal() { const { el, name } = this[STATE]; return host.attr(el[ID], name) ?? ""; }
+  set baseVal(value) { const { el, name } = this[STATE]; setAttr(el, name, value); }
+  get animVal() { return this.baseVal; }
+}
+const SVG_UNITS = [null, "", "%", "em", "ex", "px", "cm", "mm", "in", "pt", "pc"];
+const SVG_LENGTH = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(%|em|ex|px|cm|mm|in|pt|pc|)\s*$/i;
+/** A length as it is written somewhere. What 100% stands for depends on where that is. */
+class SVGLength {
+  constructor() { illegal(); }
+  get valueAsString() { return this[STATE].read(); }
+  set valueAsString(text) {
+    if (!SVG_LENGTH.test(text)) throw new DOMException(`"${text}" is not a length`, "SyntaxError");
+    this[STATE].write(String(text));
+  }
+  get unitType() { return SVG_UNITS.indexOf(partsOfLength(this)[1]); }
+  get valueInSpecifiedUnits() { return partsOfLength(this)[0]; }
+  set valueInSpecifiedUnits(value) { this.valueAsString = +value + partsOfLength(this)[1]; }
+  get value() { const [number, unit] = partsOfLength(this); return number * unitSize(this, unit); }
+  set value(value) { const unit = partsOfLength(this)[1]; this.valueAsString = +value / (unitSize(this, unit) || 1) + unit; }
+  newValueSpecifiedUnits(type, value) {
+    if (!(type >= 1 && type <= 10)) throw new DOMException("There is no such unit", "NotSupportedError");
+    this.valueAsString = +value + SVG_UNITS[type];
+  }
+  convertToSpecifiedUnits(type) { const { value } = this; this.newValueSpecifiedUnits(type, 0); this.value = value; }
+}
+const partsOfLength = (length) => { const [, number, unit] = SVG_LENGTH.exec(length.valueAsString) ?? [null, 0, ""]; return [+number, unit.toLowerCase()]; };
+const unitSize = (length, unit) => (unit === "%" ? length[STATE].whole() / 100 : unit ? FONT_UNITS[unit] : 1);
+"UNKNOWN NUMBER PERCENTAGE EMS EXS PX CM MM IN PT PC".split(" ").forEach((name, type) => { for (const kind of [SVGLength, SVGLength.prototype]) hide(kind, { ["SVG_LENGTHTYPE_" + name]: type }); });
+const newLength = (state) => hide(Object.create(SVGLength.prototype), { [STATE]: state });
+class SVGAnimatedLength {
+  constructor() { illegal(); }
+  get baseVal() {
+    const { el, name } = this[STATE];
+    return keep(el, "length " + name, () => newLength({
+      read: () => host.attr(el[ID], name) ?? (el[NAME] === "svg" && (name === "width" || name === "height") ? "100%" : "0"),
+      write: (text) => setAttr(el, name, text),
+      whole: () => lengthAround(el, name),
+    }));
+  }
+  get animVal() { return this.baseVal; }
+}
+/** What 100% stands for in an attribute of an SVG element. */
+const lengthAround = (el, name) => {
+  const svg = el.ownerSVGElement;
+  if (!svg) return host.rect(el[ID])[/height|^y|^cy|^ry/.test(name) ? 3 : 2] ?? 0;
+  const box = viewBoxOf(svg), [width, height] = box.length === 4 ? box.slice(2) : host.rect(svg[ID]).slice(2);
+  if (/^(height|c?y[12]?|ry)$/.test(name)) return height ?? 0;
+  return /^(width|c?x[12]?|rx)$/.test(name) ? width ?? 0 : Math.hypot(width ?? 0, height ?? 0) / Math.SQRT2;
+};
+const viewBoxOf = (el) => { const box = (host.attr(el[ID], "viewBox") ?? "").trim().split(/[\s,]+/).map(Number); return box.length === 4 && box.every(Number.isFinite) ? box : []; };
+/** The `viewBox` of an element. Changes to it go into the attribute. */
+class SVGAnimatedRect {
+  constructor() { illegal(); }
+  get baseVal() {
+    const { el } = this[STATE];
+    return keep(el, "view box", () => {
+      const made = Object.create(DOMRect.prototype);
+      ["x", "y", "width", "height"].forEach((side, index) => Object.defineProperty(made, side, {
+        enumerable: true,
+        get: () => viewBoxOf(el)[index] ?? 0,
+        set(value) { const box = viewBoxOf(el), all = box.length ? box : [0, 0, 0, 0]; all[index] = +value; setAttr(el, "viewBox", all.join(" ")); },
+      }));
+      return made;
+    });
+  }
+  get animVal() { return this.baseVal; }
+}
+expose({ SVGAnimatedString, SVGLength, SVGAnimatedLength, SVGAnimatedRect });
 hide(SVGElement.prototype, everyElement);
 handlers(SVGElement.prototype, NODE_EVENTS);
 class MathMLElement extends Element { constructor() { illegal(); } }
@@ -275,11 +347,28 @@ class SVGGraphicsElement extends SVGElement {
   createSVGPoint() { return new DOMPoint(); }
 }
 expose({ SVGGraphicsElement });
+const SVG_LENGTHS = {
+  svg: "x y width height", rect: "x y width height rx ry", image: "x y width height", use: "x y width height", foreignObject: "x y width height",
+  mask: "x y width height", pattern: "x y width height", filter: "x y width height", circle: "cx cy r", ellipse: "cx cy rx ry", line: "x1 y1 x2 y2",
+  linearGradient: "x1 y1 x2 y2", radialGradient: "cx cy r fx fy",
+};
 for (const [name, tag] of Object.entries({ SVG: "svg", G: "g", Path: "path", Rect: "rect", Circle: "circle", Ellipse: "ellipse", Line: "line", Polyline: "polyline", Polygon: "polygon", Text: "text", TSpan: "tspan", Use: "use", Image: "image", Defs: "defs", Symbol: "symbol", Mask: "mask", Pattern: "pattern", ClipPath: "clipPath", LinearGradient: "linearGradient", RadialGradient: "radialGradient", Stop: "stop", Title: "title", Desc: "desc", Style: "style", Script: "script", ForeignObject: "foreignObject", Marker: "marker", A: "a", Filter: "filter" })) {
   const made = { [`SVG${name}Element`]: class extends SVGGraphicsElement {} }[`SVG${name}Element`];
   svgClasses.set(tag.toLowerCase(), made);
   expose({ [made.name]: made });
+  for (const name of SVG_LENGTHS[tag]?.split(" ") ?? []) Object.defineProperty(made.prototype, name, { configurable: true, enumerable: true, get() { return movable(SVGAnimatedLength, this, name); } });
+  if (["svg", "symbol", "marker", "pattern"].includes(tag)) Object.defineProperty(made.prototype, "viewBox", { configurable: true, enumerable: true, get() { return movable(SVGAnimatedRect, this, "viewBox"); } });
 }
+hide(svgClasses.get("svg").prototype, {
+  getElementById(id) { return OWN.querySelector.call(this, "#" + CSS.escape(id)); },
+  createSVGLength() { let text = "0"; return newLength({ read: () => text, write: (value) => { text = value; }, whole: () => 0 }); },
+  createSVGRect() { return new DOMRect(); },
+  createSVGNumber() { return { value: 0 }; },
+  // Nothing in drawings moves by itself here.
+  pauseAnimations() {}, unpauseAnimations() {}, animationsPaused() { return true; }, getCurrentTime() { return 0; }, setCurrentTime() {},
+});
+// Drawings had their own names for these once.
+expose({ SVGRect: DOMRect, SVGPoint: DOMPoint, SVGMatrix: DOMMatrix });
 const elementClass = (name, space) => {
   if (space === HTML) return classes.get(name) ?? (name.includes("-") ? HTMLElement : HTMLUnknownElement);
   if (space === SVG) return svgClasses.get(name.toLowerCase()) ?? SVGElement;
@@ -634,7 +723,14 @@ hide(HTMLMediaElement.prototype, {
 });
 /** What other programs can play. Pages offer nothing to browsers that know none of these. */
 const playable = /^((audio|video)\/(aac|flac|mp4|mpeg|ogg|wav|wave|webm|x-flac|x-m4a|x-m4v|x-matroska|x-wav|quicktime|x-mpegurl|mpegurl)|application\/(dash\+xml|ogg|vnd\.apple\.mpegurl|x-mpegurl))$/;
-const emptyRanges = { length: 0, start() { throw new DOMException("There is nothing", "IndexSizeError"); }, end() { throw new DOMException("There is nothing", "IndexSizeError"); } };
+class TimeRanges {
+  constructor() { illegal(); }
+  get length() { return 0; }
+  start() { throw new DOMException("There is nothing", "IndexSizeError"); }
+  end() { throw new DOMException("There is nothing", "IndexSizeError"); }
+}
+const emptyRanges = Object.create(TimeRanges.prototype);
+expose({ TimeRanges });
 for (const [name, value] of Object.entries({ volume: 1, currentTime: 0, playbackRate: 1, defaultPlaybackRate: 1, muted: false, srcObject: null })) {
   Object.defineProperty(HTMLMediaElement.prototype, name, { configurable: true, enumerable: true, get() { return this[KEPT]?.[name] ?? value; }, set(changed) { keep(this, name, () => changed); this[KEPT][name] = changed; } });
 }

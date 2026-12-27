@@ -14,14 +14,14 @@ use blitz_dom::{
     HtmlParserProvider, LocalName, Node, NodeData, NodeId, QualName, RestyleHint, ScrollBehavior,
     ns, parse_media_query,
 };
-use blitz_html::{HtmlDocument, HtmlProvider};
+use blitz_html::HtmlDocument;
 use blitz_traits::events::DomEventData;
 use blitz_traits::net::Request;
 use kurbo::{Affine, Point, Vec2};
 use rquickjs::{Array, Ctx, FromJs, Function, IntoJs, Object, Result, TypedArray, Value};
 use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpace;
-use style::values::specified::box_::{DisplayInside, DisplayOutside, Float, Overflow};
+use style::values::specified::box_::{Display, DisplayInside, DisplayOutside, Float, Overflow};
 use style::values::specified::ui::CursorKind;
 use url::Url;
 
@@ -41,6 +41,7 @@ use crate::wire::{Extent, FileWish, Upload};
 use super::canvas::Sheet;
 use super::engine::bytes_of;
 use super::excerpt::Excerpt;
+use super::html;
 use super::scroll::Areas;
 use super::shapes::{self, Shapes};
 use super::stage::Stage;
@@ -156,7 +157,7 @@ impl HtmlParserProvider for Reader {
         element: NodeId,
         html: &str,
     ) {
-        HtmlProvider.parse_inner_html(mutator, element, html);
+        html::read_part(mutator, element, html);
     }
 
     /// Pages inside the page are not shown, so there is no use in loading their images.
@@ -1022,7 +1023,7 @@ impl Document {
                 let is_code = |node| {
                     matches!(
                         tag(node),
-                        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes"
+                        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript"
                     )
                 };
                 if parent.is_some_and(is_code) {
@@ -1080,7 +1081,7 @@ impl Document {
             out.text.push('\n');
             return;
         }
-        let Some(display) = node.primary_styles().map(|style| style.clone_display()) else {
+        let Some(display) = shown_as(node) else {
             return;
         };
         let is_block = display.outside() == DisplayOutside::Block;
@@ -1094,7 +1095,7 @@ impl Document {
 
     fn inner_text(&mut self, id: Id) -> String {
         self.lay_out();
-        let is_seen = |node: &Node| node.primary_styles().is_some();
+        let is_seen = |node: &Node| shown_as(node).is_some();
         if !self.is_shown(id.0) || !self.node(id).is_some_and(is_seen) {
             let mut out = String::new();
             self.write_text(id.0, &mut out);
@@ -1381,6 +1382,12 @@ fn attr_name(name: &str) -> QualName {
     }
 }
 
+/// How an element takes part in the layout. Gives nothing for one that is hidden.
+fn shown_as(node: &Node) -> Option<Display> {
+    let display = node.primary_styles()?.clone_display();
+    (!display.is_none()).then_some(display)
+}
+
 fn find_attr<'a>(node: &'a Node, name: &str) -> Option<&'a Attribute> {
     let has_prefix = name.contains(':');
     node.attrs()?
@@ -1563,6 +1570,12 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
                 PARTS.contains(&tag(node)) || tag(node).contains('-')
             };
             Ids(inside(&it.doc, id.0).filter(is_special).map(|node| node.id).collect())
+        };
+        // All elements on the page with a name, also those in shadow trees.
+        named = |it, name: Text| {
+            let root = it.doc.root_node().id;
+            let named = inside(&it.doc, root).filter(|node| tag(node) == name.0);
+            Ids(named.map(|node| node.id).collect())
         };
 
         create = |it, name: Text, space: Text| Id(it.create_element(&name.0, &space.0));

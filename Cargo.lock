@@ -1738,6 +1738,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
+ "html5ever",
  "http-body",
  "httpdate",
  "icu_normalizer",

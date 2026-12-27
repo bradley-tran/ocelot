@@ -45,6 +45,7 @@ use crate::paint::{self, Field, Ground, Painting, Start};
 use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::reading::Reading;
 use crate::refresh::{Next, Refresh, of_markup};
+use crate::script::html;
 use crate::storage::{Memory, Sites, Storage};
 use crate::unfold::{FrameRows, Unfolded};
 use crate::uploads::Uploads;
@@ -1991,10 +1992,15 @@ const NO_PICTURES: &str = "
     figcaption { position: static !important; margin: 0 !important }
 ";
 
+/// Browsers that run scripts do not show this, and pages count on that.
+static NO_NOSCRIPT: LazyLock<UserAgentStylesheet> =
+    LazyLock::new(|| UserAgentStylesheet::parse("noscript { display: none !important }"));
+
 /// Builds a document that still has to be laid out with one of its `resolve` methods. Takes a
 /// stylesheet that hides ads.
-pub fn parse(
+fn parse(
     markup: &Markup,
+    read_html: fn(&str, DocumentConfig) -> BaseDocument,
     cols: usize,
     rows: usize,
     base_url: Option<String>,
@@ -2025,12 +2031,26 @@ pub fn parse(
         svg_zoom: Some(vector::zoom),
         ..Default::default()
     };
-    let read = if markup.is_xml {
-        HtmlDocument::from_xml
+    if markup.is_xml {
+        HtmlDocument::from_xml(&markup.text, config).into_inner()
     } else {
-        HtmlDocument::from_html
-    };
-    read(&markup.text, config).into_inner()
+        read_html(&markup.text, config)
+    }
+}
+
+/// Builds the document of a page that runs scripts.
+pub fn parse_live(
+    markup: &Markup,
+    cols: usize,
+    rows: usize,
+    base_url: Option<String>,
+    net_provider: Option<Arc<dyn NetProvider>>,
+    hiding: &str,
+) -> BaseDocument {
+    let read = html::read_page;
+    let mut doc = parse(markup, read, cols, rows, base_url, net_provider, hiding);
+    doc.add_user_agent_stylesheet(NO_NOSCRIPT.clone());
+    doc
 }
 
 /// The same for a page that runs no scripts, which cannot draw the formulas in its text.
@@ -2042,7 +2062,8 @@ pub fn parse_still(
     net_provider: Option<Arc<dyn NetProvider>>,
     hiding: &str,
 ) -> BaseDocument {
-    let mut doc = parse(markup, cols, rows, base_url, net_provider, hiding);
+    let read = |html: &str, config| HtmlDocument::from_html(html, config).into_inner();
+    let mut doc = parse(markup, read, cols, rows, base_url, net_provider, hiding);
     formulas::write_in_text(&mut doc);
     doc
 }

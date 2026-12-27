@@ -25,6 +25,8 @@ encoding_rs = { version = "0.8", features = ["serde"] }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 getrandom = "0.4"
+# The parser that Blitz uses. It can also read pages like browsers that run scripts.
+html5ever = "0.40"
 http-body = "1"
 httpdate = "1"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }

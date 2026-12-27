@@ -6,6 +6,7 @@ mod crew;
 mod document;
 mod engine;
 mod excerpt;
+pub mod html;
 mod news;
 mod packing;
 mod programs;
@@ -95,7 +96,7 @@ pub fn run(
     let shared = Rc::new(Shared::new(base, charset, Some(PATIENCE), outbox, inbox));
     let resources = Arc::new(Resources(shared.outbox.clone()));
     let (doc, formulas) = page::guarded(|| {
-        let mut doc = page::parse(
+        let mut doc = page::parse_live(
             &start.markup,
             start.cols,
             start.rows,

@@ -4,17 +4,18 @@ const typeOf = (el) => {
   if (type === "module") return "module";
   return type === "" || /^(text|application)\/(x-)?(java|ecma)script$/.test(type) ? "classic" : null;
 };
-const execute = (el, code, name) => {
+/** Runs the code of a script. If that belongs to the work of another one, the promises wait for that. */
+const execute = (el, code, name, isInside = false) => {
   const before = currentScript;
   currentScript = el;
   try {
     host.run(code, name);
   } catch (error) {
     reportError(error, name.slice(0, 150));
-  } finally {
-    currentScript = before;
   }
-  host.run_jobs();
+  // What the script has put off can still ask which one it belongs to.
+  if (!isInside) host.run_jobs();
+  currentScript = before;
 };
 const charsetOf = (script) => host.attr(script[ID], "charset") ?? "";
 const startModule = (el) => {
@@ -64,7 +65,7 @@ const runScript = (el) => {
     runModule(el, startModule(el)).then(() => finishScript(el), (error) => finishScript(el, error));
     return;
   }
-  if (src === null) { execute(el, host.text(el[ID]), "inline script"); return; }
+  if (src === null) { execute(el, host.text(el[ID]), "inline script", true); return; }
   const url = address(src), code = load(url, charsetOf(el));
   code.catch(() => {});
   const run = async () => {
@@ -85,7 +86,6 @@ const within6s = (promise) => Promise.race([promise, new Promise((resolve) => se
 const changeReadiness = (state) => { readyState = state; dispatch(document, new Event("readystatechange")); };
 
 const start = async () => {
-  for (const id of host.find_all(document[ID], "noscript")) host.remove(id);
   const all = [...document.querySelectorAll("script")].filter((el) => !el.closest("svg,template"));
   for (const el of all) if (host.attr(el[ID], "type") === "importmap") { el[HAS_RUN] = true; addImports(el); }
   for (const id of host.find_all(document[ID], "[id]")) nameGlobally(host.attr(id, "id"));

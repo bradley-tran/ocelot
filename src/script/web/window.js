@@ -357,11 +357,30 @@ expose({ Storage, localStorage: lasting.area, sessionStorage: ofTab.area });
 // === How the page was loaded ===
 class PerformanceNavigationTiming extends PerformanceEntry {}
 loaded.push(Object.assign(Object.create(PerformanceNavigationTiming.prototype), makeEntry(host.url, "navigation", 0, 0), { type: "navigate", redirectCount: 0, domContentLoadedEventEnd: 0, domInteractive: 0, loadEventEnd: 0, responseStart: 1, responseEnd: 1, requestStart: 0, fetchStart: 0, transferSize: 0, activationStart: 0, nextHopProtocol: "h2" }));
-Object.assign(performance, {
-  timing: new Proxy({}, { get: (_, key) => (key === "toJSON" ? () => ({}) : Math.round(started)) }),
-  navigation: { type: 0, redirectCount: 0 },
+/** The older way to ask for the same. */
+class PerformanceNavigation {
+  constructor() { illegal(); }
+  get type() { return 0; }
+  get redirectCount() { return 0; }
+  toJSON() { return { type: this.type, redirectCount: this.redirectCount }; }
+}
+for (const kind of [PerformanceNavigation, PerformanceNavigation.prototype]) hide(kind, { TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, TYPE_RESERVED: 255 });
+class PerformanceTiming {
+  constructor() { illegal(); }
+  toJSON() { return Object.fromEntries(LOADING_STEPS.map((step) => [step, this[step]])); }
+}
+const LOADING_STEPS = "navigationStart unloadEventStart unloadEventEnd redirectStart redirectEnd fetchStart domainLookupStart domainLookupEnd connectStart connectEnd secureConnectionStart requestStart responseStart responseEnd domLoading domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd".split(" ");
+for (const step of LOADING_STEPS) {
+  const never = /^(unload|redirect)/.test(step);
+  Object.defineProperty(PerformanceTiming.prototype, step, { configurable: true, enumerable: true, get: () => (never ? 0 : Math.round(started)) });
+}
+Object.assign(performance, { timing: Object.create(PerformanceTiming.prototype), navigation: Object.create(PerformanceNavigation.prototype) });
+Object.defineProperty(g, "event", {
+  configurable: true, enumerable: true,
+  get: () => currentEvent,
+  set(value) { Object.defineProperty(g, "event", { value, writable: true, configurable: true, enumerable: true }); },
 });
-expose({ PerformanceNavigationTiming, PerformanceResourceTiming: emptyClass("PerformanceResourceTiming") });
+expose({ PerformanceNavigationTiming, PerformanceNavigation, PerformanceTiming, PerformanceResourceTiming: emptyClass("PerformanceResourceTiming") });
 
 // === Seeing and measuring ===
 let frames = [], lastFrame = 0;
@@ -577,11 +596,19 @@ hide(Navigator.prototype, {
   clipboard: Object.assign(new EventTarget(), { writeText: none, readText: none, write: none, read: none }),
   mediaDevices: Object.assign(new EventTarget(), { async enumerateDevices() { return []; }, getUserMedia: none, getSupportedConstraints() { return {}; } }),
   geolocation: { getCurrentPosition(_, failed) { if (failed) later(() => failed({ code: 1, message: "This is not allowed" })); }, watchPosition(_, failed) { this.getCurrentPosition(_, failed); return 0; }, clearWatch() {} },
-  mediaSession: { metadata: null, playbackState: "none", setActionHandler() {}, setPositionState() {} },
+  get mediaSession() { return mediaSession; },
 });
 const navigator = Object.create(Navigator.prototype);
+/** What a page tells about what it plays. Nobody asks for that here. */
+class MediaMetadata {
+  constructor({ title = "", artist = "", album = "", artwork = [] } = {}) {
+    Object.assign(this, { title: String(title), artist: String(artist), album: String(album), artwork: [...artwork].map((picture) => ({ sizes: "", type: "", ...picture })) });
+  }
+}
+class MediaSession { constructor() { illegal(); } setActionHandler() {} setPositionState() {} }
+const mediaSession = Object.assign(Object.create(MediaSession.prototype), { metadata: null, playbackState: "none" });
 class Notification extends EventTarget { static get permission() { return "denied"; } static async requestPermission() { return "denied"; } close() {} }
-expose({ Notification, Navigator, navigator, clientInformation: navigator });
+expose({ MediaMetadata, MediaSession, Notification, Navigator, navigator, clientInformation: navigator });
 
 // === The window ===
 class Window extends EventTarget { constructor() { illegal(); } }
@@ -609,11 +636,12 @@ expose({
   prompt: function prompt(message = "", suggestion = "") { return host.ask(String(message), String(suggestion ?? "")) ?? null; },
   print() {}, stop() {}, focus() {}, blur() {}, close() { if (!host.around) host.shut("own", ""); }, moveTo() {}, moveBy() {}, resizeTo() {}, resizeBy() {},
   open: function open(url, name, features) { return openWindow(url, name, features); },
-  postMessage: function postMessage(data, options) {
-    const copy = copyValue(data), target = typeof options === "string" ? options : options?.targetOrigin ?? "/";
+  postMessage: function postMessage(data, options, transfer) {
+    const target = typeof options === "string" ? options : options?.targetOrigin ?? "/";
+    const moved = movedOf(typeof options === "string" ? transfer : options), copy = copyMessage(data, moved);
     if (target !== "*" && target !== "/" && !URL.canParse(target)) throw new DOMException(`Invalid target: ${target}`, "SyntaxError");
     if (target !== "*" && target !== "/" && new URL(target).origin !== g.origin) return;
-    later(() => dispatch(g, new MessageEvent("message", { data: copy, origin: g.origin, source: g })));
+    later(() => dispatch(g, new MessageEvent("message", { data: copy, ports: portsIn(moved), origin: g.origin, source: g })));
   },
   getSelection: function getSelection() { return selection; },
   find: () => false,

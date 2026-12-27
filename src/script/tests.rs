@@ -3252,3 +3252,260 @@ fn scripts_can_ask_for_transitions_in_several_ways() {
     let later = format!("a.offsetWidth; {listener}; a.offsetWidth");
     assert_eq!(page("", &later), ["told"]);
 }
+
+#[test]
+fn attributes_of_elements_are_live() {
+    let log = js("
+        const p = document.createElement('p'), all = p.attributes;
+        p.setAttribute('id', 'a'); p.title = 'b'; console.log(all.length); p.style.color = 'red';
+        console.log(all === p.attributes, all.length, [...all].map((attr) => `${attr.name}=${attr.value}`).join(' '), Object.keys(all).join());
+        console.log(all.id === all[0], all[0] === p.getAttributeNode('ID'), 'title' in all, 'lang' in all, all.lang, all.item(9), all.getNamedItem('x'));
+        const id = all[0]; id.value = 'c';
+        console.log(p.id, id.ownerElement === p, id.nodeType, id instanceof Attr);
+        // This is how React takes over the outermost elements.
+        while (all.length) p.removeAttributeNode(all[0]);
+        console.log(all.length, p.outerHTML, id.ownerElement, id.value);
+        id.value = 'd'; p.setAttributeNode(id);
+        const other = document.createAttribute('ID'); other.value = 'e';
+        console.log(p.id, p.setAttributeNode(id) === id, p.setAttributeNode(other) === id, id.value, id.ownerElement, p.id, all.length);
+        const fails = (run) => { try { run(); return 'works'; } catch (e) { return e.name; } };
+        console.log(fails(() => p.removeAttributeNode(id)), fails(() => document.body.setAttributeNode(other)), fails(() => all.removeNamedItem('x')), fails(() => p.setAttributeNode('id')));
+        console.log(all.removeNamedItem('id') === other, other.value, p.outerHTML);
+        p.setAttribute('v-on:click', 'f');
+        console.log(all[0].localName, all[0].prefix);
+        const form = document.createElement('form'); form.id = 'f';
+        console.log(form.attributes[0].ownerElement === form);
+    ");
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [
+            "2",
+            "true 3 id=a title=b style=color: red; 0,1,2",
+            "true true true false undefined null null",
+            "c true 2 true",
+            "0 <p></p> null c",
+            "d true true d null e 1",
+            "NotFoundError InUseAttributeError NotFoundError TypeError",
+            "true e <p></p>",
+            "v-on:click null",
+            "true",
+        ]
+    );
+}
+
+#[test]
+fn scripts_can_ask_drawings_for_their_values() {
+    let log = js("
+        document.body.innerHTML = `<svg width=200 height=100 viewBox='0 0 40 20' class=a><rect id=r x=5 width=50% height='1in' y=10% /><use xlink:href='#r' /></svg><svg id=s style='width: 80px; height: 32px'></svg>`;
+        const svg = document.querySelector('svg'), r = document.getElementById('r'), use = document.querySelector('use');
+        console.log(svg.className.baseVal, svg.className instanceof SVGAnimatedString, svg.className === svg.className, use.href.baseVal);
+        svg.className.baseVal += ' b'; use.href.baseVal = '#x';
+        console.log(svg.getAttribute('class'), use.outerHTML);
+        console.log(svg.width.baseVal.value, svg.height.animVal.value, s.width.baseVal.value, s.height.baseVal.value, s.width.baseVal.valueAsString);
+        console.log(r.x.baseVal.value, r.width.baseVal.value, r.y.baseVal.value, r.height.baseVal.value, r.rx.baseVal.value, r.width.baseVal.unitType === SVGLength.SVG_LENGTHTYPE_PERCENTAGE);
+        r.x.baseVal.value = 7; r.width.baseVal.value = 10; r.height.baseVal.convertToSpecifiedUnits(5);
+        console.log(r.getAttribute('x'), r.getAttribute('width'), r.getAttribute('height'));
+        try { r.x.baseVal.valueAsString = 'wide'; } catch (e) { console.log(e.name); }
+        const { x, width, height } = svg.viewBox.baseVal; svg.viewBox.baseVal.width = 80;
+        console.log(x, width, height, svg.getAttribute('viewBox'), s.viewBox.baseVal.width);
+        console.log(svg.getElementById('r') === r, s.getElementById('r'), svg.createSVGRect() instanceof SVGRect);
+        const length = svg.createSVGLength(); length.newValueSpecifiedUnits(8, 2); console.log(length.value, length.valueAsString);
+    ");
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [
+            "a true true #r",
+            "a b <use xlink:href=\"#x\"></use>",
+            "200 100 80 32 100%",
+            "5 20 2 96 0 true",
+            "7 25% 96px",
+            "SyntaxError",
+            "0 40 20 0 0 80 20 0",
+            "true null true",
+            "192 2in",
+        ]
+    );
+}
+
+#[test]
+fn old_scripts_can_ask_the_window_for_the_event() {
+    let log = js("
+        const a = document.createElement('a'), b = document.createElement('b'); a.append(b);
+        console.log(window.event, 'event' in window);
+        let first;
+        a.onclick = () => { console.log(event === first, event.type); b.dispatchEvent(new Event('inner')); console.log(event.type); };
+        b.addEventListener('inner', () => console.log(event.type));
+        b.addEventListener('click', (e) => { first = e; });
+        b.click();
+        console.log(window.event);
+        event = 5; b.addEventListener('later', () => console.log(event)); b.dispatchEvent(new Event('later'));
+    ");
+    assert_eq!(
+        log,
+        "undefined true\ntrue click\ninner\nclick\nundefined\n5"
+    );
+}
+
+#[test]
+fn scripts_can_ask_how_the_page_was_loaded() {
+    let log = js("
+        const { navigation, timing } = performance;
+        console.log(navigation.type === PerformanceNavigation.TYPE_NAVIGATE, PerformanceNavigation.TYPE_RELOAD, navigation instanceof PerformanceNavigation, JSON.stringify(navigation));
+        console.log(timing instanceof PerformanceTiming, timing.navigationStart > 1e12, timing.unloadEventStart, Object.keys(timing.toJSON()).length, timing.nothing);
+    ");
+    assert_eq!(
+        log,
+        "true 1 true {\"type\":0,\"redirectCount\":0}\ntrue true 0 21 undefined"
+    );
+}
+
+#[test]
+fn elements_inside_of_components_can_be_defined_later() {
+    let log = js("
+        const outer = document.createElement('x-outer'); document.body.append(outer);
+        outer.attachShadow({ mode: 'open' }).innerHTML = '<p><x-inner a=1></x-inner></p>';
+        const inner = outer.shadowRoot.querySelector('x-inner'); inner.known = 'kept';
+        customElements.define('x-inner', class extends HTMLElement {
+            connectedCallback() { console.log('connected', this === inner, this.known, this.getAttribute('a')); }
+        });
+        console.log(document.querySelectorAll('x-inner').length);
+    ");
+    assert_eq!(log, "connected true kept 1\n0");
+}
+
+#[test]
+fn requests_and_answers_have_their_values_in_their_classes() {
+    let log = js("
+        const has = (kind, ...names) => names.map((name) => typeof Object.getOwnPropertyDescriptor(kind.prototype, name)?.get).join();
+        console.log(has(Request, 'url', 'method', 'headers', 'signal'), has(Response, 'status', 'url', 'headers', 'ok'), has(XMLHttpRequest, 'withCredentials', 'timeout', 'response'));
+        const request = new Request('/a', { method: 'post', body: 'b', credentials: 'omit' }), copy = new Request(request.clone(), { method: 'put' });
+        console.log(request.url.slice(-2), request.method, copy.method, copy.credentials, copy.headers.get('content-type'), Object.keys(request).length);
+        const answer = new Response('c', { status: 201, statusText: 'New', headers: { d: 'e' } }), other = answer.clone();
+        console.log(other.status, other.statusText, other.ok, other.headers.get('d'), Response.error().type, Response.json([1]).headers.get('content-type'));
+        'use strict'; answer.status = 5; console.log(answer.status);
+        const xhr = new XMLHttpRequest(); console.log(xhr.withCredentials, xhr.timeout); xhr.withCredentials = 1; xhr.timeout = 50;
+        console.log(xhr.withCredentials, xhr.timeout);
+    ");
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [
+            "function,function,function,function function,function,function,function function,function,function",
+            "/a POST PUT omit text/plain;charset=UTF-8 0",
+            "201 New true e error application/json",
+            "201",
+            "false 0",
+            "true 50",
+        ]
+    );
+}
+
+#[test]
+fn scripts_know_which_one_they_are_while_their_promises_run() {
+    let log = js("
+        const me = document.currentScript, name = () => (document.currentScript === me ? 'outer' : document.currentScript?.id);
+        const inner = document.createElement('script'); inner.id = 'inner';
+        inner.textContent = `console.log(document.currentScript.id); Promise.resolve().then(() => console.log('later', document.currentScript.id))`;
+        Promise.resolve().then(() => console.log('first', name()));
+        document.head.append(inner);
+        console.log(name());
+        setTimeout(() => console.log(document.currentScript));
+    ");
+    assert_eq!(log, "inner\nouter\nfirst outer\nlater \nnull");
+}
+
+#[test]
+fn functions_of_the_window_give_its_values() {
+    let log = js("
+        const getter = (name) => Object.getOwnPropertyDescriptor(window, name).get;
+        console.log(getter('closed').call(window), getter('navigator').call(window) === navigator, typeof getter('document'));
+        name = 5; status = 'busy'; closed = true; devicePixelRatio = 2; opener = null;
+        console.log(typeof name, name, status, closed, devicePixelRatio, opener, typeof localStorage.length, typeof crypto.subtle, isSecureContext);
+    ");
+    assert_eq!(
+        log,
+        "false true function\nstring 5 busy false 2 null number object true"
+    );
+}
+
+#[test]
+fn styles_only_count_as_part_of_the_page() {
+    let log = js("
+        const css = 'p { width: 40px }', p = document.createElement('p'), styled = (doc = document) => { const style = doc.createElement('style'); style.textContent = css; return style; };
+        document.body.append(p);
+        const width = () => { document.body.append(document.createElement('p')); p.className += 'a'; return getComputedStyle(p).width === '40px'; };
+        const alone = styled(), box = document.createElement('div'), template = document.createElement('template'), frame = document.createElement('iframe');
+        console.log(width());
+        box.innerHTML = template.innerHTML = `<style>${css}</style>`;
+        console.log(width());
+        new DOMParser().parseFromString(template.innerHTML, 'text/html');
+        document.implementation.createHTMLDocument('').head.append(styled());
+        console.log(width());
+        document.body.append(frame); frame.contentDocument.head.append(styled(frame.contentDocument)); template.content.append(styled());
+        console.log(width());
+        for (const node of [alone, box, template.content]) { document.body.append(node); const isStyled = width(); document.body.replaceChildren(p); console.log(isStyled, width()); }
+    ");
+    assert_eq!(
+        log,
+        "false\nfalse\nfalse\nfalse\ntrue false\ntrue false\ntrue false"
+    );
+}
+
+#[test]
+fn what_needs_no_scripts_is_only_text() {
+    let page = Running::start(
+        "<!DOCTYPE html><html><head><noscript><img src=/a.png alt=pixel><style>p { color: red }</style></noscript><meta name=m><title>T</title></head>
+        <body><noscript id=n>Turn on <b>scripts</b> &amp; more</noscript><p>Text</p><script>
+            console.log([...document.head.children].map((el) => el.localName).join(), document.querySelectorAll('img, b').length);
+            console.log(n.textContent, '|', n.innerHTML, '|', n.children.length, '|', n.outerHTML);
+            const box = document.createElement('div'); box.innerHTML = '<noscript><i>a</i></noscript><i>b</i>'; document.body.append(box);
+            console.log(box.querySelectorAll('i').length, box.innerHTML, box.innerText);
+            const all = document.createElement('div'); all.innerHTML = '<table><tr><td>1</table>x'; console.log(all.innerHTML);
+        </script>",
+    );
+    assert_eq!(
+        page.log,
+        [
+            "log: noscript,meta,title 0",
+            "log: Turn on <b>scripts</b> &amp; more | Turn on <b>scripts</b> &amp; more | 0 | <noscript id=\"n\">Turn on <b>scripts</b> &amp; more</noscript>",
+            "log: 1 <noscript><i>a</i></noscript><i>b</i> b",
+            "log: <table><tbody><tr><td>1</td></tr></tbody></table>x",
+        ]
+    );
+    assert!(!page.text().contains("Turn on"), "{}", page.text());
+}
+
+#[test]
+fn windows_can_send_themselves_ports() {
+    let log = js("
+        const { port1, port2 } = new MessageChannel();
+        addEventListener('message', (e) => { console.log(e.data.a, e.ports.length, e.data.port === e.ports[0]); e.ports[0].postMessage('hello'); });
+        port1.onmessage = (e) => console.log(e.data);
+        postMessage({ a: 1, port: port2 }, '*', [port2]);
+        try { postMessage({ port: port1 }, '*'); } catch (e) { console.log(e.name); }
+    ");
+    assert_eq!(log, "DataCloneError\n1 1 true\nhello");
+}
+
+#[test]
+fn visible_text_has_nothing_that_is_hidden() {
+    let log = js("
+        const box = document.createElement('div'); document.body.append(box);
+        box.innerHTML = 'a<span style=\"display: none\"> b <i>c</i></span> <span style=\"visibility: hidden\">d</span>e';
+        console.log(box.innerText, '|', box.querySelector('span').innerText, '|', box.textContent);
+    ");
+    assert_eq!(log, "a e |  b c | a b c de");
+}
+
+#[test]
+fn scripts_can_ask_players_what_they_have_loaded() {
+    let log = js("
+        const video = document.createElement('video'), { mediaSession } = navigator, svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        console.log(video.buffered instanceof TimeRanges, video.played.length);
+        try { video.buffered.end(0); } catch (e) { console.log(e.name); }
+        mediaSession.metadata = new MediaMetadata({ title: 'T', artwork: [{ src: 'a.png' }] }); mediaSession.setActionHandler('play', () => {});
+        console.log(mediaSession.metadata.title, mediaSession.metadata.album === '', mediaSession.metadata.artwork[0].src);
+        svg.pauseAnimations(); svg.unpauseAnimations(); console.log(svg.getCurrentTime());
+        const div = document.createElement('div'); div.style.float = 'left'; console.log(div.style.cssFloat, getComputedStyle(div).float !== undefined);
+    ");
+    assert_eq!(log, "true 0\nIndexSizeError\nT true a.png\n0\nleft true");
+}

@@ -11,7 +11,9 @@ use cssparser::Parser;
 use selectors::matching::QuirksMode;
 use style::computed_values::box_sizing::T as BoxSizing;
 use style::computed_values::position::T as Position;
-use style::properties::declaration_block::{Importance, parse_style_attribute};
+use style::properties::declaration_block::{
+    Importance, SourcePropertyDeclarationUpdate, parse_style_attribute,
+};
 use style::properties::{
     ComputedValues, NonCustomPropertyId, PropertyDeclaration, PropertyDeclarationBlock,
     PropertyDeclarationId, PropertyId, ShorthandId, SourcePropertyDeclaration,
@@ -35,6 +37,21 @@ use url::Url;
 use crate::BaseDocument;
 use crate::layout::replaced::is_replaced_element;
 use crate::local_name;
+
+/// Puts declarations from `setProperty()` into a block. Unlike those of a stylesheet, they also take the place
+/// of `!important` ones. Tells whether that has changed anything.
+pub(crate) fn set_declarations(
+    block: &mut PropertyDeclarationBlock,
+    source: &mut SourcePropertyDeclaration,
+    importance: Importance,
+) -> bool {
+    let mut updates = SourcePropertyDeclarationUpdate::default();
+    let has_changed = block.prepare_for_update(source, importance, &mut updates);
+    if has_changed {
+        block.update(source.drain(), importance, &mut updates);
+    }
+    has_changed
+}
 
 /// Serialize a used length (in CSS pixels) the way stylo serializes computed lengths
 fn format_px(px: f32) -> String {
@@ -245,7 +262,7 @@ impl BaseDocument {
             } else {
                 Importance::Normal
             };
-            block.extend(source.drain(), importance);
+            set_declarations(&mut block, &mut source, importance);
         }
 
         let mut css = CssStringWriter::new();

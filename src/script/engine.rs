@@ -853,6 +853,52 @@ macro_rules! host_steps {
 }
 pub(super) use host_steps;
 
+/// Something that scripts can hold but not look into.
+macro_rules! handles {
+    ($($name:ident($inside:ty);)*) => {
+        $(
+            #[derive(Clone)]
+            pub struct $name(pub $inside);
+
+            // SAFETY: There is nothing in it that belongs to the engine.
+            unsafe impl rquickjs::JsLifetime<'_> for $name {
+                type Changed<'to> = $name;
+            }
+
+            impl<'js> rquickjs::class::Trace<'js> for $name {
+                fn trace<'a>(&self, _: rquickjs::class::Tracer<'a, 'js>) {}
+            }
+
+            impl<'js> rquickjs::class::JsClass<'js> for $name {
+                const NAME: &'static str = stringify!($name);
+                type Mutable = rquickjs::class::Readable;
+
+                fn constructor(
+                    _: &rquickjs::Ctx<'js>,
+                ) -> rquickjs::Result<Option<rquickjs::function::Constructor<'js>>> {
+                    Ok(None)
+                }
+            }
+
+            impl<'js> rquickjs::FromJs<'js> for $name {
+                fn from_js(
+                    _: &rquickjs::Ctx<'js>,
+                    value: rquickjs::Value<'js>,
+                ) -> rquickjs::Result<Self> {
+                    Ok(rquickjs::Class::<Self>::from_value(&value)?.borrow().clone())
+                }
+            }
+
+            impl<'js> rquickjs::IntoJs<'js> for $name {
+                fn into_js(self, ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<rquickjs::Value<'js>> {
+                    rquickjs::Class::instance(ctx.clone(), self)?.into_js(ctx)
+                }
+            }
+        )*
+    };
+}
+pub(super) use handles;
+
 /// What the web's interfaces need from any thread.
 fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Result<()> {
     let facts = &shared.outbox.crew.facts;

@@ -46,15 +46,6 @@ pub(crate) struct ShadowRoots {
     contents: HashMap<String, ServoArc<StylesheetContents>>,
 }
 
-impl ShadowRoots {
-    /// Notes that a stylesheet has changed. Tells whether it is one of a shadow tree.
-    pub(crate) fn note_change(&mut self, owner: NodeId) -> bool {
-        let root = self.scopes.get(&owner);
-        self.changed.extend(root);
-        root.is_some()
-    }
-}
-
 impl Node {
     pub fn is_shadow_root(&self) -> bool {
         self.shadow_root_data().is_some()
@@ -189,6 +180,22 @@ impl BaseDocument {
         roots.filter_map(|id| self.nodes.get(*id)?.shadow_styles())
     }
 
+    /// Notes that something in a stylesheet has changed, for the shadow trees that use it. Tells whether Stylo
+    /// has to know about it for the page, too.
+    pub(crate) fn note_sheet_change(&mut self, sheet: &DocumentStyleSheet) -> bool {
+        let ShadowRoots { all, changed, .. } = &mut self.shadow_roots;
+        changed.extend(all.iter().filter(|id| {
+            let data = self.nodes.get(**id).and_then(Node::shadow_root_data);
+            data.is_some_and(|data| {
+                let mut own = data.sheets.iter();
+                own.any(|id| self.nodes_to_stylesheet.get(id) == Some(sheet))
+                    || data.adopted.contains(sheet)
+            })
+        }));
+        let count = self.stylist.sheet_count(Origin::Author);
+        (0..count).any(|index| self.stylist.sheet_at(Origin::Author, index) == Some(sheet))
+    }
+
     pub(crate) fn note_all_scoped_changes(&mut self) {
         let ShadowRoots { all, changed, .. } = &mut self.shadow_roots;
         changed.extend(all.iter());
@@ -265,13 +272,7 @@ impl BaseDocument {
     }
 
     /// Makes sure that nothing else changes with a stylesheet, and that Stylo notices the change.
-    pub(crate) fn stop_sharing_stylesheet(&mut self, owner: NodeId) {
-        let Some(sheet) = self.nodes_to_stylesheet.get(&owner) else {
-            return;
-        };
-        if !self.is_scoped(owner) {
-            return;
-        }
+    pub(crate) fn stop_sharing_stylesheet(&mut self, sheet: &DocumentStyleSheet) {
         let own = {
             let guard = self.guard.read();
             let contents = sheet.0.contents.read_with(&guard);

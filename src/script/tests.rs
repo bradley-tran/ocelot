@@ -29,6 +29,7 @@ mod packing;
 mod pictures;
 mod ports;
 mod programs;
+mod rules;
 mod scroll;
 mod shapes;
 mod workers;

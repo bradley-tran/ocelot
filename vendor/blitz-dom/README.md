@@ -101,6 +101,12 @@ What is different from the original:
   numbers of the elements instead, which are only in the order of the page until a script changes something.
   `set_adopted_stylesheets` in `src/shadow.rs` adds stylesheets that are not an element. They come after the others.
 - A stylesheet has no effect if its `<link>` is gone before it arrives, see `load_resource` in `src/document.rs`.
+- Scripts can change single rules in every stylesheet, also in those that they have made. The functions in
+  `src/cssom.rs` take the stylesheet, where the original takes the element that it belongs to. New ones replace all
+  rules, or the media queries of a stylesheet or a rule, and one gives the text of a rule. `note_sheet_change` in
+  `src/shadow.rs` finds out whether the page or a shadow tree uses the stylesheet.
+- What a script sets in a `style` also takes the place of something `!important`, see `set_declarations` in
+  `src/resolved_style.rs`. In the original, the important value stays.
 - Styles can depend on the size of the box that something is in (container queries). `src/containers.rs` keeps the
   sizes, and `query_container_size` in `src/stylo/dom.rs` hands them to Stylo. `resolve_at_frame_time` in
   `src/resolve.rs` works out the styles in a container again when its size turns out to be another one, before
@@ -132,7 +138,7 @@ copy with the same changes, unless it does this itself. These tests fail without
 `boxes_with_a_layer_are_above_others`, `texts_of_styles_can_be_anywhere_in_a_line`,
 `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
 `changed_containers_have_the_styles_of_new_ones`, the tests in `src/tests/containers.rs` and
-`src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, and most of the other tests in
-`src/tests/components.rs` and `src/script/tests/components.rs`.
+`src/script/tests/containers.rs`, those in `src/script/tests/order.rs` and `src/script/tests/rules.rs`, and
+most of the other tests in `src/tests/components.rs` and `src/script/tests/components.rs`.
 `updated_layouts_look_like_new_ones` has a page for each of the changes that it is about, and also makes
 random ones. Without `build_on_threads` and `is_asked_for_size`, everything works, but some pages take longer.

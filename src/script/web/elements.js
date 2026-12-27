@@ -57,7 +57,7 @@ const everyElement = {
   get dataset() {
     return keep(this, "dataset", () => new Proxy(hide(Object.create(DOMStringMap.prototype), { [ID]: this[ID] }), dataMembers));
   },
-  get style() { return keep(this, "style", () => styleOf(this)); },
+  get style() { return keep(this, "style", () => showStyles(new OwnStyles(this))); },
   set style(text) { setAttr(this, "style", text); },
   get tabIndex() {
     const number = parseInt(host.attr(this[ID], "tabindex"), 10);
@@ -513,9 +513,9 @@ const HTMLStyleElement = elementKind("HTMLStyleElement", "style");
 reflect(HTMLStyleElement, "text", "media type");
 for (const made of [HTMLLinkElement, HTMLStyleElement]) {
   hide(made.prototype, {
-    get sheet() { return (host.rule_count(this[ID]) ?? null) === null ? null : keep(this, "sheet", () => sheetOf(this)); },
-    get disabled() { return host.is_sheet_off(this[ID]); },
-    set disabled(value) { host.set_sheet_off(this[ID], !!value); },
+    get sheet() { return sheetOf(this); },
+    get disabled() { return this.sheet?.disabled ?? false; },
+    set disabled(value) { if (this.sheet) this.sheet.disabled = value; },
   });
 }
 const HTMLScriptElement = elementKind("HTMLScriptElement", "script");

@@ -6,9 +6,8 @@ use selectors::matching::QuirksMode;
 use std::sync::LazyLock;
 use style::media_queries::MediaList;
 use style::parser::ParserContext;
-use style::stylesheets::{
-    CssRuleType, CustomMediaEvaluator, DocumentStyleSheet, Origin, UrlExtraData,
-};
+use style::shared_lock::Locked;
+use style::stylesheets::{CssRuleType, CustomMediaEvaluator, UrlExtraData};
 use style_traits::ToCss;
 use url::Url;
 
@@ -59,9 +58,10 @@ impl BaseDocument {
         parse_media_list(media, &mut self.stylo_parser_context(CssRuleType::Media))
     }
 
-    pub(crate) fn set_stylesheet_media(&self, stylesheet: &DocumentStyleSheet, media: &str) {
+    /// Replaces the media queries of a stylesheet or a rule.
+    pub(crate) fn set_media(&self, queries: &Locked<MediaList>, media: &str) {
         let ParsedMediaQuery(list) = self.parse_media_attribute(media);
-        *stylesheet.0.media.write_with(&mut self.guard.write()) = list;
+        *queries.write_with(&mut self.guard.write()) = list;
     }
 
     /// Whether a `media` attribute value matches the current device
@@ -70,12 +70,8 @@ impl BaseDocument {
     }
 
     pub(crate) fn update_stylesheet_media(&mut self, node_id: NodeId, media: &str) {
-        if let Some(sheet) = self.nodes_to_stylesheet.get(&node_id) {
-            self.set_stylesheet_media(sheet, media);
-            if !self.shadow_roots.note_change(node_id) {
-                self.stylist
-                    .force_stylesheet_origins_dirty(Origin::Author.into());
-            }
+        if let Some(sheet) = self.nodes_to_stylesheet.get(&node_id).cloned() {
+            self.change_stylesheet_media(&sheet, media);
         }
     }
 }

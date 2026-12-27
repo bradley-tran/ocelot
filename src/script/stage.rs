@@ -10,6 +10,7 @@ use rquickjs::{Ctx, Function, Object, Result};
 use super::crew::{Parcel, lock};
 use super::document::{self, Document, Id, Text};
 use super::engine::{Shared, host_steps};
+use super::styles;
 use crate::forms;
 use crate::page::Place;
 use crate::refresh::{Next, Refresh};
@@ -124,6 +125,7 @@ pub fn define<'js>(
     start: &Start,
 ) -> Result<()> {
     document::define(ctx, host, stage)?;
+    styles::define(ctx, host, stage)?;
     let flat = |pairs: &[(String, String)]| {
         let pairs = pairs.iter().flat_map(|(name, value)| [name, value]);
         pairs.cloned().collect::<Vec<_>>()

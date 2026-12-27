@@ -1756,7 +1756,7 @@ impl BaseDocument {
                 .iter()
                 .find(|attr| attr.name.expanded() == nsname!("media"))
         }) {
-            self.set_stylesheet_media(&stylesheet, &media.value);
+            self.set_media(&stylesheet.0.media, &media.value);
         }
         self.remove_stylesheet_of_node(node_id);
         self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());

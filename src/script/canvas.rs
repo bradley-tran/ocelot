@@ -21,11 +21,7 @@ use resvg::tiny_skia::{
     Transform,
 };
 use resvg::usvg;
-use rquickjs::class::{JsClass, Readable, Trace, Tracer};
-use rquickjs::function::Constructor;
-use rquickjs::{
-    Class, Ctx, FromJs, Function, IntoJs, JsLifetime, Object, Result, TypedArray, Value,
-};
+use rquickjs::{Class, Ctx, FromJs, Function, IntoJs, Object, Result, TypedArray, Value};
 use style::color::{AbsoluteColor, ColorSpace};
 use style::context::QuirksMode;
 use style::parser::ParserContext;
@@ -35,7 +31,7 @@ use style_traits::ParsingMode;
 use url::Url;
 
 use super::document::Text;
-use super::engine::{Shared, bytes_of, host_steps};
+use super::engine::{Shared, bytes_of, handles, host_steps};
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::drawing::{Drawing, Label, Memory, Share};
 use crate::page::guarded;
@@ -49,46 +45,6 @@ const LARGEST_PICTURE: u64 = 1 << 26;
 const MOST_PARTS: usize = 2_000_000;
 /// Letters smaller than this are not meant to be read.
 const SMALLEST_LETTERS: f64 = 3.0;
-
-/// Something that scripts can hold but not look into.
-macro_rules! handles {
-    ($($name:ident($inside:ty);)*) => {
-        $(
-            #[derive(Clone)]
-            pub struct $name(pub $inside);
-
-            // SAFETY: There is nothing in it that belongs to the engine.
-            unsafe impl JsLifetime<'_> for $name {
-                type Changed<'to> = $name;
-            }
-
-            impl<'js> Trace<'js> for $name {
-                fn trace<'a>(&self, _: Tracer<'a, 'js>) {}
-            }
-
-            impl<'js> JsClass<'js> for $name {
-                const NAME: &'static str = stringify!($name);
-                type Mutable = Readable;
-
-                fn constructor(_: &Ctx<'js>) -> Result<Option<Constructor<'js>>> {
-                    Ok(None)
-                }
-            }
-
-            impl<'js> FromJs<'js> for $name {
-                fn from_js(_: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-                    Ok(Class::<Self>::from_value(&value)?.borrow().clone())
-                }
-            }
-
-            impl<'js> IntoJs<'js> for $name {
-                fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-                    Class::instance(ctx.clone(), self)?.into_js(ctx)
-                }
-            }
-        )*
-    };
-}
 
 handles! {
     Sheet(Rc<RefCell<Drawing>>);

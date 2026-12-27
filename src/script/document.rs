@@ -17,7 +17,6 @@ use kurbo::{Affine, Vec2};
 use rquickjs::{Array, Ctx, FromJs, Function, IntoJs, Object, Result, TypedArray, Value};
 use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpace;
-use style::stylesheets::DocumentStyleSheet;
 use style::values::specified::box_::{Display, DisplayOutside};
 use style::values::specified::ui::CursorKind;
 use url::Url;
@@ -82,8 +81,6 @@ pub struct Document {
     slots: Slots,
     /// Shadow trees that came with the HTML of the page. Scripts have not heard of them yet.
     new_trees: Vec<NodeId>,
-    /// Stylesheets that scripts have made, by their numbers.
-    sheets: HashMap<u32, DocumentStyleSheet>,
     /// Boxes that were checked or cleared before they became part of the page.
     checks: HashMap<NodeId, bool>,
     /// Elements whose scripts wait for clicks.
@@ -148,7 +145,6 @@ impl Document {
             hidden: trees.iter().copied().collect(),
             slots: Slots::default(),
             new_trees: trees,
-            sheets: HashMap::new(),
             checks: HashMap::new(),
             listening: HashSet::new(),
             loose: HashSet::new(),
@@ -1402,6 +1398,7 @@ macro_rules! steps {
         })*
     };
 }
+pub(super) use steps;
 
 pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Result<()> {
     steps! { ctx, host, page;
@@ -1502,18 +1499,6 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         new_trees = |it| {
             let trees = std::mem::take(&mut it.new_trees);
             Ids(trees)
-        };
-        // Makes a stylesheet without an element, or changes one.
-        fill_sheet = |it, number: u32, css: Text| {
-            let sheet = it.doc.make_shared_stylesheet(&css.0);
-            it.sheets.insert(number, sheet);
-        };
-        // Gives the page or a shadow tree some of these.
-        adopt = |it, tree: Id, numbers: Vec<u32>| {
-            let sheets = numbers.iter().filter_map(|number| it.sheets.get(number).cloned());
-            let sheets = sheets.collect();
-            it.doc.set_adopted_stylesheets(tree.0, sheets);
-            it.touch();
         };
         // Notes that a script has said what an element of its own does.
         set_defined = |it, id: Id| {
@@ -1644,25 +1629,6 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         };
         media = |it, query: Text| parse_media_query(&query.0).matches(&mut it.doc);
         supports = |it, condition: Text| it.doc.css_supports_condition(&condition.0);
-        rule_count = |it, sheet: Id| it.doc.stylesheet_rule_count(sheet.0, &[]);
-        rule = |it, sheet: Id, index: usize| {
-            let rule = it.doc.stylesheet_rule_info(sheet.0, &[index])?;
-            Some(vec![rule.interface.to_owned(), rule.css_text.to_string()])
-        };
-        insert_rule = |it, sheet: Id, rule: Text, index: usize| {
-            it.touch();
-            it.doc.stylesheet_insert_rule(sheet.0, &[], &rule.0, index).is_ok()
-        };
-        delete_rule = |it, sheet: Id, index: usize| {
-            it.touch();
-            it.doc.stylesheet_delete_rule(sheet.0, &[], index).is_ok()
-        };
-
-        is_sheet_off = |it, sheet: Id| it.doc.stylesheet_disabled(sheet.0);
-        set_sheet_off = |it, sheet: Id, is_off: bool| {
-            it.touch();
-            it.doc.set_stylesheet_disabled(sheet.0, is_off);
-        };
         has_styles = |it| it.has_styles();
         // The stylesheets that scripts add do not hold up anything.
         start_layout = |it| it.doc.stop_waiting_for_critical_resources();

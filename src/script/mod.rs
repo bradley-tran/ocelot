@@ -16,6 +16,7 @@ mod shapes;
 mod sorting;
 mod stage;
 mod stream;
+mod styles;
 #[cfg(test)]
 mod tests;
 mod worker;

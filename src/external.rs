@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use tokio::time::sleep;
 
+use crate::avif::is_avif;
+
 pub const OPENER: &str = if cfg!(target_os = "macos") {
     "open"
 } else {
@@ -61,6 +63,9 @@ impl Drop for Exports {
 }
 
 pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
+    if is_avif(bytes) {
+        return Some("avif");
+    }
     if let Ok(format) = image::guess_format(bytes) {
         return format.extensions_str().first().copied();
     }

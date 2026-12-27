@@ -508,8 +508,12 @@ after the other. A picture is only given up if its server sends nothing at all f
 
 If a page offers a picture in several sizes, Ocelot loads the smallest one that has enough detail for your
 terminal. When you open the picture, you get the largest. Many pages have a script that loads their pictures when
-you come near them. Ocelot also finds most of these pictures if scripts are off. It cannot show pictures in the
-AVIF format yet.
+you come near them. Ocelot also finds most of these pictures if scripts are off.
+
+Some servers send pictures in the AVIF format to every browser, even if it does not ask for them. Ocelot
+decodes each of them in a process of its own, which is locked in like the process of a page with scripts. A
+broken or malicious picture can only end that process, and then it is missing on the page. If you save such a
+picture, you get the file that the server has sent. Animated ones stand still.
 
 Images, stylesheets and scripts are kept for as long as their servers allow, so that pages load faster
 the next time. Each site has its own copies, because otherwise a page could find out where else you

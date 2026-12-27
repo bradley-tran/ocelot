@@ -3,6 +3,7 @@ use std::sync::mpsc::Receiver;
 use tokio::runtime::Runtime;
 
 use super::*;
+use crate::avif::tests::CORNERS;
 use crate::files::{self, Temp};
 use crate::net::Jar;
 use crate::storage::Sites;
@@ -904,5 +905,24 @@ fn windows_keep_the_ties_that_both_servers_want() {
             to.map(|keeps| if keeps { "1" } else { "0" }).concat()
         });
         assert_eq!(keeps, expected, "{is_first} {origin}");
+    }
+}
+
+#[test]
+fn only_what_is_shown_is_turned_into_another_format() {
+    let (server, _requests) = serve_with(|_| [b"200 OK\r\n\r\n", CORNERS].concat());
+    let web = Web::new();
+    let page = Asker::new(server.clone(), true, Reuse::Allowed);
+    let ask = |kind| {
+        let wish = Fetch {
+            kind,
+            ..get(server.as_str())
+        };
+        let answer = web.runtime.block_on(web.gate.fetch(&page, wish));
+        answer.unwrap().body
+    };
+    assert!(ask(Kind::Image).starts_with(b"\x89PNG"));
+    for kind in [Kind::Data, Kind::Script, Kind::Style] {
+        assert_eq!(ask(kind), CORNERS, "{kind:?}");
     }
 }

@@ -5,10 +5,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::mem::discriminant;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::pin::pin;
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Child, ExitCode};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll};
@@ -41,7 +41,11 @@ use crate::wire::{
 };
 
 /// Tells Ocelot that it is the process of a page.
+#[cfg(not(test))]
 pub const PROCESS_FLAG: &str = "--page-process";
+/// In tests, the program that runs is the one with the tests. One of them is a page.
+#[cfg(test)]
+pub const PROCESS_FLAG: &str = "live::tests::page_process";
 /// Messages that wait until the viewer has time for them. A page that sends more has to wait too.
 const WAITING: usize = 32;
 /// How many answers a page can wait for. No useful page comes near this.
@@ -171,25 +175,7 @@ impl Live {
         let cols = ground.cols;
         let shows_log = scripts.gate.shows_log;
         let (ours, theirs) = UnixStream::pair().map_err(explain)?;
-        let mut command = command();
-        command
-            // The page has no business knowing the user's name or folders.
-            .env_clear()
-            .stdin(OwnedFd::from(theirs))
-            .stdout(Stdio::null())
-            .stderr(if shows_log {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            });
-        for name in ["TZ", "RUST_BACKTRACE"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        let process = command.spawn().map_err(explain)?;
-        // This has the page's end of the connection, which has to close when the process ends.
-        drop(command);
+        let process = sandbox::start(PROCESS_FLAG, theirs, shows_log).map_err(explain)?;
 
         let (to, outgoing) = mpsc::channel();
         let (sender, messages) = channel(WAITING);
@@ -685,22 +671,6 @@ fn time_zone() -> Option<String> {
     let link = std::fs::read_link("/etc/localtime").ok()?;
     let (_, name) = link.to_str()?.split_once("zoneinfo/")?;
     Some(name.to_owned())
-}
-
-#[cfg(not(test))]
-fn command() -> Command {
-    // This is the running program even if there is a newer one in its place by now.
-    let mut command = Command::new("/proc/self/exe");
-    command.arg(PROCESS_FLAG);
-    command
-}
-
-/// In tests, the program that runs is the one with the tests. One of them is a page.
-#[cfg(test)]
-fn command() -> Command {
-    let mut command = Command::new("/proc/self/exe");
-    command.args(["live::tests::page_process", "--exact", "--ignored"]);
-    command
 }
 
 /// What the process of a page does from start to end.

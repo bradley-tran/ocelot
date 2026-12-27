@@ -1,12 +1,45 @@
 //! Takes everything away from the process that runs a page's scripts. A page that finds a mistake in
 //! the engine and takes over the process can then still do nothing but talk to Ocelot, which
-//! trusts it no more than any other page.
+//! trusts it no more than any other page. The same goes for pictures that are hard to decode.
+
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
+
+/// Starts Ocelot again as a process that has nothing but a connection. What it does depends on the
+/// first word that it gets.
+pub fn start(flag: &str, connection: UnixStream, shows_log: bool) -> io::Result<Child> {
+    // This is the running program even if there is a newer one in its place by now.
+    let mut command = Command::new("/proc/self/exe");
+    command
+        .arg(flag)
+        // The process has no business knowing the user's name or folders.
+        .env_clear()
+        .stdin(OwnedFd::from(connection))
+        .stdout(Stdio::null())
+        .stderr(if shows_log {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        });
+    if cfg!(test) {
+        command.args(["--exact", "--ignored"]);
+    }
+    for name in ["TZ", "RUST_BACKTRACE"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    // The other end of the connection closes when the process ends, because nobody else has it.
+    command.spawn()
+}
 
 /// Gives up all rights that a page does not need. This has to happen before there are any other
 /// threads, because only the current one and those that it starts later are limited.
 #[cfg(target_os = "linux")]
 pub fn enter() -> Result<(), String> {
-    linux::enter().map_err(|error| format!("could not lock the page in: {error}"))
+    linux::enter().map_err(|error| format!("could not lock the process in: {error}"))
 }
 
 /// Other systems have their own ways to do this, which are not supported yet.

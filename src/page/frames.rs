@@ -25,6 +25,7 @@ use super::{
     Trail, Visit, is_picture, is_readable, picture_page, picture_style, read_answer,
 };
 use crate::address::readable;
+use crate::avif;
 use crate::cell_font::char_width;
 use crate::charset;
 use crate::downloads::Offer;
@@ -588,8 +589,10 @@ impl Order {
             let offer = Offer::new(response, None);
             return Ok((loader, Loaded::File(Box::new(offer))));
         };
-        let mut html = if picture_style(&bytes).is_some() && !is_readable(&response, &bytes) {
-            picture_page(response, bytes, reuse)
+        let png = avif::to_png(&bytes, loader.gate.shows_log).await;
+        let is_drawable = picture_style(png.as_ref().unwrap_or(&bytes)).is_some();
+        let mut html = if is_drawable && !is_readable(&response, &bytes) {
+            picture_page(response, bytes, png, reuse)
         } else {
             read_answer(&url, response, &bytes, reuse)?
         };

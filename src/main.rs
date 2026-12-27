@@ -1,4 +1,5 @@
 mod address;
+mod avif;
 mod blocker;
 mod bookmarks;
 mod cache;
@@ -162,8 +163,10 @@ struct Args {
 }
 
 fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some(live::PROCESS_FLAG) {
-        return live::run_page();
+    match std::env::args().nth(1).as_deref() {
+        Some(live::PROCESS_FLAG) => return live::run_page(),
+        Some(avif::PROCESS_FLAG) => return avif::run(),
+        _ => {}
     }
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(Some(args)) => args,

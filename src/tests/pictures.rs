@@ -1,6 +1,10 @@
 //! Which version of a picture is shown, and pictures that pages leave to their scripts.
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+
 use super::*;
+use crate::avif::tests::CORNERS;
 
 /// A picture in one color, as a `data:` address.
 fn plain(color: &str, width: u32, height: u32) -> String {
@@ -178,4 +182,131 @@ fn icon_fonts_do_not_show_the_names_of_icons() {
     // The word on a link is what it is called, and not the name of its picture.
     let link = "<a href=x aria-label=Books style='display: inline-block; width: 64px'><i style='font-family: Material Icons'>menu_book</i></a>";
     assert_eq!(lines(link, 30), [" Books"]);
+}
+
+/// Answers with a picture in a format that only another process can decode, or with a page.
+fn serve_corners(page: &'static str) -> (Url, Receiver<String>) {
+    serve_with(move |request| {
+        let (kind, body) = match request.split(' ').nth(1).unwrap_or_default() {
+            "/" => ("text/html", page.as_bytes()),
+            "/unknown" => ("application/octet-stream", CORNERS),
+            // Many servers name the format that the page has asked for.
+            "/wrong.jpg" => ("image/jpeg", CORNERS),
+            "/broken.avif" => ("image/avif", &CORNERS[..CORNERS.len() - 60]),
+            _ => ("image/avif", CORNERS),
+        };
+        let head = format!("200 OK\r\nContent-Type: {kind}\r\n\r\n");
+        [head.as_bytes(), body].concat()
+    })
+}
+
+/// The colors in the corners of an area of 8 by 2 cells.
+fn corners(page: &Page, col: usize, row: usize) -> [&'static str; 4] {
+    let grid = &page.painting.grid;
+    [(0, 0), (7, 0), (0, 1), (7, 1)].map(|(right, down)| {
+        let color = grid.background((col + right) as i64, (row + down) as i64);
+        match color.map(|part| part > 128) {
+            [true, false, false] => "red",
+            [false, true, false] => "green",
+            [false, false, true] => "blue",
+            [true, true, true] => "white",
+            _ => "something else",
+        }
+    })
+}
+
+#[test]
+fn pictures_that_nobody_has_asked_for_are_shown_too() {
+    let (server, requests) = serve_corners(
+        "<body style='margin: 0'><style>img, iframe, canvas { display: block }</style>\
+         <img src=/a.avif><img src=/wrong.jpg><img src=/broken.avif>\
+         <iframe src=/c.avif width=64 height=32 style='border: 0'></iframe>\
+         <canvas width=64 height=32></canvas><p>wait</p><pre></pre>\
+         <script>\
+         const image = new Image();\
+         image.onload = () => {\
+           document.querySelector('canvas').getContext('2d').drawImage(image, 0, 0);\
+           document.querySelector('p').textContent = image.naturalWidth + ' x ' + image.naturalHeight;\
+         };\
+         image.src = '/d.avif';\
+         fetch('/e.avif').then((answer) => answer.arrayBuffer()).then((file) => {\
+           document.querySelector('pre').textContent = file.byteLength + ' bytes';\
+         });\
+         </script>",
+    );
+    let all = ["red", "green", "blue", "white"];
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (scripts, rows) in [
+        (page::Allow::None, &[0, 2, 4][..]),
+        (page::Allow::All, &[0, 2, 4, 6]),
+    ] {
+        let mut manner = manner(40);
+        manner.scripts = scripts;
+        let load = page::Loader::forgetful().load(Request::get(server.clone()), manner);
+        let page = runtime.block_on(async {
+            let mut page = load.await.unwrap();
+            crate::finish(&mut page).await.unwrap();
+            page
+        });
+        let text = page.painting.grid.to_text();
+        for row in rows {
+            assert_eq!(corners(&page, 0, *row), all, "{row}\n{text}");
+        }
+        // Scripts that read the file get what the server has sent.
+        for result in ["64 x 32", "351 bytes"] {
+            assert_eq!(text.contains(result), rows.len() == 4, "{text}");
+        }
+    }
+    // Servers that have the same picture in another format should send that.
+    for request in requests.try_iter() {
+        assert!(!request.to_lowercase().contains("image/avif"), "{request}");
+    }
+}
+
+#[test]
+fn pages_can_contain_whole_pictures() {
+    let data = BASE64_STANDARD.encode(CORNERS);
+    let page = load(
+        &format!("<img src='data:image/avif;base64,{data}' style='display: block'>"),
+        40,
+    );
+    assert_eq!(corners(&page, 0, 0), ["red", "green", "blue", "white"]);
+}
+
+#[test]
+fn opened_pictures_stay_as_they_are() {
+    let (server, _requests) = serve_corners("");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let visit = |path: &str| {
+        let request = Request::get(server.join(path).unwrap());
+        let visit = page::Loader::forgetful().visit(request, manner(40), None);
+        runtime.block_on(visit).unwrap()
+    };
+    for (path, title) in [
+        ("/a.avif", "a.avif (64 × 32, 351 bytes)"),
+        ("/unknown", "unknown.avif (64 × 32, 351 bytes)"),
+    ] {
+        let page::Visit::Page(page) = visit(path) else {
+            panic!("{path} is not shown")
+        };
+        assert_eq!(page.title, title);
+        // The picture is as wide as the window.
+        let grid = &page.painting.grid;
+        let colors = [(1, 1), (38, 1), (1, 8), (38, 8)];
+        let colors = colors.map(|(col, row)| grid.background(col, row));
+        let is_near = |one: [u8; 3], other: [u8; 3]| {
+            one.iter()
+                .zip(other)
+                .all(|(one, other)| one.abs_diff(other) < 9)
+        };
+        let expected = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255; 3]];
+        let mut pairs = colors.into_iter().zip(expected);
+        assert!(pairs.all(|(one, other)| is_near(one, other)), "{colors:?}");
+        // This is what the user gets when they save it or open it in another program.
+        let bytes = &page.picture.as_ref().unwrap().bytes;
+        assert_eq!(bytes, CORNERS);
+        assert_eq!(crate::external::image_type(bytes), Some("avif"));
+    }
+    // It can still be saved.
+    assert!(matches!(visit("/broken.avif"), page::Visit::File(_)));
 }

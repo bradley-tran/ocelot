@@ -15,6 +15,7 @@ use reqwest::{Method, Response, StatusCode, Upgraded};
 use tokio::time::timeout;
 use url::Url;
 
+use crate::avif;
 use crate::blocker::Blocker;
 use crate::cache::{Cache, Head, LARGEST, Slot};
 use crate::forms::referer;
@@ -342,6 +343,7 @@ impl Gate {
             Kind::Script | Kind::Data | Kind::Notice | Kind::Socket | Kind::Frame => Duration::MAX,
         };
         let note = self.note(&fetch);
+        let is_picture = fetch.kind == Kind::Image;
         let mut trip = Trip::new(asker, fetch)?;
         let work = async {
             let (mut answer, arriving) = self.follow(&mut trip).await?;
@@ -351,7 +353,7 @@ impl Gate {
             }
             Ok::<_, String>(answer)
         };
-        let result = timeout(limit, work)
+        let mut result = timeout(limit, work)
             .await
             .unwrap_or_else(|_| Err("the server took too long".into()));
         if let Some(mut note) = note {
@@ -363,6 +365,12 @@ impl Gate {
                 }
                 Err(error) => note.log(Err(error)),
             }
+        }
+        if is_picture
+            && let Ok(answer) = &mut result
+            && let Some(png) = avif::to_png(&answer.body, self.shows_log).await
+        {
+            answer.body = png;
         }
         result
     }

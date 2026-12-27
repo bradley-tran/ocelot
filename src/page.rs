@@ -33,6 +33,7 @@ use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
 use crate::address::readable;
+use crate::avif::{self, is_avif};
 use crate::blocker::Blocker;
 use crate::cache::Cache;
 use crate::cell_font::{self, CELL_H, CELL_W};
@@ -480,6 +481,8 @@ pub struct Page {
 pub struct PictureFile {
     pub name: String,
     pub bytes: Bytes,
+    /// The same picture in a format that Ocelot can draw.
+    drawable: Bytes,
     /// The height of the terminal that it is laid out for.
     rows: usize,
 }
@@ -1376,7 +1379,8 @@ enum Loaded {
 enum Sent {
     /// What it is, and all of its bytes.
     Text(Box<Response>, Vec<u8>),
-    Picture(Box<Response>, Vec<u8>),
+    /// The same, and a copy in another format if Ocelot needs that.
+    Picture(Box<Response>, Vec<u8>, Option<Vec<u8>>),
     File(Box<Offer>),
 }
 
@@ -1537,10 +1541,13 @@ impl Loader {
             let bytes = std::mem::take(&mut response.body).all();
             let bytes = timeout(PICTURE_TIMEOUT, bytes).await;
             match bytes.unwrap_or_else(|_| Err("the server took too long".into())) {
-                Ok(bytes) if picture_style(&bytes).is_some() => {
-                    return Ok(Sent::Picture(Box::new(response), bytes));
+                Ok(bytes) => {
+                    let png = avif::to_png(&bytes, self.gate.shows_log).await;
+                    if picture_style(png.as_ref().unwrap_or(&bytes)).is_some() {
+                        return Ok(Sent::Picture(Box::new(response), bytes, png));
+                    }
+                    response.body = bytes.into();
                 }
-                Ok(bytes) => response.body = bytes.into(),
                 // It may still be possible to save it, which can take as long as it needs.
                 Err(_) if can_ask_again => {
                     response = self.gate.client.open(request.clone(), false).await?;
@@ -1642,8 +1649,8 @@ impl Loader {
         let _urgent = self.gate.client.line.hurry();
         let (response, bytes) = match in_time(&url, limit, self.ask(request)).await? {
             Sent::Text(response, bytes) => (response, bytes),
-            Sent::Picture(response, bytes) => {
-                let html = picture_page(*response, bytes, reuse);
+            Sent::Picture(response, bytes, png) => {
+                let html = picture_page(*response, bytes, png, reuse);
                 return Ok(Loaded::Html(Box::new(html)));
             }
             Sent::File(_) if url.scheme() == "file" => return Err(not_a_page(&url)),
@@ -1816,7 +1823,7 @@ impl Loader {
             charset: markup.charset,
             counts: counts.clone(),
             has_pictures: manner.has_pictures,
-            picture: picture.as_ref().map(|picture| picture.bytes.clone()),
+            picture: picture.as_ref().map(|picture| picture.drawable.clone()),
             tasks: Mutex::default(),
         };
         let base = Some(url.to_string());
@@ -1934,7 +1941,8 @@ impl NetProvider for Resources {
             let get = async {
                 if url.scheme() == "data" {
                     let (kind, body) = decode_data(&url)?;
-                    return Ok((url.to_string(), kind, body));
+                    let png = avif::to_png(&body, gate.shows_log).await;
+                    return Ok((url.to_string(), kind, png.unwrap_or(body)));
                 }
                 let answer = gate.fetch(&asker, fetch).await?;
                 match answer.status {
@@ -2028,7 +2036,7 @@ fn is_picture(response: &Response, start: &[u8]) -> bool {
     match response.kind.as_str() {
         // Nobody has said what it is.
         "" | "application/octet-stream" => {
-            matches!(image::guess_format(start), Ok(Gif | Jpeg | Png | WebP))
+            matches!(image::guess_format(start), Ok(Gif | Jpeg | Png | WebP)) || is_avif(start)
         }
         kind => kind.starts_with("image/"),
     }
@@ -2078,15 +2086,25 @@ fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
     .filter(|(width, height)| *width > 0 && *height > 0)
 }
 
-/// A page that only has a picture.
-fn picture_page(mut response: Response, bytes: Vec<u8>, reuse: Reuse) -> Html {
-    if let Ok(format) = image::guess_format(&bytes) {
-        // The server may not know it.
+/// A page that only has a picture. If Ocelot cannot draw that, it also needs the same one in another
+/// format.
+fn picture_page(
+    mut response: Response,
+    bytes: Vec<u8>,
+    png: Option<Vec<u8>>,
+    reuse: Reuse,
+) -> Html {
+    // The server may not know what it is.
+    if is_avif(&bytes) {
+        response.kind = "image/avif".into();
+    } else if let Ok(format) = image::guess_format(&bytes) {
         response.kind = format.to_mime_type().into();
     }
+    let bytes = Bytes::from(bytes);
+    let drawable = png.map_or_else(|| bytes.clone(), Bytes::from);
     let name = downloads::file_name(&response);
     let mut about = downloads::size_text(bytes.len() as u64);
-    let (style, size) = picture_style(&bytes).unwrap_or_default();
+    let (style, size) = picture_style(&drawable).unwrap_or_default();
     if let Some((width, height)) = size {
         about = format!("{width} × {height}, {about}");
     }
@@ -2102,7 +2120,8 @@ fn picture_page(mut response: Response, bytes: Vec<u8>, reuse: Reuse) -> Html {
         hiding: String::new(),
         picture: Some(PictureFile {
             name,
-            bytes: bytes.into(),
+            bytes,
+            drawable,
             rows: 0,
         }),
         refresh: None,

@@ -29,6 +29,7 @@ use crate::page::{Markup, Place};
 use crate::paint::Ground;
 use crate::peers::{Mail, Peer, Peers};
 use crate::policy::{Arriving, Asker, Gate};
+use crate::ports::{Berth, Ports};
 use crate::sandbox;
 use crate::script;
 use crate::sockets::{Backlog, Sockets};
@@ -54,6 +55,7 @@ pub struct Scripts {
     pub gate: Arc<Gate>,
     /// Those that are open, and what they have stored.
     peers: Peers,
+    ports: Arc<Ports>,
     pub databases: Databases,
     /// Where the user has turned scripts on.
     pub sites: Mutex<Sites>,
@@ -64,8 +66,23 @@ impl Scripts {
         Self {
             gate,
             peers: Peers::new(storage),
+            ports: Arc::default(),
             databases,
             sites: Mutex::new(sites),
+        }
+    }
+
+    /// The same for a page that others know nothing of, unless they talk to each other. This remembers
+    /// nothing.
+    pub fn stranger(&self) -> Self {
+        Self {
+            ports: self.ports.clone(),
+            ..Self::new(
+                self.gate.clone(),
+                Storage::default(),
+                self.databases.forgetful(),
+                Sites::open(None),
+            )
         }
     }
 }
@@ -88,8 +105,8 @@ pub struct Live {
     row: usize,
     /// How many things that the user did the page has been told of.
     pub told: u32,
-    /// The same for what has happened in frames.
-    pub told_of_frames: u32,
+    /// How much of what has happened in its frames the page knew when it last had nothing left to do.
+    heard: u32,
     /// When the user last clicked or typed something on the page.
     touched: Option<Instant>,
     /// Whether the user has entered something, which would be lost if the page went away.
@@ -103,6 +120,7 @@ struct Office {
     mail: Arc<Mail>,
     /// The page as others of its site know it.
     peer: Arc<Peer>,
+    berth: Berth,
     requests: Mutex<HashMap<u32, Running>>,
     sockets: Arc<Sockets>,
     runtime: Handle,
@@ -197,12 +215,14 @@ impl Live {
         };
         let start = |local, session| ToPage::Start(Box::new(start(local, session)));
         let peer = scripts.peers.join(&page, session, mail.clone(), start);
+        let berth = scripts.ports.join(mail.clone());
         let office = Arc::new(Office {
             scripts,
             asker: Mutex::new(asker),
             sockets: Sockets::new(to),
             mail: mail.clone(),
             peer,
+            berth,
             requests: Mutex::default(),
             runtime: Handle::current(),
         });
@@ -239,7 +259,7 @@ impl Live {
             is_shown: true,
             row: 0,
             told: 0,
-            told_of_frames: 0,
+            heard: 0,
             touched: None,
             is_used: false,
         })
@@ -298,8 +318,6 @@ impl Live {
     pub fn tell(&mut self, message: ToPage) {
         if message.is_input() {
             self.told = self.told.wrapping_add(1);
-        } else if message.is_from_frames() {
-            self.told_of_frames = self.told_of_frames.wrapping_add(1);
         }
         if matches!(
             message,
@@ -348,9 +366,18 @@ impl Live {
 
     /// Passes on a message from another page.
     pub fn post(&mut self, posted: Posted) {
-        if self.office.mail.post(ToPage::Posted(posted)) {
-            self.told_of_frames = self.told_of_frames.wrapping_add(1);
-        }
+        self.office.berth.post(posted);
+    }
+
+    /// The page has nothing left to do, and has heard of so many things in its frames.
+    pub fn settle(&mut self, heard: u32) {
+        self.heard = heard;
+    }
+
+    /// Whether it has said that after everything that has happened in its frames, and that other pages have
+    /// said to it.
+    pub fn knows_all(&self) -> bool {
+        self.office.mail.sent_from_frames() == self.heard
     }
 
     /// The page as servers know it now.
@@ -464,6 +491,8 @@ impl Office {
                 FromPage::SetCookie(cookie) => jar.set_for_script(&page, &cookie),
                 FromPage::Store(store) => self.scripts.peers.store(&self.peer, &page, store),
                 FromPage::Broadcast(said) => self.scripts.peers.broadcast(&self.peer, &said),
+                FromPage::Port(message) => self.berth.say(message),
+                FromPage::ClosePort(port) => self.berth.close(port),
                 FromPage::Database { asker, wish } => {
                     if readers.len() >= MAX_READERS && !readers.contains_key(&asker) {
                         return;
@@ -482,7 +511,11 @@ impl Office {
                 FromPage::Gone(asker) => {
                     readers.remove(&asker);
                 }
-                message => {
+                mut message => {
+                    if let FromPage::Post(post) = &mut message {
+                        // What the page says to the other ends after this waits for them.
+                        post.ports = self.berth.take(&post.ports);
+                    }
                     if let FromPage::Entry { url, .. } = &message {
                         match own_address(&page, url) {
                             Some(url) => lock(&self.asker).page = url,

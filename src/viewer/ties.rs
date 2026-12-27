@@ -385,6 +385,7 @@ impl Viewer {
                 site: sender.origin(),
                 text: post.text,
                 bytes: post.bytes,
+                ports: post.ports,
             };
             page.borrow_mut().hand_over(frame, &post.site, posted);
         }

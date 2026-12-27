@@ -866,3 +866,115 @@ fn links_in_frames_can_be_copied() {
     session.press("c");
     assert_eq!(session.viewer.copied.take(), Some(server.to_string()));
 }
+
+#[test]
+fn ports_connect_the_pages_in_frames() {
+    let server = serve_pages(&[
+        (
+            "/",
+            "<p id=p>log:</p><iframe id=far src=FAR/in></iframe><iframe id=box sandbox=allow-scripts src=/in></iframe>
+             <iframe id=staff src=/staff></iframe><script>
+             const log = (text) => { p.textContent += ` ${text};`; };
+             const connect = (name, frame) => {
+               const { port1, port2 } = new MessageChannel(), inner = new MessageChannel();
+               port2.postMessage('from before');
+               port1.onmessage = (e) => { log(`${name} says ${e.data.text ?? e.data}`); e.ports.forEach((port) => port.postMessage('thanks')); };
+               inner.port1.onmessage = (e) => { log(`${name} says ${e.data} inside`); };
+               frame.contentWindow.postMessage({ name, port: port2 }, '*', [port2]);
+               port1.postMessage('hello');
+               port1.postMessage({ list: new Map([[1, new Uint8Array([7, 8])]]), port: inner.port2 }, [inner.port2]);
+               try { port2.postMessage('gone'); frame.contentWindow.postMessage(1, '*', [port2]); } catch (e) { log(e.name); }
+             };
+             connect('far', far); connect('box', box); connect('staff', staff);
+             // These two frames do not know each other.
+             const both = new MessageChannel();
+             far.contentWindow.postMessage({ name: 'one' }, 'FAR', [both.port1]);
+             staff.contentWindow.postMessage({ name: 'other', first: 'hi' }, '*', [both.port2]);</script>",
+        ),
+        (
+            "/in",
+            "<p id=q>heard:</p><script>
+             onmessage = ({ data, ports: [port, ...rest] }) => {
+               port.onmessage = (e) => {
+                 q.textContent += ` ${data.name} ${e.data.list ? `${e.data.list.get(1)} ${e.data.port === e.ports[0]}` : e.data};`;
+                 if (e.data === 'hello') { const { port1, port2 } = new MessageChannel(); port1.onmessage = (e) => port.postMessage(e.data); port.postMessage('take this', [port2]); }
+                 for (const port of e.ports) port.postMessage('hi');
+                 if (e.data === 'hi') port.postMessage('hi back');
+               };
+             };</script>",
+        ),
+        (
+            "/staff",
+            "<p id=q>heard:</p><script>
+             const worker = new Worker(URL.createObjectURL(new Blob([`onmessage = ({ data, ports: [port] }) => {
+               if (data.first) port.postMessage(data.first);
+               port.onmessage = (e) => { postMessage(data.name + ' ' + (typeof e.data === 'string' ? e.data : 'list')); if (!data.first) port.postMessage('worker ' + data.name); };
+             }`])));
+             worker.onmessage = (e) => { q.textContent += ` ${e.data};`; };
+             onmessage = ({ data, ports }) => worker.postMessage(data, ports);</script>",
+        ),
+    ]);
+    let mut session = Session::open(&server);
+    session.until("everything", |viewer| {
+        let parts = [
+            "DataCloneError; DataCloneError; DataCloneError;",
+            "far says from before;",
+            "far says take this;",
+            "far says thanks;",
+            "far says hi inside;",
+            "box says thanks;",
+            "box says hi inside;",
+            "staff says from before;",
+            "staff says worker staff;",
+            "heard: far hello; far 7,8 true; one hi;",
+            "heard: box hello; box 7,8 true;",
+            "staff hello; staff list;",
+            "other hi back;",
+        ];
+        has_all(viewer, &parts) && is_quiet(viewer)
+    });
+    assert!(!text(&session.viewer).contains("gone"));
+}
+
+#[test]
+fn pages_are_not_done_while_others_talk_to_them() {
+    let server = serve_pages(&[
+        (
+            "/",
+            "<iframe id=f src=/in></iframe><p id=p><script>
+             const { port1, port2 } = new MessageChannel();
+             port1.onmessage = (e) => { if (e.data === 40) p.textContent = 'count 40'; port1.postMessage(e.data + 1); };
+             f.onload = () => f.contentWindow.postMessage('', '*', [port2]);</script>",
+        ),
+        (
+            "/in",
+            "<p id=q>in<script>onmessage = ({ ports: [port] }) => {
+             port.onmessage = (e) => setTimeout(() => { if (e.data < 40) port.postMessage(e.data + 1); else q.textContent = 'the end'; }, 20);
+             port.postMessage(0); };</script>",
+        ),
+    ]);
+    let mut session = Session::open(&server);
+    session.until("the end", is_quiet);
+    assert!(has_all(&session.viewer, &["the end", "count 40"]));
+}
+
+#[test]
+fn pages_are_not_done_while_they_work_on_a_message() {
+    let server = serve_pages(&[
+        (
+            "/",
+            "<iframe id=f src=/in></iframe><script>
+             const { port1, port2 } = new MessageChannel();
+             f.onload = () => { f.contentWindow.postMessage('', '*', [port2]); setTimeout(() => port1.postMessage('work'), 350); };</script>",
+        ),
+        (
+            "/in",
+            "<p id=q>in<script>onmessage = ({ ports: [port] }) => {
+             port.onmessage = () => { const end = performance.now() + 700; while (performance.now() < end); q.textContent = 'at last'; }; };</script>",
+        ),
+    ]);
+    let mut session = Session::open(&server);
+    // Both pages were quiet before that, and the outer one is again while the other one works.
+    session.until("the end", is_quiet);
+    assert!(has_all(&session.viewer, &["at last"]));
+}

@@ -595,6 +595,14 @@ impl Page {
         matches!(self.source, Source::Live(_))
     }
 
+    /// Whether its scripts have heard of everything that has happened in other pages.
+    fn knows_all(&self) -> bool {
+        match &self.source {
+            Source::Still(_) => true,
+            Source::Live(live) => live.knows_all(),
+        }
+    }
+
     pub fn has_view(&self) -> bool {
         self.has_view
     }

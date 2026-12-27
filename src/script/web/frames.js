@@ -22,7 +22,6 @@ const sendMessage = (kind, name, data, options, transfer) => {
     site = new URL(target).origin;
   }
   const moved = movedOf(typeof options === "string" ? transfer : options);
-  if (portsIn(moved).length) host.report("Messages to other pages cannot take ports along");
   ship(data, moved, (parcel) => host.post(kind, name, site, parcel));
 };
 
@@ -201,9 +200,10 @@ const frameWaits = (id) => {
   if (el) frameOf(el).wish = null;
 };
 /** A script of another window has sent a message. */
-const posted = (kind, name, site, text, bytes) => {
+const posted = (kind, name, site, ...content) => {
+  const { data, ports } = unship(...content);
   const source = kind === "own" ? g : kind === "inside" ? wrap(Number(name))?.contentWindow : windowOf(kind, name);
-  dispatch(g, new MessageEvent("message", { data: unship(text, bytes, []).data, origin: site, source: source ?? null }));
+  dispatch(g, new MessageEvent("message", { data, ports, origin: site, source: source ?? null }));
 };
 
 /** The page in a frame is about to become another one than the element says. */

@@ -627,3 +627,46 @@ fn pages_notice_when_a_tab_behind_them_is_gone() {
     session.until_shown("gone");
     assert_eq!(place(&session), (1, 1));
 }
+
+#[test]
+fn ports_connect_pages_in_different_tabs() {
+    let server = serve_pages(&[
+        (
+            "/",
+            "<title>Shop</title><p id=p>front page</p><button id=b>Start</button> <button id=c>Send</button><script>
+               let port = null; const said = [];
+               b.onclick = () => { open('FAR/other'); };
+               c.onclick = () => { port.postMessage({ order: 7 }); };
+               onmessage = (e) => {
+                 [port] = e.ports;
+                 port.onmessage = (e) => { said.push(e.data); p.textContent = said.join(' '); };
+                 port.postMessage('at your service');
+               };</script>",
+        ),
+        (
+            "/other",
+            "<title>Other</title><p id=p>waits</p><button id=b>Reply</button><script>
+               const { port1, port2 } = new MessageChannel(), said = [];
+               port1.onmessage = (e) => { said.push(JSON.stringify(e.data)); p.textContent = said.join('; '); };
+               opener.postMessage('', '*', [port2]);
+               port1.postMessage('hello');
+               b.onclick = () => { port1.postMessage('goodbye'); close(); };</script>",
+        ),
+    ]);
+    let mut session = open(&server);
+    session.until_shown("front page");
+    session.pick("Start");
+    session.until_shown("\"at your service\"");
+    session.press("1");
+    session.until_shown("hello");
+    session.pick("Send");
+    session.press("2");
+    session.until_shown("{\"order\":7}");
+    session.pick("Reply");
+    // The last words of a page still arrive after its tab is gone.
+    session.until_shown("hello goodbye");
+    assert_eq!(place(&session), (1, 1));
+    session.pick("Send");
+    pause(&mut session, 100);
+    assert!(screen(&session.viewer).contains("hello goodbye"));
+}

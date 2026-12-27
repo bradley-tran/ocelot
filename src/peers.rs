@@ -5,7 +5,7 @@
 //! order in which it hears of them itself, so in the end all copies are the same.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
 use url::Url;
@@ -19,6 +19,8 @@ pub struct Mail {
     pub to: mpsc::Sender<ToPage>,
     /// How many bytes of messages from other pages are still on the way.
     waiting: AtomicUsize,
+    /// How many messages the page was sent for which [`ToPage::is_from_frames`] says yes.
+    from_frames: AtomicU32,
 }
 
 /// All pages that can know of each other, if they belong to the same site.
@@ -55,10 +57,14 @@ impl Mail {
         Self {
             to,
             waiting: AtomicUsize::new(0),
+            from_frames: AtomicU32::new(0),
         }
     }
 
     pub fn send(&self, message: ToPage) {
+        if message.is_from_frames() {
+            self.from_frames.fetch_add(1, Ordering::Relaxed);
+        }
         // A page that has ended does not need to know.
         let _ = self.to.send(message);
     }
@@ -76,6 +82,10 @@ impl Mail {
         has_room
     }
 
+    pub fn sent_from_frames(&self) -> u32 {
+        self.from_frames.load(Ordering::Relaxed)
+    }
+
     /// The page has got this.
     pub fn arrived(&self, message: &ToPage) {
         self.waiting.fetch_sub(weight(message), Ordering::Relaxed);
@@ -86,6 +96,7 @@ impl Mail {
 fn weight(message: &ToPage) -> usize {
     match message {
         ToPage::Posted(posted) => posted.text.len() + posted.bytes.len() + 64,
+        ToPage::Port(message) => message.weight(),
         ToPage::Broadcast(said) => said.weight(),
         _ => 0,
     }

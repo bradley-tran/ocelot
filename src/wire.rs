@@ -24,6 +24,9 @@ pub const MOST_UNHEARD: usize = 512 << 10;
 /// The same for each [`Answer`] that it gets in parts. Most answers are smaller, so that nobody has
 /// to wait if the page does not care for the rest.
 pub const MOST_UNREAD: usize = 4 << 20;
+/// Ports with numbers from here on are known to all pages. Those below only belong to their own page. All
+/// of them are small enough for the bit operators of JavaScript.
+pub const SHARED_PORTS: u32 = 1 << 30;
 /// How much a site can keep in all its databases together. One of them has to fit in a message.
 pub const DATABASE_LIMIT: usize = if cfg!(test) { 1 << 20 } else { 100 << 20 };
 
@@ -75,7 +78,9 @@ pub enum ToPage {
     /// A frame of this page is only loaded when the user gets near it.
     FrameWaits(#[serde(with = "crate::dom::id")] NodeId),
     /// A script in another window has sent a message.
-    Posted(Posted),
+    Posted(Box<Posted>),
+    /// The other end of a port has said something.
+    Port(PortMessage),
     /// Another page of the site has changed something that both have stored.
     Stored(Stored),
     /// Another page of the site has said something to whoever listens to a channel.
@@ -131,7 +136,11 @@ impl ToPage {
     pub fn is_from_frames(&self) -> bool {
         matches!(
             self,
-            Self::Frames(_) | Self::FrameLoaded(_) | Self::FrameWaits(_) | Self::Posted(_)
+            Self::Frames(_)
+                | Self::FrameLoaded(_)
+                | Self::FrameWaits(_)
+                | Self::Posted(_)
+                | Self::Port(_)
         )
     }
 }
@@ -193,6 +202,8 @@ pub struct Post {
     pub text: String,
     #[serde(with = "bytes")]
     pub bytes: Vec<u8>,
+    /// The numbers of the ports that go along.
+    pub ports: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -203,6 +214,18 @@ pub struct Posted {
     pub text: String,
     #[serde(with = "bytes")]
     pub bytes: Vec<u8>,
+    pub ports: Vec<u32>,
+}
+
+/// A message to a port, which may be in another page.
+#[derive(Default, Serialize, Deserialize)]
+pub struct PortMessage {
+    /// The port that gets it.
+    pub port: u32,
+    pub text: String,
+    #[serde(with = "bytes")]
+    pub bytes: Vec<u8>,
+    pub ports: Vec<u32>,
 }
 
 /// What a page in a frame knows about its place.
@@ -360,6 +383,10 @@ pub enum FromPage {
     /// The page has loaded. Only pages in frames say this, because the pages around them want to know.
     Loaded,
     Post(Post),
+    /// Says something to a port that is not in this page.
+    Port(PortMessage),
+    /// Has closed a port whose other end is in another page.
+    ClosePort(u32),
     /// Goes to another page.
     Open(Open),
     /// Closes its own window or one that it has opened.

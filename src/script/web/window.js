@@ -393,7 +393,7 @@ const boxOf = (target) => {
   const outer = isShown ? host.rect(target[ID]).slice(2) : [0, 0];
   return { inner, outer: outer.length ? outer : [0, 0], x: paddings[0], y: paddings[1], left, top };
 };
-class ResizeObserverEntry { constructor() { illegal(); } }
+const ResizeObserverEntry = tellingClass("ResizeObserverEntry", ["target", "contentRect", "contentBoxSize", "borderBoxSize", "devicePixelContentBoxSize"]);
 const resizeObservers = new Set();
 class ResizeObserver {
   constructor(callback) { hide(this, { [STATE]: { callback, targets: new Map() } }); }
@@ -414,13 +414,13 @@ const checkSizes = () => {
       if (size === seen.size || (seen.size === null && size === "0,0")) continue;
       seen.size = size;
       const boxSize = ([inlineSize, blockSize]) => [{ inlineSize, blockSize }];
-      changed.push(Object.assign(Object.create(ResizeObserverEntry.prototype), { target, contentRect: new DOMRect(x, y, ...inner), contentBoxSize: boxSize(inner), borderBoxSize: boxSize(outer), devicePixelContentBoxSize: boxSize(inner) }));
+      changed.push(makeTelling(ResizeObserverEntry, { target, contentRect: new DOMRect(x, y, ...inner), contentBoxSize: boxSize(inner), borderBoxSize: boxSize(outer), devicePixelContentBoxSize: boxSize(inner) }));
     }
     if (!changed.length) continue;
     try { callback.call(observer, changed, observer); } catch (error) { reportError(error, "ResizeObserver"); }
   }
 };
-class IntersectionObserverEntry { constructor() { illegal(); } }
+const IntersectionObserverEntry = tellingClass("IntersectionObserverEntry", ["time", "rootBounds", "boundingClientRect", "intersectionRect", "isIntersecting", "isVisible", "intersectionRatio", "target"]);
 const viewObservers = new Set();
 class IntersectionObserver {
   constructor(callback, options = {}) {
@@ -463,7 +463,7 @@ const checkViews = () => {
       seen.isReached = isReached;
       if (level === seen.level && !isMoved) continue;
       Object.assign(seen, { level, place: isIntersecting ? target.offsetTop : null });
-      records.push(Object.assign(Object.create(IntersectionObserverEntry.prototype), {
+      records.push(makeTelling(IntersectionObserverEntry, {
         target, time: host.now(), isIntersecting: isIntersecting && level > 0, isVisible: false, intersectionRatio: Math.min(1, ratio), boundingClientRect: rect,
         intersectionRect: isIntersecting ? new DOMRect(left, top, right - left, bottom - top) : new DOMRect(), rootBounds: new DOMRect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top),
       }));

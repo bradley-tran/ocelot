@@ -47,6 +47,14 @@ const illegal = () => {
 
 /** An interface that pages only look for, or that has nothing to offer here. */
 const emptyClass = (name) => ({ [name]: class { constructor() { illegal(); } } })[name];
+/** An interface that only tells something. Pages look into the prototype for what it knows, and add what
+ * they do not find there. */
+const tellingClass = (name, keys) => {
+  const kind = emptyClass(name);
+  for (const key of keys) Object.defineProperty(kind.prototype, key, { get() { return this[STATE][key]; }, enumerable: true, configurable: true });
+  return kind;
+};
+const makeTelling = (kind, known) => hide(Object.create(kind.prototype), { [STATE]: known });
 
 const describe = (error) => {
   if (!(error instanceof Error) && !(error instanceof DOMException)) return `${typeof error}: ${String(error)}`;

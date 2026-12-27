@@ -359,6 +359,7 @@ impl Running {
                 self.engine.call::<_, ()>("frameWaits", one(frame));
             }
             ToPage::Posted(posted) => {
+                let posted = *posted;
                 self.engine.call::<_, ()>("posted", |ctx| {
                     let (kind, name) = match posted.from {
                         Window::Own | Window::Named(_) => ("own", String::new()),
@@ -375,9 +376,15 @@ impl Running {
                         posted.site.into_js(ctx)?,
                         posted.text.into_js(ctx)?,
                         ArrayBuffer::new(ctx.clone(), posted.bytes)?.into_js(ctx)?,
+                        posted.ports.into_js(ctx)?,
                     ])
                 });
                 // Pages say a lot to each other that nobody can see.
+                self.was_settled = false;
+                return;
+            }
+            // Whoever has the port knows it by now, or still has a lot to do.
+            ToPage::Port(_) => {
                 self.was_settled = false;
                 return;
             }

@@ -31,12 +31,11 @@ use crate::downloads::Offer;
 use crate::drawing;
 use crate::forms::{self, Control};
 use crate::grid::{Grid, Piece, Style};
-use crate::live::{self, Scripts};
+use crate::live;
 use crate::net::{Jar, Response, decode_data, essence};
 use crate::paint::{Action, Area, Content, Field, Ground, Opening, Painting};
 use crate::policy::{Asker, BLOCKED, Ties, is_same_site};
 use crate::screen::shorten_middle;
-use crate::storage::{Sites, Storage};
 use crate::unfold::FrameRows;
 use crate::wire::{
     self, Framing, FromPage, Glimpse, Open, Post, Posted, Reuse, ToPage, View, Window,
@@ -623,17 +622,9 @@ impl Around {
 impl Loader {
     /// One that remembers nothing.
     fn stranger(&self) -> Self {
-        let gate = self.gate.clone();
-        let sites = Sites::open(None);
-        let scripts = Scripts::new(
-            gate.clone(),
-            Storage::default(),
-            self.scripts.databases.forgetful(),
-            sites,
-        );
         Self {
-            gate,
-            scripts: Arc::new(scripts),
+            gate: self.gate.clone(),
+            scripts: Arc::new(self.scripts.stranger()),
             session: Arc::default(),
         }
     }
@@ -1165,8 +1156,10 @@ impl Page {
             }
             News::Message(FromPage::Settled(heard)) => {
                 self.within(frame, |page| {
-                    let live = page.as_live();
-                    page.is_settled = live.is_some_and(|live| live.told_of_frames == heard);
+                    if let Some(live) = page.as_live() {
+                        live.settle(heard);
+                        page.is_settled = true;
+                    }
                 });
             }
             News::Message(FromPage::Loaded) => {
@@ -1488,6 +1481,7 @@ impl Page {
             site: sender.origin(),
             text: post.text,
             bytes: post.bytes,
+            ports: post.ports,
         };
         if let Some((parent, node)) = place
             && let Some(page) = self.part_mut(parent)
@@ -1591,6 +1585,7 @@ impl Page {
     pub fn is_finished(&self) -> bool {
         let mut shown = self.frames.list.iter().filter(|frame| !frame.is_hidden);
         self.is_settled
+            && self.knows_all()
             && shown.all(|frame| {
                 frame.order.is_none()
                     && frame.arrived.is_none()

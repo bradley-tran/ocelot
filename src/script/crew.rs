@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use super::engine::{Inbox, Outbox};
 use super::worker;
 use crate::crypto::{Answer, Secret};
-use crate::wire::{self, Broadcast, FromPage, More, SocketNews, ToPage};
+use crate::wire::{self, Broadcast, FromPage, MAX_SENT, More, PortMessage, SocketNews, ToPage};
 
 /// The number of the page's own thread. Those of workers are never used again.
 pub const PAGE: u32 = 0;
@@ -58,6 +58,13 @@ pub struct Parcel {
     pub bytes: Vec<u8>,
     /// The numbers of the ports that go along.
     pub ports: Vec<u32>,
+}
+
+impl Parcel {
+    /// Whether it is too much for another process.
+    pub fn is_too_long(&self) -> bool {
+        self.text.len() + self.bytes.len() > MAX_SENT
+    }
 }
 
 /// What a new worker does.
@@ -116,8 +123,8 @@ pub struct Crew {
     /// How many threads there are, with those of workers that have to end. Changes are signalled.
     threads: Mutex<usize>,
     has_ended: Condvar,
-    /// Which thread has each port.
-    ports: Mutex<HashMap<u32, u32>>,
+    /// Which thread has each port. Nothing if it is in another page.
+    ports: Mutex<HashMap<u32, Option<u32>>>,
     last_port: AtomicU32,
     files: Mutex<HashMap<String, Kept>>,
     is_hidden: AtomicBool,
@@ -213,10 +220,28 @@ impl Crew {
 
     /// Gives what Ocelot says to the thread that it is for.
     pub fn hand_out(&self, message: ToPage) {
-        if let ToPage::Broadcast(Broadcast { name, text, bytes }) = message {
-            let ports = Vec::new();
-            return self.say_to_channel(None, &name, &Parcel { text, bytes, ports });
-        }
+        let message = match message {
+            ToPage::Broadcast(Broadcast { name, text, bytes }) => {
+                let ports = Vec::new();
+                return self.say_to_channel(None, &name, &Parcel { text, bytes, ports });
+            }
+            ToPage::Port(message) => {
+                self.take_in(&message.ports);
+                let parcel = Parcel {
+                    text: message.text,
+                    bytes: message.bytes,
+                    ports: message.ports,
+                };
+                self.say_to_port(message.port, parcel);
+                // The page itself counts these, whoever gets them.
+                ToPage::Port(PortMessage::default())
+            }
+            ToPage::Posted(posted) => {
+                self.take_in(&posted.ports);
+                ToPage::Posted(posted)
+            }
+            message => message,
+        };
         let (id, is_last) = match &message {
             ToPage::Answer { id, result } => {
                 let is_whole = result.as_ref().is_ok_and(|answer| answer.is_whole);
@@ -265,7 +290,7 @@ impl Crew {
         {
             let mut ports = lock(&self.ports);
             for port in &parcel.ports {
-                ports.insert(*port, member);
+                ports.insert(*port, Some(member));
             }
         }
         self.tell(member, News::Crew(word));
@@ -279,10 +304,44 @@ impl Crew {
         }
     }
 
+    /// Says something to a port, wherever that is. Nobody hears it if it is closed.
     pub fn say_to_port(&self, port: u32, parcel: Parcel) {
-        let member = lock(&self.ports).get(&port).copied();
-        if let Some(member) = member {
-            self.say(member, Word::Port(port, parcel));
+        let place = lock(&self.ports).get(&port).copied();
+        match place {
+            Some(Some(member)) => self.say(member, Word::Port(port, parcel)),
+            Some(None) if !parcel.is_too_long() => {
+                self.let_go(&parcel.ports);
+                self.send(&FromPage::Port(PortMessage {
+                    port,
+                    text: parcel.text,
+                    bytes: parcel.bytes,
+                    ports: parcel.ports,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    /// Passes on a message for a port that the thread `me` has sent away in the meantime.
+    pub fn pass_on(&self, me: u32, port: u32, parcel: Parcel) {
+        let is_mine = lock(&self.ports).get(&port) == Some(&Some(me));
+        if !is_mine {
+            self.say_to_port(port, parcel);
+        }
+    }
+
+    /// These ports go to another page.
+    pub fn let_go(&self, ports: &[u32]) {
+        lock(&self.ports).extend(ports.iter().map(|port| (*port, None)));
+    }
+
+    /// These ports come from another page.
+    fn take_in(&self, ports: &[u32]) {
+        let mut all = lock(&self.ports);
+        for port in ports {
+            all.insert(*port, Some(PAGE));
+            // The other end is somewhere else, unless it has come here before.
+            all.entry(port ^ 1).or_insert(None);
         }
     }
 
@@ -312,12 +371,21 @@ impl Crew {
     /// other one is higher by one.
     pub fn new_ports(&self, owner: u32) -> u32 {
         let first = self.last_port.fetch_add(2, Ordering::Relaxed) + 2;
-        lock(&self.ports).extend([(first, owner), (first + 1, owner)]);
+        lock(&self.ports).extend([(first, Some(owner)), (first + 1, Some(owner))]);
         first
     }
 
     pub fn close_port(&self, port: u32) {
-        lock(&self.ports).remove(&port);
+        let mut ports = lock(&self.ports);
+        ports.remove(&port);
+        let is_far = ports.get(&(port ^ 1)) == Some(&None);
+        if is_far {
+            ports.remove(&(port ^ 1));
+        }
+        drop(ports);
+        if is_far {
+            self.send(&FromPage::ClosePort(port));
+        }
     }
 
     /// Keeps a file under an address, unless there is no room.
@@ -450,7 +518,12 @@ impl Drop for Place {
         let Self { crew, number } = self;
         crew.dismiss(*number);
         lock(&crew.askers).retain(|_, asker| asker != number);
-        lock(&crew.ports).retain(|_, owner| owner != number);
+        let ports: Vec<_> = lock(&crew.ports)
+            .iter()
+            .filter(|(_, owner)| **owner == Some(*number))
+            .map(|(port, _)| *port)
+            .collect();
+        ports.into_iter().for_each(|port| crew.close_port(port));
         lock(&crew.files).retain(|_, file| file.owner != *number);
         crew.send(&FromPage::Gone(*number));
         *lock(&crew.threads) -= 1;

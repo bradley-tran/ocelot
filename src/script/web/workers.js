@@ -1,6 +1,6 @@
 // === Messages to other scripts ===
-// The page and each of its workers run in threads of their own, and nothing can be in two of them. So
-// messages from one to another travel as text and bytes, see `jsonOf`.
+// The page and each of its workers run in threads of their own, other pages in other processes, and nothing
+// can be in two of them. So messages from one to another travel as text and bytes, see `jsonOf`.
 
 /** What a message takes along, so that the sender no longer has it. */
 const movedOf = (options) => {
@@ -135,8 +135,14 @@ const heed = (kind, who, ...content) => {
     return;
   }
   if (kind === "port") {
-    const port = numbered.get(who), { data, ports } = unship(...content);
-    if (!port) return;
+    const port = numbered.get(who);
+    if (!port) {
+      // It has gone somewhere else before this was here.
+      const [text, buffer, numbers] = content;
+      host.pass_port(who, [text, [new Uint8Array(buffer)], numbers]);
+      return;
+    }
+    const { data, ports } = unship(...content);
     if (port[STATE].isStarted) tellMessage(port, { data, ports });
     else port[STATE].waiting.push(new MessageEvent("message", { data, ports }));
     return;

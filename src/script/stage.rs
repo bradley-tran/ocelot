@@ -181,13 +181,18 @@ pub fn define<'js>(
         shut = |it, kind: Text, name: Text| {
             it.shared.outbox.send(&FromPage::Close(window(&kind.0, name.0)));
         };
-        // Sends a message to another page. Nobody gets the ports.
+        // Sends a message to another page.
         post = |it, kind: Text, name: Text, site: Text, parcel: Parcel| {
+            if parcel.is_too_long() {
+                return it.shared.report("The message for another page is too long".into());
+            }
+            it.shared.outbox.crew.let_go(&parcel.ports);
             it.shared.outbox.send(&FromPage::Post(Post {
                 to: window(&kind.0, name.0),
                 site: site.0,
                 text: parcel.text,
                 bytes: parcel.bytes,
+                ports: parcel.ports,
             }));
         };
         fill_frame = |it, frame: Id, page: Option<Text>| {

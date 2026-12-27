@@ -7,7 +7,9 @@ use super::*;
 use crate::grid::Grid;
 use crate::page::Loader;
 use crate::paint::{Area, Field, Painting};
-use crate::wire::{Credentials, Extent, Focus, Kind, Purpose, Store, View, Window};
+use crate::wire::{
+    Credentials, Extent, Focus, Kind, PortMessage, Posted, Purpose, Store, View, Window,
+};
 
 #[test]
 #[ignore = "this is the program that runs pages for the other tests"]
@@ -37,12 +39,14 @@ impl Hostage {
             .peers
             .join(&url, Arc::default(), mail.clone(), start);
         told.recv().unwrap();
+        let berth = scripts.ports.join(mail.clone());
         let office = Arc::new(Office {
             scripts,
             asker: Mutex::new(Asker::new(url, false, Reuse::Allowed)),
             sockets: Sockets::new(to),
             mail,
             peer,
+            berth,
             requests: Mutex::default(),
             runtime: runtime.handle().clone(),
         });
@@ -260,4 +264,39 @@ fn pages_can_only_lead_to_other_pages() {
         assert!(open(url, None).is_err(), "{url}");
         assert!(open(url, Some(("text/plain", "x"))).is_err(), "{url}");
     }
+}
+
+#[test]
+fn pages_close_their_ports() {
+    let mut page = Hostage::new("https://a.test/");
+    let (to, told) = mpsc::channel();
+    let other = page.office.scripts.ports.join(Arc::new(Mail::new(to)));
+    let ports = page.office.berth.take(&[3]);
+    other.post(Posted {
+        from: Window::Parent,
+        site: String::new(),
+        text: String::new(),
+        bytes: Vec::new(),
+        ports,
+    });
+    let say = |text: &str| {
+        FromPage::Port(PortMessage {
+            port: 3,
+            text: text.into(),
+            ..PortMessage::default()
+        })
+    };
+    page.say(&say("hello"));
+    page.say(&FromPage::ClosePort(2));
+    page.say(&say("too late"));
+    page.say(&FromPage::Loaded);
+    assert!(matches!(
+        page.messages.blocking_recv(),
+        Some(FromPage::Loaded)
+    ));
+    let told = told.try_iter().map(|message| match message {
+        ToPage::Port(message) => message.text,
+        _ => "posted".into(),
+    });
+    assert_eq!(told.collect::<Vec<_>>(), ["posted", "hello"]);
 }

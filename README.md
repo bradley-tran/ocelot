@@ -485,7 +485,8 @@ and stored data, and it forgets everything afterwards. So nobody can see on whic
 and buttons, but you are not logged in there either. Such a frame can only send you to another page after
 you have used it, and it cannot ask you anything in the status bar. Up to 16 frames are loaded, and tiny or
 hidden ones never are. Scripts can send messages to the pages in other frames, but not look into them, even
-if they belong to the same site. If such a page is not loaded yet, it gets its messages later.
+if they belong to the same site. If such a page is not loaded yet, it gets its messages later. Pages can also
+give each other direct lines (message channels), which embedded logins and payment forms often use.
 
 Images are drawn with block characters, six blocks to a cell, so they work in terminals without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws

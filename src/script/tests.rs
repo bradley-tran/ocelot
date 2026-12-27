@@ -21,6 +21,7 @@ use crate::wire::{
 mod canvas;
 mod crypto;
 mod packing;
+mod ports;
 mod programs;
 mod scroll;
 mod shapes;
@@ -1749,6 +1750,30 @@ fn scripts_learn_what_is_on_screen() {
             "log: b true 2720",
             "log: scroll 2720",
             "log: size 48"
+        ]
+    );
+}
+
+#[test]
+fn pages_can_add_to_what_observers_tell() {
+    let mut page = Running::start(
+        "<p id=a style='height: 48px'>Top</p><script>
+            const kinds = [IntersectionObserverEntry, ResizeObserverEntry].map((kind) => kind.prototype);
+            console.log(['isIntersecting', 'intersectionRatio', 'contentRect', 'isNear'].map((name) => kinds.findIndex((kind) => name in kind)).join(' '));
+            for (const kind of kinds) for (const name of ['isIntersecting', 'contentRect', 'isNear']) {
+                if (!(name in kind)) Object.defineProperty(kind, name, { get() { return `${name} of ${this.target.id}`; } });
+            }
+            new IntersectionObserver(([e]) => console.log(e.isIntersecting, e.intersectionRatio, e.contentRect, e.isNear)).observe(a);
+            new ResizeObserver(([e]) => console.log(e.contentRect.height, e.isIntersecting, String(e))).observe(a);
+        </script>",
+    );
+    page.log.sort();
+    assert_eq!(
+        page.log,
+        [
+            "log: 0 0 1 -1",
+            "log: 48 isIntersecting of a [object ResizeObserverEntry]",
+            "log: true 1 contentRect of a isNear of a"
         ]
     );
 }

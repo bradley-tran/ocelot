@@ -1,5 +1,7 @@
 //! Which version of a picture is shown, and pictures that pages leave to their scripts.
 
+use std::time::{Duration, Instant};
+
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 
@@ -309,4 +311,215 @@ fn opened_pictures_stay_as_they_are() {
     }
     // It can still be saved.
     assert!(matches!(visit("/broken.avif"), page::Visit::File(_)));
+}
+
+/// The lines of a page whose pictures at `gone.png` are missing, without the spaces around them.
+fn lines_without(html: &str) -> Vec<String> {
+    let html = format!("<style>p {{ margin: 0 }}</style>{html}");
+    let text = load(&html, 30).painting.grid.to_text();
+    text.lines().map(|line| line.trim().to_owned()).collect()
+}
+
+#[test]
+fn missing_pictures_have_their_description() {
+    let long = "alt='A red house beside a river, with a boat in front of it'";
+    let wrapped = [
+        "A red house beside a river,",
+        "with a boat in front of it",
+        "End",
+    ];
+    // It takes the room that it needs, whatever was reserved for the picture.
+    for (attributes, before, after) in [
+        ("", "", ""),
+        ("width=16 height=16", "", ""),
+        ("width=200 height=160", "", ""),
+        ("style='display: block'", "", ""),
+        ("style='display: block; width: 3px; height: 200px'", "", ""),
+        ("style='color: transparent; vertical-align: top'", "", ""),
+        ("style='white-space: nowrap'", "", ""),
+        ("style='display: block; text-indent: -900px'", "", ""),
+        ("style='display: block; aspect-ratio: 1 / 2'", "", ""),
+        (
+            "style='display: block; min-width: 400px; max-height: 0'",
+            "",
+            "",
+        ),
+        (
+            "style='display: block; max-width: 40px; min-height: 99px'",
+            "",
+            "",
+        ),
+        ("", "<a href=/x>", "</a>"),
+        ("", "<div style='font-size: 0; line-height: 0'>", "</div>"),
+        (
+            "style='display: block'",
+            "<div style='display: flex'>",
+            "</div>",
+        ),
+    ] {
+        let html = format!("{before}<img src=gone.png {long} {attributes}>{after}<p>End");
+        assert_eq!(lines_without(&html), wrapped, "{html}");
+    }
+    let image = "<img src=gone.png alt=' the\n  green  arrow '>";
+    assert_eq!(
+        lines_without(&format!("<p>Press {image} twice")),
+        ["Press the green arrow twice"]
+    );
+    // It stays in its line, wherever that is within a row.
+    let steps =
+        (0..16).map(|step| format!("<p style='margin-top: {step}.5px'>Press {image} twice"));
+    let text = lines_without(&steps.collect::<String>());
+    let written = text.iter().filter(|line| !line.is_empty());
+    assert_eq!(
+        written.collect::<Vec<_>>(),
+        ["Press the green arrow twice"; 16]
+    );
+    let row = "<div style='display: flex'><img src=gone.png alt=Cat style='min-width: 150px'><b>beside</b></div>";
+    assert_eq!(lines_without(row), ["Catbeside"]);
+    // A box can be too narrow for a word.
+    let image = "<img src=gone.png alt=Nasrullah>";
+    assert_eq!(
+        lines_without(&format!("<div style='width: 56px'>{image}</div>")),
+        ["Nasrull", "ah"]
+    );
+    // Without a word for it, there is nothing to say.
+    for html in [
+        "<img src=gone.png>",
+        "<img src=gone.png alt=''>",
+        "<img src=gone.png alt=' '>",
+        "<img src=gone.png alt=counter width=1 height=1>",
+        "<img src=gone.png alt=decoration aria-hidden=true>",
+        "<img src=gone.png alt=hidden style='display: none'>",
+    ] {
+        assert_eq!(
+            lines_without(&format!("<p>One{html}two")),
+            ["Onetwo"],
+            "{html}"
+        );
+    }
+    assert_eq!(lines_without("<p><img src='' alt=Empty>"), ["Empty"]);
+}
+
+#[test]
+fn descriptions_are_not_repeated() {
+    let image = "<img src=gone.png alt='Ann Lee'>";
+    let tiny = "position: absolute; width: 1px; height: 1px; overflow: hidden";
+    for (html, times) in [
+        (format!("<p>{image}</p><p><b>Ann\n LEE</b> wrote</p>"), 1),
+        (format!("<p>{image} <a href=/x>Ann Lee</a></p>"), 1),
+        // These words are part of another text.
+        (format!("<p>{image} is Ann Lee</p>"), 2),
+        // This is about something else.
+        (format!("<div>{image} Bob</div><div>Ann Lee</div>"), 2),
+        // Two pictures are not each other's text.
+        (format!("<p>{image} {image} wrote"), 2),
+        // Nobody can see the text of these links, so the description has to be there.
+        (format!("<a>{image}<b hidden>Ann Lee</b></a>"), 1),
+        (format!("<a>{image}<b style='{tiny}'>Ann Lee</b></a>"), 1),
+    ] {
+        let text = lines_without(&html).join(" ").to_lowercase();
+        assert_eq!(text.matches("ann lee").count(), times, "{html}: {text}");
+    }
+}
+
+#[test]
+fn descriptions_look_like_pictures_and_belong_to_links() {
+    let mut page = load(
+        "<style>* { margin: 0 }</style><p>To <a href=/home><img src=gone.png alt='go home'></a> now</p>
+        <div style='position: relative; width: 80px; height: 64px'><img src=gone.png alt='a cat on a mat' style='position: absolute; width: 100%; height: 100%'></div>",
+        20,
+    );
+    let grid = &page.painting.grid;
+    assert_eq!(
+        grid.to_text().lines().collect::<Vec<_>>()[..3],
+        ["To go home now", "a cat on a", "mat"]
+    );
+    let gray = grid.background(3, 0);
+    assert_ne!(gray, [255; 3]);
+    let gray_cols = |row| {
+        let colors = backgrounds(grid, row).into_iter().enumerate();
+        let cols = colors.filter(|(_, color)| *color == gray);
+        cols.map(|(col, _)| col).collect::<Vec<_>>()
+    };
+    assert_eq!(gray_cols(0), Vec::from_iter(3..10));
+    // The page has placed this one freely, so it keeps its size.
+    for row in 1..5 {
+        assert_eq!(gray_cols(row), Vec::from_iter(0..10), "{row}");
+    }
+    let is_link = |col| grid.action_at(0, col).is_some();
+    assert!(is_link(3) && is_link(9) && !is_link(1));
+    // The pictures can still be opened by themselves, for example if their server works again.
+    let pictures = grid.images_in(0..5);
+    let places: Vec<_> = pictures.iter().map(|spot| (spot.row, spot.col)).collect();
+    assert_eq!(places, [(0, 3), (1, 0)]);
+    assert_eq!(page.painting.images, ["gone.png", "gone.png"]);
+    page.refit(40, 40, 0).unwrap();
+    assert!(page.painting.grid.to_text().starts_with("To go home now\n"));
+
+    // A link is still called what the page calls it.
+    let hidden = "<a href=/x aria-label=More style='display: block; width: 80px; height: 16px'>\
+        <img src=gone.png alt='A cat' style='display: block; opacity: 0'></a>";
+    assert_eq!(lines_without(hidden), ["More"]);
+
+    // It covers nothing around it, and is as easy to read as other text.
+    let long = "<div style='position: relative; width: 80px; height: 32px'><img src=gone.png alt='a cat on a mat in the very sunny garden' \
+        style='position: absolute; width: 100%; height: 100%; color: transparent'></div><p>After";
+    assert_eq!(lines_without(long), ["a cat on a", "mat in the", "After"]);
+    let color = |style: &str| {
+        let page = load(&format!("<img src=gone.png alt=Cat style='{style}'>"), 20);
+        page.painting.grid.to_ansi()
+    };
+    assert_eq!(color("color: transparent"), color(""));
+}
+
+#[test]
+fn pictures_can_turn_out_to_be_missing_later() {
+    let (answer, wait) = std::sync::mpsc::channel::<()>();
+    let (server, _requests) = serve_with(move |request| {
+        if request.starts_with("GET /gone.png") {
+            let _ = wait.recv();
+            return "404 Not Found\r\n\r\n";
+        }
+        "200 OK\r\nContent-Type: text/html\r\n\r\n<style>* { margin: 0 }</style>\
+            <p>A <img src=/gone.png alt='green hill'>.<p>End"
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let manner = page::Manner {
+        patience: Duration::ZERO,
+        ..manner(40)
+    };
+    let loader = page::Loader::forgetful();
+    let page = runtime.block_on(loader.load(Request::get(server), manner));
+    let mut page = page.unwrap();
+    // It may still come.
+    assert_eq!(page.painting.grid.to_text().trim_end(), "A .\nEnd");
+    answer.send(()).unwrap();
+    let start = Instant::now();
+    while !page.is_stale() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for cols in [40, 14] {
+        page.refit(cols, 40, 0).unwrap();
+        let text = page.painting.grid.to_text();
+        assert_eq!(text.trim_end(), "A green hill.\nEnd");
+    }
+}
+
+#[test]
+fn blocked_pictures_have_no_description() {
+    let page = "200 OK\r\nContent-Type: text/html\r\n\r\n<style>* { margin: 0 }</style>\
+        <p>A <img src=/banner.png alt='great offer'>.<p>B <img src=/gone.png alt=picture>.";
+    let (server, _requests) = serve_with(move |request| match request {
+        request if request.starts_with("GET / ") => page,
+        _ => "404 Not Found\r\n\r\n",
+    });
+    let temp = Temp::new("blocked-pictures");
+    let list = "[Adblock Plus 2.0]\n/banner.png$image\n";
+    files::update(&temp.0.join("easylist.txt"), |_| Ok(Some(list.into()))).unwrap();
+    let blocker = Blocker::open(Some(temp.0.clone()), Sites::open(None));
+    let load = page::Loader::with(blocker).load(Request::get(server), manner(40));
+    let page = tokio::runtime::Runtime::new().unwrap().block_on(load);
+    let text = page.unwrap().painting.grid.to_text();
+    assert_eq!(text.trim_end(), "A .\nB picture.");
 }

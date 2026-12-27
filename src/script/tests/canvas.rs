@@ -9,7 +9,7 @@ const CANVAS: &str = "<style>body { margin: 0 } canvas { display: block }</style
     <canvas id=c width=160 height=96></canvas>
     <script>const pen = c.getContext('2d');</script>";
 
-const RED_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'>\
+pub const RED_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'>\
     <rect width='32' height='32' fill='red'/></svg>";
 
 /// Draws something, and lets a click on the button "more" run the second script.

@@ -12,6 +12,7 @@ use super::{STACK, run};
 use crate::databases::{Databases, Reader};
 use crate::files::Temp;
 use crate::paint::{Action, WHITE};
+use crate::policy::BLOCKED;
 use crate::wire::{
     self, Answer, Connect, Fetch, FileWish, Focus, FromPage, Goodbye, Listen, MOST_UNHEARD,
     MOST_UNREAD, More, SocketMessage, SocketNews, Start, Store, Stored, ToPage, Typed, Upload,
@@ -23,6 +24,7 @@ mod components;
 mod crypto;
 mod languages;
 mod packing;
+mod pictures;
 mod ports;
 mod programs;
 mod scroll;
@@ -139,6 +141,7 @@ impl Running {
             });
         }
         let result = match self.files.get(&fetch.url) {
+            None if fetch.url.contains("/blocked") => Err(BLOCKED.into()),
             // The test itself sends the rest.
             None if fetch.url.contains("/parts") => Ok(Answer {
                 status: 200,

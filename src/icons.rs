@@ -3,7 +3,7 @@
 use blitz_dom::{BaseDocument, Node, NodeData, text};
 
 use crate::cell_font::char_width;
-use crate::dom::{attr, inside, tag};
+use crate::dom::{attr, inside, is_described, tag};
 use crate::screen::{fit, width};
 
 /// Characters that can stand for icons, each with the names of such icons in the fonts of Google.
@@ -93,7 +93,9 @@ pub fn name(doc: &BaseDocument, icon: &Node) -> Option<String> {
     for part in inside(doc, icon.id) {
         let parent = part.parent.and_then(|id| doc.get_node(id));
         if let NodeData::Text(content) = &part.data
-            && !parent.is_some_and(|node| matches!(tag(node), "style" | "script"))
+            // The description of a missing picture only counts if there is no better name.
+            && !parent
+                .is_some_and(|node| matches!(tag(node), "style" | "script") || is_described(node))
             && !parent
                 .and_then(Node::primary_styles)
                 .is_some_and(|style| text::symbol(&style, &content.content).is_some())

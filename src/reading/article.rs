@@ -9,12 +9,13 @@ use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::Rect;
 use rustc_hash::{FxHashMap, FxHashSet};
 use style::computed_values::position::T as Position;
-use style::computed_values::visibility::T as Visibility;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use url::Url;
 
 use super::names::{self, Source, Word};
-use crate::dom::{attr, is_frame, is_picture, plain_text, shown_around, tag};
+use crate::dom::{
+    attr, is_described, is_frame, is_picture, is_shown, plain_text, shown_around, tag,
+};
 use crate::forms::Control;
 use crate::paint::{Sight, look};
 use crate::screen::width;
@@ -271,7 +272,7 @@ impl<'a> Finder<'a> {
         let mut all = Tally {
             links: is_link.into(),
             controls: is_control.into(),
-            has_picture: !is_out && (is_picture(node) || is_frame(node)),
+            has_picture: !is_out && (has_picture(node) || is_frame(node)),
             has_byline: self.counts_all
                 && (tag(node) == "time" || names::find(node, Word::Byline).is_some()),
             has_blocks: !is_inline(node),
@@ -298,12 +299,12 @@ impl<'a> Finder<'a> {
             is_heading: around.is_heading || level.is_some(),
         };
         let mut line = Tally::default();
-        // What there is to choose from is not part of the text.
+        // What there is to choose from is not part of the text, and neither is what a picture would show.
         let children = self
             .doc
             .shown_children(node)
             .iter()
-            .filter(|_| tag(node) != "select");
+            .filter(|_| tag(node) != "select" && !is_described(node));
         for child in children.filter_map(|id| self.doc.get_node(*id)) {
             if let Some(text) = child.text_data() {
                 if is_out {
@@ -561,7 +562,7 @@ impl<'a> Finder<'a> {
                 choice.headings = headings;
                 continue;
             }
-            let has_more = !is_whole(node) && !is_picture(node) && !is_frame(node);
+            let has_more = !is_whole(node) && !has_picture(node) && !is_frame(node);
             if has_more {
                 self.clean(node, choice);
             } else if tally.text > 0 || tally.has_picture {
@@ -776,6 +777,11 @@ fn is_whole(node: &Node) -> bool {
     matches!(tag(node), "p" | "pre" | "figure" | "table" | "math" | "svg")
 }
 
+/// Whether an element shows a picture, or says what one would show.
+fn has_picture(node: &Node) -> bool {
+    is_picture(node) || is_described(node)
+}
+
 /// Whether an element is only a part of an article, however much there is in it.
 fn is_text(node: &Node) -> bool {
     is_whole(node) && tag(node) != "table"
@@ -828,15 +834,6 @@ fn titles(title: &str) -> HashSet<String> {
     }
     titles.remove("");
     titles
-}
-
-fn is_shown(node: &Node) -> bool {
-    node.primary_styles().is_some_and(|style| {
-        let display = style.clone_display();
-        !display.is_none()
-            && style.get_effects().opacity != 0.0
-            && style.get_inherited_box().visibility == Visibility::Visible
-    })
 }
 
 fn is_inline(node: &Node) -> bool {

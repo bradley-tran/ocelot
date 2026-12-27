@@ -214,6 +214,28 @@ fn links_do_not_make_a_menu_of_everything() {
 }
 
 #[test]
+fn descriptions_of_missing_pictures_stay_like_pictures() {
+    let words = "A small cat with large eyes on a branch in the forest at night, seen from below";
+    let image = format!("<img src='' alt='{words}'>");
+    for picture in [
+        image.clone(),
+        format!("<div>{image}</div>"),
+        format!("<div class=wide><a href=/large>{image}</a></div>"),
+        format!("<div><div><a href=/1>{image}</a></div></div>"),
+        format!("<div><button>{image}</button></div>"),
+    ] {
+        assert_eq!(extra(&article("", &picture, "")), words, "{picture}");
+    }
+    // They are not what an article consists of.
+    let teaser = format!("<p><a href=/a>{image}</a> {image}</p>");
+    let page = read(
+        &format!("<h1>Pictures</h1><div>{}</div>", teaser.repeat(9)),
+        60,
+    );
+    assert!(!page.shows_article());
+}
+
+#[test]
 fn headings_stay_if_there_is_something_under_them() {
     let edit = "<span class=editsection><a href=/edit>edit</a></span>";
     let heading = format!("<div><h2>Forests</h2>{edit}</div>");
@@ -224,6 +246,7 @@ fn headings_stay_if_there_is_something_under_them() {
         "<div><div>Wide</div></div>",
         "<ul><li>Wide</ul>",
         picture,
+        "<img src='' alt=Wide>",
     ] {
         for more in ["", "<h3>More</h3><nav>Pages</nav>"] {
             let html = article("", &format!("{heading}{more}{under}{heading}"), "");

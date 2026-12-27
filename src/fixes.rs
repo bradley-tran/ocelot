@@ -1,9 +1,11 @@
 //! Corrects a page where Blitz's layout differs from what CSS asks for.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use blitz_dom::{
-    BaseDocument, CopyStyleGetters, LocalName, Node, NodeData, NodeId, QualName, ns, qual_name,
+    BaseDocument, CopyStyleGetters, ElementData, LocalName, Node, NodeData, NodeId, QualName, ns,
+    qual_name,
 };
 use style::computed_values::box_sizing::T as BoxSizing;
 use style::computed_values::table_layout::T as TableLayout;
@@ -13,10 +15,13 @@ use style::values::generics::position::PreferredRatio;
 use style::values::specified::box_::{DisplayInside, DisplayOutside, Overflow};
 
 use crate::cell_font::CELL_W;
-use crate::dom::{around, attr, inside, tag};
+use crate::dom::{around, attr, inside, is_shown, tag};
 use crate::forms::{self, Control};
 use crate::formulas;
+use crate::late::is_dot;
 use crate::page::lay_out;
+use crate::paint::is_clipped_away;
+use crate::policy::BLOCKED;
 use crate::raised;
 use crate::screen::width;
 
@@ -31,6 +36,10 @@ const SAID: &str = "ocelot-said";
 const AROUND: &str = "ocelot-around";
 const ROWS: &str = "ocelot-rows";
 const CELL: &str = "ocelot-cell";
+/// Marks pictures that cannot be loaded, whose description is shown. The styles and Blitz use it.
+const DESCRIBED: &str = ElementData::DESCRIBED;
+/// What that mark says if the page has placed the picture freely, so that it keeps its size.
+const PLACED: &str = "placed";
 /// What the mark of a table says if its rows are lines of text, because they do not fit side by side.
 const LINES: &str = "lines";
 
@@ -42,6 +51,8 @@ pub struct Fixes {
     spaces: HashMap<(NodeId, bool), Added>,
     /// What gives form controls their size, and what formulas say.
     labels: HashMap<NodeId, Added>,
+    /// What pictures say that cannot be loaded.
+    descriptions: HashMap<NodeId, Added>,
     nodes: HashSet<NodeId>,
 }
 
@@ -57,6 +68,7 @@ impl Fixes {
             has_pictures,
             spaces: HashMap::new(),
             labels: HashMap::new(),
+            descriptions: HashMap::new(),
             nodes: HashSet::new(),
         }
     }
@@ -71,6 +83,7 @@ impl Fixes {
         } = said(doc, self.has_pictures);
         mark_said(doc, &marks);
         self.fill_controls(doc, formulas);
+        self.describe_pictures(doc);
         self.space_inline_elements(doc, pictures);
         reserve_image_space(doc);
         size_fields(doc);
@@ -161,6 +174,17 @@ fn mark_as(doc: &mut BaseDocument, node: NodeId, name: &str, value: &str) {
     doc.mutate().set_attribute(node, name, value);
 }
 
+/// Gives an element this mark, or takes it away.
+fn set_mark(doc: &mut BaseDocument, node: NodeId, name: &str, value: Option<&str>) {
+    match value {
+        Some(value) => mark_as(doc, node, name, value),
+        None => {
+            let name = QualName::new(None, ns!(), LocalName::from(name));
+            doc.mutate().clear_attribute(node, name);
+        }
+    }
+}
+
 /// What text says instead of elements.
 #[derive(Default)]
 struct Said {
@@ -247,13 +271,7 @@ fn mark_said(doc: &mut BaseDocument, marks: &HashMap<(NodeId, &'static str), Str
         }
     }
     for (node, name, should_be) in wrong {
-        match should_be {
-            Some(value) => mark_as(doc, node, name, value),
-            None => {
-                let name = QualName::new(None, ns!(), LocalName::from(name));
-                doc.mutate().clear_attribute(node, name);
-            }
-        }
+        set_mark(doc, node, name, should_be.map(String::as_str));
     }
 }
 
@@ -504,29 +522,113 @@ impl Fixes {
             doc.mutate()
                 .set_attribute(control, qual_name!("type"), &kind);
         }
-        let is_in_place = |control: NodeId, label: NodeId| {
-            doc.get_node(control)
-                .is_some_and(|node| node.children.contains(&label))
-        };
-        let (kept, gone) =
-            std::mem::take(&mut self.labels)
-                .into_iter()
-                .partition(|(control, label)| {
-                    needed.get(control) == Some(&label.text) && is_in_place(*control, label.node)
-                });
-        self.labels = kept;
-        let gone: HashMap<_, _> = gone;
-        for label in gone.values() {
-            self.drop(doc, label);
+        let labels = std::mem::take(&mut self.labels);
+        self.labels = self.fill(doc, labels, needed);
+    }
+
+    /// Shows the descriptions of the pictures that cannot be loaded, and only of those. This can be repeated
+    /// on its own after more of them have failed.
+    pub fn describe_pictures(&mut self, doc: &mut BaseDocument) {
+        if !self.has_pictures {
+            return;
         }
-        for (control, text) in needed {
-            if !self.labels.contains_key(&control) {
-                let label = self.create(doc, text);
-                doc.mutate().append_children(control, &[label.node]);
-                self.labels.insert(control, label);
+        let (mut needed, mut marks) = (HashMap::new(), Vec::new());
+        for image in inside(doc, doc.root_node().id).filter(|node| tag(node) == "img") {
+            let text = description(image).filter(|text| !self.is_beside(doc, image, text));
+            let mark = text.is_some().then(|| match is_out_of_flow(image) {
+                true => PLACED,
+                false => "",
+            });
+            if attr(image, DESCRIBED) != mark {
+                marks.push((image.id, mark));
+            }
+            needed.extend(text.map(|text| (image.id, text)));
+        }
+        for (image, mark) in marks {
+            set_mark(doc, image, DESCRIBED, mark);
+        }
+        let descriptions = std::mem::take(&mut self.descriptions);
+        self.descriptions = self.fill(doc, descriptions, needed);
+    }
+
+    /// Whether the text closest to a picture has these words by themselves, such as the name of an author or
+    /// the title of an article. In a sentence they are not enough: "Click [save] to save" needs both.
+    fn is_beside(&self, doc: &BaseDocument, image: &Node, words: &str) -> bool {
+        /// How many elements and texts to look at in each box. There can be thousands of pictures in it.
+        const MOST: usize = 200;
+        for element in around(doc, image.id) {
+            // Many links have such a text only for screen readers.
+            let is_seen = |text: &Node| {
+                let mut boxes = around(doc, text.id).take_while(|node| node.id != element.id);
+                boxes.all(|node| is_shown(node) && !is_for_screen_readers(node))
+            };
+            let nodes = inside(doc, element.id).take(MOST);
+            let mut texts = nodes
+                .filter_map(|node| match &node.data {
+                    NodeData::Text(text) if !text.content.trim().is_empty() => {
+                        (!self.is_added(node.id) && is_seen(node)).then_some(&text.content)
+                    }
+                    _ => None,
+                })
+                .peekable();
+            if texts.peek().is_some() {
+                let words = words.to_lowercase();
+                return texts.any(|text| {
+                    let text = text.to_lowercase();
+                    text.split_whitespace().eq(words.split(' '))
+                });
             }
         }
+        false
     }
+
+    /// Puts these texts into elements instead of the ones that were there before, and gives all that are
+    /// there now.
+    fn fill(
+        &mut self,
+        doc: &mut BaseDocument,
+        before: HashMap<NodeId, Added>,
+        needed: HashMap<NodeId, String>,
+    ) -> HashMap<NodeId, Added> {
+        let is_in_place = |element: NodeId, added: NodeId| {
+            doc.get_node(element)
+                .is_some_and(|node| node.children.contains(&added))
+        };
+        let (mut texts, gone): (HashMap<_, _>, HashMap<_, _>) =
+            before.into_iter().partition(|(element, added)| {
+                needed.get(element) == Some(&added.text) && is_in_place(*element, added.node)
+            });
+        for added in gone.values() {
+            self.drop(doc, added);
+        }
+        for (element, text) in needed {
+            if let Entry::Vacant(place) = texts.entry(element) {
+                let added = self.create(doc, text);
+                doc.mutate().append_children(element, &[added.node]);
+                place.insert(added);
+            }
+        }
+        texts
+    }
+}
+
+fn is_for_screen_readers(node: &Node) -> bool {
+    let size = node.unrounded_layout().size;
+    let size = kurbo::Size::new(size.width.into(), size.height.into());
+    let style = node.primary_styles();
+    style.is_some_and(|style| is_clipped_away(&style, size))
+}
+
+/// What to show instead of a picture, if that is known to be missing.
+fn description(image: &Node) -> Option<String> {
+    let problem = image.element_data()?.image_problem.as_deref()?;
+    // Nobody misses the pictures of ads, or those that the page itself calls decoration.
+    let is_extra = is_dot(image) || attr(image, "aria-hidden") == Some("true");
+    if problem == BLOCKED || is_extra {
+        return None;
+    }
+    let words = attr(image, "alt")?.split_whitespace().collect::<Vec<_>>();
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 /// The kinds of controls that have to be written differently, and the text that controls need.

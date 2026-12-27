@@ -77,6 +77,9 @@ pub struct ElementData {
     /// The `width` and `height` of the `<source>` that an `<img>` uses. They count instead of its own.
     pub(crate) offered_size: Option<Box<[Attribute]>>,
 
+    /// Why the picture of an `<img>` cannot be shown, if that is known already.
+    pub image_problem: Option<Box<str>>,
+
     /// Heterogeneous data that depends on the element's type.
     /// For example:
     ///   - The image data for \<img\> elements.
@@ -337,6 +340,7 @@ impl Clone for ElementData {
             // Runtime state: reset to defaults.
             presentational_hints: OnceLock::new(),
             offered_size: self.offered_size.clone(),
+            image_problem: self.image_problem.clone(),
             stylo_element_data: Default::default(),
             selector_flags: AtomicSelectorFlags::default(),
             guard: self.guard.clone(),
@@ -449,6 +453,7 @@ impl ElementData {
             style_attribute: Default::default(),
             presentational_hints: OnceLock::new(),
             offered_size: None,
+            image_problem: None,
             inline_layout_data: None,
             list_item_data: None,
             special_data: SpecialElementData::None,
@@ -609,6 +614,14 @@ impl ElementData {
 
     pub fn is_html_img(&self) -> bool {
         self.name.expanded() == nsname!(html:"img")
+    }
+
+    /// Marks an `<img>` that shows the text in it until it has a picture
+    pub const DESCRIBED: &str = "ocelot-described";
+
+    pub fn is_described(&self) -> bool {
+        let is_mark = |attr: &Attribute| &*attr.name.local == Self::DESCRIBED;
+        self.is_html_img() && self.image_data().is_none() && self.attrs.iter().any(is_mark)
     }
 
     pub(crate) fn image_source_attr(&self) -> Option<&str> {

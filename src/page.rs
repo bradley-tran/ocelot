@@ -202,6 +202,28 @@ span[ocelot-said] > *, [ocelot-covered],
 [ocelot-around] > :not([ocelot-around], [ocelot-rows]) {
     display: none !important;
 }
+/* The description of a picture that cannot be loaded is a text like others. The color is the one that
+   `paint.rs` gives to other missing pictures. */
+img[ocelot-described] {
+    background: rgb(50% 50% 50% / 35%) !important;
+    color: inherit !important;
+    text-indent: 0 !important;
+    white-space: normal !important;
+    overflow-wrap: break-word !important;
+}
+/* It gets the room that it needs. What the page has placed freely has other things around it. */
+img[ocelot-described=""] {
+    width: auto !important;
+    height: auto !important;
+    min-width: auto !important;
+    min-height: 0 !important;
+    max-width: none !important;
+    max-height: none !important;
+    aspect-ratio: auto !important;
+}
+img[ocelot-described="placed"] {
+    overflow: hidden !important;
+}
 /* These stay hidden until a script has loaded them. */
 img[ocelot-late] {
     opacity: 1 !important;
@@ -540,6 +562,7 @@ struct Drawn {
 /// its own.
 struct Sheet {
     doc: BaseDocument,
+    fixes: Fixes,
     entered: Entered,
     unfolded: Unfolded,
     ground: Ground,
@@ -557,9 +580,10 @@ struct Opened {
 }
 
 impl Sheet {
-    fn new(doc: BaseDocument, ground: Ground, counts: Arc<Counts>) -> Self {
+    fn new(doc: BaseDocument, ground: Ground, counts: Arc<Counts>, has_pictures: bool) -> Self {
         Self {
             doc,
+            fixes: Fixes::new(has_pictures),
             entered: Entered::default(),
             unfolded: Unfolded::default(),
             ground,
@@ -569,14 +593,14 @@ impl Sheet {
     }
 
     /// Draws the page for the first time, after it has been laid out.
-    fn open(&mut self, has_pictures: bool) -> Opened {
+    fn open(&mut self) -> Opened {
         let doc = &mut self.doc;
         let title = doc.find_title_node().map(plain_text).unwrap_or_default();
         let nodes = || inside(doc, doc.root_node().id);
         let controls = nodes().filter_map(|node| Some((node.id, Control::of(node)?)));
         let controls = controls.collect();
         let has_scripts = nodes().any(|node| tag(node) == "script" && attr(node, "src").is_some());
-        Fixes::new(has_pictures).apply(doc);
+        self.fixes.apply(doc);
         self.unfolded = Unfolded::new(doc, &FrameRows::default());
         Opened {
             title,
@@ -600,6 +624,9 @@ impl Sheet {
             reading.undo(doc);
         }
         doc.set_viewport(viewport(fit.cols, fit.rows));
+        // Pictures can also fail after the page has been shown.
+        doc.handle_messages();
+        self.fixes.describe_pictures(doc);
         fixes::refit(doc);
         if fit.is_article {
             self.reading = Reading::new(doc);
@@ -624,20 +651,15 @@ impl Page {
         let make = move || {
             let mut doc = parse_still(&html.into(), cols, rows, base, None, "");
             doc.resolve_at_time_origin();
-            Sheet::new(doc, Ground::white(cols), Arc::default())
+            Sheet::new(doc, Ground::white(cols), Arc::default(), true)
         };
-        let open = async { Self::still_on(Workshop::open(make).await?, url, rows, true).await };
+        let open = async { Self::still_on(Workshop::open(make).await?, url, rows).await };
         wait_for(open, None).unwrap()
     }
 
     /// A page that does not run scripts.
-    async fn still_on(
-        workshop: Workshop<Sheet>,
-        url: Url,
-        rows: usize,
-        has_pictures: bool,
-    ) -> Result<Self, String> {
-        let open = move |sheet: &mut Sheet| (sheet.open(has_pictures), sheet.counts.clone());
+    async fn still_on(workshop: Workshop<Sheet>, url: Url, rows: usize) -> Result<Self, String> {
+        let open = |sheet: &mut Sheet| (sheet.open(), sheet.counts.clone());
         let (opened, counts) = workshop.ask(open).await?;
         Ok(Self {
             id: next_id(),
@@ -1832,7 +1854,7 @@ impl Loader {
         let workshop = Workshop::open(move || {
             let resources: Arc<dyn NetProvider> = Arc::new(resources);
             let doc = parse_still(&markup, cols, rows, base, Some(resources), &hiding);
-            Sheet::new(doc, ground, arrived)
+            Sheet::new(doc, ground, arrived, manner.has_pictures)
         });
         let workshop = workshop.await?;
 
@@ -1858,7 +1880,7 @@ impl Loader {
             let lay_out = |sheet: &mut Sheet| sheet.doc.resolve_at_time_origin();
             workshop.ask(lay_out).await?;
             if counts.started() == started || out_of_time {
-                let mut page = Page::still_on(workshop, url, rows, manner.has_pictures).await?;
+                let mut page = Page::still_on(workshop, url, rows).await?;
                 (page.problem, page.charset, page.picture) = (problem, charset, picture);
                 if let Source::Still(still) = &mut page.source {
                     still.used = used;

@@ -1843,9 +1843,7 @@ impl BaseDocument {
                     error = err.as_str(),
                     "Resource load failed"
                 );
-                #[cfg(not(feature = "tracing"))]
-                let _ = err;
-                self.handle_failed_image(&res.request_url, waiting_nodes);
+                self.handle_failed_image(&res.request_url, waiting_nodes, &err);
                 return;
             }
         };
@@ -2002,18 +2000,24 @@ impl BaseDocument {
 
     /// Clear stale image data and queue `error` events for HTML `<img>` elements
     /// whose fetch or decode failed.
-    fn handle_failed_image(&mut self, request_url: &str, waiting_nodes: Vec<(NodeId, ImageType)>) {
+    fn handle_failed_image(
+        &mut self,
+        request_url: &str,
+        waiting_nodes: Vec<(NodeId, ImageType)>,
+        problem: &str,
+    ) {
         let timestamp = self.frame_time();
 
         for (node_id, image_type) in waiting_nodes {
             if image_type == ImageType::Image && self.node_matches_image_url(node_id, request_url) {
                 let node = &mut self.nodes[node_id];
-                let element = node.element_data().unwrap();
+                let element = node.element_data_mut().unwrap();
                 #[cfg(feature = "custom-widget")]
                 if element.custom_widget_data().is_some() {
                     continue;
                 }
                 let is_html_img = element.is_html_img();
+                element.image_problem = Some(problem.into());
                 node.clear_image_data();
                 if is_html_img {
                     self.queue_ua_event(node_id, DomEventData::Error, timestamp);

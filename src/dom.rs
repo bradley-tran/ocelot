@@ -1,7 +1,8 @@
 //! Shorthand for a page's elements.
 
 use blitz_dom::traversal::{AncestorTraverser, TreeTraverser};
-use blitz_dom::{BaseDocument, Node, NodeId};
+use blitz_dom::{BaseDocument, CopyStyleGetters, ElementData, Node, NodeId};
+use style::computed_values::visibility::T as Visibility;
 
 pub fn attr<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
     node.attrs()?
@@ -19,10 +20,25 @@ pub fn tag(node: &Node) -> &str {
 /// Marks canvases that scripts have drawn on.
 pub const DRAWN: &str = "ocelot-drawn";
 
+/// Whether an element is not hidden, as far as its own styles say.
+pub fn is_shown(node: &Node) -> bool {
+    node.primary_styles().is_some_and(|style| {
+        let display = style.clone_display();
+        !display.is_none()
+            && style.get_effects().opacity != 0.0
+            && style.get_inherited_box().visibility == Visibility::Visible
+    })
+}
+
 /// Whether an element shows a picture.
 pub fn is_picture(node: &Node) -> bool {
     let element = node.element_data();
     element.is_some_and(|element| element.image_data().is_some()) || attr(node, DRAWN).is_some()
+}
+
+/// Whether an element shows the description of a picture that cannot be loaded.
+pub fn is_described(node: &Node) -> bool {
+    node.element_data().is_some_and(ElementData::is_described)
 }
 
 /// Whether an element shows another page.

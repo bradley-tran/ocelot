@@ -506,6 +506,11 @@ What a page needs to work comes before its pictures: stylesheets and scripts are
 few pictures at a time. So you can read a page early on a slow connection too, and its pictures appear one
 after the other. A picture is only given up if its server sends nothing at all for 10 seconds.
 
+If a picture cannot be loaded, you see its description on a gray background instead, as a part of the text or
+the link that the picture belongs to. Ocelot leaves the description out if the same words are beside the picture
+anyway, such as the title of an article, and if it blocks the picture as an ad. With `i` you can still try to
+open such a picture, for example if its server works again later.
+
 If a page offers a picture in several sizes, Ocelot loads the smallest one that has enough detail for your
 terminal. When you open the picture, you get the largest. Many pages have a script that loads their pictures when
 you come near them. Ocelot also finds most of these pictures if scripts are off.

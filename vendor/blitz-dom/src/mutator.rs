@@ -648,7 +648,11 @@ impl DocumentMutator<'_> {
             && node_is_in_document
         {
             self.doc.remove_pending_image_waiter(node_id);
-            self.doc.nodes[node_id].clear_image_data();
+            let node = &mut self.doc.nodes[node_id];
+            node.clear_image_data();
+            if let Some(element) = node.element_data_mut() {
+                element.image_problem = None;
+            }
         }
         if selection_changed {
             self.doc
@@ -1574,9 +1578,10 @@ impl<'doc> DocumentMutator<'doc> {
     fn load_image(&mut self, target_id: NodeId) {
         self.doc.remove_pending_image_waiter(target_id);
 
-        let Some(element) = self.doc.nodes[target_id].element_data() else {
+        let Some(element) = self.doc.nodes[target_id].element_data_mut() else {
             return;
         };
+        element.image_problem = None;
         let is_html_img = element.is_html_img();
         if is_html_img {
             let chosen = self.doc.choose_image(target_id);
@@ -1601,8 +1606,12 @@ impl<'doc> DocumentMutator<'doc> {
             .and_then(|src| self.doc.resolve_url(src))
         else {
             if is_html_img {
-                self.doc.nodes[target_id].clear_image_data();
+                let node = &mut self.doc.nodes[target_id];
+                node.clear_image_data();
                 if has_src {
+                    if let Some(element) = node.element_data_mut() {
+                        element.image_problem = Some("it has no usable address".into());
+                    }
                     let timestamp = self.doc.frame_time();
                     self.doc.queue_ua_event(
                         target_id,

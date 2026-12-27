@@ -24,7 +24,7 @@ use style::values::specified::box_::{AlignmentBaseline, DisplayOutside};
 use style::values::specified::text::TextAlignKeyword;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
-use crate::dom::{attr, is_frame, is_picture, tag};
+use crate::dom::{attr, is_described, is_frame, is_picture, tag};
 use crate::drawing::{self, Drawings, Placed, Spot, readable, scale_in};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::grid::{Grid, Id, Piece, Rgb, Shift, Style, blend};
@@ -447,6 +447,7 @@ pub fn paint(
         actions: Vec::new(),
         action_nodes: FxHashMap::default(),
         images: Vec::new(),
+        described: None,
         fields: Vec::new(),
         media: HashMap::new(),
         media_names: Vec::new(),
@@ -696,6 +697,8 @@ struct Painter<'a> {
     /// The number given to each link and control.
     action_nodes: FxHashMap<NodeId, Id>,
     images: Vec<String>,
+    /// Which of them the last description stands for.
+    described: Option<(NodeId, Id)>,
     fields: Vec<Field>,
     /// Where videos and sounds can be seen.
     media: HashMap<NodeId, Vec<Area>>,
@@ -1273,6 +1276,24 @@ impl<'a> Painter<'a> {
         if let Some(actor) = actor.filter(|_| shows) {
             self.shown.insert(actor.id);
         }
+        if is_described(node)
+            && let Some(image) = self.described_image(node)
+        {
+            let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
+            let (cols, rows) = cells(area.intersect(clip));
+            self.grid.set_image(cols, rows, image);
+        }
+    }
+
+    /// The picture that a description stands for. The user can still try to open it.
+    fn described_image(&mut self, node: &Node) -> Option<Id> {
+        if let Some((_, image)) = self.described.filter(|(id, _)| *id == node.id) {
+            return Some(image);
+        }
+        let image = self.images.len() as Id;
+        self.images.push(largest_source(self.doc, node)?);
+        self.described = Some((node.id, image));
+        Some(image)
     }
 
     /// Draws text that Blitz's layout has no cell positions for, such as list markers.
@@ -1310,6 +1331,9 @@ impl<'a> Painter<'a> {
         {
             // Wait for the image before deciding that there is nothing to see.
             self.shown.insert(actor.id);
+        }
+        if is_described(node) {
+            return;
         }
         let natural = match data {
             Some(ImageData::Raster(image)) => Size::new(image.width.into(), image.height.into()),
@@ -2049,7 +2073,7 @@ fn clip_overflow(style: &ComputedValues, border_box: Rect, clip: Rect) -> Rect {
 }
 
 /// Pages hide text meant only for screen readers by shrinking it to a pixel and clipping it.
-fn is_clipped_away(style: &ComputedValues, size: Size) -> bool {
+pub fn is_clipped_away(style: &ComputedValues, size: Size) -> bool {
     let positioned = matches!(
         style.get_box().position,
         Position::Absolute | Position::Fixed

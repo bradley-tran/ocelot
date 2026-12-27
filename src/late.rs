@@ -128,12 +128,14 @@ fn comes_again(doc: &BaseDocument, element: &Node) -> bool {
 
 /// The pictures that an element shows, without the ones that only count visitors.
 fn pictures_in<'a>(doc: &'a BaseDocument, element: &Node) -> impl Iterator<Item = &'a Node> {
-    let is_dot = |image: &Node| {
-        let size = |name| attr(image, name).map(str::trim);
-        ["width", "height"]
-            .map(size)
-            .iter()
-            .any(|size| matches!(size, Some("0" | "1")))
-    };
-    inside(doc, element.id).filter(move |node| tag(node) == "img" && !is_dot(node))
+    inside(doc, element.id).filter(|node| tag(node) == "img" && !is_dot(node))
+}
+
+/// Whether a picture is only there to count visitors.
+pub fn is_dot(image: &Node) -> bool {
+    let size = |name| attr(image, name).map(str::trim);
+    ["width", "height"]
+        .map(size)
+        .iter()
+        .any(|size| matches!(size, Some("0" | "1")))
 }

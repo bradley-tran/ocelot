@@ -1,4 +1,5 @@
-use markup5ever::{LocalName, local_name};
+use crate::ElementData;
+use markup5ever::local_name;
 use taffy::{
     AvailableSpace, BoxSizing, CalcHandle, CoreStyle, LayoutInput, LayoutOutput, MaybeMath,
     MaybeResolve, RequestedAxis, ResolveOrZero as _, RunMode, Size, SizingMode,
@@ -7,8 +8,10 @@ use taffy::{
 /// Whether an element is a replaced element laid out as a leaf box with an
 /// intrinsic size. Note: `<object>` is deliberately excluded as its fallback
 /// children should render when no resource is loaded.
-pub(crate) fn is_replaced_element(tag_name: &LocalName) -> bool {
-    *tag_name == local_name!("img")
+/// Ocelot: an `<img>` can have a description instead of its picture.
+pub(crate) fn is_replaced_element(element: &ElementData) -> bool {
+    let tag_name = &element.name.local;
+    (*tag_name == local_name!("img") && !element.is_described())
         || *tag_name == local_name!("svg")
         || *tag_name == local_name!("canvas")
         || *tag_name == local_name!("video")
@@ -451,8 +454,9 @@ pub fn compute_replaced_layout(
 
 /// Inline-level elements that are laid out as atomic inline boxes (with their own
 /// layout box) rather than being flattened into the surrounding text layout.
-pub(crate) fn is_inline_box_element(tag_name: &LocalName) -> bool {
-    is_replaced_element(tag_name)
+pub(crate) fn is_inline_box_element(element: &ElementData) -> bool {
+    let tag_name = &element.name.local;
+    is_replaced_element(element)
         || *tag_name == local_name!("input")
         || *tag_name == local_name!("textarea")
         || *tag_name == local_name!("button")

@@ -77,6 +77,9 @@ What is different from the original:
   for, and `update_image` in `src/mutator.rs` does so again when something changes. The picture gets the size that
   goes with its version, also from the `<source>` (`offered_size` in `src/node/element.rs`). The original only
   knows `src`. The `Accept` header for pictures in `src/document.rs` names the formats that can be shown.
+- An `<img>` knows why its picture is missing (`image_problem` in `src/node/element.rs`). With the attribute
+  `ocelot-described`, it is laid out like a `<span>` with the text that is in it, until it has a picture. See
+  `is_replaced_element` in `src/layout/replaced.rs`. The original leaves no room for it.
 - All text can be shown in one font while styles keep the fonts of the page. In fonts that draw a symbol for its
   name, another text can take the place of the name. `set_up_text` in `src/text/setup.rs` sets both up.
 - What is in a component appears in the slots of its shadow tree. `set_shadow_trees` in `src/slots.rs` says what
@@ -104,6 +107,7 @@ copy with the same changes, unless it does this itself. These tests fail without
 `styles_only_count_as_part_of_the_page`, `pictures_are_only_as_detailed_as_cells_need`,
 `pictures_come_in_a_kind_and_shape_that_suits`, `versions_of_pictures_have_their_own_size`,
 `scripts_know_which_version_of_a_picture_is_shown`, `icon_fonts_do_not_show_the_names_of_icons`,
+`missing_pictures_have_their_description`, `descriptions_come_and_go_in_every_kind_of_box`,
 `content_appears_where_its_slot_is`, `content_moves_between_slots`, `articles_can_be_made_of_components` and
 `updated_layouts_look_like_new_ones`. The last one has a page for each of the changes that it is about, and
 also makes random ones. Without `build_on_threads`, everything works, but long pages take longer.

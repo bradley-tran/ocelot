@@ -174,7 +174,7 @@ pub(crate) fn build_inline_layout_into(
                         builder.pop_span();
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow)
-                        if !is_inline_box_element(tag_name) =>
+                        if !is_inline_box_element(element_data) =>
                     {
                         if *tag_name == local_name!("br") {
                             // TODO: update span id for br spans

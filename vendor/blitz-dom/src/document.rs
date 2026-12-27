@@ -9,6 +9,7 @@ use crate::net::{
 };
 use crate::node::scrollbar::ScrollbarFade;
 use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
+use crate::page_styles::PageStyles;
 use crate::scrolling::{ScrollAnimationState, ScrollTarget};
 use crate::selection::TextSelection;
 use crate::shadow::ShadowRoots;
@@ -44,7 +45,7 @@ use selectors::matching::QuirksMode;
 use smallvec::SmallVec;
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, Bound, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::str::FromStr;
@@ -436,6 +437,8 @@ pub struct BaseDocument {
     pub(crate) image_density: Option<f32>,
     /// What components with a shadow tree show
     pub(crate) shadow_roots: ShadowRoots,
+    /// The order of the stylesheets that count for the page
+    pub(crate) page_styles: PageStyles,
     /// The versions that `<img>` elements with more than a `src` use
     pub(crate) chosen_images: HashMap<NodeId, ChosenImage>,
 
@@ -633,6 +636,7 @@ impl BaseDocument {
             svg_zoom: config.svg_zoom,
             image_density: config.image_density,
             shadow_roots: ShadowRoots::default(),
+            page_styles: PageStyles::default(),
             chosen_images: HashMap::new(),
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
@@ -1779,33 +1783,17 @@ impl BaseDocument {
             self.abort_signal.as_ref(),
         );
 
-        // TODO: Nodes could potentially get reused so ordering by node_id might be wrong.
-        let insertion_point = self
-            .nodes_to_stylesheet
-            .range((Bound::Excluded(node_id), Bound::Unbounded))
-            .find(|(id, _)| !self.is_scoped(**id))
-            .map(|(_, sheet)| sheet);
-
-        if let Some(insertion_point) = insertion_point {
-            self.stylist.insert_stylesheet_before(
-                stylesheet,
-                insertion_point.clone(),
-                &self.guard.read(),
-            )
-        } else {
-            self.stylist
-                .append_stylesheet(stylesheet, &self.guard.read())
-        }
+        self.page_styles.note_change();
     }
 
     /// Takes the stylesheet of an element away, wherever it counts.
     pub(crate) fn remove_stylesheet_of_node(&mut self, node_id: NodeId) {
-        let Some(old) = self.nodes_to_stylesheet.remove(&node_id) else {
+        if self.nodes_to_stylesheet.remove(&node_id).is_none() {
             return;
-        };
+        }
         self.stylesheet_generation += 1;
         if !self.unscope_stylesheet(node_id) {
-            self.stylist.remove_stylesheet(old, &self.guard.read());
+            self.page_styles.note_change();
         }
     }
 
@@ -1868,7 +1856,11 @@ impl BaseDocument {
         match resource {
             Resource::Css(css) => {
                 let node_id = res.node_id.unwrap();
-                self.add_stylesheet_for_node(css, node_id);
+                // A script can take the element away before its stylesheet arrives.
+                let node = self.get_node(node_id);
+                if node.is_some_and(|node| node.flags.is_in_document()) {
+                    self.add_stylesheet_for_node(css, node_id);
+                }
             }
             Resource::ImportedCss(import_rule, sheet) => {
                 let mut guard = self.guard.write();

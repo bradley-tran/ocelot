@@ -175,6 +175,14 @@ impl BaseDocument {
         true
     }
 
+    /// Notices that something has another place in the same tree, and with it maybe the stylesheets there.
+    pub(crate) fn note_move(&mut self, scope: Option<NodeId>) {
+        match scope {
+            Some(root) => _ = self.shadow_roots.changed.insert(root),
+            None => self.page_styles.note_change(),
+        }
+    }
+
     /// What the stylesheets of all shadow trees say
     pub(crate) fn all_shadow_styles(&self) -> impl Iterator<Item = &CascadeData> {
         let roots = self.shadow_roots.all.iter();
@@ -211,9 +219,15 @@ impl BaseDocument {
         }
     }
 
-    /// Gives a shadow tree stylesheets that are not in it.
+    /// Gives the page or a shadow tree stylesheets that are not in it.
     pub fn set_adopted_stylesheets(&mut self, root: NodeId, sheets: Vec<DocumentStyleSheet>) {
-        if let Some(data) = self.shadow_root_data_mut(root)
+        // Only the last place of a stylesheet counts.
+        let is_last = |(index, sheet): &(usize, &_)| !sheets[index + 1..].contains(sheet);
+        let last = sheets.iter().enumerate().filter(is_last);
+        let sheets: Vec<_> = last.map(|(_, sheet)| sheet.clone()).collect();
+        if root == self.root_node_id {
+            self.page_styles.adopt(sheets);
+        } else if let Some(data) = self.shadow_root_data_mut(root)
             && data.adopted != sheets
         {
             data.adopted = sheets;

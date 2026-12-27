@@ -1072,6 +1072,8 @@ impl DocumentMutator<'_> {
                 self.process_removed_subtree(child_id);
             } else if new_parent_is_in_document && old_scope != new_scope {
                 self.doc.update_scopes(child_id);
+            } else if new_parent_is_in_document {
+                self.doc.note_move(new_scope);
             }
         }
 

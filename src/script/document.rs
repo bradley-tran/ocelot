@@ -82,7 +82,7 @@ pub struct Document {
     slots: Slots,
     /// Shadow trees that came with the HTML of the page. Scripts have not heard of them yet.
     new_trees: Vec<NodeId>,
-    /// Stylesheets that scripts have made for shadow trees, by their numbers.
+    /// Stylesheets that scripts have made, by their numbers.
     sheets: HashMap<u32, DocumentStyleSheet>,
     /// Boxes that were checked or cleared before they became part of the page.
     checks: HashMap<NodeId, bool>,
@@ -1503,12 +1503,12 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             let trees = std::mem::take(&mut it.new_trees);
             Ids(trees)
         };
-        // Makes a stylesheet for shadow trees, or changes one.
+        // Makes a stylesheet without an element, or changes one.
         fill_sheet = |it, number: u32, css: Text| {
             let sheet = it.doc.make_shared_stylesheet(&css.0);
             it.sheets.insert(number, sheet);
         };
-        // Gives a shadow tree some of these.
+        // Gives the page or a shadow tree some of these.
         adopt = |it, tree: Id, numbers: Vec<u32>| {
             let sheets = numbers.iter().filter_map(|number| it.sheets.get(number).cloned());
             let sheets = sheets.collect();
@@ -1527,10 +1527,6 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         copy = |it, id: Id, is_deep: bool| {
             let new = it.copy(id.0, is_deep);
             Id::from(new.map(|new| it.loosen(new)))
-        };
-        // Takes a node out of what scripts can come across.
-        hide = |it, id: Id| {
-            it.hidden.insert(id.0);
         };
         contents = |it, id: Id| {
             it.node(id)?;

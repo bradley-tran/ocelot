@@ -49,6 +49,7 @@ impl crate::document::BaseDocument {
     }
 
     fn restyle(&mut self, now: f64) {
+        self.flush_page_styles();
         self.flush_shadow_styles();
         self.list_slotted_nodes();
         style::thread_state::enter(ThreadState::LAYOUT);

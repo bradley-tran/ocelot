@@ -286,8 +286,7 @@ impl BaseDocument {
     /// stylesheets (`document.styleSheets`).
     ///
     /// Ordered by node id, which matches document order for stylesheets
-    /// created while parsing (and is the order the stylist uses too, see
-    /// `add_stylesheet_for_node`).
+    /// created while parsing.
     pub fn stylesheet_owner_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.nodes_to_stylesheet.keys().copied()
     }

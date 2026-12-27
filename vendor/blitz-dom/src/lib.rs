@@ -53,6 +53,7 @@ mod iframe;
 mod layout;
 mod media;
 mod mutator;
+mod page_styles;
 mod query_selector;
 mod resolve;
 /// Computation of resolved CSS property values (`getComputedStyle()`)

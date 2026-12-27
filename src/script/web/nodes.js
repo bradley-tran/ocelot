@@ -518,8 +518,8 @@ class ShadowRoot extends DocumentFragment {
   getHTML() { return this.innerHTML; }
   get activeElement() { const el = document.activeElement; return el && OWN.contains.call(this, el) ? el : null; }
   get styleSheets() { return sheetsIn(this); }
-  get adoptedStyleSheets() { return this[STATE].sheets; }
-  set adoptedStyleSheets(sheets) { setTreeSheets(this, needSheets(sheets)); }
+  get adoptedStyleSheets() { return adoptedBy(this); }
+  set adoptedStyleSheets(sheets) { adopt(this, sheets); }
   elementFromPoint(x, y) { return document.elementFromPoint(x, y); }
   elementsFromPoint(x, y) { return document.elementsFromPoint(x, y); }
   getSelection() { return document.getSelection(); }
@@ -530,7 +530,7 @@ expose({ Node, CharacterData, Text, CDATASection, Comment, ProcessingInstruction
 const treeOf = (el, id, state) => {
   const root = Object.create(ShadowRoot.prototype);
   Object.assign(root, { [ID]: id, [KIND]: 11, [NAME]: "", [SPACE]: "" });
-  hide(root, { [SHADOW_HOST]: el, [STATE]: { sheets: [], ...state } });
+  hide(root, { [SHADOW_HOST]: el, [STATE]: state });
   nodes.set(id, root);
   hide(el, { [SHADOW]: root });
   lookAtSlots(root);

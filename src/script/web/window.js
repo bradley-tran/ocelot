@@ -86,8 +86,8 @@ class Document extends Node {
   get embeds() { return collect(this, "embeds", "embed"); }
   get plugins() { return this.embeds; }
   get styleSheets() { return sheetsIn(this); }
-  get adoptedStyleSheets() { return this === document ? adopted : []; }
-  set adoptedStyleSheets(sheets) { if (this === document) adopt(sheets); }
+  get adoptedStyleSheets() { return adoptedBy(this); }
+  set adoptedStyleSheets(sheets) { adopt(this, sheets); }
   get fonts() { return fonts; }
   get timeline() { return { currentTime: host.now() }; }
 

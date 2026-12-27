@@ -84,7 +84,7 @@ for (const name of ["CSSImportRule", "CSSFontFaceRule", "CSSKeyframesRule", "CSS
 class StyleSheet {}
 /** Either the styles of an element in the page, or ones that a script has made. */
 class CSSStyleSheet extends StyleSheet {
-  constructor(options = {}) { super(); hide(this, { [STATE]: { owner: null, rules: [], users: new Map(), media: options.media ?? "" } }); }
+  constructor(options = {}) { super(); hide(this, { [STATE]: { owner: null, rules: [], users: new Set(), media: options.media ?? "" } }); }
   get ownerNode() { return this[STATE].owner; }
   get ownerRule() { return null; }
   get parentStyleSheet() { return null; }
@@ -129,60 +129,58 @@ const ruleAt = (sheet, index) => {
   const [kind, text] = owner ? host.rule(owner[ID], index) ?? [] : rules[index] === undefined ? [] : ["CSSStyleRule", rules[index]];
   return kind ? hide(Object.create((ruleClasses[kind] ?? CSSRule).prototype), { [STATE]: { sheet, text } }) : null;
 };
-const sheetOf = (el) => hide(Object.create(CSSStyleSheet.prototype), { [STATE]: { owner: el, rules: [], users: new Map(), media: "" } });
+const sheetOf = (el) => hide(Object.create(CSSStyleSheet.prototype), { [STATE]: { owner: el, rules: [], users: new Set(), media: "" } });
 expose({ StyleSheet, CSSStyleSheet, CSSRule, CSSGroupingRule, CSSRuleList, ...ruleClasses, StyleSheetList: emptyClass("StyleSheetList"), MediaList: emptyClass("MediaList") });
 
 const sheetsIn = (tree) => {
   const sheets = wrapAll(host.find_all(tree[ID], "style,link") ?? []).map((el) => el.sheet).filter(Boolean);
   return Object.assign(sheets, { item: (index) => sheets[index] ?? null });
 };
-let sheetCount = 0;
-/** Gives a shadow tree stylesheets that scripts have made. */
-const setTreeSheets = (root, sheets) => {
-  for (const old of root[STATE].sheets) old[STATE].users.delete(root);
-  for (const sheet of sheets) {
-    const state = sheet[STATE];
-    if (!state.number) {
-      state.number = ++sheetCount;
-      host.fill_sheet(state.number, textOfSheet(sheet));
-    }
-    state.users.set(root, null);
-  }
-  root[STATE].sheets = sheets;
-  host.adopt(root[ID], sheets.map((sheet) => sheet[STATE].number));
-};
 const textOfSheet = ({ [STATE]: { rules, isOff } }) => (isOff ? "" : rules.join("\n"));
+/** Puts what a script has made into the page. */
+const showSheet = (sheet) => {
+  const { number, users } = sheet[STATE];
+  if (number) host.fill_sheet(number, textOfSheet(sheet));
+  for (const tree of users) showAdopted(tree);
+};
+let sheetCount = 0;
+/** The stylesheets that scripts have made for the page or a shadow tree */
+const adopted = new WeakMap();
+const showAdopted = (tree) => {
+  const { sheets } = adopted.get(tree);
+  for (const sheet of sheets) {
+    const own = sheet[STATE];
+    if (!own.number) host.fill_sheet((own.number = ++sheetCount), textOfSheet(sheet));
+    own.users.add(tree);
+  }
+  host.adopt(tree[ID], sheets.map((sheet) => sheet[STATE].number));
+};
 const needSheets = (sheets) => {
-  sheets = [...sheets];
   if (!sheets.every((sheet) => sheet instanceof CSSStyleSheet)) throw new TypeError("This is not a stylesheet");
   return sheets;
 };
-/** Puts what a script has made into the page. */
-const showSheet = (sheet) => {
-  const { number, users } = sheet[STATE], text = textOfSheet(sheet);
-  if (number) host.fill_sheet(number, text);
-  for (const [user, el] of users) {
-    if (user === document) host.set_text(el[ID], text);
-    else host.adopt(user[ID], user[STATE].sheets.map((sheet) => sheet[STATE].number));
+/** The list that scripts see. They can also change it in place. */
+const adoptedBy = (tree) => {
+  if (!adopted.has(tree)) {
+    const sheets = [];
+    const list = new Proxy(sheets, {
+      set(_, key, value) {
+        if (indexOf(key) >= 0) needSheets([value]);
+        if (indexOf(key) > sheets.length) throw new RangeError("There is no such place");
+        sheets[key] = value;
+        showAdopted(tree);
+        return true;
+      },
+    });
+    adopted.set(tree, { sheets, list });
   }
+  return adopted.get(tree).list;
 };
-let adopted = [];
-const adopt = (sheets) => {
-  sheets = needSheets(sheets);
-  for (const sheet of adopted) {
-    if (sheets.includes(sheet)) continue;
-    host.remove(sheet[STATE].users.get(document)[ID]);
-    sheet[STATE].users.delete(document);
-  }
-  for (const sheet of sheets) {
-    if (sheet[STATE].users.has(document)) continue;
-    const el = makeElement("style");
-    sheet[STATE].users.set(document, el);
-    host.hide(el[ID]);
-    showSheet(sheet);
-    host.insert((document.head ?? document.documentElement)[ID], [el[ID]], 0);
-  }
-  adopted = sheets;
+const adopt = (tree, sheets) => {
+  sheets = needSheets([...sheets]);
+  adoptedBy(tree);
+  adopted.get(tree).sheets.splice(0, Infinity, ...sheets);
+  showAdopted(tree);
 };
 
 const CSS = {

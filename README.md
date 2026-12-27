@@ -253,8 +253,8 @@ and needs no scripts for it. It also knows the commands that a page defines itse
 command in a formula, you see all of its TeX, such as `\foo{a}{b}`.
 
 If you let a site run its scripts, its MathJax or KaTeX draws the formulas instead. That can take 20 seconds on
-a page with many of them, and you see their TeX until then. Version 2 of MathJax does not work in Ocelot, so
-Ocelot still writes the formulas on such sites itself.
+a page with many of them, and you see their TeX until then. Where a site has version 2 of MathJax, Ocelot still
+writes the formulas itself, which is faster, and MathJax only draws those that Ocelot does not know.
 
 A single dollar sign can also be an amount of money. Ocelot takes `$x$` for a formula only if the page loads
 MathJax or KaTeX or has other formulas in TeX, and if it does not look like text: `$5 to $10` stays as it is.

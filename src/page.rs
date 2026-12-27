@@ -186,6 +186,7 @@ audio[controls] {
 }
 /* Text says what these show. It is before a picture, and in a formula. See `fixes.rs`. */
 img[ocelot-said], math[ocelot-said] > *, mjx-container[ocelot-said] > *, mtd[ocelot-said] > *,
+span[ocelot-said] > *,
 [ocelot-around] > :not([ocelot-around], [ocelot-rows]) {
     display: none !important;
 }
@@ -252,14 +253,15 @@ math[display="block"] [ocelot-rows] {
     display: none !important;
 }
 /* Libraries for formulas have them once for the eye and once for programs that read them out. */
-.katex-mathml, mjx-assistive-mml {
+.katex-mathml, mjx-assistive-mml, .MJX_Assistive_MathML {
     display: inline !important;
     position: static !important;
     width: auto !important;
     height: auto !important;
 }
 .katex-mathml ~ .katex-html,
-mjx-container:has(> mjx-assistive-mml) > :not(mjx-assistive-mml) {
+mjx-container:has(> mjx-assistive-mml) > :not(mjx-assistive-mml),
+[data-mathml]:has(> .MJX_Assistive_MathML) > :not(.MJX_Assistive_MathML) {
     display: none !important;
 }
 /* Areas that scroll are as tall as all that is in them, and what is around them grows along. See

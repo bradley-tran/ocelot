@@ -15,10 +15,13 @@ use super::library::{Library, Marks};
 use super::{Rows, tex};
 use crate::dom::{attr, inside, tag};
 
+/// Marks a formula that is written out already. It only has text in it, so it is not what others expect.
+pub const WRITTEN: &str = "ocelot-written";
+
 /// Whether the scripts of a page draw the formulas in its text, if they run. They need the TeX for that.
 pub fn are_drawn(doc: &BaseDocument) -> bool {
-    // MathJax has these since version 3. Older ones find their settings with `RegExp.$2`, which our engine
-    // does not have, so they never draw anything.
+    // MathJax has these since version 3. Older ones often need more than ten seconds. They can only look for
+    // formulas in the text themselves, so nothing is wrong if they find fewer.
     const NEWER: [&str; 8] = [
         "mathjax@3",
         "mathjax@4",
@@ -650,12 +653,12 @@ fn create(doc: &mut BaseDocument, part: Part) -> NodeId {
         Part::Lines { rows, is_apart } => (rows, is_apart),
     };
     let inner = if rows.cells.len() > 1 {
-        let table = element(&mut doc, "mtable", None);
+        let table = element(&mut doc, "mtable", &[]);
         for texts in &rows.cells {
-            let row = element(&mut doc, "mtr", None);
+            let row = element(&mut doc, "mtr", &[]);
             for (column, text) in texts.iter().enumerate() {
-                let side = Some(("columnalign", rows.side(column).name()));
-                let cell = element(&mut doc, "mtd", side);
+                let side = ("columnalign", rows.side(column).name());
+                let cell = element(&mut doc, "mtd", &[side]);
                 let text = doc.create_text_node(text);
                 doc.append_children(cell, &[text]);
                 doc.append_children(row, &[cell]);
@@ -666,16 +669,18 @@ fn create(doc: &mut BaseDocument, part: Part) -> NodeId {
     } else {
         doc.create_text_node(&rows.text())
     };
-    let math = element(&mut doc, "math", is_apart.then_some(("display", "block")));
+    let manner = [(WRITTEN, ""), ("display", "block")];
+    let count = 1 + usize::from(is_apart);
+    let math = element(&mut doc, "math", &manner[..count]);
     doc.append_children(math, &[inner]);
     math
 }
 
-fn element(doc: &mut DocumentMutator, name: &str, attribute: Option<(&str, &str)>) -> NodeId {
+fn element(doc: &mut DocumentMutator, name: &str, attributes: &[(&str, &str)]) -> NodeId {
     let name = QualName::new(None, ns!(mathml), LocalName::from(name));
-    let attribute = attribute.map(|(name, value)| Attribute {
-        name: QualName::new(None, ns!(), LocalName::from(name)),
-        value: value.into(),
+    let attributes = attributes.iter().map(|(name, value)| Attribute {
+        name: QualName::new(None, ns!(), LocalName::from(*name)),
+        value: (*value).into(),
     });
-    doc.create_element(name, attribute.into_iter().collect())
+    doc.create_element(name, attributes.collect())
 }

@@ -722,7 +722,7 @@ impl Engine {
             let web = Object::new(ctx.clone()).and_then(|host| {
                 define(&ctx, &host, &engine.shared)?;
                 define_more(&ctx, &host)?;
-                let start: Function = eval(&ctx, web, "ocelot")?;
+                let start: Function = eval(&ctx, web, OWN_CODE)?;
                 start.call::<_, Object>((host,))
             });
             let web = web.catch(&ctx).map_err(|error| error.to_string())?;
@@ -800,6 +800,19 @@ fn run_jobs(ctx: &Ctx, shared: &Shared) {
                 .and_then(|error| tell.call::<_, ()>((error,)));
         }
     }
+}
+
+/// The name of the file that our own scripts are from.
+const OWN_CODE: &str = "ocelot";
+
+/// Whether the function that has called ours belongs to the page. Those of the engine do not count.
+fn is_page_asking(ctx: &Ctx) -> bool {
+    // Ours comes first. The engine has only a few between that and the one that asks.
+    const FIRST: isize = 1;
+    const MOST: isize = 10;
+    let mut callers = (FIRST..MOST).filter_map(|level| ctx.script_or_module_name(level));
+    let name = callers.next().and_then(|name| name.to_string().ok());
+    name.is_some_and(|name| name != OWN_CODE)
 }
 
 fn eval<'js, T: FromJs<'js>>(ctx: &Ctx<'js>, code: &str, name: &str) -> Result<T> {
@@ -942,6 +955,8 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
     }
 
     // The rest needs the engine itself.
+    let is_page_asking = Function::new(ctx.clone(), |ctx: Ctx| is_page_asking(&ctx))?;
+    host.set("is_page_asking", is_page_asking)?;
     let set = |name: &str, step: Function<'js>| host.set(name, step);
     let it = shared.clone();
     set(

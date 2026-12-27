@@ -1224,7 +1224,11 @@ fn formulas_in_text_are_left_to_the_libraries_that_draw_them() {
     let shown = |scripts: &str| {
         let page = Running::start(&format!(
             r"<p id=p>So $$a^2 \\ b$$ and \(\frac12\).</p>{scripts}
-            <script>console.log(p.childElementCount);</script>"
+            <math id=own><mi>x</mi></math>
+            <script>
+                const all = [document.getElementsByTagName('math'), document.querySelectorAll('p > *, math')];
+                console.log(p.childElementCount, ...all.map((list) => list.length), document.querySelector('math').id);
+            </script>"
         ));
         let text = page.text();
         let words: Vec<_> = text.split_whitespace().collect();
@@ -1238,17 +1242,44 @@ fn formulas_in_text_are_left_to_the_libraries_that_draw_them() {
         "<script>if (0) load('mathjax@4/startup.js');</script>",
     ] {
         let (log, text) = shown(scripts);
-        assert_eq!(log, "log: 0", "{scripts}");
+        assert_eq!(log, "log: 0 1 1 own", "{scripts}");
         assert!(text.contains(r"So $$a^2 \\ b$$ and \(\frac12\)."), "{text}");
     }
-    // This one does not work here.
+    // This one takes too long, and must not find those that are written already.
     for scripts in [
         "",
         "<script src='/MathJax/2.7.5/MathJax.js?config=TeX-MML-AM_CHTML'></script>",
     ] {
         let (log, text) = shown(scripts);
-        assert_eq!(log, "log: 1", "{scripts}");
+        assert_eq!(log, "log: 1 1 1 own", "{scripts}");
         assert!(text.contains("So a^2 b and 1/2."), "{text}");
+    }
+}
+
+#[test]
+fn previews_of_formulas_are_readable() {
+    let mut page = Running::start(
+        r#"<p id=p></p><button>Go</button><script>
+            const add = (inner, tex) => {
+                p.innerHTML = `so <span class="MathJax_Preview">${inner}</span><span class="MathJax"></span><script type="math/tex">${tex}<\/script>, and`;
+                console.log(p.firstElementChild.textContent);
+            };
+            const drawn = '<span class="MJXp-math">x2</span>';
+            const steps = [[drawn, 'x^2'], [drawn, '\\foo{x}'], ['', 'x^2'], ['TeX', 'x^2']];
+            document.querySelector('button').onclick = () => add(...steps.shift());
+        </script>"#,
+    );
+    for (text, inner) in [
+        ("so x^2, and", "x2"),
+        (r"so \foo{x}, and", "x2"),
+        // It is done.
+        ("so , and", ""),
+        // This one is not drawn.
+        ("so TeX, and", "TeX"),
+    ] {
+        page.click("Go");
+        assert!(page.text().contains(text), "{text}: {}", page.text());
+        assert_eq!(page.log.last().unwrap(), &format!("log: {inner}"));
     }
 }
 
@@ -1619,6 +1650,84 @@ fn common_tools_are_there() {
             "port 3",
             "message self https://a.test",
             "lost lost",
+        ]
+    );
+}
+
+#[test]
+fn long_texts_are_taken_apart_from_the_front_quickly() {
+    let out = js(r#"
+        const long = 'word '.repeat(200000);
+        const start = /^(\w+) /, other = /^x/, either = /^x|d w/, set = /^[(](x|y)|d (w)/, lines = /^d/m;
+        // The same pattern works again and again.
+        let count = 0;
+        for (let rest = long.slice(0, 5000); rest; rest = rest.slice(5)) count += start.exec(rest)[1].length;
+        console.log(count, start.lastIndex);
+        // These also match further back.
+        console.log(either.exec(long).index, set.exec(long)[2], lines.exec(long.replace('d', '\nd')).index);
+        const begin = performance.now();
+        for (let i = 0; i < 1000; i++) other.test(long);
+        console.log(performance.now() - begin < 1000);
+    "#);
+    assert_eq!(out, "4000 0\n3 w 4\ntrue");
+}
+
+#[test]
+fn old_scripts_can_read_the_last_match() {
+    let page = Running::start(
+        r#"<p id=p class="a b" style="color: red">Text</p>
+        <script>
+            const say = (...parts) => console.log(parts.join('|'));
+            const last = () => [RegExp.lastMatch, RegExp.$1, RegExp.$2, RegExp.$9, RegExp.lastParen, RegExp.leftContext, RegExp.rightContext, RegExp.input];
+            say('none', ...last());
+            // Everything that looks for a pattern counts.
+            /(\d+)\.(\d+)/.test('Browser 12.34 (old)'); say(...last());
+            say(RegExp['$&'], RegExp['$+'], RegExp['$`'], RegExp["$'"], RegExp.$_);
+            /b(x)?/.exec('abc'); say(...last());
+            'one two'.match(/t(w)/); say(...last());
+            'one two'.replace(/(\w)(\w)/g, ''); say(...last());
+            'one two'.search(/(e)/); say(...last());
+            'one,two'.split(/(,)/); say(...last());
+            // What is not there is an empty text.
+            /t(x)?/.test('two'); say(RegExp.$1 === '', RegExp.$2 === '', RegExp.lastParen === '');
+            /w/.test('two'); say(RegExp.lastMatch, RegExp.lastParen === '');
+            'one,two'.split(/(,)/);
+            // One that finds nothing does not.
+            /(z)/.test('one'); say(...last());
+            // Neither does what the page's functions look for themselves, nor what is done with the result.
+            const found = /(?<=o)(n)(e)/.exec('one');
+            found.length = 0;
+            p.innerHTML = '<b style="color: blue">Bold</b>'; p.style.background = 'red'; p.classList.add('c');
+            p.firstChild.style.color; p.querySelector('b'); new Date('Dec 5, 2026 15:04'); getComputedStyle(p).color;
+            new Intl.DateTimeFormat('en', { dateStyle: 'full' }).format(new Date()); new URL('/x?y=1', location.href).href;
+            say(...last());
+            // A function of the page that ours calls counts, and so does a long text.
+            p.addEventListener('click', () => /(cl)(ick)/.test('a click')); p.click(); say(...last());
+            /^(x)x*(y)/.exec('x'.repeat(600) + 'yz'); say(RegExp.$1, RegExp.$2, RegExp.lastMatch.length, RegExp.rightContext);
+            RegExp.$1 = 'other'; RegExp.input = 7; say(RegExp.$1, RegExp.input, typeof RegExp.input);
+            /(o)/y.test('ok'); say(RegExp.$1, RegExp.input, Object.keys(RegExp).length);
+        </script>"#,
+    );
+    let log: Vec<_> = page.log.iter().map(|line| &line[5..]).collect();
+    assert_eq!(
+        log,
+        [
+            "none||||||||",
+            "12.34|12|34||34|Browser | (old)|Browser 12.34 (old)",
+            "12.34|34|Browser | (old)|Browser 12.34 (old)",
+            "b|||||a|c|abc",
+            "tw|w|||w|one |o|one two",
+            "tw|t|w||w|one |o|one two",
+            "e|e|||e|on| two|one two",
+            ",|,|||,|one|two|one,two",
+            "true|true|true",
+            "w|true",
+            ",|,|||,|one|two|one,two",
+            "ne|n|e||e|o||one",
+            "click|cl|ick||ick|a ||a click",
+            "x|y|601|z",
+            "x|7|string",
+            "o|ok|0",
         ]
     );
 }

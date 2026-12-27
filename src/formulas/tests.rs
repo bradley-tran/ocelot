@@ -387,6 +387,13 @@ fn formulas_of_libraries_are_there_once() {
         </mjx-assistive-mml></mjx-container>, and"
     );
     assert_eq!(shown(&old), "so 1/2 + x, and");
+    // The second version of MathJax.
+    let older = format!(
+        "<style>.MJX_Assistive_MathML {{ position: absolute !important; clip: rect(1px,1px,1px,1px); padding: 1px 0 0 !important; height: 1px !important; width: 1px !important; overflow: hidden !important; display: block !important }}</style>\
+        so <span data-mathml=MathML><nobr>1 2</nobr><span class=MJX_Assistive_MathML><math>{math}</math></span></span>, and \
+        <span data-mathml=MathML><nobr>3</nobr></span>"
+    );
+    assert_eq!(shown(&older), "so 1/2 + x, and 3");
     let new = "so <mjx-container><mjx-math data-latex='\\frac 12'>1 2</mjx-math></mjx-container>, and \
         <mjx-container><mjx-math>3</mjx-math></mjx-container>";
     assert_eq!(shown(new), "so 1/2, and 3");

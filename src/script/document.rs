@@ -31,6 +31,7 @@ use crate::dom::{DRAWN, around, attr, inside, tag};
 use crate::drawing::{Drawings, Memory, scale_in};
 use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
+use crate::formulas;
 use crate::page::{NO_TRANSITIONS, guarded, lay_out, viewport};
 use crate::paint::{self, Ground, Painting, Scripted};
 use crate::reading::Reading;
@@ -620,8 +621,13 @@ impl Document {
     }
 
     /// Whether a search from the first node may come across the second one. What is inside a shadow
-    /// tree is only found from there.
+    /// tree is only found from there. Formulas that are written out already are not found at all, because
+    /// MathJax would try to draw them.
     fn may_find(&self, from: NodeId, found: NodeId) -> bool {
+        let node = self.doc.get_node(found);
+        if node.is_some_and(|node| attr(node, formulas::WRITTEN).is_some()) {
+            return false;
+        }
         let is_shadow = self
             .doc
             .get_node(from)

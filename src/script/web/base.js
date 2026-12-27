@@ -329,20 +329,55 @@ const isAnchored = ({ source, flags }) => {
   return true;
 };
 const { exec } = RegExp.prototype;
+/** The last match of the page's own scripts. Its parts are only read again when a script asks for them. */
+const last = { pattern: null, text: "", input: "", start: 0, parts: null };
 hide(RegExp.prototype, {
-  /**
-   * The engine looks for a match everywhere in the text, even if there can only be one at the start.
-   * Programs that take a long text apart from the front would take forever because of that.
-   */
+  /** All other functions that look for a pattern call this one. */
   exec(text) {
-    if (typeof text !== "string" || text.length < 500) return exec.call(this, text);
-    let twin = this[ANCHORED];
-    if (twin === undefined) {
-      twin = isAnchored(this) ? new RegExp(this.source, `${this.flags}y`) : null;
-      if (Object.isExtensible(this)) hide(this, { [ANCHORED]: twin });
+    let pattern = this;
+    // The engine looks for a match everywhere in the text, even if there can only be one at the start.
+    // Programs that take a long text apart from the front would take forever because of that.
+    if (typeof text === "string" && text.length >= 500) {
+      let twin = this[ANCHORED];
+      if (twin === undefined) {
+        twin = isAnchored(this) ? new RegExp(this.source, `${this.flags}y`) : null;
+        if (Object.isExtensible(this)) hide(this, { [ANCHORED]: twin });
+      }
+      if (twin) {
+        twin.lastIndex = 0;
+        pattern = twin;
+      }
     }
-    if (!twin) return exec.call(this, text);
-    twin.lastIndex = 0;
-    return exec.call(twin, text);
+    const found = exec.call(pattern, text);
+    if (found !== null && host.is_page_asking()) {
+      last.pattern = pattern;
+      last.text = last.input = found.input;
+      last.start = found.index;
+      last.parts = null;
+    }
+    return found;
   },
 });
+const lastParts = () => {
+  if (!last.parts && last.pattern) {
+    const again = new RegExp(last.pattern.source, `${last.pattern.flags.replace(/[gy]/g, "")}y`);
+    again.lastIndex = last.start;
+    last.parts = exec.call(again, last.text);
+  }
+  return last.parts ?? [""];
+};
+/** Old scripts read the last match like this, for example to find out which browser it is. */
+const LAST_MATCH = {
+  lastMatch: ["$&", () => lastParts()[0]],
+  lastParen: ["$+", () => (lastParts().length > 1 ? lastParts().at(-1) : "")],
+  leftContext: ["$`", () => last.text.slice(0, last.start)],
+  rightContext: ["$'", () => last.text.slice(last.start + lastParts()[0].length)],
+};
+for (let i = 1; i <= 9; i++) LAST_MATCH[`$${i}`] = [`$${i}`, () => lastParts()[i]];
+for (const [name, [sign, read]] of Object.entries(LAST_MATCH)) {
+  const get = () => read() ?? "";
+  for (const key of [name, sign]) Object.defineProperty(RegExp, key, { get, configurable: true });
+}
+for (const key of ["input", "$_"]) {
+  Object.defineProperty(RegExp, key, { get: () => last.input, set: (value) => { last.input = String(value); }, configurable: true });
+}

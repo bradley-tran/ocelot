@@ -13,7 +13,7 @@ mod tex;
 use blitz_dom::{BaseDocument, Node, NodeData, NodeId};
 
 use crate::dom::{attr, tag};
-pub use in_text::{are_drawn, write_in_text};
+pub use in_text::{WRITTEN, are_drawn, write_in_text};
 
 /// How much holds a part of a formula together. What comes later needs parentheses earlier.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -255,6 +255,27 @@ pub fn drawn(doc: &BaseDocument, container: &Node) -> Option<String> {
     }
     let formula = bare(formula?);
     (!formula.is_empty()).then(|| readable(formula))
+}
+
+/// The formula of a preview that the second version of MathJax draws until it is done, which can take ten
+/// seconds. The TeX is in a script after it.
+pub fn previewed(doc: &BaseDocument, preview: &Node) -> Option<String> {
+    let nodes =
+        |ids: &[NodeId]| -> Vec<_> { ids.iter().filter_map(|id| doc.get_node(*id)).collect() };
+    let class = |node| attr(node, "class").unwrap_or_default();
+    if class(preview) != "MathJax_Preview" {
+        return None;
+    }
+    let inner = nodes(&preview.children);
+    inner
+        .iter()
+        .find(|node| class(node).starts_with("MJXp-math"))?;
+    let siblings = nodes(&doc.get_node(preview.parent?)?.children);
+    let mut after = siblings.iter().skip_while(|node| node.id != preview.id);
+    let script = after.find(|node| tag(node) == "script")?;
+    attr(script, "type")?
+        .starts_with("math/tex")
+        .then(|| readable(bare(&script.text_content())))
 }
 
 /// The formula that a picture shows, if it is one and the page says which.

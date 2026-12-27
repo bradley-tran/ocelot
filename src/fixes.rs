@@ -196,6 +196,10 @@ fn said(doc: &BaseDocument, has_pictures: bool) -> Said {
             if let Some(text) = formulas::drawn(doc, node) {
                 formulas.insert(node.id, text);
             }
+        } else if tag(node) == "span" {
+            if let Some(text) = formulas::previewed(doc, node) {
+                formulas.insert(node.id, text);
+            }
         } else if tag(node) == "img" {
             // Where there are pictures, one that stands for a sign is drawn or has its text in the same place.
             let sign = attr(node, "alt").map(str::trim).filter(|text| {
@@ -226,7 +230,7 @@ fn mark_said(doc: &mut BaseDocument, marks: &HashMap<(NodeId, &'static str), Str
     let mut wrong = Vec::new();
     for node in inside(doc, doc.root_node().id) {
         // All elements in formulas that can have a mark start with this letter, apart from one.
-        if !tag(node).starts_with('m') && !matches!(tag(node), "img" | "semantics") {
+        if !tag(node).starts_with('m') && !matches!(tag(node), "img" | "semantics" | "span") {
             continue;
         }
         for name in [SAID, AROUND, ROWS, CELL] {

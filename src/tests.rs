@@ -22,7 +22,7 @@ mod wide;
 pub fn open(html: &str, cols: usize) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
     let url = Url::parse("https://example.com/dir/page").unwrap();
-    let mut doc = page::parse(&html.into(), cols, 40, Some(url.to_string()), None, "");
+    let mut doc = page::parse_still(&html.into(), cols, 40, Some(url.to_string()), None, "");
     doc.resolve_at_time_origin();
     Page::new(url, doc, cols).unwrap()
 }
@@ -318,7 +318,7 @@ fn areas_stay_as_they_are_if_opening_them_would_not_help() {
     assert_eq!(page.len(), 60);
     // Code often ends with an empty line, for which there is no room.
     let html = app("", "<pre style='overflow: auto'>one\ntwo\n\n</pre>");
-    let mut page = page::parse(&html.into(), 20, 40, None, None, "");
+    let mut page = page::parse_still(&html.into(), 20, 40, None, None, "");
     page.resolve_at_time_origin();
     assert!(Unfolded::new(&mut page, &FrameRows::new()).areas.is_empty());
     for (css, body, expected) in [
@@ -2181,7 +2181,7 @@ fn pages_are_never_hidden_as_a_whole() {
 #[test]
 fn pages_without_scripts_have_no_transitions() {
     let html = "<style>* { transition: all 1s !important }</style><p id=a>1";
-    let mut doc = page::parse(&html.to_owned().into(), 40, 40, None, None, "");
+    let mut doc = page::parse_still(&html.to_owned().into(), 40, 40, None, None, "");
     doc.resolve_at_time_origin();
     let node = doc.get_element_by_id("a").unwrap();
     assert_eq!(doc.resolved_style_value(node, "transition-duration"), "0s");

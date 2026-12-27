@@ -10,10 +10,10 @@ mod library;
 mod tests;
 mod tex;
 
-use blitz_dom::{BaseDocument, Node, NodeData};
+use blitz_dom::{BaseDocument, Node, NodeData, NodeId};
 
 use crate::dom::{attr, tag};
-pub use in_text::write_in_text;
+pub use in_text::{are_drawn, write_in_text};
 
 /// How much holds a part of a formula together. What comes later needs parentheses earlier.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,6 +56,72 @@ enum Kind {
 /// The text of a space that is wide enough to keep two formulas apart.
 const GAP: &str = " \u{a0} ";
 
+/// Where a column has its text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Center,
+}
+
+impl Side {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Center => "center",
+        }
+    }
+}
+
+/// Formulas below each other. They can have columns, for example to line up at the equals sign.
+pub struct Rows {
+    pub cells: Vec<Vec<String>>,
+    /// The sides of the columns. After the last one, they start again.
+    sides: Vec<Side>,
+}
+
+impl Rows {
+    /// The text without columns, with a line for each row.
+    pub fn text(&self) -> String {
+        lines(&self.cells, " ").join("\n")
+    }
+
+    pub fn side(&self, column: usize) -> Side {
+        let sides = self.sides.iter().cycle();
+        sides.copied().nth(column).unwrap_or(Side::Center)
+    }
+}
+
+impl From<&str> for Rows {
+    fn from(text: &str) -> Self {
+        Self {
+            cells: vec![vec![text.to_owned()]],
+            sides: Vec::new(),
+        }
+    }
+}
+
+/// The columns that have a text in any row.
+fn shown_columns(rows: &[Vec<String>]) -> Vec<usize> {
+    let count = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let is_shown = |column: &usize| {
+        let mut cells = rows.iter().filter_map(|row| row.get(*column));
+        cells.any(|cell| !cell.is_empty())
+    };
+    (0..count).filter(is_shown).collect()
+}
+
+/// Puts the cells of each row into one text.
+fn lines(rows: &[Vec<String>], gap: &str) -> Vec<String> {
+    let line = |row: &Vec<String>| {
+        let cells = row.iter().map(String::as_str);
+        let cells: Vec<_> = cells.filter(|cell| !cell.is_empty()).collect();
+        cells.join(gap)
+    };
+    rows.iter().map(line).collect()
+}
+
 struct Term {
     text: String,
     bond: Bond,
@@ -81,18 +147,100 @@ impl Term {
 /// The text for a `math` element.
 pub fn written(doc: &BaseDocument, math: &Node) -> String {
     let writer = Writer { doc };
-    // Equations below each other are a table that has everything in it.
-    let mut only = math;
-    while let [part] = writer.parts(only)[..]
-        && is_group(part)
-    {
-        only = part;
+    match writer.only_table(math) {
+        Some((_, table)) => lines(&writer.rows(table, false), " ").join("\n"),
+        None => writer.group(math, false).text,
     }
-    let lines = match writer.parts(only)[..] {
-        [table] if tag(table) == "mtable" => writer.rows(table, false),
-        _ => vec![writer.group(math, false).text],
+}
+
+/// A formula with rows that line up. The page's own elements are its table.
+pub struct Aligned {
+    /// The formula, and the elements in it that only hold the table.
+    pub around: Vec<NodeId>,
+    pub table: NodeId,
+    pub cells: Vec<Cell>,
+}
+
+pub struct Cell {
+    pub node: NodeId,
+    /// Nothing if the cell has its text already.
+    pub text: Option<String>,
+    /// Words that say how it is set, for the styles in `page.rs`.
+    pub manner: String,
+}
+
+impl Cell {
+    /// One that is not shown.
+    fn gone(node: &Node) -> Self {
+        Self {
+            node: node.id,
+            text: None,
+            manner: "gone".to_owned(),
+        }
+    }
+}
+
+/// The table for a `math` element that has equations below each other.
+pub fn aligned(doc: &BaseDocument, math: &Node) -> Option<Aligned> {
+    let writer = Writer { doc };
+    let (around, table) = writer.only_table(math)?;
+    let texts = writer.rows(table, false);
+    let columns = shown_columns(&texts);
+    // Older versions of KaTeX say nothing about sides.
+    let tex_sides = writer.annotated(math).and_then(|tex| tex::sides(&tex));
+    let tex_sides = Rows {
+        cells: Vec::new(),
+        sides: tex_sides.unwrap_or_default(),
     };
-    lines.join("\n")
+    if texts.len() < 2 || columns.len() < 2 {
+        return None;
+    }
+    let mut cells = Vec::new();
+    for row in writer.parts(table) {
+        let parts = writer.parts(row);
+        let (numbers, parts) = parts.split_at(numbers_in(row).min(parts.len()));
+        cells.extend(numbers.iter().map(|number| Cell::gone(number)));
+        let side = |column: usize| match parts.get(column) {
+            Some(cell) => writer
+                .side(table, row, cell, column)
+                .unwrap_or_else(|| tex_sides.side(column)),
+            None => Side::Center,
+        };
+        for (column, cell) in parts.iter().enumerate() {
+            let Some(place) = columns.iter().position(|it| *it == column) else {
+                cells.push(Cell::gone(cell));
+                continue;
+            };
+            let before = place.checked_sub(1).map(|before| side(columns[before]));
+            let gap = match (before, side(column)) {
+                (None, _) => "",
+                // This is one equation.
+                (Some(Side::Right), Side::Left | Side::Center) => " near",
+                (Some(Side::Center), Side::Left) => " near",
+                _ => " far",
+            };
+            let last = if place + 1 == columns.len() {
+                " last"
+            } else {
+                ""
+            };
+            cells.push(Cell {
+                node: cell.id,
+                text: (!writer.parts(cell).is_empty()).then(|| writer.cell(cell, false)),
+                manner: format!("{}{gap}{last}", side(column).name()),
+            });
+        }
+    }
+    Some(Aligned {
+        around,
+        table: table.id,
+        cells,
+    })
+}
+
+/// How many cells of a row have the number of the equation and nothing of it.
+fn numbers_in(row: &Node) -> usize {
+    usize::from(tag(row) == "mlabeledtr")
 }
 
 /// The formula that MathJax has drawn in an element, if it says so and has not added it as a `math` element.
@@ -332,8 +480,8 @@ impl<'a> Writer<'a> {
                 Term::new(format!("{open}{inner}{close}"), Bond::Single, Kind::Operand)
             }
             ("mtable", _) => {
-                let rows = self.rows(node, is_small);
-                Term::new(rows.join("; "), Bond::Sum, Kind::Operand)
+                let rows = lines(&self.rows(node, is_small), " ").join("; ");
+                Term::new(rows, Bond::Sum, Kind::Operand)
             }
             ("mphantom" | "none" | "mprescripts" | "annotation" | "annotation-xml", _) => return,
             _ => Term::new(self.text(node).trim(), Bond::Sum, Kind::Operand),
@@ -341,15 +489,84 @@ impl<'a> Writer<'a> {
         terms.push(term);
     }
 
-    fn rows(&self, table: &'a Node, is_small: bool) -> Vec<String> {
+    /// The table that is all there is in a formula, and what is around it.
+    fn only_table(&self, math: &'a Node) -> Option<(Vec<NodeId>, &'a Node)> {
+        let mut around = vec![math.id];
+        let mut only = math;
+        loop {
+            let [part] = self.parts(only)[..] else {
+                return None;
+            };
+            if tag(part) == "mtable" {
+                return Some((around, part));
+            }
+            is_group(part).then_some(())?;
+            around.push(part.id);
+            only = part;
+        }
+    }
+
+    /// The text of the cells in the rows of a table that are not empty.
+    fn rows(&self, table: &'a Node, is_small: bool) -> Vec<Vec<String>> {
         let rows = self.parts(table).into_iter().map(|row| {
-            // The first cell of such a row is the number of the equation.
-            let start = usize::from(tag(row) == "mlabeledtr");
-            let cells = self.parts(row).into_iter().skip(start);
-            let cells = cells.map(|cell| self.inside(cell, is_small).text);
-            cells.collect::<Vec<_>>().join(" ").trim().to_owned()
+            let cells = self.parts(row).into_iter().skip(numbers_in(row));
+            cells.map(|cell| self.cell(cell, is_small)).collect()
         });
-        rows.filter(|row| !row.is_empty()).collect()
+        let is_empty = |row: &Vec<String>| row.iter().all(String::is_empty);
+        rows.filter(|row| !is_empty(row)).collect()
+    }
+
+    fn cell(&self, cell: &'a Node, is_small: bool) -> String {
+        if self.parts(cell).is_empty() {
+            // It is written out already, see `in_text.rs`.
+            return self.text(cell);
+        }
+        self.inside(cell, is_small).text
+    }
+
+    /// The side of a cell. Every program that writes formulas has another way to say it.
+    fn side(&self, table: &Node, row: &Node, cell: &Node, column: usize) -> Option<Side> {
+        let named = |names: &str| match names {
+            "left" => Some(Side::Left),
+            "right" => Some(Side::Right),
+            "center" => Some(Side::Center),
+            _ => None,
+        };
+        let listed = |node: &Node, column: usize| {
+            let names: Vec<_> = attr(node, "columnalign")?.split_whitespace().collect();
+            // The last one is for all others.
+            named(names.get(column).or(names.last())?)
+        };
+        let styled = || {
+            let (_, style) = attr(cell, "style")?.split_once("text-align:")?;
+            named(style.split(';').next()?.trim())
+        };
+        let classed = || {
+            let mut names = attr(cell, "class")?.split_whitespace();
+            names.find_map(|name| match name {
+                // On Wikipedia, and with Temml.
+                "mwe-math-columnalign-l" | "tml-left" => Some(Side::Left),
+                "mwe-math-columnalign-r" | "tml-right" => Some(Side::Right),
+                _ => None,
+            })
+        };
+        let side = listed(cell, 0).or_else(styled).or_else(classed);
+        let side = side.or_else(|| listed(row, column));
+        side.or_else(|| listed(table, column))
+    }
+
+    /// The TeX that a formula was made from, if it says so.
+    fn annotated(&self, math: &Node) -> Option<String> {
+        let parts = self.parts(math);
+        let [semantics] = parts[..] else {
+            return None;
+        };
+        let mut children = semantics.children.iter();
+        let tex = children.find_map(|id| {
+            let child = self.doc.get_node(*id)?;
+            (attr(child, "encoding") == Some("application/x-tex")).then_some(child)
+        })?;
+        Some(self.text(tex))
     }
 
     fn text(&self, node: &'a Node) -> String {

@@ -4,7 +4,7 @@ use crate::page;
 
 pub fn page(url: &str, html: &str, cols: usize) -> Page {
     let base = Some(url.to_owned());
-    let mut doc = page::parse(&html.to_owned().into(), cols, 9, base, None, "");
+    let mut doc = page::parse_still(&html.to_owned().into(), cols, 9, base, None, "");
     doc.resolve_at_time_origin();
     Page::new(Url::parse(url).unwrap(), doc, cols).unwrap()
 }

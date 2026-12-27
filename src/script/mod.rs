@@ -29,6 +29,7 @@ use rquickjs::{ArrayBuffer, Ctx, IntoJs, Result as JsResult, Value};
 use url::Url;
 
 use crate::dom::plain_text;
+use crate::formulas;
 use crate::page;
 use crate::paint::Ground;
 use crate::wire::{self, Focus, FromPage, Stored, ToPage, View, Window};
@@ -95,14 +96,18 @@ pub fn run(
     let shared = Rc::new(Shared::new(base, charset, Some(PATIENCE), outbox, inbox));
     let resources = Arc::new(Resources(shared.outbox.clone()));
     let doc = page::guarded(|| {
-        page::parse(
+        let mut doc = page::parse(
             &start.markup,
             start.cols,
             start.rows,
             Some(start.url.clone()),
             Some(resources),
             &start.hiding,
-        )
+        );
+        if !formulas::are_drawn(&doc) {
+            formulas::write_in_text(&mut doc);
+        }
+        doc
     })?;
     let ground = Ground {
         cols: start.cols,

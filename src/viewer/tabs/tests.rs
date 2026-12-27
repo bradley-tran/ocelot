@@ -1116,7 +1116,8 @@ fn with_titles(cols: u16, rows: u16, titles: &[&str]) -> Viewer {
         let url = Url::parse("https://www.a.test/page").unwrap();
         let html = format!("<title>{title}</title><p>text");
         let base = Some(url.to_string());
-        let mut doc = crate::page::parse(&html.into(), cols.into(), rows.into(), base, None, "");
+        let mut doc =
+            crate::page::parse_still(&html.into(), cols.into(), rows.into(), base, None, "");
         doc.resolve_at_time_origin();
         let page = Page::new(url, doc, cols.into()).unwrap();
         viewer.tab.take_in(page, Target::New);

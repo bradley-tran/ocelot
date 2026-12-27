@@ -1,5 +1,5 @@
 use super::tex;
-use crate::tests::render;
+use crate::tests::{open, render};
 
 /// Elements as `mfrac( mi:x mn:2 )`, separated by spaces. An underscore is a space in a text.
 fn markup(short: &str) -> String {
@@ -205,15 +205,169 @@ fn tables_are_rows_of_a_matrix_or_equations_below_each_other() {
         let table = markup(&format!("mrow( {table} )"));
         format!("so <math {attributes}>{table}</math> and")
     };
-    assert_eq!(shown(&html("")), "so 1 2\n= 4 and");
-    let text = shown(&html("display=block"));
-    let lines: Vec<_> = text.lines().collect();
-    assert_eq!(lines[0], "so");
-    assert!(lines[1].starts_with("   ") && lines[1].trim() == "1 2");
-    assert!(lines[2].starts_with("   ") && lines[2].trim() == "= 4");
-    assert_eq!(lines[3], "and");
+    assert_eq!(shown(&html("")), "so\n1    2\n    = 4\nand");
+    let indent = " ".repeat(47);
+    assert_eq!(
+        shown(&html("display=block")),
+        format!("so\n{indent}1    2\n{indent}    = 4\nand")
+    );
     let numbered = "mtable( mlabeledtr( mtd( mtext:(1) ) mtd( mi:x mo:= mn:1 ) ) )";
     assert_written(&[(numbered, "x = 1")]);
+}
+
+/// Two equations with something else that says on which side their cells are.
+fn equations(table: &str, row: &str, [left, right]: [&str; 2]) -> String {
+    let row = |cells: [&str; 2]| {
+        let [first, second] = cells.map(markup);
+        format!("<mtr {row}><mtd {left}>{first}</mtd><mtd {right}>{second}</mtd></mtr>")
+    };
+    let rows = [
+        row(["mi:x mo:+ mi:y", "mo:= mn:1"]),
+        row(["mi:z", "mo:< mn:22"]),
+    ];
+    format!("<math><mtable {table}>{}</mtable></math>", rows.concat())
+}
+
+#[test]
+fn equations_line_up() {
+    let lined_up = "x + y = 1\n    z < 22";
+    for (table, row, cells) in [
+        ("columnalign='right left'", "", ["", ""]),
+        ("columnalign=left", "columnalign='right left'", ["", ""]),
+        ("", "", ["columnalign=right", "columnalign=left"]),
+        (
+            "",
+            "",
+            [
+                "style='text-align: right'",
+                "style='padding: 0; text-align:left;'",
+            ],
+        ),
+        (
+            "",
+            "",
+            [
+                "class='mwe-math-columnalign-r'",
+                "class='x mwe-math-columnalign-l'",
+            ],
+        ),
+        ("", "", ["class=tml-right", "class=tml-left"]),
+    ] {
+        assert_eq!(
+            shown(&equations(table, row, cells)),
+            lined_up,
+            "{table} {row} {cells:?}"
+        );
+    }
+    // With an older KaTeX, only the TeX says it.
+    let with_tex = |tex: &str| {
+        let equations = equations("", "", ["", ""]);
+        let table = equations.replace("<math>", "<math><semantics>");
+        let tex = format!(
+            r"<annotation encoding='application/x-other'>\begin{{array}}{{ll}}</annotation>
+            <annotation encoding='application/x-tex'>{tex}</annotation></semantics>"
+        );
+        shown(&table.replace("</math>", &format!("{tex}</math>")))
+    };
+    assert_eq!(
+        with_tex(r"\begin{aligned}x + y &amp;= 1\foo\end{aligned}"),
+        lined_up
+    );
+    assert_eq!(with_tex(r"\begin{array}[t]{r|l}x"), lined_up);
+    assert_eq!(with_tex(r"\begin{alignedat}{2}x"), lined_up);
+    assert_eq!(with_tex("x"), "x + y    = 1\n  z     < 22");
+    // The last side is for the others as well.
+    let text = shown(&equations("columnalign=right", "", ["", ""]));
+    assert_eq!(text, "x + y    = 1\n    z   < 22");
+    let text = shown(&equations("", "", ["", ""]));
+    assert_eq!(text, "x + y    = 1\n  z     < 22");
+}
+
+#[test]
+fn only_the_equations_are_shown() {
+    let cells = "mtd( ) mtd( mi:a mo:+ mi:b ) mtd( mo:= mi:c ) mtd( )";
+    let table = format!(
+        "mtable.columnalign=left_right_left( mlabeledtr( mtd( mtext:(1) ) {cells} ) mlabeledtr( mtd( ) {cells} ) )"
+    );
+    let table = markup(&table).replace("left_right_left", "'left right left'");
+    let html = format!(
+        "<style>
+            mtd {{ display: table-cell; padding: 20px; width: 300px }}
+            math {{ display: inline-block }}
+        </style>\
+        <math><semantics><mstyle><mrow>{table}</mrow></mstyle><annotation>TeX</annotation></semantics></math>"
+    );
+    assert_eq!(shown(&html), "a + b = c\na + b = c");
+    let html = format!("so {html}, and").replace("</style>", "</style>so ");
+    assert_eq!(shown(&html[3..]), "so\na + b = c\na + b = c\n, and");
+    // One row is a part of its sentence.
+    let row = markup("mtr( mtd( mi:a ) mtd( mo:= mi:b ) )");
+    let html = format!("so <math><mtable>{row}</mtable></math>, and");
+    assert_eq!(shown(&html), "so a = b, and");
+}
+
+#[test]
+fn equations_line_up_if_there_is_space() {
+    let html = |first: &str| {
+        let row = |first: &str, second: &str| {
+            markup(&format!(
+                "mtr( mtd( mi:{first} ) mtd( mo:= mtext:{second} ) )"
+            ))
+        };
+        let rows = row(first, "one_two_three_four_five_six") + &row("a", "b");
+        format!("<math><mtable columnalign='right left'>{rows}</mtable></math>")
+    };
+    let lines = |html: &str, cols: usize| -> Vec<String> {
+        let text = render(html, cols).to_text();
+        let lines = text.lines().filter(|line| !line.is_empty());
+        lines
+            .map(|line| line.trim_end().replace('\u{a0}', " "))
+            .collect()
+    };
+    assert_eq!(
+        lines(&html("abcdef"), 40),
+        ["abcdef = one two three four five six", "     a = b"]
+    );
+    assert_eq!(
+        lines(&html("abcdef"), 25),
+        [
+            "abcdef = one two three",
+            "       four five six",
+            "     a = b"
+        ]
+    );
+    // Only the last column can go on in the next line.
+    let words = ["abc"; 9].join(" ");
+    let spaced = html("abcdef").replace("abcdef", &words);
+    let wrapped = lines(&spaced, 60);
+    assert!(
+        wrapped[0].starts_with(&format!("{words} = one")),
+        "{wrapped:#?}"
+    );
+    // Without enough space for the second column, they are lines of text.
+    let long = lines(&html(&"a".repeat(75)), 100);
+    assert_eq!(long.last().unwrap(), "a = b");
+    assert_eq!(
+        lines(&html("abcdefghijklm"), 25),
+        ["abcdefghijklm = one two", "three four five six", "a = b"]
+    );
+    // Here, the other columns need all of it with their gaps.
+    for (sides, width) in [("right left ", 8 + 4 + 3 * 3), ("center ", 8 + 7 * 3)] {
+        let row = markup("mtr( mtd( mi:a ) mtd( mi:b ) mtd( mi:c ) mtd( mi:d ) )");
+        let row = row.replace("<mtr >", "").replace("</mtr>", "");
+        let row = format!("<mtr>{row}{row}</mtr>");
+        let sides = sides.repeat(4);
+        let html = format!("<math><mtable columnalign='{sides}'>{row}{row}</mtable></math>");
+        let gaps = |cols| lines(&html, cols)[0].matches("   ").count();
+        assert_eq!((gaps(width - 1), gaps(width) > 2), (0, true), "{sides}");
+    }
+    let mut page = open(&html("abcdefghijklm"), 25);
+    page.refit(60, 40, 0).unwrap();
+    let text = page.painting.grid.to_text();
+    assert!(text.contains("\n            a = b"), "{text}");
+    page.refit(25, 40, 0).unwrap();
+    let text = page.painting.grid.to_text();
+    assert!(text.contains("\na = b"), "{text}");
 }
 
 #[test]
@@ -456,6 +610,16 @@ fn tex_can_have_rows() {
         ),
         (r"a \\ b", "a\nb"),
         (r"\begin{matrix} a \\ b \end{matrix}, c", "a; b, c"),
+        (r"\begin{matrix} a \\ b \end{matrix} .", "a\nb."),
+        (
+            r"\begin{split} a \\ b \end{split},\tag{1}",
+            "a\nb, \u{a0} (1)",
+        ),
+        (
+            r"\begin{split} a \\ b \end{split}\tag{1}",
+            "a\nb \u{a0} (1)",
+        ),
+        (r"\begin{split} a \\ b \end{split}\label{x}", "a\nb"),
         (
             r"\begin{array}{cc} a & b \\ \hline c & d \end{array}",
             "a b\nc d",

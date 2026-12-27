@@ -60,10 +60,53 @@ fn formulas_with_their_own_line_have_one() {
         let line = text.lines().find(|line| line.contains("x^2")).unwrap();
         assert!(line.starts_with(&" ".repeat(20)), "{line:?}");
     }
-    let text = html(r"\begin{align}a &= b \\ &= c \tag{4}\end{align}");
-    assert_eq!(lines(&text), ["so", "a = b", "= c   (4)", ", and"]);
-    let text = html(r"\(\begin{aligned}a &= b \\ &= c\end{aligned}\)");
-    assert_eq!(lines(&text), ["so a = b", "= c, and"]);
+}
+
+#[test]
+fn equations_below_each_other_line_up() {
+    let html = |formula: &str| shown(&format!("{LIBRARY}so {formula}"));
+    let indent = " ".repeat(23);
+    assert_eq!(
+        html(r"\begin{align}a + b &= b \\ &= c \tag{4}\end{align}, and"),
+        format!("so\n{indent}a + b = b\n{indent}      = c   (4)\n, and")
+    );
+    let cases = [
+        (
+            r"\begin{aligned}a + b &= b & c &= 1 \\ &= c & d + e &= 2\end{aligned}",
+            "a + b = b       c = 1\n      = c   d + e = 2",
+        ),
+        (
+            r"\begin{eqnarray}a + b & = & b \\ & = & c\end{eqnarray}",
+            "a + b = b\n      = c",
+        ),
+        (
+            r"\begin{array}{l|r}a + b & 1 \\ c & 100\end{array}",
+            "a + b     1\nc       100",
+        ),
+        (
+            r"\begin{array}{cr}a + b & 1 \\ c & 10\end{array}",
+            "a + b    1\n  c     10",
+        ),
+        (r"a + b &= b \\ &= c", "a + b = b\n      = c"),
+        // Nothing to line up.
+        (r"\begin{gather}a + b \\ c\end{gather}", "a + b\nc"),
+        (r"\begin{aligned}a &= b & c\end{aligned}", "a = b c"),
+    ];
+    for (tex, text) in cases {
+        let shown = html(&format!(r"\({tex}\) and"));
+        let shown = shown.strip_prefix("so").unwrap().trim_start();
+        let shown = shown.strip_suffix("and").unwrap().trim_end();
+        assert_eq!(shown, text, "{tex}");
+    }
+    // A mark after them has no line of its own.
+    let after = |rest: &str| {
+        let text = html(&format!(r"\(a &= b \\ &= c\){rest}"));
+        let lines = text.lines().skip(2).map(|line| line.trim().to_owned());
+        lines.collect::<Vec<_>>()
+    };
+    assert_eq!(after(", and"), ["= c,", "and"]);
+    assert_eq!(after("."), ["= c."]);
+    assert_eq!(after(".5"), ["= c", ".5"]);
 }
 
 #[test]

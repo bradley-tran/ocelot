@@ -185,7 +185,8 @@ audio[controls] {
     line-break: anywhere !important;
 }
 /* Text says what these show. It is before a picture, and in a formula. See `fixes.rs`. */
-img[ocelot-said], math[ocelot-said] > *, mjx-container[ocelot-said] > * {
+img[ocelot-said], math[ocelot-said] > *, mjx-container[ocelot-said] > *, mtd[ocelot-said] > *,
+[ocelot-around] > :not([ocelot-around], [ocelot-rows]) {
     display: none !important;
 }
 math {
@@ -194,6 +195,61 @@ math {
 math[display="block"] {
     display: block;
     text-align: center;
+}
+/* Equations below each other line up, for example at the equals sign. */
+[ocelot-around] {
+    display: block !important;
+}
+[ocelot-rows] {
+    display: table !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: auto !important;
+}
+[ocelot-rows] > * {
+    display: table-row !important;
+}
+[ocelot-rows] > * > [ocelot-cell] {
+    display: table-cell !important;
+    padding: 0 !important;
+    width: auto !important;
+    white-space: nowrap !important;
+}
+math[display="block"] [ocelot-rows] {
+    margin: 0 auto !important;
+}
+[ocelot-cell~="left"] {
+    text-align: left !important;
+}
+[ocelot-cell~="right"] {
+    text-align: right !important;
+}
+[ocelot-cell~="center"] {
+    text-align: center !important;
+}
+[ocelot-rows] > * > [ocelot-cell~="near"] {
+    padding-left: 8px !important;
+}
+[ocelot-rows] > * > [ocelot-cell~="far"] {
+    padding-left: 24px !important;
+}
+[ocelot-rows] > * > [ocelot-cell~="last"] {
+    white-space: pre-line !important;
+}
+/* Where there is not enough space for that, they are lines of text. */
+[ocelot-rows="lines"], [ocelot-rows="lines"] > * {
+    display: block !important;
+}
+[ocelot-rows="lines"] > * > [ocelot-cell] {
+    display: inline !important;
+    padding: 0 !important;
+    white-space: pre-line !important;
+}
+[ocelot-rows="lines"] > * > [ocelot-cell]::before {
+    content: " ";
+}
+[ocelot-rows] > * > [ocelot-cell~="gone"] {
+    display: none !important;
 }
 /* Libraries for formulas have them once for the eye and once for programs that read them out. */
 .katex-mathml, mjx-assistive-mml {
@@ -1527,7 +1583,7 @@ impl Loader {
             picture: picture.as_ref().map(|picture| picture.bytes.clone()),
         };
         let mut doc = guarded(|| {
-            parse(
+            parse_still(
                 &markup,
                 cols,
                 rows,
@@ -1972,7 +2028,19 @@ pub fn parse(
     } else {
         HtmlDocument::from_html
     };
-    let mut doc = read(&markup.text, config).into_inner();
+    read(&markup.text, config).into_inner()
+}
+
+/// The same for a page that runs no scripts, which cannot draw the formulas in its text.
+pub fn parse_still(
+    markup: &Markup,
+    cols: usize,
+    rows: usize,
+    base_url: Option<String>,
+    net_provider: Option<Arc<dyn NetProvider>>,
+    hiding: &str,
+) -> BaseDocument {
+    let mut doc = parse(markup, cols, rows, base_url, net_provider, hiding);
     formulas::write_in_text(&mut doc);
     doc
 }

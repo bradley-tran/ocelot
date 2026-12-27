@@ -8,41 +8,69 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use blitz_dom::node::Attribute;
-use blitz_dom::{BaseDocument, LocalName, Node, NodeData, NodeId, QualName, ns};
+use blitz_dom::{BaseDocument, DocumentMutator, LocalName, Node, NodeData, NodeId, QualName, ns};
 
 use super::commands::{braced, command, end};
 use super::library::{Library, Marks};
-use super::tex;
+use super::{Rows, tex};
 use crate::dom::{attr, inside, tag};
 
-/// Writes the formulas in a page's text as the others. This is for a page that has just been read and that
-/// does not run scripts. What is not known stays as it is.
-pub fn write_in_text(doc: &mut BaseDocument) {
-    let mut places = Vec::new();
-    collect(doc, &mut places);
-    if places.is_empty() {
-        return;
-    }
-    let mut has_library = false;
-    let mut scripts = Vec::new();
+/// Whether the scripts of a page draw the formulas in its text, if they run. They need the TeX for that.
+pub fn are_drawn(doc: &BaseDocument) -> bool {
+    // MathJax has these since version 3. Older ones find their settings with `RegExp.$2`, which our engine
+    // does not have, so they never draw anything.
+    const NEWER: [&str; 8] = [
+        "mathjax@3",
+        "mathjax@4",
+        "tex-chtml",
+        "tex-svg",
+        "tex-mml-chtml",
+        "tex-mml-svg",
+        "katex",
+        "KaTeX",
+    ];
+    let (addresses, texts) = library_parts(doc);
+    let mut parts = addresses.iter().chain(&texts);
+    parts.any(|part| NEWER.iter().any(|name| part.contains(name)))
+}
+
+/// The addresses and the texts of scripts that have to do with a library for formulas.
+fn library_parts(doc: &BaseDocument) -> (Vec<String>, Vec<String>) {
+    let (mut addresses, mut texts) = (Vec::new(), Vec::new());
     for node in inside(doc, doc.root_node().id) {
         let address = match tag(node) {
             "script" => attr(node, "src"),
             "link" => attr(node, "href"),
             _ => continue,
         };
-        has_library |= address.is_some_and(names_library);
+        addresses.extend(
+            address
+                .filter(|address| names_library(address))
+                .map(str::to_owned),
+        );
         // Some start the library as soon as it is there.
-        for text in [
-            node.text_content(),
-            attr(node, "onload").unwrap_or_default().to_owned(),
-        ] {
-            if names_library(&text) {
-                has_library = true;
-                scripts.push(text);
-            }
-        }
+        let onload = attr(node, "onload").map(str::to_owned);
+        let parts = [Some(node.text_content()), onload];
+        texts.extend(
+            parts
+                .into_iter()
+                .flatten()
+                .filter(|text| names_library(text)),
+        );
     }
+    (addresses, texts)
+}
+
+/// Writes the formulas in a page's text as the others. This is for a page that has just been read and whose
+/// scripts do not draw them. What is not known stays as it is.
+pub fn write_in_text(doc: &mut BaseDocument) {
+    let mut places = Vec::new();
+    collect(doc, &mut places);
+    if places.is_empty() {
+        return;
+    }
+    let (addresses, scripts) = library_parts(doc);
+    let has_library = !addresses.is_empty() || !scripts.is_empty();
     let mut writer = Writer {
         library: Library::new(scripts.iter().map(String::as_str)),
         has_library,
@@ -279,6 +307,13 @@ fn collect(doc: &BaseDocument, places: &mut Vec<Place>) {
     }
 }
 
+/// The mark that a text starts with, if nothing else comes right after it.
+fn mark(text: &str) -> Option<char> {
+    let mut signs = text.chars();
+    let mark = signs.next().filter(|c| ".,;:".contains(*c))?;
+    signs.next().is_none_or(char::is_whitespace).then_some(mark)
+}
+
 /// The element before a formula that MathJax would empty.
 fn preview(doc: &BaseDocument, script: &Node) -> Option<NodeId> {
     let siblings = &doc.get_node(script.parent?)?.children;
@@ -297,24 +332,24 @@ enum Part {
     Text(String),
     /// A formula that has lines of its own.
     Lines {
-        text: String,
+        rows: Rows,
         is_apart: bool,
     },
 }
 
 impl Part {
-    fn formula(text: String, is_apart: bool) -> Self {
-        if is_apart || text.contains('\n') {
-            Self::Lines { text, is_apart }
+    fn formula(rows: Rows, is_apart: bool) -> Self {
+        if is_apart || rows.cells.len() > 1 {
+            Self::Lines { rows, is_apart }
         } else {
-            Self::Text(text)
+            Self::Text(rows.text())
         }
     }
 }
 
 struct Found {
     place: Range<usize>,
-    formula: String,
+    formula: Rows,
     is_apart: bool,
 }
 
@@ -335,10 +370,10 @@ enum Number {
 }
 
 impl Writer {
-    fn written(&mut self, tex: &str) -> Option<String> {
+    fn written(&mut self, tex: &str) -> Option<Rows> {
         let tex = self.with_numbers(tex, true);
         let tex = self.library.commands.write_out(&tex)?;
-        tex::written(&tex)
+        tex::rows(&tex)
     }
 
     /// Finds the formulas in a text that are known as a whole. Without a library to draw them, only what
@@ -359,14 +394,23 @@ impl Writer {
                 at = text.len() - signs.as_str().len();
                 continue;
             };
-            if let Some(formula) = self.written(inner) {
+            let mut end = at + length;
+            if let Some(mut formula) = self.written(inner) {
+                // The mark after equations within a sentence would have a line of its own.
+                if !is_apart
+                    && let Some(mark) = mark(&text[end..])
+                    && let Some(cell) = formula.cells.last_mut().and_then(|row| row.last_mut())
+                {
+                    cell.push(mark);
+                    end += mark.len_utf8();
+                }
                 found.push(Found {
-                    place: at..at + length,
+                    place: at..end,
                     formula,
                     is_apart,
                 });
             }
-            at += length;
+            at = end;
         }
         found
     }
@@ -512,7 +556,7 @@ impl Writer {
             }
             doc.mutate().remove_and_drop_all_children(preview);
         }
-        let part = Part::formula(formula.unwrap_or_else(|| tex.to_owned()), is_apart);
+        let part = Part::formula(formula.unwrap_or_else(|| Rows::from(tex)), is_apart);
         let node = create(doc, part);
         doc.mutate().insert_nodes_after(script, &[node]);
     }
@@ -601,17 +645,37 @@ fn put(doc: &mut BaseDocument, text: NodeId, parts: Vec<Part>) {
 
 fn create(doc: &mut BaseDocument, part: Part) -> NodeId {
     let mut doc = doc.mutate();
-    let (text, is_apart) = match part {
+    let (rows, is_apart) = match part {
         Part::Text(text) => return doc.create_text_node(&text),
-        Part::Lines { text, is_apart } => (text, is_apart),
+        Part::Lines { rows, is_apart } => (rows, is_apart),
     };
-    let display = Attribute {
-        name: QualName::new(None, ns!(), LocalName::from("display")),
-        value: "block".into(),
+    let inner = if rows.cells.len() > 1 {
+        let table = element(&mut doc, "mtable", None);
+        for texts in &rows.cells {
+            let row = element(&mut doc, "mtr", None);
+            for (column, text) in texts.iter().enumerate() {
+                let side = Some(("columnalign", rows.side(column).name()));
+                let cell = element(&mut doc, "mtd", side);
+                let text = doc.create_text_node(text);
+                doc.append_children(cell, &[text]);
+                doc.append_children(row, &[cell]);
+            }
+            doc.append_children(table, &[row]);
+        }
+        table
+    } else {
+        doc.create_text_node(&rows.text())
     };
-    let name = QualName::new(None, ns!(mathml), LocalName::from("math"));
-    let math = doc.create_element(name, is_apart.then_some(display).into_iter().collect());
-    let text = doc.create_text_node(&text);
-    doc.append_children(math, &[text]);
+    let math = element(&mut doc, "math", is_apart.then_some(("display", "block")));
+    doc.append_children(math, &[inner]);
     math
+}
+
+fn element(doc: &mut DocumentMutator, name: &str, attribute: Option<(&str, &str)>) -> NodeId {
+    let name = QualName::new(None, ns!(mathml), LocalName::from(name));
+    let attribute = attribute.map(|(name, value)| Attribute {
+        name: QualName::new(None, ns!(), LocalName::from(name)),
+        value: value.into(),
+    });
+    doc.create_element(name, attribute.into_iter().collect())
 }

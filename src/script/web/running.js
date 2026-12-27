@@ -90,16 +90,16 @@ const start = async () => {
   for (const el of all) if (host.attr(el[ID], "type") === "importmap") { el[HAS_RUN] = true; addImports(el); }
   for (const id of host.find_all(document[ID], "[id]")) nameGlobally(host.attr(id, "id"));
   if (host.find_all(document[ID], "[ontransitionend]").length) listen(document, "transitionend");
-  const first = [], last = [], whenever = [];
+  const first = [], last = [];
   for (const el of all) {
     if (el[HAS_RUN]) continue;
     const type = typeOf(el), src = host.attr(el[ID], "src") ?? null;
     if (!type || (type === "classic" && el.hasAttribute("nomodule"))) continue;
     el[HAS_RUN] = true;
-    const job = { el, type, src, code: type === "classic" && src !== null ? load(address(src), charsetOf(el)) : null, module: type === "module" ? startModule(el) : null };
+    const isAsync = el.hasAttribute("async") && (src !== null || type === "module");
+    const job = { el, type, src, isAsync, code: type === "classic" && src !== null ? load(address(src), charsetOf(el)) : null, module: type === "module" ? startModule(el) : null };
     job.code?.catch(() => {});
-    if (el.hasAttribute("async") && (src !== null || type === "module")) whenever.push(job);
-    else if (type === "module" || (src !== null && el.hasAttribute("defer"))) last.push(job);
+    if (!isAsync && (type === "module" || (src !== null && el.hasAttribute("defer")))) last.push(job);
     else first.push(job);
   }
   for (const id of host.special(document[ID])) {
@@ -125,15 +125,23 @@ const start = async () => {
     check();
   }));
   host.start_layout();
-  const extra = Promise.all(whenever.map(run));
-  for (const job of first) await run(job);
+  // These can run as soon as they have arrived. But until then, a browser runs what comes after them, up to
+  // the next script that it has to wait for, and pages rely on that.
+  const extra = [], waiting = [];
+  const startWaiting = () => extra.push(...waiting.splice(0).map(run));
+  for (const job of first) {
+    if (job.isAsync) { waiting.push(job); continue; }
+    if (job.src !== null) startWaiting();
+    await run(job);
+  }
+  startWaiting();
   changeReadiness("interactive");
   for (const job of last) await within6s(run(job));
   await nextTurn();
   dispatch(document, new Event("DOMContentLoaded", { bubbles: true }));
   host.advance("read");
   await nextTurn();
-  await within6s(extra);
+  await within6s(Promise.all(extra));
   await within6s(new Promise((resolve) => {
     const check = () => { if (awaitedParts.size) setTimer(check, 50, false, []); else resolve(); };
     check();

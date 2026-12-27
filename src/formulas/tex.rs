@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 
 use super::commands::{braced, command};
 use super::{
-    Bond, GAP, Kind, Term, fraction, join, one_above_the_other, root, split_base, token,
-    with_scripts, words,
+    Bond, GAP, Kind, Rows, Side, Term, fraction, join, lines, one_above_the_other, root,
+    split_base, token, with_scripts, words,
 };
 use crate::cell_font::char_width;
 
@@ -69,6 +69,11 @@ static KNOWN_SIGNS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
 /// The text for a formula. Gives nothing if there is anything that is not known, because the rest could say
 /// something else.
 pub fn written(tex: &str) -> Option<String> {
+    Some(rows(tex)?.text())
+}
+
+/// The same with its rows and columns, if there are more than one.
+pub fn rows(tex: &str) -> Option<Rows> {
     let mut reader = Reader {
         rest: tex,
         depth: 0,
@@ -76,14 +81,41 @@ pub fn written(tex: &str) -> Option<String> {
     // Equations below each other can be everything there is.
     let mut table = reader;
     if table.next() == Some(Token::Command("begin"))
-        && let Some(Table { sides, rows }) = table.environment(false)
-        && sides == ["", ""]
-        && table.is_at_end()
+        && let Some(Table {
+            around: ["", ""],
+            mut rows,
+            ..
+        }) = table.environment(false)
     {
-        return Some(rows.join("\n"));
+        // A mark after them, or their number, belongs to the last one.
+        let rest = table.rest.trim_start();
+        let after = rest.trim_start_matches(['.', ',', ';']).trim_start();
+        let is_mark = after.is_empty()
+            || ["\\tag", "\\label"]
+                .iter()
+                .any(|name| after.starts_with(name));
+        if is_mark && let Some(cell) = rows.cells.last_mut().and_then(|row| row.last_mut()) {
+            let mark = table.rows(false)?.concat().concat();
+            if rest.starts_with('\\') && !mark.is_empty() {
+                cell.push_str(GAP);
+            }
+            cell.push_str(&mark);
+        }
+        if table.is_at_end() {
+            return Some(rows);
+        }
     }
-    let rows = reader.rows(false, " ")?;
-    reader.is_at_end().then(|| rows.join("\n"))
+    let cells = reader.rows(false)?;
+    let sides = vec![Side::Right, Side::Left];
+    reader.is_at_end().then_some(Rows { cells, sides })
+}
+
+/// The sides of the columns of the first table in a formula.
+pub fn sides(tex: &str) -> Option<Vec<Side>> {
+    let (_, rest) = tex.split_once("\\begin")?;
+    let mut reader = Reader { rest, depth: 0 };
+    let name = reader.raw()?;
+    reader.sides(name.trim_end_matches('*'))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,8 +147,8 @@ struct Manner {
 
 struct Table {
     /// What is on the left and on the right of it.
-    sides: [&'static str; 2],
-    rows: Vec<String>,
+    around: [&'static str; 2],
+    rows: Rows,
 }
 
 #[derive(Clone, Copy)]
@@ -162,20 +194,16 @@ impl<'a> Reader<'a> {
         part
     }
 
-    /// The text of the rows that are here, up to the end of the table.
-    fn rows(&mut self, is_small: bool, gap: &str) -> Option<Vec<String>> {
+    /// The text of the cells in the rows that are here, up to the end of the table.
+    fn rows(&mut self, is_small: bool) -> Option<Vec<Vec<String>>> {
         let manner = Manner {
             is_small,
             has_names: false,
         };
-        let mut rows = vec![String::new()];
+        let mut rows = vec![Vec::new()];
         loop {
             let cell = join(self.list(manner, End::Cell)?, is_small).text;
-            let row = rows.last_mut()?;
-            if !row.is_empty() && !cell.is_empty() {
-                row.push_str(gap);
-            }
-            row.push_str(&cell);
+            rows.last_mut()?.push(cell);
             let before = *self;
             match self.next() {
                 Some(Token::Char('&')) => {}
@@ -184,11 +212,11 @@ impl<'a> Reader<'a> {
                     if self.rest.starts_with('[') {
                         self.rest = self.rest.split_once(']')?.1;
                     }
-                    rows.push(String::new());
+                    rows.push(Vec::new());
                 }
                 _ => {
                     *self = before;
-                    rows.retain(|row| !row.is_empty());
+                    rows.retain(|row| row.iter().any(|cell| !cell.is_empty()));
                     return Some(rows);
                 }
             }
@@ -463,14 +491,17 @@ impl<'a> Reader<'a> {
             }
             "substack" => {
                 self.skip('{').then_some(())?;
-                let rows = self.rows(is_small, " ")?;
+                let rows = lines(&self.rows(is_small)?, " ").join("; ");
                 self.skip('}').then_some(())?;
-                Term::new(rows.join("; "), Bond::Sum, Kind::Operand)
+                Term::new(rows, Bond::Sum, Kind::Operand)
             }
             "begin" => {
-                let Table { sides, rows } = self.environment(is_small)?;
-                let table = Term::new(rows.join("; "), Bond::Sum, Kind::Operand);
-                return Some(between(sides[0], vec![table], sides[1]));
+                let Table { around, rows } = self.environment(is_small)?;
+                // What comes second is when the first is so.
+                let gap = if around == ["{", ""] { GAP } else { " " };
+                let rows = lines(&rows.cells, gap).join("; ");
+                let table = Term::new(rows, Bond::Sum, Kind::Operand);
+                return Some(between(around[0], vec![table], around[1]));
             }
             "not" => {
                 let sign = self.argument(manner)?;
@@ -614,9 +645,10 @@ impl<'a> Reader<'a> {
                     rest: part,
                     depth: self.depth,
                 };
-                let rows = inner.inside(|inner| inner.rows(is_small, " "))?;
+                let rows = inner.inside(|inner| inner.rows(is_small))?;
                 inner.is_at_end().then_some(())?;
-                terms.push(Term::new(rows.join("; "), Bond::Sum, Kind::Operand));
+                let rows = lines(&rows, " ").join("; ");
+                terms.push(Term::new(rows, Bond::Sum, Kind::Operand));
                 continue;
             }
             let mut text = String::new();
@@ -641,19 +673,11 @@ impl<'a> Reader<'a> {
     /// The table after `\begin`.
     fn environment(&mut self, is_small: bool) -> Option<Table> {
         let name = self.raw()?;
-        let sides = match name.trim_end_matches('*') {
-            "matrix" | "smallmatrix" | "align" | "split" | "gather" | "eqnarray" | "equation"
-            | "multline" => ["", ""],
-            kind @ ("aligned" | "gathered" | "array" | "alignat" | "alignedat") => {
-                if self.skip('[') {
-                    self.rest = self.rest.split_once(']')?.1;
-                }
-                // How to set the columns, or how many there are.
-                if !matches!(kind, "aligned" | "gathered") {
-                    self.raw()?;
-                }
-                ["", ""]
-            }
+        let kind = name.trim_end_matches('*');
+        let around = match kind {
+            "align" | "aligned" | "split" | "alignat" | "alignedat" | "flalign" | "eqnarray"
+            | "matrix" | "smallmatrix" | "gather" | "gathered" | "equation" | "multline"
+            | "array" => ["", ""],
             "pmatrix" => ["(", ")"],
             "bmatrix" => ["[", "]"],
             "Bmatrix" => ["{", "}"],
@@ -662,11 +686,42 @@ impl<'a> Reader<'a> {
             "cases" => ["{", ""],
             _ => return None,
         };
-        // What comes second is when the first is so.
-        let gap = if sides == ["{", ""] { GAP } else { " " };
-        let rows = self.inside(|reader| reader.rows(is_small, gap))?;
+        let sides = self.sides(kind)?;
+        let cells = self.inside(|reader| reader.rows(is_small))?;
         let is_whole = self.next()? == Token::Command("end") && self.raw()? == name;
-        is_whole.then_some(Table { sides, rows })
+        let rows = Rows { cells, sides };
+        is_whole.then_some(Table { around, rows })
+    }
+
+    /// The sides of the columns in a table of this kind, which can be given between its name and its cells.
+    fn sides(&mut self, kind: &str) -> Option<Vec<Side>> {
+        if matches!(
+            kind,
+            "aligned" | "gathered" | "array" | "alignat" | "alignedat"
+        ) && self.skip('[')
+        {
+            self.rest = self.rest.split_once(']')?.1;
+        }
+        Some(match kind {
+            "align" | "aligned" | "split" | "flalign" => vec![Side::Right, Side::Left],
+            "alignat" | "alignedat" => {
+                // How many columns there are.
+                self.raw()?;
+                vec![Side::Right, Side::Left]
+            }
+            "eqnarray" => vec![Side::Right, Side::Center, Side::Left],
+            // Such as `{r|l@{}}`.
+            "array" => {
+                let columns = self.raw()?.chars().filter_map(|c| match c {
+                    'l' => Some(Side::Left),
+                    'r' => Some(Side::Right),
+                    'c' => Some(Side::Center),
+                    _ => None,
+                });
+                columns.collect()
+            }
+            _ => vec![Side::Center],
+        })
     }
 }
 

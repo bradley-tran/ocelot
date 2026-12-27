@@ -1220,6 +1220,65 @@ fn scripts_do_not_see_the_marks_of_raised_text() {
 }
 
 #[test]
+fn formulas_in_text_are_left_to_the_libraries_that_draw_them() {
+    let shown = |scripts: &str| {
+        let page = Running::start(&format!(
+            r"<p id=p>So $$a^2 \\ b$$ and \(\frac12\).</p>{scripts}
+            <script>console.log(p.childElementCount);</script>"
+        ));
+        let text = page.text();
+        let words: Vec<_> = text.split_whitespace().collect();
+        let log = page.log.iter().find(|line| line.starts_with("log: "));
+        (log.unwrap().clone(), words.join(" "))
+    };
+    for scripts in [
+        "<script src='https://cdn.example/mathjax@3/es5/mml.js'></script>",
+        "<script async src='/MathJax/3.2/es5/tex-mml-chtml.js'></script>",
+        "<link rel=stylesheet href='/katex.min.css'>",
+        "<script>if (0) load('mathjax@4/startup.js');</script>",
+    ] {
+        let (log, text) = shown(scripts);
+        assert_eq!(log, "log: 0", "{scripts}");
+        assert!(text.contains(r"So $$a^2 \\ b$$ and \(\frac12\)."), "{text}");
+    }
+    // This one does not work here.
+    for scripts in [
+        "",
+        "<script src='/MathJax/2.7.5/MathJax.js?config=TeX-MML-AM_CHTML'></script>",
+    ] {
+        let (log, text) = shown(scripts);
+        assert_eq!(log, "log: 1", "{scripts}");
+        assert!(text.contains("So a^2 b and 1/2."), "{text}");
+    }
+}
+
+#[test]
+fn async_scripts_let_the_next_ones_run_first() {
+    let script = |name: &'static str| {
+        let code: &'static str = format!("console.log('{name}')").leak();
+        (name, code)
+    };
+    let files = ["early", "next", "late"].map(script).map(|(name, code)| {
+        let url: &'static str = format!("https://a.test/dir/{name}.js").leak();
+        (url, "text/javascript", code)
+    });
+    let page = Running::with_files(
+        "<script async src=early.js></script><script>console.log('first')</script>
+        <script>console.log('second')</script><script src=next.js></script>
+        <script async src=late.js></script><script>console.log('last')</script>",
+        &files,
+    );
+    let place = |name: &str| {
+        let line = format!("log: {name}");
+        page.log.iter().position(|it| *it == line).unwrap()
+    };
+    assert!(place("first") < place("second"));
+    assert!(place("second") < place("early").min(place("next")));
+    assert!(place("early").max(place("next")) < place("last"));
+    assert!(place("last") < place("late"));
+}
+
+#[test]
 fn scripts_do_not_see_the_text_for_formulas() {
     let mut page = Running::start(
         r#"<p id=p>So <img class=latex alt="x^2" width=32> and <math><mfrac><mn>1</mn><mn>2</mn></mfrac></math>.</p>

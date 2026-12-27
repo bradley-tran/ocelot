@@ -237,10 +237,24 @@ what belongs together:
 | `∑_(n=1)^∞ 1/n^2` | A sum with `n=1` below the sign and `∞` above it |
 | `(n; k)`, `(1 0; 0 1)` | Things above each other, as in a matrix. `;` starts the next row |
 
+Equations below each other line up as the author wanted it, mostly at the `=`:
+
+```
+(x + 1)^2 = (x + 1)(x + 1)
+          = x^2 + 2x + 1
+```
+
+If the terminal is too narrow for that, each equation starts a line of its own instead. Equations that are
+only a part of a formula, such as the cases after a `{`, stay in one line with `;` between them.
+
 Some sites only have pictures of their formulas, and TeX as the text for them. Others have the TeX in their
 text, such as `$\frac{a}{b}$`, and draw it with a script (MathJax or KaTeX). Ocelot writes both the same way,
 and needs no scripts for it. It also knows the commands that a page defines itself. If it does not know a
 command in a formula, you see all of its TeX, such as `\foo{a}{b}`.
+
+If you let a site run its scripts, its MathJax or KaTeX draws the formulas instead. That can take 20 seconds on
+a page with many of them, and you see their TeX until then. Version 2 of MathJax does not work in Ocelot, so
+Ocelot still writes the formulas on such sites itself.
 
 A single dollar sign can also be an amount of money. Ocelot takes `$x$` for a formula only if the page loads
 MathJax or KaTeX or has other formulas in TeX, and if it does not look like text: `$5 to $10` stays as it is.

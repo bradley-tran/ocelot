@@ -6,7 +6,7 @@ use crate::paint::{Action, Area};
 fn open(html: &str) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
     let url = Url::parse("https://user:pw@a.test/dir/page?old=1#part").unwrap();
-    let mut doc = page::parse(&html.into(), 60, 40, Some(url.to_string()), None, "");
+    let mut doc = page::parse_still(&html.into(), 60, 40, Some(url.to_string()), None, "");
     doc.resolve_at_time_origin();
     Page::new(url, doc, 60).unwrap()
 }

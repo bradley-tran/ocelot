@@ -13,7 +13,7 @@ use style::values::generics::position::PreferredRatio;
 use style::values::specified::box_::{DisplayInside, DisplayOutside, Overflow};
 
 use crate::cell_font::CELL_W;
-use crate::dom::{attr, inside, tag};
+use crate::dom::{around, attr, inside, tag};
 use crate::forms::{self, Control};
 use crate::formulas;
 use crate::raised;
@@ -25,6 +25,13 @@ const UPRIGHT: &str = "ocelot-upright";
 const SPILLING: &str = "ocelot-spilling";
 /// Marks pictures and formulas that text says instead. The styles in `page.rs` use it.
 const SAID: &str = "ocelot-said";
+/// Marks the elements of a formula that only hold its table, the table, and the cells with how they are
+/// set. The styles use these as well.
+const AROUND: &str = "ocelot-around";
+const ROWS: &str = "ocelot-rows";
+const CELL: &str = "ocelot-cell";
+/// What the mark of a table says if its rows are lines of text, because they do not fit side by side.
+const LINES: &str = "lines";
 
 /// The text that was added to a page to correct it. The page's scripts must not see it.
 pub struct Fixes {
@@ -56,10 +63,12 @@ impl Fixes {
     /// Applies every correction. The page must have been laid out before, because the corrections
     /// depend on its computed styles. This can be repeated after the page has changed.
     pub fn apply(&mut self, doc: &mut BaseDocument) {
-        let (formulas, pictures) = said(doc, self.has_pictures);
-        mark_said(doc, |id| {
-            formulas.contains_key(&id) || pictures.contains_key(&id)
-        });
+        let Said {
+            formulas,
+            pictures,
+            marks,
+        } = said(doc, self.has_pictures);
+        mark_said(doc, &marks);
         self.fill_controls(doc, formulas);
         self.space_inline_elements(doc, pictures);
         reserve_image_space(doc);
@@ -102,6 +111,9 @@ pub fn refit(doc: &mut BaseDocument) {
     let mut widened = HashMap::new();
     for _ in 0..MAX_PASSES {
         doc.resolve_at_time_origin();
+        if set_rows(doc) {
+            doc.resolve_at_time_origin();
+        }
         // With wide enough columns, most tables need nothing else.
         let columns = narrow_columns(doc);
         let (property, narrow) = if columns.is_empty() {
@@ -140,19 +152,42 @@ pub fn refit(doc: &mut BaseDocument) {
 }
 
 fn mark(doc: &mut BaseDocument, node: NodeId, name: &str) {
+    mark_as(doc, node, name, "");
+}
+
+fn mark_as(doc: &mut BaseDocument, node: NodeId, name: &str, value: &str) {
     let name = QualName::new(None, ns!(), LocalName::from(name));
-    doc.mutate().set_attribute(node, name, "");
+    doc.mutate().set_attribute(node, name, value);
+}
+
+/// What text says instead of elements.
+#[derive(Default)]
+struct Said {
+    formulas: HashMap<NodeId, String>,
+    pictures: HashMap<NodeId, String>,
+    marks: HashMap<(NodeId, &'static str), String>,
 }
 
 /// The text for the formulas of a page, and for its pictures that say something in the middle of a text.
 /// Most small pictures only repeat what is beside them, as flags do, so these stay as they are.
-fn said(
-    doc: &BaseDocument,
-    has_pictures: bool,
-) -> (HashMap<NodeId, String>, HashMap<NodeId, String>) {
-    let (mut formulas, mut pictures) = (HashMap::new(), HashMap::new());
+fn said(doc: &BaseDocument, has_pictures: bool) -> Said {
+    let Said {
+        mut formulas,
+        mut pictures,
+        mut marks,
+    } = Said::default();
     for node in inside(doc, doc.root_node().id) {
         if tag(node) == "math" {
+            if let Some(aligned) = formulas::aligned(doc, node) {
+                let around = aligned.around.into_iter();
+                marks.extend(around.map(|id| ((id, AROUND), String::new())));
+                marks.insert((aligned.table, ROWS), String::new());
+                for cell in aligned.cells {
+                    marks.insert((cell.node, CELL), cell.manner);
+                    formulas.extend(cell.text.map(|text| (cell.node, text)));
+                }
+                continue;
+            }
             let text = formulas::written(doc, node);
             if !text.is_empty() {
                 formulas.insert(node.id, text);
@@ -177,23 +212,103 @@ fn said(
             }
         }
     }
-    (formulas, pictures)
+    let said = formulas.keys().chain(pictures.keys());
+    marks.extend(said.map(|id| ((*id, SAID), String::new())));
+    Said {
+        formulas,
+        pictures,
+        marks,
+    }
 }
 
-/// Marks what text says instead, and nothing else.
-fn mark_said(doc: &mut BaseDocument, is_said: impl Fn(NodeId) -> bool) {
-    let nodes = inside(doc, doc.root_node().id)
-        .filter(|node| matches!(tag(node), "img" | "math" | "mjx-container"));
-    let wrong = nodes.filter(|node| is_said(node.id) != attr(node, SAID).is_some());
-    let wrong: Vec<_> = wrong.map(|node| node.id).collect();
-    for node in wrong {
-        if is_said(node) {
-            mark(doc, node, SAID);
-        } else {
-            let name = QualName::new(None, ns!(), LocalName::from(SAID));
-            doc.mutate().clear_attribute(node, name);
+/// Sets these marks and no others.
+fn mark_said(doc: &mut BaseDocument, marks: &HashMap<(NodeId, &'static str), String>) {
+    let mut wrong = Vec::new();
+    for node in inside(doc, doc.root_node().id) {
+        // All elements in formulas that can have a mark start with this letter, apart from one.
+        if !tag(node).starts_with('m') && !matches!(tag(node), "img" | "semantics") {
+            continue;
+        }
+        for name in [SAID, AROUND, ROWS, CELL] {
+            let (is, should_be) = (attr(node, name), marks.get(&(node.id, name)));
+            let is_right = match should_be {
+                // Its value depends on the layout.
+                Some(_) if name == ROWS => is.is_some(),
+                should_be => is == should_be.map(String::as_str),
+            };
+            if !is_right {
+                wrong.push((node.id, name, should_be));
+            }
         }
     }
+    for (node, name, should_be) in wrong {
+        match should_be {
+            Some(value) => mark_as(doc, node, name, value),
+            None => {
+                let name = QualName::new(None, ns!(), LocalName::from(name));
+                doc.mutate().clear_attribute(node, name);
+            }
+        }
+    }
+}
+
+/// Lets the rows of formulas line up where there is enough space, and says whether that changed something.
+fn set_rows(doc: &mut BaseDocument) -> bool {
+    let mut wrong = Vec::new();
+    let tables = inside(doc, doc.root_node().id);
+    for table in tables.filter(|node| attr(node, ROWS).is_some()) {
+        let mut outside = around(doc, table.id);
+        let Some(math) = outside.find(|node| tag(node) == "math") else {
+            continue;
+        };
+        let space = math.final_layout().size.width / CELL_W as f32;
+        let (columns, last) = columns(doc, table);
+        // Only the last column can go on in the next line, which needs some space to be readable.
+        let least = (space / 3.0).max(16.0);
+        let needed = columns as f32 + (last as f32).min(least);
+        let value = if needed > space { LINES } else { "" };
+        if attr(table, ROWS) != Some(value) {
+            wrong.push((table.id, value));
+        }
+    }
+    for (table, value) in &wrong {
+        mark_as(doc, *table, ROWS, value);
+    }
+    !wrong.is_empty()
+}
+
+/// How many cells wide the columns of a formula are with the gaps between them, and the last one.
+fn columns(doc: &BaseDocument, table: &Node) -> (usize, usize) {
+    fn children<'a>(doc: &'a BaseDocument, node: &'a Node) -> impl Iterator<Item = &'a Node> {
+        node.children.iter().filter_map(|id| doc.get_node(*id))
+    }
+    let (mut widths, mut last) = (Vec::new(), 0);
+    for row in children(doc, table) {
+        let cells = children(doc, row).filter_map(|cell| Some((cell, attr(cell, CELL)?)));
+        for (column, (cell, manner)) in cells.enumerate() {
+            let texts = children(doc, cell).filter_map(|node| match &node.data {
+                NodeData::Text(text) => Some(width(&text.content)),
+                _ => None,
+            });
+            let text = texts.sum();
+            let has = |name| manner.split(' ').any(|word| word == name);
+            if widths.len() <= column {
+                widths.push(0);
+            }
+            let gap = match () {
+                () if has("near") => 1,
+                () if has("far") => 3,
+                () => 0,
+            };
+            if has("last") {
+                widths[column] = gap;
+                last = last.max(text);
+            } else {
+                widths[column] = widths[column].max(gap + text);
+            }
+        }
+    }
+    (widths.iter().sum(), last)
 }
 
 /// Something that affects the space between two pieces of text, in page order.
@@ -337,6 +452,11 @@ fn collect_items(doc: &BaseDocument, fixes: &Fixes, node: &Node, items: &mut Vec
         }
         display.is_inline_flow().then(|| inline_edges(&style))
     };
+    if attr(node, AROUND).is_some() {
+        // This becomes a table, but its styles can be from before that.
+        items.push(Item::Break);
+        return;
+    }
     let edge = |is_start, width| Item::Edge {
         node: node.id,
         is_start,

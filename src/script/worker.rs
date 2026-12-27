@@ -25,6 +25,9 @@ const WEB: &str = concat!(
     include_str!("web/programs.js"),
     include_str!("web/workers.js"),
     include_str!("web/database.js"),
+    include_str!("web/looks.js"),
+    include_str!("web/dates.js"),
+    include_str!("web/numbers.js"),
     include_str!("web/language.js"),
     include_str!("web/worker.js"),
     "\n}"

@@ -8,6 +8,7 @@ mod document;
 mod engine;
 mod excerpt;
 pub mod html;
+mod languages;
 mod news;
 mod packing;
 mod programs;

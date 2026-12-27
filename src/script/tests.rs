@@ -20,6 +20,7 @@ use crate::wire::{
 
 mod canvas;
 mod crypto;
+mod languages;
 mod packing;
 mod ports;
 mod programs;
@@ -1778,7 +1779,7 @@ fn pages_can_add_to_what_observers_tell() {
     );
 }
 
-/// What these are in other browsers. `dates.mjs` takes the patterns from Node, so that is where these are from.
+/// What these are in other browsers. `languages.mjs` takes the patterns from Node, so that is where these are from.
 #[test]
 fn dates_look_like_in_the_language() {
     let out = js(r#"
@@ -1823,7 +1824,7 @@ fn dates_look_like_in_the_language() {
             "2026-12-05 03:04:09 05/12/2026 03:04",
             "12/5/2026, 3 AM 0",
             "en-GB h23 long numeric 2-digit false undefined",
-            "day=5;literal=, ;hour=03 en-CA,sv",
+            "day=5;literal=, ;hour=03 en-CA,de,sv",
         ]
     );
 }
@@ -1940,7 +1941,7 @@ fn numbers_count_as_they_are_shown() {
             "one",
             "one two few other one other one",
             "one two",
-            "other few cardinal",
+            "other other cardinal",
             "1E4 1.235E4 0E0 1.2E-4 -2.5E7 1E3 1E21 NaN ∞",
             "10E3 12.345E3 120E-6 1E3 123.456E3",
             "1E4 bits 1E0 bit",

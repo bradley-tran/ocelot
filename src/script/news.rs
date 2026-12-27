@@ -3,6 +3,7 @@
 use rquickjs::{ArrayBuffer, Ctx, IntoJs, Result, Value};
 
 use super::crew::{News, Parcel, Word};
+use super::crypto;
 use super::engine::{Delivered, Engine};
 use super::stream::Item;
 use crate::wire::{
@@ -21,6 +22,9 @@ impl Engine {
     pub fn hear(&self, news: News) -> Option<Rest> {
         match news {
             News::Crew(word) => {
+                if let Word::Calculated(..) = word {
+                    self.shared.calculator.count();
+                }
                 self.call::<_, ()>("heed", |ctx| word_values(ctx, word));
             }
             News::Ocelot(ToPage::Answer { id, result }) => match self.shared.answer(id, result) {
@@ -131,6 +135,11 @@ fn word_values<'js>(ctx: &Ctx<'js>, word: Word) -> Result<Vec<Value<'js>>> {
             Ok(values)
         }
         Word::Over(worker) => start("over", worker),
+        Word::Calculated(id, answer) => {
+            let mut values = start("calculated", id)?;
+            values.push(crypto::values(ctx, answer)?);
+            Ok(values)
+        }
     }
 }
 

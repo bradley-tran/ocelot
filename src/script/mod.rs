@@ -3,6 +3,7 @@
 
 mod canvas;
 mod crew;
+mod crypto;
 mod document;
 mod engine;
 mod excerpt;
@@ -78,6 +79,7 @@ pub fn run(
         user_agent: start.user_agent.clone(),
         time_zone: start.time_zone.clone(),
         shows_log: start.shows_log,
+        secret: start.secret,
     };
     let (crew, inbox) = Crew::new(output, facts);
     let desk = crew.clone();

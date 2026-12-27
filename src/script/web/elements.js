@@ -386,11 +386,14 @@ elementKind("HTMLPreElement", "pre listing xmp");
 elementKind("HTMLBRElement", "br");
 elementKind("HTMLHRElement", "hr");
 elementKind("HTMLDListElement", "dl");
-elementKind("HTMLUListElement", "ul");
+reflect(elementKind("HTMLUListElement", "ul"), "text", "type");
 elementKind("HTMLMenuElement", "menu");
 elementKind("HTMLDirectoryElement", "dir");
 reflect(elementKind("HTMLOListElement", "ol"), "number", "start", 1);
+reflect(classes.get("ol"), "flag", "reversed");
+reflect(classes.get("ol"), "text", "type");
 reflect(elementKind("HTMLLIElement", "li"), "number", "value");
+reflect(classes.get("li"), "text", "type");
 reflect(elementKind("HTMLQuoteElement", "blockquote q"), "url", "cite");
 reflect(elementKind("HTMLModElement", "ins del"), "text", "cite dateTime");
 reflect(elementKind("HTMLTimeElement", "time"), "text", "dateTime");
@@ -400,11 +403,13 @@ reflect(classes.get("base"), "url", "href");
 reflect(elementKind("HTMLMetaElement", "meta"), "text", "name content httpEquiv=http-equiv media");
 reflect(elementKind("HTMLParamElement", "param"), "text", "name value");
 reflect(elementKind("HTMLMapElement", "map"), "text", "name");
+hide(classes.get("map").prototype, { get areas() { return keep(this, "areas", () => liveList(HTMLCollection.prototype, () => wrapAll(host.find_all(this[ID], "area") ?? []))); } });
 reflect(elementKind("HTMLSlotElement", "slot"), "text", "name");
 hide(classes.get("slot").prototype, { assignedNodes() { return []; }, assignedElements() { return []; }, assign() {} });
 elementKind("HTMLPictureElement", "picture");
 reflect(elementKind("HTMLSourceElement", "source"), "text", "type srcset sizes media");
 reflect(classes.get("source"), "url", "src");
+reflect(classes.get("source"), "number", "width height");
 hide(elementKind("HTMLTitleElement", "title").prototype, { get text() { return this.textContent; }, set text(value) { this.textContent = value; } });
 hide(elementKind("HTMLTemplateElement", "template").prototype, { get content() { return wrap(host.contents(this[ID])); } });
 reflect(elementKind("HTMLObjectElement", "object"), "text", "type name width height");
@@ -482,6 +487,7 @@ const linkParts = (made) => {
 };
 linkParts(elementKind("HTMLAnchorElement", "a"));
 linkParts(elementKind("HTMLAreaElement", "area"));
+reflect(classes.get("area"), "text", "alt coords shape");
 
 // === What pages load ===
 const HTMLLinkElement = elementKind("HTMLLinkElement", "link");
@@ -716,7 +722,7 @@ hide(HTMLMediaElement.prototype, {
     const [, kind, parameters] = /^\s*([^\s;]*)\s*(.*)$/.exec(String(type).toLowerCase());
     return playable.test(kind) ? (/codecs\s*=/.test(parameters) ? "probably" : "maybe") : "";
   },
-  pause() {}, load() {}, fastSeek() {}, addTextTrack() { return Object.assign(new EventTarget(), { cues: [], addCue() {}, removeCue() {} }); },
+  pause() {}, load() {}, fastSeek() {}, addTextTrack() { return makeTrack(); },
   get paused() { return true; }, get ended() { return false; }, get seeking() { return false; }, get duration() { return NaN; }, get error() { return null; }, get readyState() { return 0; }, get networkState() { return 0; },
   get currentSrc() { return this.src || this.querySelector("source[src]")?.src || ""; },
   get buffered() { return emptyRanges; }, get seekable() { return emptyRanges; }, get played() { return emptyRanges; }, get textTracks() { return Object.assign(new EventTarget(), { length: 0 }); },
@@ -730,6 +736,7 @@ class TimeRanges {
   end() { throw new DOMException("There is nothing", "IndexSizeError"); }
 }
 const emptyRanges = Object.create(TimeRanges.prototype);
+const makeTrack = () => Object.assign(new EventTarget(), { mode: "disabled", cues: [], addCue() {}, removeCue() {} });
 expose({ TimeRanges });
 for (const [name, value] of Object.entries({ volume: 1, currentTime: 0, playbackRate: 1, defaultPlaybackRate: 1, muted: false, srcObject: null })) {
   Object.defineProperty(HTMLMediaElement.prototype, name, { configurable: true, enumerable: true, get() { return this[KEPT]?.[name] ?? value; }, set(changed) { keep(this, name, () => changed); this[KEPT][name] = changed; } });
@@ -741,6 +748,9 @@ reflect(HTMLVideoElement, "url", "poster");
 reflect(HTMLVideoElement, "flag", "playsInline");
 elementKind("HTMLAudioElement", "audio", HTMLMediaElement);
 reflect(elementKind("HTMLTrackElement", "track"), "text", "kind srclang label");
+reflect(classes.get("track"), "url", "src");
+reflect(classes.get("track"), "flag", "default");
+hide(classes.get("track").prototype, { get readyState() { return 0; }, get track() { return keep(this, "track", makeTrack); } });
 
 /** Constructors for elements that existed before `createElement`. */
 const oldConstructor = (name, tag, fill) => {
@@ -1172,6 +1182,7 @@ decimals(classes.get("progress"), ["value"], 0);
 hide(classes.get("progress").prototype, { get position() { return OWN.hasAttribute.call(this, "value") ? this.value / this.max : -1; } });
 decimals(elementKind("HTMLMeterElement", "meter"), ["value", "min", "low"], 0);
 decimals(classes.get("meter"), ["max", "high", "optimum"], 1);
+for (const name of ["progress", "meter"]) Object.defineProperty(classes.get(name).prototype, "labels", Object.getOwnPropertyDescriptor(controlMembers, "labels"));
 
 // === What clicks do ===
 const isBox = (el) => el[NAME] === "input" && (el.type === "checkbox" || el.type === "radio");

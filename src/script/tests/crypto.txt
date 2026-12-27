@@ -1,0 +1,468 @@
+SHA-1 a9993e364706816aba3e25717850c26c9cd0d89d
+hmac SHA-1 1 3cc9b7fc39169b986d2bb072095621f0838dff01 true false false {"name":"HMAC","length":8,"hash":{"name":"SHA-1"}}
+hmac SHA-1 64 f503e6e1485496a26c5c588779a0c4d655aebdf1 true false false {"name":"HMAC","length":512,"hash":{"name":"SHA-1"}}
+hmac SHA-1 65 513ea8c1bbfea15c55c028994e66eae46734e946 true false false {"name":"HMAC","length":520,"hash":{"name":"SHA-1"}}
+hmac SHA-1 200 00b80d129e9d01af09477bb10f9b3b9ef9bd71b8 true false false {"name":"HMAC","length":1600,"hash":{"name":"SHA-1"}}
+pbkdf2 SHA-1 1 256 219d239c380e1db2392705dc328ecbf1e3cfd452c0ad2224f37f429d6861219e
+pbkdf2 SHA-1 1000 512 64:b39fc621eeec066856cf8b68a30ad308
+pbkdf2 SHA-1 20001 160 e6f70bab281a366240d50339e4f271157699445f
+pbkdf2 SHA-1 2 0 
+hkdf SHA-1 256 2aa9071f70826833fa8620a9c17705affec35bc91cdfdfcc8bfaf2efd6fac656
+hkdf SHA-1 8000 1000:3739f27b6b9020abe6f5697f0f323e3b
+hkdf SHA-1 16 8a4f
+SHA-256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+hmac SHA-256 1 ef12dd3098c158131e70a4c2398a40c9ae549e38b593a7b616bf1180b1024a25 true false false {"name":"HMAC","length":8,"hash":{"name":"SHA-256"}}
+hmac SHA-256 64 5abad29beb00d2b61101af3114e09a70be0e9073a00e254cc87c6ccdcca256ef true false false {"name":"HMAC","length":512,"hash":{"name":"SHA-256"}}
+hmac SHA-256 65 772fd70a6357703fce1bceee2563089d6d35f4d682d540e8008dc4c68a612880 true false false {"name":"HMAC","length":520,"hash":{"name":"SHA-256"}}
+hmac SHA-256 200 bfdad4338523f07303b17b25a86f6c404f30e6dfbfac406123aa1d06f1cb732d true false false {"name":"HMAC","length":1600,"hash":{"name":"SHA-256"}}
+pbkdf2 SHA-256 1 256 3b03d0a0fb1bc490573f8044d31aeed68d6ea75b48448b6507bd380854e9bf23
+pbkdf2 SHA-256 1000 512 64:3f525e08e78b413f9c5bb0090823920f
+pbkdf2 SHA-256 20001 160 e460ea822861729833d05ce4478ff37543414652
+pbkdf2 SHA-256 2 0 
+hkdf SHA-256 256 5163543792a755edb7c2d58a71279746e458d5fdd7014fc156bac2f84313dd06
+hkdf SHA-256 8000 1000:a0158a87350a32c166561410d00c5ef9
+hkdf SHA-256 16 ba6b
+SHA-384 cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7
+hmac SHA-384 1 48:ad1e9a29927cec3db8dc0f5b0b88ff48 true false false {"name":"HMAC","length":8,"hash":{"name":"SHA-384"}}
+hmac SHA-384 64 48:16463bb6cb0b1687df29097abafbc888 true false false {"name":"HMAC","length":512,"hash":{"name":"SHA-384"}}
+hmac SHA-384 65 48:53bd5171eead4cfd6a0b3dd158522a5f true false false {"name":"HMAC","length":520,"hash":{"name":"SHA-384"}}
+hmac SHA-384 200 48:d7b6a16ee2c4cedda80ff953ec4b0934 true false false {"name":"HMAC","length":1600,"hash":{"name":"SHA-384"}}
+pbkdf2 SHA-384 1 256 b5062e401e32d99368fadb6a913a7a921e9433108fe9a5fac1f6ea81868bf3e9
+pbkdf2 SHA-384 1000 512 64:5217aeba601c7d7109ac5be163ee820b
+pbkdf2 SHA-384 20001 160 247c88290efca71ed9657ae93b51732728d10c5d
+pbkdf2 SHA-384 2 0 
+hkdf SHA-384 256 12d1caaf98c2feda051f47a191d1c54e2939e652a2a276ce9c21588d3e3b7c52
+hkdf SHA-384 8000 1000:b0c4b4df49b97d840a0cb21d3f62e252
+hkdf SHA-384 16 d489
+SHA-512 ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
+hmac SHA-512 1 64:db44616007743626cb08dcbf1e561bd2 true false false {"name":"HMAC","length":8,"hash":{"name":"SHA-512"}}
+hmac SHA-512 64 64:082c57910d06d7fb49a9289ca728a753 true false false {"name":"HMAC","length":512,"hash":{"name":"SHA-512"}}
+hmac SHA-512 65 64:23628052e70da6b4d0f4d85e8a361bed true false false {"name":"HMAC","length":520,"hash":{"name":"SHA-512"}}
+hmac SHA-512 200 64:9e646c09e6412337295398938f69b7c4 true false false {"name":"HMAC","length":1600,"hash":{"name":"SHA-512"}}
+pbkdf2 SHA-512 1 256 449362ac90144bbd4ee0654bd76619d122c13a271beaab12b239125dc9574040
+pbkdf2 SHA-512 1000 512 64:46e434c5c12344024cf02f9cfb4a00df
+pbkdf2 SHA-512 20001 160 8dacbcd7ae6ae00c8d43f596f97d0c29e0aa1724
+pbkdf2 SHA-512 2 0 
+hkdf SHA-512 256 3fe7ec0c8cbf2c0f8dc9bcca1f05348369800d11251059e05df65e08d805b152
+hkdf SHA-512 8000 1000:24e74bd4187cb00fcea67733d2718718
+hkdf SHA-512 16 93db
+cbc 16 0 d8a3fc516578a1db4b5542ecf56ca8fb true
+ctr 16 0 64  true
+ctr 16 0 128  true
+ctr 16 0 32  true
+ctr 16 0 16  true
+ctr 16 0 9  true
+gcm 16 0 12 128 36a8e0492549137d1ce764a9bda7e855 true
+gcm changed OperationError
+gcm 16 0 12 96 526a037c4842778716da19ec true
+gcm changed OperationError
+gcm 16 0 16 128 e54116e6caa37327204d0f1757396d8d true
+gcm changed OperationError
+gcm 16 0 1 32 06312078 true
+gcm changed OperationError
+gcm 16 0 60 112 af8b1ceab112f774b30cb5cfed1c true
+gcm changed OperationError
+gcm 16 0 8 64 a2f095c0837edfa3 true
+gcm changed OperationError
+cbc 16 1 bba6a4e0763151bfafb2a3413938bfdb true
+ctr 16 1 64 f0 true
+ctr 16 1 128 a5 true
+ctr 16 1 32 a5 true
+ctr 16 1 16 15 true
+ctr 16 1 9 bf true
+gcm 16 1 12 128 8b6345137e9f5e4d7312c07b0cd32525bc true
+gcm changed OperationError
+gcm 16 1 12 96 8b94681d5d7499f00ecf001500 true
+gcm changed OperationError
+gcm 16 1 16 128 4e102e0442b0d8eb5e4d5415cdfe83845c true
+gcm changed OperationError
+gcm 16 1 1 32 01b1f40423 true
+gcm changed OperationError
+gcm 16 1 60 112 b008c00aeaccd2c5adabbb5d56ba03 true
+gcm changed OperationError
+gcm 16 1 8 64 a2d9971d14a5bc5826 true
+gcm changed OperationError
+cbc 16 16 c3e9642f26363af0f03ed120c0a931a18e6a913939b164074486965a95f23246 true
+ctr 16 16 64 f057e7b173f306513b68aa0c97f34a0a true
+ctr 16 16 128 a534c26fe4a7205f8c6bf964c4a56fc6 true
+ctr 16 16 32 a534c26fe4a7205f8c6bf964c4a56fc6 true
+ctr 16 16 16 15c9e346686e4394de93fcd7b554638d true
+ctr 16 16 9 bfb2d09140b9f87ef812fb8dbfa927e9 true
+gcm 16 16 12 128 8b2a072cfafc6630e22a13548c8717a0b9d50a5a8af08df9d8fd31e817498cdd true
+gcm changed OperationError
+gcm 16 16 12 96 8b2a072cfafc6630e22a13548c8717a04ef8047961373084053d5fe4 true
+gcm changed OperationError
+gcm 16 16 16 128 4e2861d86affbc90c1a4b4266897a354d74a0a61a777b5421dc5edecea70256c true
+gcm changed OperationError
+gcm 16 16 1 32 0136b322fe6a4722efbf34b267d4867c4178760a true
+gcm changed OperationError
+gcm 16 16 60 112 b0fc8504b7305958f79cd41c1e83649009ce533cf7d97053f2b15a278992 true
+gcm changed OperationError
+gcm 16 16 8 64 a27e3987c4a978509dfee2c77168e349d84471adacec98b3 true
+gcm changed OperationError
+cbc 16 500 512:8eb8bb65f0763de4c0fd27ffb4086313 true
+ctr 16 500 64 500:6fec210fa546e41036ca2fbdef6252aa true
+ctr 16 500 128 500:614e44bee3f76407593abb53f73e0c50 true
+ctr 16 500 32 500:e0277bfef0a3add093c4bca78bc8ade3 true
+ctr 16 500 16 500:d914be1b47d1f03bd2e79213f3b75cbc true
+ctr 16 500 9 500:876da2f6bd3e9691372d465374ca66ed true
+gcm 16 500 12 128 516:97f0b3c48b1866cd04675d6c98e5ece2 true
+gcm changed OperationError
+gcm 16 500 12 96 512:ce327f9785bded79c4fca4ca6d5ade7c true
+gcm changed OperationError
+gcm 16 500 16 128 516:2ef1e6259039f47c24f2d066eb2621db true
+gcm changed OperationError
+gcm 16 500 1 32 504:4c8e4967a6d778848b5b5ab39f527533 true
+gcm changed OperationError
+gcm 16 500 60 112 514:5397fa53892e7e3d8a292562679e8ad9 true
+gcm changed OperationError
+gcm 16 500 8 64 508:b6abdf511948dde5b11d9ed45ac73fbf true
+gcm changed OperationError
+kw 16 16 17503eb9b859d4ac0713cd948ec2bce4542f9d028cc109c8 true
+kw changed OperationError
+kw 16 24 6701839678343693bb4c96c184da7a59f2c741daabf0d1156e0a5f2c87381b46 true
+kw changed OperationError
+kw 16 32 74986a3bf5c802a23dd9c65774afc4bc2218313cc37647f5df7b7d6ea7bc2b701dd273195b6eb146 true
+kw changed OperationError
+jwk [["alg","A128KW"],["ext",true],["k","AQgPFh0kKzI5QEdOVVxjag"],["key_ops",["wrapKey","unwrapKey"]],["kty","oct"]]
+cbc 24 0 61c34dde2b1bdd42fe12dbbdb7db7cef true
+ctr 24 0 64  true
+ctr 24 0 128  true
+ctr 24 0 32  true
+ctr 24 0 16  true
+ctr 24 0 9  true
+gcm 24 0 12 128 53738619cfb2f6237a128cb8c676db44 true
+gcm changed OperationError
+gcm 24 0 12 96 45e7b225b7ef504ec1e9479b true
+gcm changed OperationError
+gcm 24 0 16 128 d27e45b0dd2f0d8b29244d57447eb311 true
+gcm changed OperationError
+gcm 24 0 1 32 e89a9941 true
+gcm changed OperationError
+gcm 24 0 60 112 080e1530d42873e6439bb8744240 true
+gcm changed OperationError
+gcm 24 0 8 64 3f863e273a29fa3c true
+gcm changed OperationError
+cbc 24 1 4a119bfd1f940828352d79b101ffbc2f true
+ctr 24 1 64 0a true
+ctr 24 1 128 97 true
+ctr 24 1 32 97 true
+ctr 24 1 16 53 true
+ctr 24 1 9 75 true
+gcm 24 1 12 128 c3231f606d2a6ccbbb8aecefd87c784591 true
+gcm changed OperationError
+gcm 24 1 12 96 c36c6831a26a094b237fd1f899 true
+gcm changed OperationError
+gcm 24 1 16 128 6ddc2d3e23a10f27091f64a12dfe866d66 true
+gcm changed OperationError
+gcm 24 1 1 32 0930368d2f true
+gcm changed OperationError
+gcm 24 1 60 112 771b35d7761c98458e6c3932074b8d true
+gcm changed OperationError
+gcm 24 1 8 64 176f17ab936ee1a2d9 true
+gcm changed OperationError
+cbc 24 16 c65e4cdf47e7ee4e89a820fd84ffad03f3ae60418224fc9ebaa1a771bb86bbab true
+ctr 24 16 64 0a062b059a24706d1ff6bf246460ec36 true
+ctr 24 16 128 97e56ad86f50f8986000f6873f7e5cc8 true
+ctr 24 16 32 97e56ad86f50f8986000f6873f7e5cc8 true
+ctr 24 16 16 5370a955b977fd6883291dd8cc810805 true
+ctr 24 16 9 75a5a577f4a73e8369252f9928e761af true
+gcm 24 16 12 128 c3e8f66f28240e297c7e7e804243f47484d1a6b23540461cd3a36ec3e4d40cba true
+gcm changed OperationError
+gcm 24 16 12 96 c3e8f66f28240e297c7e7e804243f474cba6f77d7525c684269e7982 true
+gcm changed OperationError
+gcm 24 16 16 128 6dae4cf7f276113cbad2c0aa5efdb7a0da8c8a6672a81f8de3f4c6711d99c05d true
+gcm changed OperationError
+gcm 24 16 1 32 09c6d3e41e826c214681ca7c3e1c6159b7b00eef true
+gcm changed OperationError
+gcm 24 16 60 112 77e404c71bf7c6bb1bda182efb7a38cb4129d5e78924623fac4699912ef9 true
+gcm changed OperationError
+gcm 24 16 8 64 1731e889a445cdc2f706f87d5509de2b13a94adaa805b013 true
+gcm changed OperationError
+cbc 24 500 512:392c92deaad910eea94fc9b5a72cf516 true
+ctr 24 500 64 500:998681107dc70b2a26d054a2941cd196 true
+ctr 24 500 128 500:e63fbfcaec21c3530bf7e2d48b023f10 true
+ctr 24 500 32 500:f8546df5b3034156d78b54b515a5f4ee true
+ctr 24 500 16 500:738c142d28d13e41c8e2502ac516ff88 true
+ctr 24 500 9 500:283ab15f1d2c2b6c8928d0bcc17922af true
+gcm 24 500 12 128 516:c763a2ec717d14e17618bfbb54666c89 true
+gcm changed OperationError
+gcm 24 500 12 96 512:69bbe5f39b133a3d95d339e3625815a7 true
+gcm changed OperationError
+gcm 24 500 16 128 516:87289b652809f81c7f0243879e072307 true
+gcm changed OperationError
+gcm 24 500 1 32 504:17284542e0fc3c04e24877329225879d true
+gcm changed OperationError
+gcm 24 500 60 112 514:6084ac08c3c2c78778d888ee939fc0ca true
+gcm changed OperationError
+gcm 24 500 8 64 508:324ff7469bcf1566faf8416f02508475 true
+gcm changed OperationError
+kw 24 16 84230488fdd7218a3831aedadeee7f2e3e3beae717adcc8a true
+kw changed OperationError
+kw 24 24 4461ce70aa174dac738111475a6bbe95c85076f67d0f14c2cfd64d96e2c679d4 true
+kw changed OperationError
+kw 24 32 699598a8fce949ce548faaf0ec54b44590c42a54ec914711d28ae4e2b8d60a5d5af9306a56f80b93 true
+kw changed OperationError
+jwk [["alg","A192KW"],["ext",true],["k","AQgPFh0kKzI5QEdOVVxjanF4f4aNlJui"],["key_ops",["wrapKey","unwrapKey"]],["kty","oct"]]
+cbc 32 0 0539fc95f167e0f48a46db09b9ba13a3 true
+ctr 32 0 64  true
+ctr 32 0 128  true
+ctr 32 0 32  true
+ctr 32 0 16  true
+ctr 32 0 9  true
+gcm 32 0 12 128 46ca9cab052a78af99199e0e80ca0ef9 true
+gcm changed OperationError
+gcm 32 0 12 96 d13420824daf0219eb361085 true
+gcm changed OperationError
+gcm 32 0 16 128 cc294bf8b67280fe4ebc4a2d29fd3988 true
+gcm changed OperationError
+gcm 32 0 1 32 ea130b53 true
+gcm changed OperationError
+gcm 32 0 60 112 4b92508e97e45d36c495d53f0454 true
+gcm changed OperationError
+gcm 32 0 8 64 4e62d0728e4ffddd true
+gcm changed OperationError
+cbc 32 1 9b44f04dd869bca1f9596d2a2dae7c78 true
+ctr 32 1 64 34 true
+ctr 32 1 128 11 true
+ctr 32 1 32 11 true
+ctr 32 1 16 cb true
+ctr 32 1 9 99 true
+gcm 32 1 12 128 b7dcab64bdd6397972d9924739e96de0e5 true
+gcm changed OperationError
+gcm 32 1 12 96 b789ee9fb73c34a6fb4d9ecdbe true
+gcm changed OperationError
+gcm 32 1 16 128 f9f4feff9abb44f1bf9579557636f2973b true
+gcm changed OperationError
+gcm 32 1 1 32 8bc3b70813 true
+gcm changed OperationError
+gcm 32 1 60 112 bd68d57dabfa75d57681d6ed87683e true
+gcm changed OperationError
+gcm 32 1 8 64 84799bfbc2530efdb0 true
+gcm changed OperationError
+cbc 32 16 3f343b674978055f8b2a31db3b967c17c47f4b8f0d6f2b3aed1b67e03c40726e true
+ctr 32 16 64 346254d4bec0aa6884b9c4d61f9e83ec true
+ctr 32 16 128 1142f7417cab701fdea3a0c690015f7a true
+ctr 32 16 32 1142f7417cab701fdea3a0c690015f7a true
+ctr 32 16 16 cb4ce3c7230c553ce60d2124423cbbd8 true
+ctr 32 16 9 99d3e3880f7af30ca147607deba65455 true
+gcm 32 16 12 128 b7874a86e5dfaa1525b0df9e713a8c72fc195396958ffc37bc54995b05dbaa5a true
+gcm changed OperationError
+gcm 32 16 12 96 b7874a86e5dfaa1525b0df9e713a8c72a95ca89c7f8223be285813dc true
+gcm changed OperationError
+gcm 32 16 16 128 f9ba180577bacbf3b2a0bc410b66a222080e67e6c2eee902daf3bedb487d16aa true
+gcm changed OperationError
+gcm 32 16 1 32 8bed590cb44401dff9b05a8d019cb351f97d78dd true
+gcm changed OperationError
+gcm 32 16 60 112 bd6b3288d6461326ad407bd6873b63511e37b8511273fd55d9773d6e5992 true
+gcm changed OperationError
+gcm 32 16 8 64 8400af24e84b500a436b07c978fe1c9e0317dddfc2b400e2 true
+gcm changed OperationError
+cbc 32 500 512:b7af7f78da28debef6b96770e9da680e true
+ctr 32 500 64 500:374771578a0dd756d3dff389024a3fdd true
+ctr 32 500 128 500:6de4b93c7b43a4430ede02a0abea2720 true
+ctr 32 500 32 500:360c0388c53834550caf55cf84418629 true
+ctr 32 500 16 500:cb48c67b8799e29d9b8173dd9c5d00aa true
+ctr 32 500 9 500:29d9a8b346be5d031c7696f326d62b32 true
+gcm 32 500 12 128 516:04e7e92e673ffcab9cbf1414781c0b2a true
+gcm changed OperationError
+gcm 32 500 12 96 512:af58744ebb41cd0a5bd7d6b37309ea82 true
+gcm changed OperationError
+gcm 32 500 16 128 516:975946fffaaaf27a3190f647b89acf63 true
+gcm changed OperationError
+gcm 32 500 1 32 504:44481dd625120ec05f4c9050da701d82 true
+gcm changed OperationError
+gcm 32 500 60 112 514:fb195a71b2b8e7dc53ad2d4f8855db90 true
+gcm changed OperationError
+gcm 32 500 8 64 508:c3161b9c67529b3efe756be29483adc0 true
+gcm changed OperationError
+kw 32 16 6f5fc21f3678fc94ee9e84e0dec4680472dd324f1dbf56cd true
+kw changed OperationError
+kw 32 24 4f3ede09b7b13bf50b3723447afd76d87ecb1b62095f91530760161266dbd7ed true
+kw changed OperationError
+kw 32 32 ebbe6bd9b784baa9cccfa77caaf0df232c028c0657b027d1964eb639471b464c7e0f168b33ef8f65 true
+kw changed OperationError
+jwk [["alg","A256KW"],["ext",true],["k","AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09o"],["key_ops",["wrapKey","unwrapKey"]],["kty","oct"]]
+ECDH P-256 pkcs8 138:6a97a8a802762102bc26533777db4eab
+["private",["deriveBits"],{"name":"ECDH","namedCurve":"P-256"},true]
+ECDH P-256 jwk [["crv","P-256"],["d","AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"],["ext",true],["key_ops",["deriveBits"]],["kty","EC"],["x","UVw9brnjlrkE0_7Kf1T9zQzB6Ze_N13KUVrQpsO0A18"],["y","RTa-OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q"]]
+["private",["deriveBits"],{"name":"ECDH","namedCurve":"P-256"},true]
+ECDH P-256 spki 91:f1d59449b727165de732bf283338122b
+["public",[],{"name":"ECDH","namedCurve":"P-256"}]
+ECDH P-256 raw 65:4269889431e3131966fcaf6a45714194
+["public",[],{"name":"ECDH","namedCurve":"P-256"}]
+ECDH P-256 jwk [["crv","P-256"],["ext",true],["key_ops",[]],["kty","EC"],["x","UVw9brnjlrkE0_7Kf1T9zQzB6Ze_N13KUVrQpsO0A18"],["y","RTa-OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q"]]
+["public",[],{"name":"ECDH","namedCurve":"P-256"}]
+ecdh P-256  06ffe83794e29d2f01c6bf4366e57da374a099401b7812d3d7ca2f0782a4e96e
+ecdh P-256 128 06ffe83794e29d2f01c6bf4366e57da3
+ecdh P-256 255 06ffe83794e29d2f01c6bf4366e57da374a099401b7812d3d7ca2f0782a4e96e
+ecdh P-256 9 0680
+ECDSA P-256 pkcs8 138:6a97a8a802762102bc26533777db4eab
+["private",["sign"],{"name":"ECDSA","namedCurve":"P-256"},true]
+ECDSA P-256 jwk [["crv","P-256"],["d","AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"],["ext",true],["key_ops",["sign"]],["kty","EC"],["x","UVw9brnjlrkE0_7Kf1T9zQzB6Ze_N13KUVrQpsO0A18"],["y","RTa-OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q"]]
+["private",["sign"],{"name":"ECDSA","namedCurve":"P-256"},true]
+ECDSA P-256 spki 91:f1d59449b727165de732bf283338122b
+["public",["verify"],{"name":"ECDSA","namedCurve":"P-256"}]
+ECDSA P-256 raw 65:4269889431e3131966fcaf6a45714194
+["public",["verify"],{"name":"ECDSA","namedCurve":"P-256"}]
+ECDSA P-256 jwk [["crv","P-256"],["ext",true],["key_ops",["verify"]],["kty","EC"],["x","UVw9brnjlrkE0_7Kf1T9zQzB6Ze_N13KUVrQpsO0A18"],["y","RTa-OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q"]]
+["public",["verify"],{"name":"ECDSA","namedCurve":"P-256"}]
+ECDH P-384 pkcs8 185:7f25c132f7ac680c537a9c978965b892
+["private",["deriveBits"],{"name":"ECDH","namedCurve":"P-384"},true]
+ECDH P-384 jwk [["crv","P-384"],["d","AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8w"],["ext",true],["key_ops",["deriveBits"]],["kty","EC"],["x","x28ig92pXNSbDtnnM9KQRHTjchbxJOE9LJq0zwECHEmtnKuz0Ll0ma7y8KsxP6Ao"],["y","Jrwfg0UbXIlip1yv9zWI1EAKYpZDYVT7NDw5PpEEimx7y63IPNil8m_q6IMVb5Kh"]]
+["private",["deriveBits"],{"name":"ECDH","namedCurve":"P-384"},true]
+ECDH P-384 spki 120:6e3046e17105f73a712cc80d36b3c33a
+["public",[],{"name":"ECDH","namedCurve":"P-384"}]
+ECDH P-384 raw 97:7575876f523d8d122ddf95514aeff235
+["public",[],{"name":"ECDH","namedCurve":"P-384"}]
+ECDH P-384 jwk [["crv","P-384"],["ext",true],["key_ops",[]],["kty","EC"],["x","x28ig92pXNSbDtnnM9KQRHTjchbxJOE9LJq0zwECHEmtnKuz0Ll0ma7y8KsxP6Ao"],["y","Jrwfg0UbXIlip1yv9zWI1EAKYpZDYVT7NDw5PpEEimx7y63IPNil8m_q6IMVb5Kh"]]
+["public",[],{"name":"ECDH","namedCurve":"P-384"}]
+ecdh P-384  d22cbe48bd212803a37a54e5db277d015b113cc06d4bcf1ca03924e50fd7dfba9d0a8a14b7593b9ff9a8c587a1f6ff82
+ecdh P-384 128 d22cbe48bd212803a37a54e5db277d01
+ecdh P-384 255 d22cbe48bd212803a37a54e5db277d015b113cc06d4bcf1ca03924e50fd7dfba
+ecdh P-384 9 d200
+ECDSA P-384 pkcs8 185:7f25c132f7ac680c537a9c978965b892
+["private",["sign"],{"name":"ECDSA","namedCurve":"P-384"},true]
+ECDSA P-384 jwk [["crv","P-384"],["d","AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8w"],["ext",true],["key_ops",["sign"]],["kty","EC"],["x","x28ig92pXNSbDtnnM9KQRHTjchbxJOE9LJq0zwECHEmtnKuz0Ll0ma7y8KsxP6Ao"],["y","Jrwfg0UbXIlip1yv9zWI1EAKYpZDYVT7NDw5PpEEimx7y63IPNil8m_q6IMVb5Kh"]]
+["private",["sign"],{"name":"ECDSA","namedCurve":"P-384"},true]
+ECDSA P-384 spki 120:6e3046e17105f73a712cc80d36b3c33a
+["public",["verify"],{"name":"ECDSA","namedCurve":"P-384"}]
+ECDSA P-384 raw 97:7575876f523d8d122ddf95514aeff235
+["public",["verify"],{"name":"ECDSA","namedCurve":"P-384"}]
+ECDSA P-384 jwk [["crv","P-384"],["ext",true],["key_ops",["verify"]],["kty","EC"],["x","x28ig92pXNSbDtnnM9KQRHTjchbxJOE9LJq0zwECHEmtnKuz0Ll0ma7y8KsxP6Ao"],["y","Jrwfg0UbXIlip1yv9zWI1EAKYpZDYVT7NDw5PpEEimx7y63IPNil8m_q6IMVb5Kh"]]
+["public",["verify"],{"name":"ECDSA","namedCurve":"P-384"}]
+ECDH P-521 pkcs8 241:05e5f686cb354b3440ee70aa57d7f5f5
+["private",["deriveBits"],{"name":"ECDH","namedCurve":"P-521"},true]
+ECDH P-521 jwk [["crv","P-521"],["d","AAIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFC"],["ext",true],["key_ops",["deriveBits"]],["kty","EC"],["x","Affq-gj8hF8D0B92MfQH-hfmGR1FswTUaqHq9khKIfx4vHADodtej0UHJHIaKmEb69vmxMpvj8-LjtqvLQm4FZ9Q"],["y","ATQt9xqHD2ah6RwO_YlTJO49-zNHW_xpeQvYcEQTEdsEFtRwQRZxLwPpaAtaXX_tBpTk_Te2oIXfwDDstb_a8RdD"]]
+["private",["deriveBits"],{"name":"ECDH","namedCurve":"P-521"},true]
+ECDH P-521 spki 158:71bf4b55066bdb8203a18d2d925227f7
+["public",[],{"name":"ECDH","namedCurve":"P-521"}]
+ECDH P-521 raw 133:33f83fcbb6f0222496e600ea9db7c459
+["public",[],{"name":"ECDH","namedCurve":"P-521"}]
+ECDH P-521 jwk [["crv","P-521"],["ext",true],["key_ops",[]],["kty","EC"],["x","Affq-gj8hF8D0B92MfQH-hfmGR1FswTUaqHq9khKIfx4vHADodtej0UHJHIaKmEb69vmxMpvj8-LjtqvLQm4FZ9Q"],["y","ATQt9xqHD2ah6RwO_YlTJO49-zNHW_xpeQvYcEQTEdsEFtRwQRZxLwPpaAtaXX_tBpTk_Te2oIXfwDDstb_a8RdD"]]
+["public",[],{"name":"ECDH","namedCurve":"P-521"}]
+ecdh P-521  007f2761ee19cc23c40921e9ed01ae6e175354276476a34d83c5a332d1cad0d3e52cdf69e42bd23869552d8bb18a3541922ace2f8875408b7b189a40c169a903d66f
+ecdh P-521 128 007f2761ee19cc23c40921e9ed01ae6e
+ecdh P-521 255 007f2761ee19cc23c40921e9ed01ae6e175354276476a34d83c5a332d1cad0d2
+ecdh P-521 9 0000
+ECDSA P-521 pkcs8 241:05e5f686cb354b3440ee70aa57d7f5f5
+["private",["sign"],{"name":"ECDSA","namedCurve":"P-521"},true]
+ECDSA P-521 jwk [["crv","P-521"],["d","AAIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFC"],["ext",true],["key_ops",["sign"]],["kty","EC"],["x","Affq-gj8hF8D0B92MfQH-hfmGR1FswTUaqHq9khKIfx4vHADodtej0UHJHIaKmEb69vmxMpvj8-LjtqvLQm4FZ9Q"],["y","ATQt9xqHD2ah6RwO_YlTJO49-zNHW_xpeQvYcEQTEdsEFtRwQRZxLwPpaAtaXX_tBpTk_Te2oIXfwDDstb_a8RdD"]]
+["private",["sign"],{"name":"ECDSA","namedCurve":"P-521"},true]
+ECDSA P-521 spki 158:71bf4b55066bdb8203a18d2d925227f7
+["public",["verify"],{"name":"ECDSA","namedCurve":"P-521"}]
+ECDSA P-521 raw 133:33f83fcbb6f0222496e600ea9db7c459
+["public",["verify"],{"name":"ECDSA","namedCurve":"P-521"}]
+ECDSA P-521 jwk [["crv","P-521"],["ext",true],["key_ops",["verify"]],["kty","EC"],["x","Affq-gj8hF8D0B92MfQH-hfmGR1FswTUaqHq9khKIfx4vHADodtej0UHJHIaKmEb69vmxMpvj8-LjtqvLQm4FZ9Q"],["y","ATQt9xqHD2ah6RwO_YlTJO49-zNHW_xpeQvYcEQTEdsEFtRwQRZxLwPpaAtaXX_tBpTk_Te2oIXfwDDstb_a8RdD"]]
+["public",["verify"],{"name":"ECDSA","namedCurve":"P-521"}]
+Ed25519 pkcs8 302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60
+Ed25519 jwk [["alg","Ed25519"],["crv","Ed25519"],["d","nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A"],["ext",true],["key_ops",["sign"]],["kty","OKP"],["x","11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"]]
+Ed25519 spki 302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+Ed25519 raw d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+Ed25519 jwk [["alg","Ed25519"],["crv","Ed25519"],["ext",true],["key_ops",["verify"]],["kty","OKP"],["x","11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"]]
+ed25519 511ca497c4d4270b098b1afd5ae4e3b951a5da2c9da6e9c0528f5761883676e7df6e4c0f0e1b5a0a4444f4298b1882dd822fb1133cbd49abfb996c87cd5b8506 true false
+X25519 pkcs8 302e020100300506032b656e042204200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
+X25519 jwk [["crv","X25519"],["d","AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"],["ext",true],["key_ops",["deriveBits"]],["kty","OKP"],["x","B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw"]]
+X25519 spki 302a300506032b656e03210007a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c
+X25519 raw 07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c
+X25519 jwk [["crv","X25519"],["ext",true],["key_ops",[]],["kty","OKP"],["x","B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw"]]
+x25519 c9ea6a3f79a000b60b076d4afc990b272f3f0b5aaa3f0b8713c209273e363863
+RSASSA-PKCS1-v1_5 SHA-256 1217:d3e3a5158124e6b79a8d9e86b7e6af0a 294:ad32320cf6c596d884b05381ba573aba ["RSASSA-PKCS1-v1_5",{"name":"SHA-256"},2048,[1,0,1]] Uint8Array
+1683:1c5293024425cf0a2b9a69abd8268649
+431:09faf16c70a0b116f6a2b483c87e6fe9
+256:8199ae99db0e8723611cf1ee4ef5e2da true false
+RSASSA-PKCS1-v1_5 SHA-384 1217:d3e3a5158124e6b79a8d9e86b7e6af0a 294:ad32320cf6c596d884b05381ba573aba ["RSASSA-PKCS1-v1_5",{"name":"SHA-384"},2048,[1,0,1]] Uint8Array
+1683:bb23c5cb2f78f72ea6bed9a703ce75d7
+431:f935675ccd819e0e128b2f5019643d82
+256:87292e7349b348a30b26f214ad79f649 true false
+RSASSA-PKCS1-v1_5 SHA-512 1217:d3e3a5158124e6b79a8d9e86b7e6af0a 294:ad32320cf6c596d884b05381ba573aba ["RSASSA-PKCS1-v1_5",{"name":"SHA-512"},2048,[1,0,1]] Uint8Array
+1683:3db28341c074a80c5fd0745f0c2da466
+431:97a1e9ac090a137bd135bab298dfccda
+256:0676d3574694356ea8a3c2bdfb82e388 true false
+RSA-PSS SHA-256 1217:d3e3a5158124e6b79a8d9e86b7e6af0a 294:ad32320cf6c596d884b05381ba573aba ["RSA-PSS",{"name":"SHA-256"},2048,[1,0,1]] Uint8Array
+1683:8bb9e1b27066cdc167cb84f6d555f137
+431:aee6b1043e814d5b13cc41dfcbe3e4cb
+pss 0 256 true false false
+pss salt OperationError
+pss 20 256 true false false
+pss salt OperationError
+pss 32 256 true false false
+pss salt OperationError
+pss 222 256 true false false
+pss salt OperationError
+RSA-OAEP SHA-1 1217:d3e3a5158124e6b79a8d9e86b7e6af0a 294:ad32320cf6c596d884b05381ba573aba ["RSA-OAEP",{"name":"SHA-1"},2048,[1,0,1]] Uint8Array
+1701:83c3bf02dace1d67355a800567b019ed
+445:4e4b87905f9e73045b6ae29cce204bdd
+oaep 256 hello
+oaep label OperationError
+oaep 256 hello
+oaep label OperationError
+oaep long OperationError
+RSA-OAEP SHA-512 1217:d3e3a5158124e6b79a8d9e86b7e6af0a 294:ad32320cf6c596d884b05381ba573aba ["RSA-OAEP",{"name":"SHA-512"},2048,[1,0,1]] Uint8Array
+1705:3c5d8295fb25a0b151f132af1599469e
+449:279ef8cdbc05ae87267ab087696000b9
+oaep 256 hello
+oaep label OperationError
+oaep 256 hello
+oaep label OperationError
+oaep long OperationError
+["secret",false,{"name":"AES-GCM","length":256},["encrypt","wrapKey"],{"name":"HMAC","length":512,"hash":{"name":"SHA-256"}},"[object CryptoKey]",true,["sign","verify"]]
+1 export InvalidAccessError
+2 usage InvalidAccessError
+3 algorithm InvalidAccessError
+4 unknown NotSupportedError
+5 length OperationError
+6 no use SyntaxError
+7 bad use SyntaxError
+8 no such use TypeError
+9 raw size DataError
+10 pbkdf2 open SyntaxError
+11 empty hmac DataError
+12 not a buffer TypeError
+13 format NotSupportedError
+14 bad format TypeError
+15 bad der DataError
+16 bad point DataError
+17 bad curve NotSupportedError
+18 iv TypeError
+19 tag OperationError
+20 cbc iv OperationError
+21 wrap secret InvalidAccessError
+22 pair no use SyntaxError
+23 no hash TypeError
+24 digest NotSupportedError
+25 new TypeError
+26 kdf length OperationError
+27 kdf bits OperationError
+28 rounds OperationError
+29 public use SyntaxError
+30 jwk kty DataError
+30 jwk crv DataError
+30 jwk x DataError
+30 jwk use DataError
+30 jwk ops DataError
+30 jwk ext DataError
+30 jwk alg DataError
+30 jwk letters DataError
+30 jwk d DataError
+31 other d DataError
+32 no key TypeError
+33 hmac length DataError
+34 hmac length works CryptoKey
+derived 09e898aae7fa5e6b3cf7c999690b0b1cb2ea0cb493b4240fcc0d0b76172144cb
+derived 2eb387d6bab4ff319b3a56625c016d6cf9f7ebb8b8e38345b7dcfeb4ab69de76ae29da3576be4221da7616f7a72dff06e1d8aac475abb6f319cff345ae494c1ac2788260d1e83d9d282d54dcd4de1c6ffc4800fcf6d5243dc011625f3106cbaff077f92576c7ce5ff34a696dba1ae53454ed50f3631c7fd59d6dc6882e2ec0b0 {"name":"HMAC","length":1024,"hash":{"name":"SHA-384"}}
+wrapped jwk false SHA-1 true
+wrapped jwk false SHA-256 true
+wrapped jwk false SHA-384 true
+wrapped jwk false SHA-512 true
+wrapped pkcs8 false SHA-1 true
+wrapped pkcs8 false SHA-256 true
+wrapped pkcs8 false SHA-384 true
+wrapped pkcs8 false SHA-512 true
+35 wrong wrap OperationError
+copy true true true false {"name":"ECDSA","namedCurve":"P-521"}
+36 other curve InvalidAccessError
+later true true
+later raw ee81d191620edbaa298e731a8392f10d
+later jwk 96a9abec047799ee61ee0011f6a9fa02
+done

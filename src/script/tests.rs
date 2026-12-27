@@ -19,6 +19,7 @@ use crate::wire::{
 };
 
 mod canvas;
+mod crypto;
 mod packing;
 mod programs;
 mod scroll;
@@ -108,6 +109,7 @@ impl Running {
             user_agent: "Test".into(),
             time_zone: "Europe/Berlin".into(),
             shows_log: true,
+            secret: running.databases.secret(),
             background: WHITE,
             framing: None,
             opener: None,
@@ -1777,6 +1779,74 @@ fn numbers_and_dates_look_american() {
             "a9 a10 b B e é",
             "true true NaN 1 true",
             "2026-12-05T15:04:09.000Z 3",
+        ]
+    );
+}
+
+#[test]
+fn numbers_count_as_they_are_shown() {
+    let out = js(r#"
+        const kinds = (options, ...numbers) => { const rules = new Intl.PluralRules('en', options); console.log(numbers.map((number) => rules.select(number)).join(' ')); };
+        kinds({}, 1, 1.0001, -1, 0, 1.5, '1', NaN); kinds({ type: undefined }, 1, 2);
+        kinds({ minimumFractionDigits: 2 }, 1); kinds({ maximumFractionDigits: 0 }, 1.2, 1.5, 0.9);
+        kinds({ minimumSignificantDigits: 2 }, 1); kinds({ maximumSignificantDigits: 1 }, 1.4);
+        kinds({ type: 'ordinal' }, 1, 2, 3, 11, 21, 1.5, 1.0001); kinds({ type: 'ordinal', minimumFractionDigits: 1 }, 1, 2);
+        console.log(new Intl.PluralRules('en').selectRange(0, 1), new Intl.PluralRules('en', { type: 'ordinal' }).selectRange(1, 3), new Intl.PluralRules('en', { type: undefined }).resolvedOptions().type);
+        const powers = (options, ...numbers) => console.log(numbers.map(new Intl.NumberFormat('en', options).format).join(' '));
+        powers({ notation: 'scientific' }, 1e4, 12345, 0, 0.00012, -2.5e7, 999.9996, 1e21, NaN, Infinity); powers({ notation: 'engineering' }, 1e4, 12345, 0.00012, 999.9996, 123456);
+        powers({ notation: 'scientific', style: 'unit', unit: 'bit', unitDisplay: 'long' }, 1e4, 1); powers({ notation: 'scientific', minimumFractionDigits: 2 }, 1e4, 9999.99);
+        console.log(new Intl.NumberFormat('en', { notation: 'scientific' }).formatToParts(-0.00012).map(({ type }) => type).join());
+        const shape = new Intl.NumberFormat('en', { minimumSignificantDigits: 3, maximumSignificantDigits: 4 }); console.log([1, 0, 1.2, 0.05, 1234, 12345.6].map(shape.format).join(' '));
+    "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "one one one other other one other",
+            "one other",
+            "other",
+            "one other one",
+            "other",
+            "one",
+            "one two few other one other one",
+            "one two",
+            "other few cardinal",
+            "1E4 1.235E4 0E0 1.2E-4 -2.5E7 1E3 1E21 NaN ∞",
+            "10E3 12.345E3 120E-6 1E3 123.456E3",
+            "1E4 bits 1E0 bit",
+            "1.00E4 1.00E4",
+            "minusSign,integer,decimal,fraction,exponentSeparator,exponentMinusSign,exponentInteger",
+            "1.00 0.00 1.20 0.0500 1,234 12,350",
+        ]
+    );
+}
+
+#[test]
+fn elements_have_their_attributes_as_properties() {
+    let out = logged(
+        r#"
+        <ol id=list reversed type=a><li type=i>One</li></ol><ul id=plain></ul>
+        <map id=map><area alt=Here coords=1,2,3,4 shape=rect href=/x><area alt=There></map>
+        <label for=bar>How far</label><progress id=bar value=1 max=4></progress><label>How much <meter value=1></meter></label>
+        <video><source width=10 height=20 src=a.webm><track src=a.vtt default kind=captions></video>
+        <script>
+          const get = (query) => document.querySelector(query), lines = [];
+          const list = get('ol'); lines.push([list.reversed, list.type, list.start, get('li').type, 'reversed' in document.createElement('ol'), document.createElement('ol').reversed].join());
+          list.reversed = false; get('ul').type = 'square'; lines.push([list.hasAttribute('reversed'), get('ul').getAttribute('type')].join());
+          const [here, there] = get('map').areas; lines.push([here.alt, here.coords, here.shape, there.alt, get('map').areas.length].join());
+          lines.push([get('progress').labels[0].textContent, get('meter').labels[0].textContent.trim()].join());
+          const track = get('track'); lines.push([get('source').width, get('source').height, new URL(track.src).pathname.split('/').pop(), track.default, track.readyState, track.track === track.track, track.track.mode].join());
+          lines.forEach((line) => console.log(line));
+        </script>
+    "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "true,a,1,i,true,false",
+            "false,square",
+            "Here,1,2,3,4,rect,There,2",
+            "How far,How much",
+            "10,20,a.vtt,true,0,true,disabled",
         ]
     );
 }

@@ -421,7 +421,7 @@ you can read them, and you can delete them at any time while Ocelot is not runni
 | `bookmarks` | Your bookmarks, one per line: the address, a space and the title |
 | `cookies.json` | Logins and other cookies |
 | `history` | The pages that you have been to, one per line: when you were there last in seconds since 1970, how often, the address and the title |
-| `databases/` | The databases of each site (IndexedDB), up to 100 MB per site |
+| `databases/` | The databases of each site (IndexedDB), up to 100 MB per site, and a `secret` that locks up the keys in them |
 | `script-sites` | The sites where scripts are on, one per line |
 | `tracker-sites` | The sites where ads and trackers are allowed, one per line |
 | `storage/` | What the scripts of each site have stored |
@@ -532,6 +532,12 @@ not start.
 Databases (IndexedDB) stay when you close a page, so sites can keep a login or a draft there. If you
 have the same site open in several windows, they take turns when they change something. Pages that you
 open from your own disk only have their databases until they are closed.
+
+Scripts can encrypt, sign and derive keys (WebCrypto), which many logins, password managers and shops need.
+[AWS-LC](https://github.com/aws/aws-lc-rs) does the calculations, as it does for Ocelot's own connections. If a
+site makes a key that no script may read, Ocelot keeps to that, even if a harmful script gets into the page.
+In a database, such a key is unreadable without the file `secret`. RSA keys with less than 2048 bits are too
+weak, so pages can only use them to check old signatures.
 
 What scripts draw (canvas) is shown like a vector picture, such as charts, maps and small games, with texts
 that you can read. As in other browsers, a page cannot read what it has drawn with the pictures of another

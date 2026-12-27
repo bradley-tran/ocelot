@@ -54,7 +54,7 @@ pub struct Scripts {
     pub gate: Arc<Gate>,
     /// Those that are open, and what they have stored.
     peers: Peers,
-    databases: Databases,
+    pub databases: Databases,
     /// Where the user has turned scripts on.
     pub sites: Mutex<Sites>,
 }
@@ -190,6 +190,7 @@ impl Live {
             user_agent: USER_AGENT.into(),
             time_zone: time_zone().unwrap_or_default(),
             shows_log,
+            secret: scripts.databases.secret(),
             background: ground.color,
             framing,
             opener,

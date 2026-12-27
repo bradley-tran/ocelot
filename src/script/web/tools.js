@@ -50,17 +50,8 @@ class Crypto {
   }
   get subtle() { return subtle; }
 }
-const HASHES = ["SHA-1", "SHA-256", "SHA-384", "SHA-512"];
-const subtle = {
-  async digest(kind, data) {
-    const name = String(kind?.name ?? kind).toUpperCase();
-    if (!HASHES.includes(name)) throw new DOMException(`${name} is not supported`, "NotSupportedError");
-    return host.digest(name, bytesOf(data).slice()).buffer;
-  },
-};
-for (const name of ["encrypt", "decrypt", "sign", "verify", "generateKey", "deriveKey", "deriveBits", "importKey", "exportKey", "wrapKey", "unwrapKey"]) subtle[name] = async () => { throw new DOMException(`${name} is not supported`, "NotSupportedError"); };
 const crypto = Object.create(Crypto.prototype);
-expose({ performance, Performance, PerformanceEntry, PerformanceObserver, PerformanceMark: PerformanceEntry, PerformanceMeasure: PerformanceEntry, Crypto, crypto, SubtleCrypto: emptyClass("SubtleCrypto"), CryptoKey: emptyClass("CryptoKey") });
+expose({ performance, Performance, PerformanceEntry, PerformanceObserver, PerformanceMark: PerformanceEntry, PerformanceMeasure: PerformanceEntry, Crypto, crypto });
 
 // === The browser ===
 const LANGUAGES = Object.freeze(["en-US", "en"]);

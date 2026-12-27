@@ -305,6 +305,7 @@ const copyValue = (value, known = new Map()) => {
     return made;
   }
   if (g.Blob && value instanceof g.Blob) return keep(value);
+  if (isKey(value)) return keep(copyKey(value));
   if (cannotLeave(value)) throw cannotCopy(value);
   return fill(keep({}));
 };

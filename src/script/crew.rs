@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::engine::{Inbox, Outbox};
 use super::worker;
+use crate::crypto::{Answer, Secret};
 use crate::wire::{self, Broadcast, FromPage, More, SocketNews, ToPage};
 
 /// The number of the page's own thread. Those of workers are never used again.
@@ -47,6 +48,8 @@ pub enum Word {
     Failed(u32, String),
     /// This worker has ended itself.
     Over(u32),
+    /// The result of a calculation that this thread has asked for, by its number.
+    Calculated(u32, Answer),
 }
 
 /// A message as `web/workers.js` packs it.
@@ -73,6 +76,7 @@ pub struct Facts {
     pub user_agent: String,
     pub time_zone: String,
     pub shows_log: bool,
+    pub secret: Secret,
 }
 
 struct Member {

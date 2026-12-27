@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use url::Url;
 
+use crate::crypto::{Secret, new_secret};
 use crate::files;
 use crate::storage::origin_name;
 use crate::wire::{Change, Content, DATABASE_LIMIT, DatabaseReply, DatabaseWish, Refusal};
@@ -31,6 +33,7 @@ const PATIENCE: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub struct Databases {
     dir: Option<PathBuf>,
+    secret: OnceLock<Secret>,
 }
 
 /// What a page knows and does.
@@ -74,7 +77,33 @@ struct Database {
 
 impl Databases {
     pub fn open(dir: PathBuf) -> Self {
-        Self { dir: Some(dir) }
+        let dir = Some(dir);
+        Self {
+            dir,
+            secret: OnceLock::new(),
+        }
+    }
+
+    /// Others that keep nothing. Their pages can still read the keys that these ones send them.
+    pub fn forgetful(&self) -> Self {
+        Self {
+            dir: None,
+            secret: self.secret().into(),
+        }
+    }
+
+    /// What the keys of scripts are sealed with. Otherwise, scripts could find out what is in a key by
+    /// keeping it, even if they are not allowed to. It lasts as long as the databases.
+    pub fn secret(&self) -> Secret {
+        let make = || {
+            let kept = self
+                .dir
+                .as_deref()
+                .map(|dir| kept_secret(&dir.join("secret")));
+            // Without this, keys can still be used for as long as Ocelot runs.
+            kept.and_then(Result::ok).or_else(|| new_secret().ok())
+        };
+        *self.secret.get_or_init(|| make().unwrap_or_default())
     }
 
     /// Does what a page wants with the databases of its site.
@@ -119,6 +148,19 @@ impl Databases {
             DatabaseWish::Size => DatabaseReply::Size(dir.as_deref().map_or(0, size_of)),
         }
     }
+}
+
+/// The secret in a file, which is made if there is none.
+fn kept_secret(path: &Path) -> io::Result<Secret> {
+    let _lock = lock(path)?;
+    if let Ok(content) = fs::read(path)
+        && let Ok(secret) = content.try_into()
+    {
+        return Ok(secret);
+    }
+    let secret = new_secret()?;
+    files::replace(path, &secret)?;
+    Ok(secret)
 }
 
 impl From<io::Error> for Refusal {

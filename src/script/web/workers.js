@@ -129,6 +129,7 @@ expose({ Worker });
 let hearBoss = () => {};
 /** Called with what other threads say. The kind says who that is, or what has become of a worker. */
 const heed = (kind, who, ...content) => {
+  if (kind === "calculated") { calculated(who, ...content); return; }
   if (kind === "channel") {
     for (const channel of [...channels]) if (channel.name === who) tellMessage(channel, unship(...content));
     return;

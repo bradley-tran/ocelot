@@ -82,6 +82,7 @@ const jsonOf = (value, buffers = [], ports = []) => {
     if (value instanceof File) return `["F",${addBytes(value[BYTES])},${stringify(value.type)},${stringify(value.name)},${value.lastModified}]`;
     if (value instanceof Blob) return `["B",${addBytes(value[BYTES])},${stringify(value.type)}]`;
     if (value instanceof Boolean || value instanceof Number || value instanceof String) return list("o", [value.valueOf()]);
+    if (isKey(value)) return `["k","${host.seal_key(keyState(value).secret)}"]`;
     if (ports.includes(value)) return `["p",${ports.indexOf(value)}]`;
     if (cannotLeave(value)) throw cannotCopy(value);
     return writePlain(value);
@@ -118,6 +119,10 @@ const valueOfJson = (text, bytes, ports) => {
       case "F": return keep(new File([bytes.subarray(one, one + two)], four, { type: three, lastModified: five }));
       case "B": return keep(new Blob([bytes.subarray(one, one + two)], { type: three }));
       case "o": return keep(Object(read(one)));
+      case "k": {
+        const secret = host.unseal_key(one);
+        if (secret) return keep(keyWith(secret));
+      }
     }
     throw new DOMException("This value cannot be read", "DataError");
   };

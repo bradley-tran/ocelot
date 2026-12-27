@@ -21,6 +21,7 @@ const WEB: &str = concat!(
     include_str!("web/canvas.js"),
     include_str!("web/network.js"),
     include_str!("web/tools.js"),
+    include_str!("web/crypto.js"),
     include_str!("web/programs.js"),
     include_str!("web/workers.js"),
     include_str!("web/database.js"),

@@ -290,3 +290,34 @@ fn nobody_waits_forever() {
     assert_eq!(two.begin(), "new");
     assert!(start.elapsed() < PATIENCE);
 }
+
+#[test]
+fn the_secret_lasts_as_long_as_the_databases() {
+    let temp = Temp::new("secret");
+    let secrets: Vec<_> = thread::scope(|scope| {
+        let ask = || Databases::open(temp.0.clone()).secret();
+        let all: Vec<_> = (0..8).map(|_| scope.spawn(ask)).collect();
+        all.into_iter().map(|one| one.join().unwrap()).collect()
+    });
+    let one = secrets[0];
+    assert!(secrets.iter().all(|secret| *secret == one) && one != [0; 32]);
+
+    let databases = Databases::open(temp.0.clone());
+    assert_eq!(databases.secret(), one);
+    assert_eq!(databases.forgetful().secret(), one);
+    assert_ne!(Databases::default().secret(), Databases::default().secret());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let about = fs::metadata(temp.0.join("secret")).unwrap();
+        assert_eq!(about.permissions().mode() & 0o777, 0o600);
+    }
+
+    // What is broken is made anew.
+    fs::write(temp.0.join("secret"), "short").unwrap();
+    let new = Databases::open(temp.0.clone()).secret();
+    assert!(new != one && new == Databases::open(temp.0.clone()).secret());
+    // Without a place for it, there is one that only lasts for as long as Ocelot runs.
+    let nowhere = Databases::open(temp.0.join("secret/below"));
+    assert!(nowhere.secret() == nowhere.secret() && nowhere.secret() != [0; 32]);
+}

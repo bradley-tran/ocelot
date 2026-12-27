@@ -128,9 +128,20 @@ class NumberFormat extends Format {
       number /= 1000 ** step;
       size = step ? steps[step - 1] : "";
     }
+    const step = own.notation === "scientific" ? 1 : own.notation === "engineering" ? 3 : 0;
+    let exponent = null;
+    if (step && Number.isFinite(number)) {
+      const [first, power] = number.toExponential().split("e"), rest = ((power % step) + step) % step;
+      number = Number(`${first}e${rest}`);
+      exponent = power - rest;
+    }
     let digits;
     if (!Number.isFinite(number)) digits = Number.isNaN(number) ? "NaN" : "∞";
-    else if (own.maximumSignificantDigits || own.minimumSignificantDigits) digits = plain(Number(number.toPrecision(Math.min(100, own.maximumSignificantDigits ?? 21))));
+    else if (own.maximumSignificantDigits || own.minimumSignificantDigits) {
+      digits = plain(Number(number.toPrecision(Math.min(100, own.maximumSignificantDigits ?? 21))));
+      const missing = (own.minimumSignificantDigits ?? 1) - (digits.replace(".", "").replace(/^0+/, "").length || 1);
+      if (missing > 0) digits += (digits.includes(".") ? "" : ".") + "0".repeat(missing);
+    }
     else if (own.notation === "compact" && this[KINDS].maximumFractionDigits === 0 && number < 100) digits = plain(Number(number.toPrecision(2)));
     else {
       // Halves are rounded up as people expect, although most of them cannot be stored exactly.
@@ -139,6 +150,10 @@ class NumberFormat extends Format {
       if (digits === "NaN") digits = number.toFixed(most);
       while (digits.includes(".") && digits.length - digits.indexOf(".") - 1 > least && digits.endsWith("0")) digits = digits.slice(0, -1);
       if (digits.endsWith(".")) digits = digits.slice(0, -1);
+    }
+    if (exponent !== null && Number(digits) >= 10 ** step) {
+      digits = digits.replace(/^10*/, "1");
+      exponent += step;
     }
     const isZero = Number(digits) === 0, isMinus = isNegative && !(isZero && sign === "negative");
     const mark = sign === "never" ? "" : isMinus && !(sign === "exceptZero" && isZero) ? "-" : !isMinus && (sign === "always" || (sign === "exceptZero" && !isZero)) ? "+" : "";
@@ -154,11 +169,12 @@ class NumberFormat extends Format {
     const isGrouped = own.useGrouping !== false && own.useGrouping !== "false" && /^\d+$/.test(whole) && !(own.useGrouping === "min2" && whole.length < 5) && !(own.notation === "compact" && whole.length < 5);
     (isGrouped ? whole.replace(/\B(?=(\d{3})+$)/g, ",") : whole).split(",").forEach((group, index) => { if (index) add("group", ","); add(/^\d/.test(group) ? "integer" : group === "NaN" ? "nan" : "infinity", group); });
     if (part) { add("decimal", "."); add("fraction", part); }
+    if (exponent !== null) { add("exponentSeparator", "E"); if (exponent < 0) add("exponentMinusSign", "-"); add("exponentInteger", Math.abs(exponent)); }
     if (size) add("compact", size);
     if (own.style === "percent") add("percentSign", "%");
     if (own.style === "currency" && own.currencyDisplay === "name") add("currency", ` ${own.currency}`);
     if (own.style === "unit") {
-      const isLong = own.unitDisplay === "long", unit = isLong ? own.unit.replace(/-/g, " ") + (Number(digits) === 1 ? "" : "s") : UNITS[own.unit] ?? own.unit;
+      const isLong = own.unitDisplay === "long", unit = isLong ? own.unit.replace(/-/g, " ") + (Number(digits) === 1 && !exponent ? "" : "s") : UNITS[own.unit] ?? own.unit;
       if (/^[a-z]/i.test(unit)) add("literal", " ");
       add("unit", unit);
     }
@@ -170,13 +186,21 @@ class NumberFormat extends Format {
 }
 const plain = (number) => { const text = String(number); return text.includes("e") ? BigInt(Math.round(number)).toString() : text; };
 class PluralRules extends Format {
+  constructor(locales, options) {
+    super(locales, options);
+    const { minimumFractionDigits, maximumFractionDigits, minimumSignificantDigits, maximumSignificantDigits } = this[KINDS];
+    this[KINDS].type ??= "cardinal";
+    hide(this, { [KEPT]: new NumberFormat("en", { minimumFractionDigits, maximumFractionDigits, minimumSignificantDigits, maximumSignificantDigits, useGrouping: false }) });
+  }
   select(number) {
-    number = Math.abs(Number(number));
-    if (this[KINDS].type !== "ordinal") return number === 1 ? "one" : "other";
-    const last = number % 10, lastTwo = number % 100;
+    // What counts is how the number is shown: "1 mile", but "1.00 miles".
+    const shown = this[KEPT].format(Math.abs(Number(number)));
+    if (this[KINDS].type !== "ordinal") return shown === "1" ? "one" : "other";
+    const last = Number(shown) % 10, lastTwo = Number(shown) % 100;
     return last === 1 && lastTwo !== 11 ? "one" : last === 2 && lastTwo !== 12 ? "two" : last === 3 && lastTwo !== 13 ? "few" : "other";
   }
-  resolvedOptions() { return { type: "cardinal", ...super.resolvedOptions(), pluralCategories: this[KINDS].type === "ordinal" ? ["few", "one", "two", "other"] : ["one", "other"] }; }
+  selectRange(from, to) { return this[KINDS].type === "ordinal" ? this.select(to) : "other"; }
+  resolvedOptions() { return { ...super.resolvedOptions(), pluralCategories: this[KINDS].type === "ordinal" ? ["few", "one", "two", "other"] : ["one", "other"] }; }
 }
 const SHORT_UNITS = { second: "sec.", minute: "min.", hour: "hr.", day: "day", week: "wk.", month: "mo.", quarter: "qtr.", year: "yr." };
 class RelativeTimeFormat extends Format {

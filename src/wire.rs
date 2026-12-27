@@ -6,6 +6,7 @@ use blitz_dom::NodeId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::Secret;
 use crate::grid::Rgb;
 use crate::page::Markup;
 use crate::paint::Painting;
@@ -256,6 +257,8 @@ pub struct Start {
     pub time_zone: String,
     /// Whether to send a [`FromPage::Report`] for everything that scripts log.
     pub shows_log: bool,
+    /// What the keys of scripts are sealed with wherever scripts could find them.
+    pub secret: Secret,
     /// What can be seen where the page has no color.
     pub background: Rgb,
     /// Nothing if the page has the whole window for itself.

@@ -22,6 +22,7 @@ use url::{Origin, Url};
 
 use super::canvas;
 use super::crew::{Crew, Job, News, PAGE, Parcel, Status, Word, lock};
+use super::crypto::{self, Calculator};
 use super::document::Text;
 use super::news::answer_values;
 use super::packing::Packing;
@@ -234,6 +235,7 @@ pub struct Shared {
     /// Functions that the thread calls, by name.
     web: RefCell<Option<Persistent<Object<'static>>>>,
     pub programs: Programs,
+    pub calculator: Calculator,
     pub start: Instant,
 }
 
@@ -288,6 +290,7 @@ impl Shared {
             arriving: RefCell::default(),
             web: RefCell::new(None),
             programs: Programs::default(),
+            calculator: Calculator::default(),
             start: Instant::now(),
         }
     }
@@ -348,7 +351,9 @@ impl Shared {
     pub fn is_waiting(&self) -> bool {
         const BREAK: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
         let is_coming = |arriving: &Arriving| arriving.last.elapsed() < BREAK;
-        !lock(&self.outbox.waiting).is_empty() || self.arriving.borrow().values().any(is_coming)
+        !lock(&self.outbox.waiting).is_empty()
+            || self.arriving.borrow().values().any(is_coming)
+            || self.calculator.is_busy()
     }
 
     /// Notes down that more of an answer is here. Says whether a script still wants it.
@@ -1082,23 +1087,6 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
             file_values(&ctx, kind, TypedArray::new(ctx.clone(), bytes)?).map(Some)
         })?,
     )?;
-    set(
-        "digest",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, kind: Text, data: TypedArray<'js, u8>| {
-                use aws_lc_rs::digest;
-                let kind = match kind.0.as_str() {
-                    "SHA-1" => &digest::SHA1_FOR_LEGACY_USE_ONLY,
-                    "SHA-384" => &digest::SHA384,
-                    "SHA-512" => &digest::SHA512,
-                    _ => &digest::SHA256,
-                };
-                let digest = digest::digest(kind, &bytes_of(&data));
-                TypedArray::<u8>::new(ctx, digest.as_ref().to_vec())
-            },
-        )?,
-    )?;
     let it = shared.clone();
     set(
         "run",
@@ -1177,6 +1165,7 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
     )?;
     set("decoder", Function::new(ctx.clone(), decoder)?)?;
     set("packing", Function::new(ctx.clone(), packing)?)?;
+    crypto::define(ctx, host, shared)?;
     programs::define(ctx, host, shared)?;
     canvas::define(ctx, host, shared)?;
     set(

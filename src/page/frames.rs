@@ -27,7 +27,6 @@ use super::{
 use crate::address::readable;
 use crate::cell_font::char_width;
 use crate::charset;
-use crate::databases::Databases;
 use crate::downloads::Offer;
 use crate::drawing;
 use crate::forms::{self, Control};
@@ -629,7 +628,7 @@ impl Loader {
         let scripts = Scripts::new(
             gate.clone(),
             Storage::default(),
-            Databases::default(),
+            self.scripts.databases.forgetful(),
             sites,
         );
         Self {

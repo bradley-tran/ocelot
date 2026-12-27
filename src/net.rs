@@ -28,6 +28,9 @@ use crate::reach::{Internet, OwnNetwork, is_local, is_local_ip};
 use crate::storage::site_name;
 use crate::uploads::{Sent, Uploads};
 use crate::wire::{Credentials, Fetch, Kind, Purpose, Reuse};
+use turns::{Line, Moment, Pictures, Place, Turn};
+
+pub mod turns;
 
 /// Some sites turn away browsers that they do not know, or that are too old.
 pub const USER_AGENT: &str =
@@ -62,6 +65,7 @@ pub struct Client {
     lasting: OnceLock<Connections>,
     jar: Jar,
     hosts: Mutex<HashMap<String, Host>>,
+    pub line: Arc<Line>,
     pub uploads: Arc<Uploads>,
 }
 
@@ -73,7 +77,20 @@ struct Connections {
 
 struct Host {
     limit: Arc<Semaphore>,
+    pictures: Arc<Pictures>,
     is_fast: bool,
+    heard: Arc<Moment>,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            limit: Arc::new(Semaphore::new(REQUESTS_PER_HOST)),
+            pictures: Arc::default(),
+            is_fast: false,
+            heard: Arc::default(),
+        }
+    }
 }
 
 pub struct Response {
@@ -212,6 +229,7 @@ impl Client {
             lasting: OnceLock::new(),
             jar,
             hosts: Mutex::default(),
+            line: Arc::default(),
             uploads: Arc::default(),
         })
     }
@@ -373,17 +391,32 @@ impl Client {
 
     /// Waits until a server can take another request.
     pub async fn permit(&self, url: &Url) -> Option<OwnedSemaphorePermit> {
-        let host = url.host_str().unwrap_or_default().to_owned();
-        let limit = lock(&self.hosts)
-            .entry(host)
-            .or_insert_with(|| Host {
-                limit: Arc::new(Semaphore::new(REQUESTS_PER_HOST)),
-                is_fast: false,
-            })
-            .limit
-            .clone();
+        let limit = self.host(url, |host| host.limit.clone());
         // This only fails for a semaphore that was closed, and nothing closes these.
         limit.acquire_owned().await.ok()
+    }
+
+    fn host<T>(&self, url: &Url, look: impl Fn(&Host) -> T) -> T {
+        let name = url.host_str().unwrap_or_default().to_owned();
+        look(lock(&self.hosts).entry(name).or_default())
+    }
+
+    /// Waits until it is time to ask a server for some part of a page.
+    pub async fn turn(&self, url: &Url, kind: Kind) -> Turn {
+        let (server, pictures) = self.host(url, |host| (host.heard.clone(), host.pictures.clone()));
+        let is_urgent = matches!(kind, Kind::Script | Kind::Style);
+        let urgent = is_urgent.then(|| self.line.hurry());
+        let mut place = None;
+        if kind == Kind::Image {
+            let free = pictures.place().await;
+            self.line.is_free().await;
+            place = free.map(Place::take);
+        }
+        Turn {
+            server,
+            urgent,
+            _place: place,
+        }
     }
 
     /// Takes note of what a server can do from the way that it has answered.

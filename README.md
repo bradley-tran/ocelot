@@ -501,6 +501,10 @@ numbers beside a chart, the names in a diagram, or the badges of a software proj
 the same place, the one that was drawn last gets it. Small pictures get a little larger if their words need
 the room. Thin lines are made stronger, because they would hardly be visible in blocks of this size.
 
+What a page needs to work comes before its pictures: stylesheets and scripts are loaded first, and then a
+few pictures at a time. So you can read a page early on a slow connection too, and its pictures appear one
+after the other. A picture is only given up if its server sends nothing at all for 10 seconds.
+
 Images, stylesheets and scripts are kept for as long as their servers allow, so that pages load faster
 the next time. Each site has its own copies, because otherwise a page could find out where else you
 have been from how fast a file arrives. Pages themselves are always loaded again. Web fonts

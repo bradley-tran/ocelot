@@ -17,6 +17,7 @@ use crate::unfold::{FrameRows, Unfolded};
 
 mod frames;
 mod media;
+mod order;
 mod updates;
 mod vector;
 mod wide;

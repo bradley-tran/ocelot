@@ -18,6 +18,7 @@ use url::Url;
 use crate::blocker::Blocker;
 use crate::cache::{Cache, Head, LARGEST, Slot};
 use crate::forms::referer;
+use crate::net::turns::{MOST_PATIENCE, Turn};
 use crate::net::{
     self, Client, Jar, MAX_BODY, MAX_REDIRECTS, add_part, cause, comes_from_near, essence, lock,
     loses_body, redirect_target, sending_time,
@@ -38,8 +39,6 @@ const SCRIPT_PATIENCE: Duration = Duration::from_secs(30);
 const DATA_PATIENCE: Duration = Duration::from_secs(100);
 /// The same for a script that reads the answer while it arrives. Such answers can have long breaks.
 const REST_PATIENCE: Duration = Duration::from_secs(5 * 60);
-/// How long it may take to get an image or stylesheet, which a page can do without.
-const PART_LIMIT: Duration = Duration::from_secs(20);
 /// How long it may take to open a connection that stays open.
 const SOCKET_LIMIT: Duration = Duration::from_secs(30);
 /// How long at most to remember that a server allows certain requests.
@@ -218,12 +217,13 @@ struct Reply {
 enum Content {
     Kept(Vec<u8>),
     /// Still on its way.
-    Coming(Response),
+    Coming(Response, Turn),
 }
 
 /// The part of an answer that has not arrived yet.
 pub struct Arriving {
     response: Response,
+    turn: Turn,
     /// How long the server may take for the next part.
     patience: Duration,
     /// Where to keep the answer once it is complete, and what is there of it.
@@ -257,10 +257,8 @@ impl Note {
 impl Arriving {
     /// The next part, or nothing if the answer is complete.
     pub async fn next(&mut self) -> Result<Option<Bytes>, String> {
-        let part = match timeout(self.patience, self.response.chunk()).await {
-            Ok(part) => part.map_err(|error| cause(&error)),
-            Err(_) => Err("the server took too long".into()),
-        };
+        let part = self.turn.hear(self.patience, self.response.chunk()).await;
+        let part = in_time(part);
         match &part {
             Ok(Some(part)) => {
                 self.size += part.len();
@@ -340,7 +338,7 @@ impl Gate {
     /// Gets something for a page, if the page may have it.
     pub async fn fetch(&self, asker: &Asker, fetch: Fetch) -> Result<Answer, String> {
         let limit = match fetch.kind {
-            Kind::Image | Kind::Style => PART_LIMIT,
+            Kind::Image | Kind::Style => MOST_PATIENCE,
             Kind::Script | Kind::Data | Kind::Notice | Kind::Socket | Kind::Frame => Duration::MAX,
         };
         let note = self.note(&fetch);
@@ -552,7 +550,7 @@ impl Gate {
             if essence(kind) != "text/event-stream" {
                 return Err(format!("the server has sent {kind:?} instead of messages"));
             }
-            if let Content::Coming(response) = reply.content {
+            if let Content::Coming(response, _) = reply.content {
                 return Ok((response, trip.url));
             }
         }
@@ -624,7 +622,7 @@ impl Gate {
             if !may_be_framed(&reply.headers, &trip.url, around) {
                 return Err("the site does not allow this page to show it".into());
             }
-            if let Content::Coming(response) = reply.content {
+            if let Content::Coming(response, _) = reply.content {
                 return Ok(net::Response::new(trip.url.clone(), response));
             }
         }
@@ -681,9 +679,10 @@ impl Gate {
             }
             let (body, arriving) = match reply.content {
                 Content::Kept(body) => (body, None),
-                Content::Coming(response) => {
+                Content::Coming(response, turn) => {
                     let arriving = Arriving {
                         response,
+                        turn,
                         patience: trip.patience(),
                         place: reply.place.map(|(slot, head)| (slot, head, Vec::new())),
                         size: 0,
@@ -768,7 +767,7 @@ impl Gate {
             *request.body_mut() = Some(body);
             sending = count;
         }
-        let response = self.send(trip, request).await?;
+        let (response, turn) = self.send(trip, request).await?;
         drop(sending);
         let status = response.status();
         if with_cookies {
@@ -814,15 +813,21 @@ impl Gate {
         Ok(Reply {
             status,
             headers: response.headers().clone(),
-            content: Content::Coming(response),
+            content: Content::Coming(response, turn),
             place,
         })
     }
 
-    async fn send(&self, trip: &Trip<'_>, request: reqwest::Request) -> Result<Response, String> {
+    async fn send(
+        &self,
+        trip: &Trip<'_>,
+        request: reqwest::Request,
+    ) -> Result<(Response, Turn), String> {
+        let turn = self.client.turn(&trip.url, trip.kind).await;
         let _permit = self.client.permit(&trip.url).await;
-        trip.wait(self.client.send(request, trip.asker.is_local))
-            .await
+        let answer = self.client.send(request, trip.asker.is_local);
+        let response = in_time(turn.hear(trip.patience(), answer).await)?;
+        Ok((response, turn))
     }
 
     /// Asks a server whether it allows something that not every page on the web could always do.
@@ -852,7 +857,7 @@ impl Gate {
         if !names.is_empty() {
             headers.insert(header::ACCESS_CONTROL_REQUEST_HEADERS, text(&names)?);
         }
-        let response = self.send(trip, request).await?;
+        let (response, _) = self.send(trip, request).await?;
         trip.check_permission(response.headers())?;
         if !response.status().is_success() {
             return Err("the other site does not allow this".into());
@@ -1161,16 +1166,12 @@ impl<'a> Trip<'a> {
         // Before an answer can come, everything has to be sent.
         patience + sending_time(self.body.len())
     }
+}
 
-    async fn wait<T>(
-        &self,
-        work: impl Future<Output = Result<T, reqwest::Error>>,
-    ) -> Result<T, String> {
-        match timeout(self.patience(), work).await {
-            Ok(result) => result.map_err(|error| cause(&error)),
-            Err(_) => Err("the server took too long".into()),
-        }
-    }
+/// What a server has sent, or nothing if it took too long.
+fn in_time<T>(result: Option<Result<T, reqwest::Error>>) -> Result<T, String> {
+    let result = result.ok_or("the server took too long")?;
+    result.map_err(|error| cause(&error))
 }
 
 /// What a script says about the use of copies in the headers of its request.

@@ -287,6 +287,10 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
                 },
                 () = &mut limit => {
                     eprintln!("ocelot: the page was not finished yet");
+                    if page.is_stale() {
+                        let cols = page.painting.grid.cols;
+                        page.refit(cols, PAGE_ROWS, 0)?;
+                    }
                     return Ok(page);
                 }
             }

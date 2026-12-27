@@ -27,6 +27,7 @@ use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use reqwest::Method;
 use reqwest::header::{ACCEPT, CACHE_CONTROL, HeaderValue};
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
@@ -69,7 +70,7 @@ const PICTURE_TIMEOUT: Duration = Duration::from_secs(20);
 /// because they take it for a program that wants data.
 const ACCEPT_PAGE: HeaderValue =
     HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-/// Stylesheets and images that take longer than this are left out.
+/// A page is shown without what takes longer than this. It is added when it arrives.
 pub const RESOURCE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CRASHED: &str = "This page crashed the layout engine";
@@ -1630,6 +1631,8 @@ impl Loader {
             _ => Duration::ZERO,
         };
         let limit = PAGE_TIMEOUT + sending;
+        // Pictures of the page before can wait.
+        let _urgent = self.gate.client.line.hurry();
         let (response, bytes) = match in_time(&url, limit, self.ask(request)).await? {
             Sent::Text(response, bytes) => (response, bytes),
             Sent::Picture(response, bytes) => {
@@ -1807,6 +1810,7 @@ impl Loader {
             counts: counts.clone(),
             has_pictures: manner.has_pictures,
             picture: picture.as_ref().map(|picture| picture.bytes.clone()),
+            tasks: Mutex::default(),
         };
         let base = Some(url.to_string());
         let charset = markup.charset;
@@ -1866,6 +1870,8 @@ struct Resources {
     has_pictures: bool,
     /// The only thing on the page, which has arrived already.
     picture: Option<Bytes>,
+    /// What is on its way. It stops when the page is gone, because the next one needs the connection.
+    tasks: Mutex<JoinSet<()>>,
 }
 
 #[derive(Default)]
@@ -1911,7 +1917,9 @@ impl NetProvider for Resources {
         let (gate, asker, charset) = (self.gate.clone(), self.asker.clone(), self.charset);
         let is_style = fetch.kind == Kind::Style;
         let picture = self.picture.clone();
-        tokio::spawn(async move {
+        let mut tasks = lock(&self.tasks);
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
             if let Some(picture) = picture {
                 handler.bytes(url.into(), picture);
                 return drop(in_flight);
@@ -1931,14 +1939,13 @@ impl NetProvider for Resources {
                     status => Err(format!("the server answered {status}")),
                 }
             };
-            match timeout(RESOURCE_TIMEOUT, get).await {
-                Ok(Ok((url, kind, body))) if is_style => {
+            match get.await {
+                Ok((url, kind, body)) if is_style => {
                     let style = charset::convert_style(&body, &kind, charset);
                     handler.bytes(url, style.into_owned().into());
                 }
-                Ok(Ok((url, _, body))) => handler.bytes(url, body.into()),
-                Ok(Err(error)) => handler.error(url.into(), error),
-                Err(_) => handler.error(url.into(), "timed out".into()),
+                Ok((url, _, body)) => handler.bytes(url, body.into()),
+                Err(error) => handler.error(url.into(), error),
             }
             drop(in_flight);
         });

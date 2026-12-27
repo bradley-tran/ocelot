@@ -31,6 +31,7 @@ mod ports;
 mod programs;
 mod rules;
 mod scroll;
+mod selectors;
 mod shapes;
 mod workers;
 

@@ -23,8 +23,10 @@ use crate::{Namespace, Prefix};
 use cssparser::{Parser, StyleSheetParser};
 #[cfg(feature = "gecko")]
 use malloc_size_of::{MallocSizeOfOps, MallocUnconditionalShallowSizeOf};
+use selectors::OpaqueElement;
 use servo_arc::Arc;
 use std::ops::Deref;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use style_traits::ParsingMode;
 
@@ -229,6 +231,9 @@ pub struct Stylesheet {
     pub media: Arc<Locked<MediaList>>,
     /// Whether this stylesheet should be disabled.
     pub disabled: AtomicBool,
+    /// Ocelot: The parent of the element that has this stylesheet. A `@scope` that does not say where it
+    /// starts is about what is in there.
+    pub scope_root: RwLock<Option<OpaqueElement>>,
 }
 
 /// A trait to represent a given stylesheet in a document.
@@ -279,7 +284,7 @@ impl StylesheetInDocument for Stylesheet {
     }
 
     fn implicit_scope_root(&self) -> Option<ImplicitScopeRoot> {
-        None
+        self.scope_root.read().unwrap().map(ImplicitScopeRoot::InLightTree)
     }
 }
 
@@ -309,7 +314,7 @@ impl StylesheetInDocument for DocumentStyleSheet {
     }
 
     fn implicit_scope_root(&self) -> Option<ImplicitScopeRoot> {
-        None
+        self.0.implicit_scope_root()
     }
 }
 
@@ -523,7 +528,13 @@ impl Stylesheet {
             shared_lock,
             media,
             disabled: AtomicBool::new(false),
+            scope_root: RwLock::default(),
         }
+    }
+
+    /// Returns whether it was another one before.
+    pub fn set_scope_root(&self, root: Option<OpaqueElement>) -> bool {
+        std::mem::replace(&mut *self.scope_root.write().unwrap(), root) != root
     }
 
     /// Returns whether the stylesheet has been explicitly disabled through the
@@ -565,6 +576,7 @@ impl Clone for Stylesheet {
             media,
             shared_lock: lock,
             disabled: AtomicBool::new(self.disabled.load(Ordering::SeqCst)),
+            scope_root: RwLock::default(),
         }
     }
 }

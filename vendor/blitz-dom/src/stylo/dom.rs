@@ -54,6 +54,13 @@ impl BlitzNode<'_> {
     }
 }
 
+impl BlitzNode<'_> {
+    fn is_media(&self) -> bool {
+        let name = self.element_data().map(|element| &element.name.local);
+        name.is_some_and(|name| [local_name!("audio"), local_name!("video")].contains(name))
+    }
+}
+
 impl std::ops::Deref for BlitzNode<'_> {
     type Target = Node;
     fn deref(&self) -> &Node {
@@ -316,6 +323,11 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::Valid => false,
             NonTSPseudoClass::Invalid => false,
             NonTSPseudoClass::Defined => self.element_state().contains(ElementState::DEFINED),
+            NonTSPseudoClass::Dir(ref direction) => match &**direction {
+                "ltr" => !self.is_right_to_left(),
+                "rtl" => self.is_right_to_left(),
+                _ => false,
+            },
             NonTSPseudoClass::Disabled => self.element_state().contains(ElementState::DISABLED),
             NonTSPseudoClass::Enabled => self.element_state().contains(ElementState::ENABLED),
             NonTSPseudoClass::Focus => self.element_state().contains(ElementState::FOCUS),
@@ -352,6 +364,12 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::MozMeterOptimum => false,
             NonTSPseudoClass::MozMeterSubOptimum => false,
             NonTSPseudoClass::MozMeterSubSubOptimum => false,
+            // Nothing plays within a page.
+            NonTSPseudoClass::Paused => self.is_media(),
+            NonTSPseudoClass::Muted => {
+                self.is_media() && self.attr(local_name!("muted")).is_some()
+            }
+            NonTSPseudoClass::Never(_) => false,
         }
     }
 

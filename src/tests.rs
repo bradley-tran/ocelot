@@ -22,6 +22,7 @@ mod media;
 mod order;
 mod pictures;
 mod scopes;
+mod selectors;
 mod updates;
 mod vector;
 mod wide;

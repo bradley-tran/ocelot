@@ -44,6 +44,7 @@ mod containers;
 /// CSSOM stylesheet access (`document.styleSheets`, `CSSStyleSheet`, `CSSRule`)
 mod cssom;
 mod debug;
+mod direction;
 mod events;
 mod form;
 mod html;

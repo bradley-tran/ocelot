@@ -845,13 +845,15 @@ impl DocumentMutator<'_> {
         // A table's `cellpadding` is a presentational hint on its cells, not on the table.
         let restyles_cells = *attr == local_name!("cellpadding")
             && node.data.is_element_with_tag_name(&local_name!("table"));
+        // `:dir()` also goes by the elements around.
+        let restyles_contents = restyles_cells || *attr == local_name!("dir");
         if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
             data.hint |= if is_style {
                 RestyleHint::RESTYLE_STYLE_ATTRIBUTE
             } else {
                 RestyleHint::RESTYLE_SELF
             };
-            if restyles_cells {
+            if restyles_contents {
                 data.hint |= RestyleHint::RESTYLE_DESCENDANTS;
             }
             if read_by_layout {

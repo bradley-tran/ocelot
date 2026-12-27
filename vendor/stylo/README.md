@@ -14,7 +14,18 @@ What is different from the original:
   - `values/specified/length.rs` reads the units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin` and `cqmax`.
   - `properties/shorthands.toml` and `properties/shorthands.rs` have the property `container`, which sets the name
     and the type of a container at once.
+- Rules for parts of a page that only other browsers have, such as `::-webkit-scrollbar`, are read like there, and
+  then nothing matches them. The original drops the whole rule, also for the other selectors in its list, and
+  scripts that add one get an error. `servo/unshown.rs` knows the names, and `servo/selector_parser.rs` uses them.
+  It also reads some old names of what Stylo has, such as `:-webkit-autofill`, and lets `:hover` follow
+  `::file-selector-button` and `::before` follow `::slotted()`. `CSS.supports()` and `@supports` still say no to
+  everything that has no effect.
+- `:dir()`, `:paused` and `:muted` are new in `servo/selector_parser.rs`. Blitz finds out what they match.
+- `stylesheets/rule_parser.rs` also reads `@page`, `@counter-style` and `@position-try`. They have no effect.
+- `set_scope_root` in `stylesheets/stylesheet.rs` says which element a stylesheet is in. A `@scope` without a
+  selector is about that element. In the original, it is about the whole page.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. It is no longer needed once Stylo reads
 these for Servo too. Another version of Blitz can need another version of Stylo, and then a new copy with the same
-changes. Most of the tests in `src/tests/containers.rs` and `src/script/tests/containers.rs` fail without it.
+changes. Without it, most of the tests in `src/tests/containers.rs`, `src/script/tests/containers.rs`,
+`src/tests/selectors.rs` and `src/script/tests/selectors.rs` fail.

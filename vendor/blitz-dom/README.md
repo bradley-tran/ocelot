@@ -113,6 +113,12 @@ What is different from the original:
   anyone sees the page. `contain_width` in `src/layout/mod.rs` makes sure that the width of a container does not
   depend on what is in it. `is_asked_for_size` in `src/node/node.rs` saves the work where no style depends on a
   container. The original does not have any of this.
+- `:dir()` goes by the attribute `dir` of an element and of those around it, or by its text, see `src/direction.rs`.
+  `restyle_for_attribute_change` in `src/mutator.rs` notices when it changes. `:paused` matches every video, as none
+  plays within the page, and `:muted` those that say so. The original has none of these.
+- `src/stylo/prefs.rs` turns on `@scope`, `:nth-child()` with `of`, and some rules that have no effect but that pages
+  and scripts expect to be there. `flush_page_styles` in `src/page_styles.rs` tells Stylo which element a stylesheet
+  is in, for `@scope`.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a new
@@ -138,7 +144,8 @@ copy with the same changes, unless it does this itself. These tests fail without
 `boxes_with_a_layer_are_above_others`, `texts_of_styles_can_be_anywhere_in_a_line`,
 `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
 `changed_containers_have_the_styles_of_new_ones`, the tests in `src/tests/containers.rs` and
-`src/script/tests/containers.rs`, those in `src/script/tests/order.rs` and `src/script/tests/rules.rs`, and
+`src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, `src/script/tests/rules.rs`,
+`src/script/tests/selectors.rs` and `src/tests/selectors.rs`, and
 most of the other tests in `src/tests/components.rs` and `src/script/tests/components.rs`.
 `updated_layouts_look_like_new_ones` has a page for each of the changes that it is about, and also makes
 random ones. Without `build_on_threads` and `is_asked_for_size`, everything works, but some pages take longer.

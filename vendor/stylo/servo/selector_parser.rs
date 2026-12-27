@@ -17,6 +17,7 @@ use crate::properties::longhands::display::computed_value::T as Display;
 use crate::properties::{ComputedValues, PropertyFlags};
 use crate::selector_parser::AttrValue as SelectorAttrValue;
 use crate::selector_parser::{PseudoElementCascadeType, SelectorParser};
+use crate::servo::unshown::{self, Unshown};
 use crate::values::{AtomIdent, AtomString};
 use crate::{Atom, CaseSensitivityExt, LocalName, Namespace, Prefix};
 use cssparser::{Parser as CssParser, ToCss, match_ignore_ascii_case, serialize_identifier};
@@ -24,7 +25,6 @@ use dom::{DocumentState, ElementState};
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::parser::SelectorParseErrorKind;
 use std::fmt;
-use std::mem;
 use std::ops::{Deref, DerefMut};
 use style_traits::{ParseError, StyleParseErrorKind};
 
@@ -74,10 +74,13 @@ pub enum PseudoElement {
     ServoAnonymousTableRow,
     ServoTableGrid,
     ServoTableWrapper,
+
+    // Ocelot: Pseudo-elements of other browsers. Keep this last for `PSEUDO_COUNT`.
+    Unshown(Unshown),
 }
 
 /// The count of all pseudo-elements.
-pub const PSEUDO_COUNT: usize = PseudoElement::ServoTableWrapper as usize + 1;
+pub const PSEUDO_COUNT: usize = PseudoElement::Unshown(Unshown::ANY).index() + 1;
 
 impl ToCss for PseudoElement {
     fn to_css<W>(&self, dest: &mut W) -> fmt::Result
@@ -110,13 +113,40 @@ impl ToCss for PseudoElement {
             ServoAnonymousTableRow => "::-servo-anonymous-table-row",
             ServoTableGrid => "::-servo-table-grid",
             ServoTableWrapper => "::-servo-table-wrapper",
+            Unshown(ref name) => {
+                dest.write_str("::")?;
+                return dest.write_str(name.text());
+            },
         })
     }
 }
 
 impl ::selectors::parser::PseudoElement for PseudoElement {
+    fn accepts_state_pseudo_classes(&self) -> bool {
+        matches!(
+            self,
+            Self::FileSelectorButton | Self::Placeholder | Self::Selection | Self::Unshown(_)
+        )
+    }
+
+    fn valid_after_slotted(&self) -> bool {
+        matches!(
+            self,
+            Self::After
+                | Self::Before
+                | Self::DetailsContent
+                | Self::FileSelectorButton
+                | Self::Marker
+                | Self::Placeholder
+        )
+    }
+
     fn parses_as_element_backed(&self) -> bool {
         matches!(self, Self::DetailsContent)
+    }
+
+    fn is_in_pseudo_element_tree(&self) -> bool {
+        matches!(self, Self::Unshown(name) if name.is_in_tree())
     }
 }
 
@@ -128,13 +158,14 @@ impl PseudoElement {
     #[inline]
     pub fn eager_index(&self) -> usize {
         debug_assert!(self.is_eager());
-        self.clone() as usize
+        self.index()
     }
 
     /// An index for this pseudo-element to be indexed in an enumerated array.
     #[inline]
-    pub fn index(&self) -> usize {
-        self.clone() as usize
+    pub const fn index(&self) -> usize {
+        // SAFETY: An enum with `repr(u8)` starts with the number of its variant.
+        unsafe { *(self as *const Self as *const u8) as usize }
     }
 
     /// An array of `None`, one per pseudo-element.
@@ -145,10 +176,15 @@ impl PseudoElement {
     /// Creates a pseudo-element from an eager index.
     #[inline]
     pub fn from_eager_index(i: usize) -> Self {
-        const _: () = assert!(EAGER_PSEUDO_COUNT <= (u8::MAX as usize));
-        assert!(i < EAGER_PSEUDO_COUNT);
-        let result: PseudoElement = unsafe { mem::transmute(i as u8) };
-        debug_assert!(result.is_eager());
+        const EAGER: [PseudoElement; EAGER_PSEUDO_COUNT] = [
+            PseudoElement::After,
+            PseudoElement::Before,
+            PseudoElement::Selection,
+            PseudoElement::FirstLetter,
+            PseudoElement::FirstLine,
+        ];
+        let result = EAGER[i];
+        debug_assert!(result.is_eager() && result.index() == i);
         result
     }
 
@@ -158,10 +194,11 @@ impl PseudoElement {
         self.is_before() || self.is_after()
     }
 
-    /// Whether this is an unknown ::-webkit- pseudo-element.
+    /// Whether this is an unknown ::-webkit- pseudo-element, or another one that is never there. The
+    /// stylist leaves out their styles.
     #[inline]
     pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
-        false
+        matches!(self, Self::Unshown(_))
     }
 
     /// Whether this pseudo-element is the ::marker pseudo.
@@ -264,7 +301,8 @@ impl PseudoElement {
             | PseudoElement::MozMeterBar
             | PseudoElement::MozProgressBar
             | PseudoElement::ServoTextControlInnerContainer
-            | PseudoElement::ServoTextControlInnerEditor => PseudoElementCascadeType::Lazy,
+            | PseudoElement::ServoTextControlInnerEditor
+            | PseudoElement::Unshown(_) => PseudoElementCascadeType::Lazy,
             PseudoElement::ServoAnonymousBox
             | PseudoElement::ServoAnonymousTable
             | PseudoElement::ServoAnonymousTableCell
@@ -381,6 +419,8 @@ pub enum NonTSPseudoClass {
     CustomState(CustomState),
     Default,
     Defined,
+    /// The `:dir` pseudo-class with its argument in lower case.
+    Dir(Box<str>),
     Disabled,
     Enabled,
     Focus,
@@ -400,9 +440,13 @@ pub enum NonTSPseudoClass {
     MozMeterSubSubOptimum,
     MozTableBorderNonzero,
     MozTopmostModal,
+    Muted,
+    /// States of other browsers that nothing is ever in, without the colon in front.
+    Never(Box<str>),
     Open,
     Optional,
     OutOfRange,
+    Paused,
     PlaceholderShown,
     PopoverOpen,
     ReadOnly,
@@ -423,9 +467,15 @@ impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
 
     #[inline]
     fn is_user_action_state(&self) -> bool {
+        // Those that are never there have states of their own, as in `::-webkit-scrollbar:horizontal`.
         matches!(
             *self,
-            NonTSPseudoClass::Active | NonTSPseudoClass::Hover | NonTSPseudoClass::Focus
+            NonTSPseudoClass::Active
+                | NonTSPseudoClass::Hover
+                | NonTSPseudoClass::Focus
+                | NonTSPseudoClass::FocusVisible
+                | NonTSPseudoClass::FocusWithin
+                | NonTSPseudoClass::Never(_)
         )
     }
 
@@ -458,6 +508,11 @@ impl ToCss for NonTSPseudoClass {
             },
             Self::Default => ":default",
             Self::Defined => ":defined",
+            Self::Dir(ref direction) => {
+                dest.write_str(":dir(")?;
+                serialize_identifier(direction, dest)?;
+                return dest.write_char(')');
+            },
             Self::Disabled => ":disabled",
             Self::Enabled => ":enabled",
             Self::Focus => ":focus",
@@ -476,9 +531,15 @@ impl ToCss for NonTSPseudoClass {
             Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
             Self::MozTableBorderNonzero => ":-moz-table-border-nonzero",
             Self::MozTopmostModal => ":-moz-topmost-modal",
+            Self::Muted => ":muted",
+            Self::Never(ref state) => {
+                dest.write_char(':')?;
+                return dest.write_str(state);
+            },
             Self::Open => ":open",
             Self::Optional => ":optional",
             Self::OutOfRange => ":out-of-range",
+            Self::Paused => ":paused",
             Self::PlaceholderShown => ":placeholder-shown",
             Self::PopoverOpen => ":popover-open",
             Self::ReadOnly => ":read-only",
@@ -535,9 +596,13 @@ impl NonTSPseudoClass {
             Self::UserValid => ElementState::USER_VALID,
             Self::Valid => ElementState::VALID,
             Self::Visited => ElementState::VISITED,
-            Self::CustomState(_) | Self::Lang(_) | Self::MozTableBorderNonzero => {
-                ElementState::empty()
-            },
+            Self::CustomState(_)
+            | Self::Dir(_)
+            | Self::Lang(_)
+            | Self::MozTableBorderNonzero
+            | Self::Muted
+            | Self::Never(_)
+            | Self::Paused => ElementState::empty(),
         }
     }
 
@@ -548,7 +613,7 @@ impl NonTSPseudoClass {
 
     /// Returns true if the given pseudoclass should trigger style sharing cache revalidation.
     pub fn needs_cache_revalidation(&self) -> bool {
-        self.state_flag().is_empty()
+        self.state_flag().is_empty() && !matches!(self, Self::Never(_))
     }
 }
 
@@ -602,6 +667,11 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
     }
 
     #[inline]
+    fn is_is_alias(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("-webkit-any")
+    }
+
+    #[inline]
     fn parse_has(&self) -> bool {
         crate::pref!("layout.css.has-selector.enabled")
     }
@@ -624,8 +694,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
     fn parse_non_ts_pseudo_class(&self, name: &str) -> Result<NonTSPseudoClass, ParseError> {
         let pseudo_class = match_ignore_ascii_case! { &name,
             "active" => NonTSPseudoClass::Active,
-            "any-link" => NonTSPseudoClass::AnyLink,
-            "autofill" => NonTSPseudoClass::Autofill,
+            "any-link" | "-webkit-any-link" => NonTSPseudoClass::AnyLink,
+            "autofill" | "-webkit-autofill" => NonTSPseudoClass::Autofill,
             "checked" => NonTSPseudoClass::Checked,
             "default" => NonTSPseudoClass::Default,
             "defined" => NonTSPseudoClass::Defined,
@@ -634,16 +704,18 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "focus" => NonTSPseudoClass::Focus,
             "focus-visible" => NonTSPseudoClass::FocusVisible,
             "focus-within" => NonTSPseudoClass::FocusWithin,
-            "fullscreen" => NonTSPseudoClass::Fullscreen,
+            "fullscreen" | "-webkit-full-screen" => NonTSPseudoClass::Fullscreen,
             "hover" => NonTSPseudoClass::Hover,
             "in-range" => NonTSPseudoClass::InRange,
             "indeterminate" => NonTSPseudoClass::Indeterminate,
             "invalid" => NonTSPseudoClass::Invalid,
             "link" => NonTSPseudoClass::Link,
             "modal" => NonTSPseudoClass::Modal,
+            "muted" => NonTSPseudoClass::Muted,
             "open" => NonTSPseudoClass::Open,
             "optional" => NonTSPseudoClass::Optional,
             "out-of-range" => NonTSPseudoClass::OutOfRange,
+            "paused" => NonTSPseudoClass::Paused,
             "placeholder-shown" => NonTSPseudoClass::PlaceholderShown,
             "popover-open" => NonTSPseudoClass::PopoverOpen,
             "read-only" => NonTSPseudoClass::ReadOnly,
@@ -681,7 +753,10 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                 }
                 NonTSPseudoClass::MozTopmostModal
             },
-            _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
+            _ => match unshown::find_state(name).filter(|_| !self.for_supports_rule) {
+                Some(state) => NonTSPseudoClass::Never(state.into()),
+                None => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
+            },
         };
 
         Ok(pseudo_class)
@@ -694,6 +769,13 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
         after_part: bool,
     ) -> Result<NonTSPseudoClass, ParseError> {
         let pseudo_class = match_ignore_ascii_case! { &name,
+            "active-view-transition-type" if !self.for_supports_rule => {
+                let types = unshown::parse_transition_types(parser)?;
+                NonTSPseudoClass::Never(types.into())
+            },
+            "dir" if !after_part => {
+                NonTSPseudoClass::Dir(parser.expect_ident()?.to_ascii_lowercase().into())
+            },
             "lang" if !after_part => {
                 NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
             },
@@ -717,6 +799,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "file-selector-button" => FileSelectorButton,
             "first-letter" => FirstLetter,
             "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
+            "-webkit-file-upload-button" => FileSelectorButton,
+            "-webkit-input-placeholder" => Placeholder,
             "marker" => Marker,
             "details-content" => DetailsContent,
             "color-swatch" => ColorSwatch,
@@ -774,11 +858,24 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                 }
                 ServoTableWrapper
             },
-            _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-
+            _ => match unshown::Unshown::find(name).filter(|_| !self.for_supports_rule) {
+                Some(name) => Unshown(name),
+                None => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
+            },
         };
 
         Ok(pseudo_element)
+    }
+
+    fn parse_functional_pseudo_element(
+        &self,
+        name: &str,
+        arguments: &mut CssParser<'i>,
+    ) -> Result<PseudoElement, ParseError> {
+        if self.for_supports_rule {
+            return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent));
+        }
+        Unshown::parse_functional(self, name, arguments).map(PseudoElement::Unshown)
     }
 
     fn default_namespace(&self) -> Option<Namespace> {

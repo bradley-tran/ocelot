@@ -195,9 +195,12 @@ class CSSKeyframesRule extends CSSRule {
 const ruleClasses = { CSSStyleRule: withStyles(CSSStyleRule), CSSMediaRule, CSSKeyframesRule: withFacts(CSSKeyframesRule, "name") };
 withFacts(CSSConditionRule, "conditionText");
 for (const name of ["CSSSupportsRule", "CSSContainerRule"]) ruleClasses[name] = { [name]: class extends CSSConditionRule {} }[name];
-for (const [name, ...facts] of [["CSSLayerBlockRule", "name"], ["CSSPageRule", "selectorText"]]) ruleClasses[name] = withFacts({ [name]: class extends CSSGroupingRule {} }[name], ...facts);
+for (const [name, ...facts] of [["CSSLayerBlockRule", "name"], ["CSSPageRule", "selectorText"], ["CSSScopeRule"], ["CSSStartingStyleRule"]]) ruleClasses[name] = withFacts({ [name]: class extends CSSGroupingRule {} }[name], ...facts);
 for (const [name, ...facts] of [["CSSImportRule", "href"], ["CSSFontFaceRule"], ["CSSKeyframeRule", "keyText"], ["CSSNestedDeclarations"], ["CSSPropertyRule", "name", "syntax", "initialValue"], ["CSSNamespaceRule", "namespaceURI", "prefix"]]) ruleClasses[name] = withFacts({ [name]: class extends CSSRule {} }[name], ...facts);
-for (const name of ["CSSFontFaceRule", "CSSKeyframeRule", "CSSNestedDeclarations", "CSSPageRule"]) withStyles(ruleClasses[name]);
+for (const [name, ...facts] of [["CSSCounterStyleRule", "name", "system", "negative", "prefix", "suffix", "range", "pad", "fallback", "symbols", "additiveSymbols", "speakAs"], ["CSSFontFeatureValuesRule", "fontFamily"], ["CSSFontPaletteValuesRule", "name", "fontFamily", "basePalette", "overrideColors"], ["CSSMarginRule", "name"], ["CSSPositionTryRule", "name"], ["CSSViewTransitionRule", "navigation"]]) ruleClasses[name] = withFacts({ [name]: class extends CSSRule {} }[name], ...facts);
+for (const name of ["CSSFontFaceRule", "CSSKeyframeRule", "CSSMarginRule", "CSSNestedDeclarations", "CSSPageRule", "CSSPositionTryRule"]) withStyles(ruleClasses[name]);
+hide(ruleClasses.CSSScopeRule.prototype, { get start() { return host.rule_fact(...whereIs(this), "start") ?? null; }, get end() { return host.rule_fact(...whereIs(this), "end") ?? null; } });
+hide(ruleClasses.CSSViewTransitionRule.prototype, { get types() { return (host.rule_fact(...whereIs(this), "types") ?? "").split(" ").filter((type) => type && type !== "none"); } });
 hide(ruleClasses.CSSPropertyRule.prototype, { get inherits() { return host.rule_fact(...whereIs(this), "inherits") === "true"; } });
 hide(ruleClasses.CSSImportRule.prototype, { get media() { return mediaOf(this, () => host.rule_fact(...whereIs(this), "media") ?? "", () => {}); } });
 ruleClasses.CSSLayerStatementRule = class CSSLayerStatementRule extends CSSRule { get nameList() { return (host.rule_fact(...whereIs(this), "nameList") ?? "").split(", ").filter(Boolean); } };

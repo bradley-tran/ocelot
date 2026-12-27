@@ -280,7 +280,7 @@ impl AtRuleType {
             "font-face" => Self::FontFace,
             "font-feature-values" => Self::FontFeatureValues,
             "font-palette-values" if crate::pref!("layout.css.font-palette.enabled", gecko = true) => Self::FontPaletteValues,
-            "counter-style" if cfg!(feature = "gecko") => Self::CounterStyle,
+            "counter-style" => Self::CounterStyle,
             "media" => Self::Media,
             "custom-media" if crate::pref!("layout.css.custom-media.enabled") => Self::CustomMedia,
             "container" if crate::pref!("layout.css.container-queries.enabled", gecko = true) => Self::Container,
@@ -288,7 +288,7 @@ impl AtRuleType {
             "keyframes" => Self::Keyframes(None),
             "-webkit-keyframes" => Self::Keyframes(Some(VendorPrefix::WebKit)),
             "-moz-keyframes" if cfg!(feature = "gecko") => Self::Keyframes(Some(VendorPrefix::Moz)),
-            "page" if cfg!(feature = "gecko") => Self::Page,
+            "page" => Self::Page,
             "property" if crate::pref!("layout.css.properties-and-values.enabled") => Self::Property,
             "-moz-document" if cfg!(feature = "gecko") => Self::Document,
             "import" => Self::Import,
@@ -297,11 +297,11 @@ impl AtRuleType {
             "scope" if crate::pref!("layout.css.at-scope.enabled") => Self::Scope,
             "starting-style" if crate::pref!("layout.css.starting-style-at-rules.enabled") => Self::StartingStyle,
             "appearance-base" if context.chrome_rules_enabled() => Self::AppearanceBase,
-            "position-try" if crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => Self::PositionTry,
+            "position-try" => Self::PositionTry,
             "view-transition" if crate::pref!("dom.viewTransitions.cross-document.enabled") => Self::ViewTransition,
             _ => {
                 // The margin at-rules supported within @page.
-                if cfg!(feature = "gecko") && crate::pref!("layout.css.margin-rules.enabled")
+                if crate::pref!("layout.css.margin-rules.enabled")
                     && let Some(rule_type) = MarginRuleType::from_name(name) {
                         return Some(Self::Margin(rule_type));
                     }
@@ -320,7 +320,20 @@ impl AtRuleType {
     ///
     /// https://drafts.csswg.org/css-conditional-5/#support-definition-at-rules
     pub fn is_supported(name: &str, context: &ParserContext) -> bool {
-        AtRuleType::from_name(name, context).is_some()
+        // Ocelot: Pages that ask for it have something else in mind if there is no effect.
+        let has_effect = |rule: Self| {
+            !matches!(
+                rule,
+                Self::CounterStyle
+                    | Self::FontPaletteValues
+                    | Self::Margin(_)
+                    | Self::Page
+                    | Self::PositionTry
+                    | Self::StartingStyle
+                    | Self::ViewTransition
+            )
+        };
+        AtRuleType::from_name(name, context).is_some_and(has_effect)
     }
 }
 

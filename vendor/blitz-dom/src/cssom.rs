@@ -258,7 +258,46 @@ fn rule_attributes(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Vec<(&'stat
             }
             attrs
         }
-        CssRule::CounterStyle(r) => vec![("name", r.read_with(guard).name().to_css_string())],
+        CssRule::CounterStyle(r) => {
+            use style::counter_style::DescriptorId;
+            let r = r.read_with(guard);
+            let ids = [
+                ("system", DescriptorId::System),
+                ("negative", DescriptorId::Negative),
+                ("prefix", DescriptorId::Prefix),
+                ("suffix", DescriptorId::Suffix),
+                ("range", DescriptorId::Range),
+                ("pad", DescriptorId::Pad),
+                ("fallback", DescriptorId::Fallback),
+                ("symbols", DescriptorId::Symbols),
+                ("additiveSymbols", DescriptorId::AdditiveSymbols),
+                ("speakAs", DescriptorId::SpeakAs),
+            ];
+            let descriptors = ids.map(|(attr, id)| {
+                let mut css = CssStringWriter::new();
+                let _ = r.descriptors().get(id, &mut css);
+                (attr, css)
+            });
+            let name = ("name", r.name().to_css_string());
+            [name].into_iter().chain(descriptors).collect()
+        }
+        CssRule::Scope(r) => {
+            let bounds = [("start", &r.bounds.start), ("end", &r.bounds.end)];
+            let given = bounds.into_iter().filter_map(|(name, bound)| {
+                Some((name, cssparser::ToCss::to_css_string(bound.as_ref()?)))
+            });
+            given.collect()
+        }
+        CssRule::ViewTransition(r) => {
+            use style::properties::view_transition::DescriptorId;
+            let ids = [("navigation", DescriptorId::Navigation), ("types", DescriptorId::Types)];
+            let descriptors = ids.map(|(attr, id)| {
+                let mut css = CssStringWriter::new();
+                let _ = r.descriptors.get(id, &mut css);
+                (attr, css)
+            });
+            descriptors.into()
+        }
         CssRule::FontFeatureValues(r) => {
             vec![("fontFamily", comma_separated(r.family_names.iter()))]
         }

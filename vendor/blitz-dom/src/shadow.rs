@@ -5,6 +5,7 @@
 //! ones of the page do not count there. Stylo does all of this when it knows where shadow trees are.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 
 use blitz_traits::node_id::NodeId;
@@ -258,6 +259,7 @@ impl BaseDocument {
                 shared_lock: self.guard.clone(),
                 media: ServoArc::new(self.guard.wrap(MediaList::empty())),
                 disabled: AtomicBool::new(false),
+                scope_root: RwLock::default(),
             }));
         }
         const MANY: usize = 1_000;

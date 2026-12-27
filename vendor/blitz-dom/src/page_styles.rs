@@ -6,9 +6,11 @@
 use std::collections::HashSet;
 
 use blitz_traits::node_id::NodeId;
+use style::dom::TNode;
 use style::stylesheets::{DocumentStyleSheet, Origin};
 
 use crate::BaseDocument;
+use crate::stylo::BlitzNode;
 
 /// The stylesheets of a page, without those in shadow trees
 #[derive(Default)]
@@ -45,6 +47,16 @@ impl BaseDocument {
             return;
         }
         let owners = self.page_stylesheet_owners();
+        let mut moved = Vec::new();
+        for id in &owners {
+            let parent = self.nodes[*id].parent_node().map(BlitzNode);
+            let parent = parent.and_then(|parent| parent.as_element());
+            let root = parent.map(|parent| selectors::Element::opaque(&parent));
+            let sheet = &self.nodes_to_stylesheet[id].0;
+            if sheet.set_scope_root(root) {
+                moved.push(sheet.heap_ptr());
+            }
+        }
         let own = owners.iter().map(|id| &self.nodes_to_stylesheet[id]);
         let sheets: Vec<_> = own.chain(&self.page_styles.adopted).cloned().collect();
 
@@ -73,6 +85,10 @@ impl BaseDocument {
                 stylist.remove_stylesheet(sheet.clone(), &guard);
             }
             stylist.insert_stylesheet_before(sheet, next, &guard);
+        }
+        if moved.iter().any(|sheet| known.contains(sheet)) {
+            // A `@scope` can be about another element now.
+            stylist.force_stylesheet_origins_dirty(Origin::Author.into());
         }
     }
 }

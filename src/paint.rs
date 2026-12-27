@@ -3,7 +3,7 @@
 //! This follows the order in which Blitz's own painter visits the page, so overlapping elements
 //! end up in the right order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use blitz_dom::node::{
@@ -12,6 +12,7 @@ use blitz_dom::node::{
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::{Point, Rect, Size, Vec2};
 use parley::{GlyphRun, Layout, PositionedLayoutItem};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use style::color::{AbsoluteColor, ColorSpace};
 use style::computed_values::{
@@ -444,16 +445,16 @@ pub fn paint(
         openings: Vec::new(),
         markers: Vec::new(),
         actions: Vec::new(),
-        action_nodes: HashMap::new(),
+        action_nodes: FxHashMap::default(),
         images: Vec::new(),
         fields: Vec::new(),
         media: HashMap::new(),
         media_names: Vec::new(),
         boxes: Vec::new(),
         replaced: Vec::new(),
-        shown: HashSet::new(),
+        shown: FxHashSet::default(),
         anchors: HashMap::new(),
-        anchored: HashSet::new(),
+        anchored: FxHashSet::default(),
         rows: Vec::new(),
         is_label: false,
         piece: Piece::default(),
@@ -486,6 +487,11 @@ pub fn paint(
 
 /// How long a page is, in pixels.
 pub fn height(doc: &BaseDocument) -> f64 {
+    measure(doc, |_, _| {})
+}
+
+/// How long a page is, in pixels. Shows where its elements are on the way.
+pub fn measure(doc: &BaseDocument, mut see_box: impl FnMut(&Node, Rect)) -> f64 {
     let Some(root) = doc.try_root_element() else {
         return 0.0;
     };
@@ -494,18 +500,23 @@ pub fn height(doc: &BaseDocument) -> f64 {
     // What a box cuts off does not make the page longer. But if the page has moved something in there in
     // front of others, it is drawn all the same, because it may be all that there is to read.
     let mut end = height;
-    look(doc, &mut |_, sight| {
-        if let Sight::Thing(place) = sight {
-            end = end.max(place.y1);
-        }
+    look(doc, &mut |node, sight| match sight {
+        Sight::Box { place, .. } => see_box(node, place),
+        Sight::Thing(place) => end = end.max(place.y1),
     });
     end
 }
 
 /// Something that comes up while looking through a page.
 pub enum Sight {
-    /// An element that takes part in the drawing, with the part of the page where it can be seen.
-    Box { place: Rect, clip: Rect },
+    /// An element that takes part in the drawing.
+    Box {
+        place: Rect,
+        /// The part of the page where it can be seen.
+        clip: Rect,
+        /// What [`text_place`] says about it.
+        text: Option<Rect>,
+    },
     /// A text or something to use, as far as it can be seen.
     Thing(Rect),
 }
@@ -538,8 +549,9 @@ fn look_at(
     }
     let inside = clip_inside(doc, node, &style, place, clip);
     if style.get_inherited_box().visibility == Visibility::Visible {
-        see(node, Sight::Box { place, clip });
-        let text = text_place(node).map(|text| (text + place.origin().to_vec2()).intersect(inside));
+        let text = text_place(node);
+        see(node, Sight::Box { place, clip, text });
+        let text = text.map(|text| (text + place.origin().to_vec2()).intersect(inside));
         let is_thing = is_picture(node) || is_frame(node) || Control::of(node).is_some();
         let thing = is_thing.then(|| place.intersect(clip));
         for seen in [text, thing].into_iter().flatten() {
@@ -682,7 +694,7 @@ struct Painter<'a> {
     markers: Vec<ListMarker>,
     actions: Vec<Action>,
     /// The number given to each link and control.
-    action_nodes: HashMap<NodeId, Id>,
+    action_nodes: FxHashMap<NodeId, Id>,
     images: Vec<String>,
     fields: Vec<Field>,
     /// Where videos and sounds can be seen.
@@ -694,10 +706,10 @@ struct Painter<'a> {
     /// Invisible check boxes and radio buttons, with the part of the page where they may show.
     replaced: Vec<(NodeId, Rect, Rect)>,
     /// Links and buttons that show something.
-    shown: HashSet<NodeId>,
+    shown: FxHashSet<NodeId>,
     anchors: HashMap<String, usize>,
     /// Elements whose row has been recorded.
-    anchored: HashSet<NodeId>,
+    anchored: FxHashSet<NodeId>,
     rows: Vec<Start>,
     /// Whether what is being drawn is a short text that the page has placed freely.
     is_label: bool,
@@ -1218,7 +1230,7 @@ impl<'a> Painter<'a> {
     fn run(
         &mut self,
         run: &GlyphRun<'_, TextBrush>,
-        clusters: Vec<Cluster<'_>>,
+        clusters: &[Cluster<'_>],
         origin: Point,
         inline_root: NodeId,
         clip: Rect,
@@ -1253,14 +1265,13 @@ impl<'a> Painter<'a> {
         style.underline = decoration.contains(TextDecorationLine::UNDERLINE);
         style.strike = decoration.contains(TextDecorationLine::LINE_THROUGH);
 
+        let mut shows = false;
         for (col, c) in columns(clusters, left, top, clip) {
-            if let Some(actor) = actor
-                && char_width(c) > 0
-                && !c.is_whitespace()
-            {
-                self.shown.insert(actor.id);
-            }
+            shows |= !c.is_whitespace() && char_width(c) > 0;
             self.write(col, row, c, style, action);
+        }
+        if let Some(actor) = actor.filter(|_| shows) {
+            self.shown.insert(actor.id);
         }
     }
 
@@ -1500,7 +1511,7 @@ impl<'a> Painter<'a> {
         whole: Rect,
         shown: Rect,
         clip: Rect,
-        behind: &HashSet<(i64, i64)>,
+        behind: &FxHashSet<(i64, i64)>,
     ) {
         let scale_x = picture.width as f64 / whole.width();
         let scale_y = picture.height as f64 / whole.height();
@@ -1728,7 +1739,7 @@ impl<'a> Painter<'a> {
     /// also shows in another way.
     fn blank_icons(&self) -> Vec<(&'a Node, Area)> {
         let href = |id: NodeId| attr(self.doc.get_node(id)?, "href");
-        let shown_links: HashSet<_> = self.shown.iter().filter_map(|id| href(*id)).collect();
+        let shown_links: FxHashSet<_> = self.shown.iter().filter_map(|id| href(*id)).collect();
         let cells = |cols: Range<i64>, rows: Range<i64>| {
             let everywhere = Rect::new(0.0, 0.0, f64::MAX, f64::MAX);
             self.visible_cells(cols, rows, everywhere)
@@ -1806,9 +1817,7 @@ impl<'a> Painter<'a> {
         }))
     }
 
-    fn write(&mut self, col: i64, row: i64, c: char, mut style: Style, action: Option<Id>) {
-        let under = self.grid.background(col, row);
-        style.bg = under;
+    fn write(&mut self, col: i64, row: i64, c: char, style: Style, action: Option<Id>) {
         self.grid.put(col, row, c, style, action, self.piece);
     }
 
@@ -1893,7 +1902,7 @@ fn natural_size(svg: &SvgImageData) -> Size {
 }
 
 /// The cells that texts go to.
-fn cells_of(texts: &[Placed<'_>]) -> HashSet<(i64, i64)> {
+fn cells_of(texts: &[Placed<'_>]) -> FxHashSet<(i64, i64)> {
     let spots = texts.iter().flat_map(|text| &text.cells);
     spots.flat_map(Spot::cells).collect()
 }
@@ -1927,9 +1936,10 @@ type Cluster<'t> = (&'t str, f64);
 fn each_run<'t>(
     layout: &Layout<TextBrush>,
     text: &'t str,
-    mut visit: impl FnMut(bool, &GlyphRun<'_, TextBrush>, Vec<Cluster<'t>>),
+    mut visit: impl FnMut(bool, &GlyphRun<'_, TextBrush>, &[Cluster<'t>]),
 ) {
     let mut is_in_word = false;
+    let (mut clusters, mut styles) = (Vec::new(), Vec::new());
     for line in layout.lines() {
         let goes_on = is_in_word;
         let shown = text.get(line.text_range()).unwrap_or_default();
@@ -1943,19 +1953,19 @@ fn each_run<'t>(
             };
             if shaped_run.replace(run.run().index()) != Some(run.run().index()) {
                 covered = 0;
-            }
-            let clusters: Vec<_> = run
-                .run()
-                .visual_clusters()
-                .skip(covered)
-                .take_while(|cluster| cluster.style_index() == run.style_index())
-                .map(|cluster| {
+                clusters.clear();
+                styles.clear();
+                for cluster in run.run().visual_clusters() {
                     let shown = text.get(cluster.text_range()).unwrap_or_default();
-                    (shown, f64::from(cluster.advance()))
-                })
-                .collect();
-            covered += clusters.len();
-            visit(goes_on, &run, clusters);
+                    clusters.push((shown, f64::from(cluster.advance())));
+                    styles.push(cluster.style_index());
+                }
+            }
+            let others = styles[covered..].iter();
+            let count = others.take_while(|style| **style == run.style_index());
+            let start = covered;
+            covered += count.count();
+            visit(goes_on, &run, &clusters[start..covered]);
         }
     }
 }
@@ -1970,13 +1980,13 @@ fn start_of(run: &GlyphRun<'_, TextBrush>, origin: Point) -> (f64, f64) {
 
 /// The characters that can be seen of a part of a text, with their columns.
 fn columns(
-    clusters: Vec<Cluster<'_>>,
+    clusters: &[Cluster<'_>],
     left: f64,
     top: f64,
     clip: Rect,
 ) -> impl Iterator<Item = (i64, char)> {
     let mut end = left;
-    let clusters = clusters.into_iter().filter_map(move |(text, advance)| {
+    let clusters = clusters.iter().filter_map(move |(text, advance)| {
         let x = end;
         end += advance;
         contains(clip, x + advance / 2.0, top + CELL_H / 2.0).then(|| (cell_col(x), text))

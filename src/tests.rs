@@ -1229,6 +1229,9 @@ fn icons_are_replaced_by_their_name() {
     }
     let vote = "<a href=x><div class=icon title=upvote></div></a>";
     assert_eq!(with_icons(vote, 20), ["▲"]);
+    // A space is nothing to see, but takes the place of the name here.
+    let space = format!("<a href=x aria-label=Search>{icon}&nbsp;</a>");
+    assert_eq!(with_icons(&space, 20), ["◆"]);
 }
 
 #[test]

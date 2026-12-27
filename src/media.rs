@@ -26,9 +26,15 @@ pub fn is_media(node: &Node) -> bool {
 /// Everything to play on a page, in page order. Takes where each of them can be seen, which is in several
 /// places if a table repeats some of its columns.
 pub fn find(doc: &BaseDocument, mut places: HashMap<NodeId, Vec<Area>>) -> Vec<Media> {
-    let root = doc.root_node().id;
-    let mut all: Vec<_> = inside(doc, root)
-        .filter(|node| is_media(node))
+    // Long pages have hundreds of thousands of elements, so this only goes through them once.
+    let mut announcing = Vec::new();
+    let mut all: Vec<_> = inside(doc, doc.root_node().id)
+        .filter(|node| {
+            if matches!(tag(node), "meta" | "link" | "script") {
+                announcing.push(*node);
+            }
+            is_media(node)
+        })
         .flat_map(|node| {
             let areas = places.remove(&node.id).unwrap_or_default();
             let areas: Vec<_> = match areas.is_empty() {
@@ -43,7 +49,7 @@ pub fn find(doc: &BaseDocument, mut places: HashMap<NodeId, Vec<Area>>) -> Vec<M
         })
         .collect();
     if all.iter().all(|media| media.source.is_none())
-        && let Some(source) = inside(doc, root).find_map(announced)
+        && let Some(source) = announcing.into_iter().find_map(announced)
     {
         all.push(Media {
             area: None,

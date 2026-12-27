@@ -43,6 +43,7 @@ psl = "2"
 reqwest = { version = "0.13", default-features = false, features = ["brotli", "cookies", "gzip", "http2", "rustls"] }
 resvg = { version = "0.51", default-features = false, features = ["text"] }
 rquickjs = { version = "0.15", default-features = false, features = ["std", "loader"] }
+rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 stylo = "0.26"
 stylo_dom = "0.26"

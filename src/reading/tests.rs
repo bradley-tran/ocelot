@@ -71,6 +71,7 @@ fn extras_in_the_article_are_hidden() {
         "<div class=newsletterSignup>Get our mails</div>",
         "<section id=related><h2>Related</h2><p>Other cats</p></section>",
         "<my-ad>Buy this</my-ad>",
+        "<div class='box RELATED'>Other cats</div>",
         "<nav>Pages</nav>",
         "<table class=nav><tr><td>Pages</table>",
         "<aside>Other cats</aside>",
@@ -203,6 +204,9 @@ fn links_do_not_make_a_menu_of_everything() {
         format!("<div><p>{many}</p></div>"),
         "<div><h3><a href=/toy>Toy</a></h3><div>$9 <a href=/toy>Buy it here</a></div></div>"
             .to_string(),
+        // This leads to no other site.
+        "<div><h3><a href='mailto:a@cats.example'>Mail</a></h3><a href=/ask>Ask us here</a></div>"
+            .to_string(),
     ];
     for html in hidden {
         assert_eq!(extra(&article("", &html, "")), "", "{html}");
@@ -294,6 +298,14 @@ fn the_heading_is_found_where_pages_put_it() {
     for head in missing {
         assert!(first(&page(head)).starts_with(start), "{head}");
     }
+    // A menu that has the name too is only needed without a heading.
+    let menu = "<div><a href=/a>Cats of the world</a> <a href=/b>Margays in the wild</a></div>";
+    let has_menu = |head: &str| {
+        let html = page(head).replacen("<p>", &format!("{menu}<p>"), 1);
+        lines(&read(&html, 100)).join(" ").contains("Cats of")
+    };
+    assert!(has_menu(""));
+    assert!(!has_menu("<h1>Margays in the wild</h1>"));
     // Who has written it stands between the heading and the text.
     let html = page("<h1>Margays in the wild</h1><p>By A. Cat</p><nav>Menu</nav>");
     assert_eq!(lines(&read(&html, 100))[1], "By A. Cat");
@@ -413,6 +425,12 @@ fn the_article_gets_a_column_of_its_own() {
             .unwrap();
         assert!(line.chars().count() >= 70, "{around}: {line}");
     }
+    // Things that are not paragraphs stay beside each other.
+    let html = "<div style='display:flex'><div style='width:200px'>Weight</div>\
+        <div style='width:200px'>3 kg</div></div>";
+    let lines = lines(&read(&article("", html, ""), 100));
+    let is_beside = |line: &String| line.starts_with("Weight") && line.ends_with("3 kg");
+    assert!(lines.iter().any(is_beside), "{lines:?}");
 }
 
 #[test]

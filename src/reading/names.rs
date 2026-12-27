@@ -103,7 +103,8 @@ pub fn find(node: &Node, word: Word) -> Option<Source> {
         Word::Byline => BYLINES,
         Word::Note => NOTES,
     };
-    let is_in = |name: &str| words(name).iter().any(|word| list.contains(&word.as_str()));
+    let is_in =
+        |name: &str| words(name).any(|word| list.iter().any(|it| word.eq_ignore_ascii_case(it)));
     // Elements that pages have made up have a name that says what they are.
     let own = Some(tag(node)).filter(|tag| tag.contains('-'));
     if [attr(node, "class"), own].into_iter().flatten().any(is_in) {
@@ -113,19 +114,19 @@ pub fn find(node: &Node, word: Word) -> Option<Source> {
 }
 
 /// The words that a name consists of, such as `side` and `bar` for `side-bar` and `sideBar`.
-fn words(name: &str) -> Vec<String> {
-    let mut words = vec![String::new()];
-    let mut was_small = false;
-    for c in name.chars() {
-        if !c.is_alphanumeric() || (c.is_uppercase() && was_small) {
-            words.push(String::new());
-        }
-        was_small = c.is_lowercase();
-        if c.is_alphanumeric()
-            && let Some(word) = words.last_mut()
-        {
-            word.extend(c.to_lowercase());
-        }
-    }
-    words
+fn words(name: &str) -> impl Iterator<Item = &str> {
+    let mut rest = name;
+    std::iter::from_fn(move || {
+        rest = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
+        let mut was_small = false;
+        let mut is_next = |c: char| {
+            let is_next = !c.is_alphanumeric() || (c.is_uppercase() && was_small);
+            was_small = c.is_lowercase();
+            is_next
+        };
+        let end = rest.find(&mut is_next).unwrap_or(rest.len());
+        let word;
+        (word, rest) = rest.split_at(end);
+        (!word.is_empty()).then_some(word)
+    })
 }

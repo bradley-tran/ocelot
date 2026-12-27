@@ -225,6 +225,28 @@ impl Row {
         self.runs.pop_if(|run| run.look == blank);
     }
 
+    /// Whether nothing has been drawn in a column or after it.
+    fn ends_before(&self, col: usize) -> bool {
+        let end = self.runs.last().map_or(0, |run| run.end as usize);
+        self.letters.len().max(end) <= col
+    }
+
+    /// Changes what cells look like that are after all others. Most text is drawn from left to right, so
+    /// this is faster than [`Self::change`], and does the same.
+    fn add_run(&mut self, cols: Range<usize>, blank: Look, look: Look) {
+        let (start, end) = (cols.start as u32, cols.end as u32);
+        if self.runs.last().map_or(0, |run| run.end) < start {
+            self.runs.push(Run {
+                end: start,
+                look: blank,
+            });
+        }
+        match self.runs.last_mut().filter(|run| run.look == look) {
+            Some(run) => run.end = end,
+            None => self.runs.push(Run { end, look }),
+        }
+    }
+
     /// Removes the wide letters that are only partly in the given columns, which are about to get something
     /// else.
     fn cut(&mut self, cols: Range<usize>) {
@@ -672,12 +694,17 @@ impl Grid {
         let blank = self.blank;
         let row = &mut self.rows[row];
         let cols = col..col + width;
-        row.cut(cols.clone());
-        if !c.is_whitespace() && cols.clone().any(|col| row.is_text(col)) {
-            self.collisions += 1;
+        let is_after_all = row.ends_before(col);
+        if !is_after_all {
+            row.cut(cols.clone());
+            if !c.is_whitespace() && cols.clone().any(|col| row.is_text(col)) {
+                self.collisions += 1;
+            }
+            style.bg = row.look(col).unwrap_or(&blank).style.bg;
+            row.clear(cols.clone());
+        } else {
+            style.bg = blank.style.bg;
         }
-        style.bg = row.look(col).unwrap_or(&blank).style.bg;
-        row.clear(cols.clone());
         // Non-breaking spaces only matter to layout, and would be a nuisance in copied text.
         row.set_letter(col, if c == '\u{a0}' { ' ' } else { c });
         if width > 1 {
@@ -690,7 +717,11 @@ impl Grid {
             frame: None,
             piece: Some(piece),
         };
-        row.change(cols, blank, |it| *it = look);
+        if is_after_all {
+            row.add_run(cols, blank, look);
+        } else {
+            row.change(cols, blank, |it| *it = look);
+        }
     }
 
     fn index(&self, col: i64, row: i64) -> Option<(usize, usize)> {

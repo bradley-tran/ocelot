@@ -3,10 +3,11 @@
 //! No page says for sure what its article is. The best sign are paragraphs, which are long and have few
 //! links. The article is the element that has most of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::Rect;
+use rustc_hash::{FxHashMap, FxHashSet};
 use style::computed_values::position::T as Position;
 use style::computed_values::visibility::T as Visibility;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
@@ -107,10 +108,24 @@ impl Tally {
     }
 }
 
-/// Finds the article, and what to show and to hide. Everything else is in one of these. Gives nothing if the
-/// page has no article. It has to be laid out before.
-pub fn find(doc: &BaseDocument) -> Option<(NodeId, Vec<(NodeId, Place)>)> {
-    let mut finder = Finder::new(doc)?;
+/// Where the boxes of elements are on the page.
+pub type Boxes = FxHashMap<NodeId, Rect>;
+
+/// The article of a page.
+pub struct Found {
+    /// The element that has most of it.
+    pub article: NodeId,
+    /// What to show and to hide. Everything else is in one of these.
+    pub places: Vec<(NodeId, Place)>,
+    /// The first part of the article and everything that starts together with it.
+    pub starts: Vec<NodeId>,
+    /// What only makes room above that.
+    pub room: Vec<NodeId>,
+}
+
+/// Finds the article. Gives nothing if the page has none. It has to be laid out before.
+pub fn find(doc: &BaseDocument) -> Option<Found> {
+    let mut finder = Finder::new(doc, true)?;
     let article = finder.article().or_else(|| {
         // Some pages use these names for the article itself, or consist only of such things.
         finder.takes_extras = true;
@@ -129,40 +144,24 @@ pub fn find(doc: &BaseDocument) -> Option<(NodeId, Vec<(NodeId, Place)>)> {
     let (mut places, mut headings) = (choice.places, choice.headings);
     headings.close(0);
     places.extend(headings.empty.into_iter().map(|id| (id, Place::Out)));
-    Some((article.id, places))
+    let first = places.iter().find(|(_, place)| *place == Place::Part);
+    let (starts, room) = first.map_or_else(Default::default, |(id, _)| finder.starts(*id));
+    Some(Found {
+        article: article.id,
+        places,
+        starts,
+        room,
+    })
 }
 
-/// The elements with paragraphs in them.
-pub fn texts(doc: &BaseDocument) -> HashSet<NodeId> {
-    let tallies = Finder::new(doc).map(|finder| finder.tallies);
-    let tallies = tallies.into_iter().flatten();
-    let texts = tallies.filter(|(_, tally)| tally.prose > 0);
-    texts.map(|(id, _)| id).collect()
-}
-
-/// Finds an element and everything that starts together with it, and what only makes room above that.
-pub fn starts(doc: &BaseDocument, id: NodeId) -> (Vec<NodeId>, Vec<NodeId>) {
-    let (mut starts, mut room) = (Vec::new(), Vec::new());
-    let finder = Finder::new(doc);
-    let mut next = finder.as_ref().and_then(|_| doc.get_node(id));
-    while let (Some(finder), Some(node)) = (&finder, next.take()) {
-        starts.push(node.id);
-        for child in node.children.iter().filter_map(|id| doc.get_node(*id)) {
-            let text = child.text_data();
-            if text.is_some_and(|text| !text.content.trim().is_empty()) {
-                break;
-            }
-            let tally = finder.tally(child);
-            if tally.text > 0 || tally.has_picture {
-                next = tally.has_blocks.then_some(child);
-                break;
-            }
-            if tally.has_blocks {
-                room.push(child.id);
-            }
-        }
-    }
-    (starts, room)
+/// Where everything is, and the elements with paragraphs in them.
+pub fn texts(doc: &BaseDocument) -> (Boxes, FxHashSet<NodeId>) {
+    let Some(finder) = Finder::new(doc, false) else {
+        return Default::default();
+    };
+    let texts = finder.tallies.iter().filter(|(_, tally)| tally.prose > 0);
+    let texts = texts.map(|(id, _)| *id).collect();
+    (finder.boxes, texts)
 }
 
 /// What an element is in.
@@ -179,49 +178,68 @@ struct Finder<'a> {
     root: &'a Node,
     body: &'a Node,
     /// What is in the elements that can be seen.
-    tallies: HashMap<NodeId, Tally>,
+    tallies: FxHashMap<NodeId, Tally>,
     headings: Vec<&'a Node>,
-    /// Other elements that say what the page is called.
+    /// The headings and other elements that say what the page is called.
+    titled: FxHashSet<NodeId>,
+    /// Whether one of the headings does.
+    has_titled_heading: bool,
+    /// Those that are not headings, or only small ones.
     named: Vec<&'a Node>,
     /// What the page is called, in all ways that its title can be read. See [`titles`].
     titles: HashSet<String>,
     /// How many cells the title has.
     longest_name: usize,
-    /// Whether a box is completely above the page or beside it. What is in it can still stick out of it.
-    outside: HashMap<NodeId, bool>,
+    boxes: Boxes,
+    /// How wide the page is.
+    window: f64,
     next: usize,
+    /// Whether it looks for the article, or only for paragraphs.
+    counts_all: bool,
     /// Whether extras and what others have said count when it looks for the article.
     takes_extras: bool,
 }
 
 impl<'a> Finder<'a> {
-    fn new(doc: &'a BaseDocument) -> Option<Self> {
+    fn new(doc: &'a BaseDocument, counts_all: bool) -> Option<Self> {
         let root = doc.try_root_element()?;
         let mut children = root.children.iter().filter_map(|id| doc.get_node(*id));
         let body = children.find(|node| tag(node) == "body")?;
-        let title = doc.find_title_node().map(plain_text).unwrap_or_default();
-        let mut outside = HashMap::new();
-        let window = doc.viewport().window_size.0.into();
+        let title = doc.find_title_node().filter(|_| counts_all);
+        let title = title.map(plain_text).unwrap_or_default();
+        let mut boxes = Boxes::default();
         look(doc, &mut |node, sight| {
             if let Sight::Box { place, .. } = sight {
-                outside.insert(node.id, is_outside(place, window));
+                boxes.insert(node.id, place);
             }
         });
         let mut this = Self {
             doc,
             root,
             body,
-            tallies: HashMap::new(),
+            tallies: FxHashMap::default(),
             headings: Vec::new(),
+            titled: FxHashSet::default(),
+            has_titled_heading: false,
             named: Vec::new(),
             titles: titles(&title),
             longest_name: width(&title),
-            outside,
+            boxes,
+            window: doc.viewport().window_size.0.into(),
             next: 0,
+            counts_all,
             takes_extras: false,
         };
         this.count(body, Around::default());
+        let mut headings = this.headings.iter();
+        this.has_titled_heading = headings.any(|node| this.says_title(node));
         Some(this)
+    }
+
+    /// Whether a box is completely above the page or beside it. What is in it can still stick out of it.
+    fn is_outside(&self, node: &Node) -> Option<bool> {
+        let place = self.boxes.get(&node.id)?;
+        Some(place.x1 <= 0.0 || place.x0 >= self.window || place.y1 <= 0.0)
     }
 
     fn tally(&self, node: &Node) -> Tally {
@@ -240,7 +258,8 @@ impl<'a> Finder<'a> {
         if !is_shown(node) {
             return None;
         }
-        let is_out = self.outside.get(&node.id).copied().unwrap_or(around.is_out);
+        let is_out = self.is_outside(node).unwrap_or(around.is_out);
+        let level = level(node);
         // Headings often have a link to themselves.
         let is_own = |link: &str| around.is_heading && link.starts_with('#');
         let is_link = tag(node) == "a" && attr(node, "href").is_some_and(|link| !is_own(link));
@@ -252,21 +271,30 @@ impl<'a> Finder<'a> {
             links: is_link.into(),
             controls: is_control.into(),
             has_picture: !is_out && (is_picture(node) || is_frame(node)),
-            has_byline: tag(node) == "time" || names::find(node, Word::Byline).is_some(),
+            has_byline: self.counts_all
+                && (tag(node) == "time" || names::find(node, Word::Byline).is_some()),
             has_blocks: !is_inline(node),
             start: self.next,
             ..Tally::default()
         };
         self.next += 1;
-        if level(node).is_some() && !is_out {
+        if level.is_some() && !is_out && self.counts_all {
             self.headings.push(node);
-            all.teasers = self.leads_elsewhere(node).into();
-            all.has_goal = self.leads_away(node);
+            let goal = self.goal(node);
+            let here = self.doc.base_url();
+            let is_here = |url: &Url| url.host() == here.host();
+            let is_other = |url: &Url| (url.path(), url.query()) != (here.path(), here.query());
+            // Another page of this site, or another site.
+            all.teasers = goal
+                .as_ref()
+                .is_some_and(|url| is_here(url) && is_other(url))
+                .into();
+            all.has_goal = goal.is_some_and(|url| url.has_host() && !is_here(&url));
         }
         let around = Around {
             is_pick,
             is_out,
-            is_heading: around.is_heading || level(node).is_some(),
+            is_heading: around.is_heading || level.is_some(),
         };
         let mut line = Tally::default();
         // What there is to choose from is not part of the text.
@@ -302,15 +330,20 @@ impl<'a> Finder<'a> {
         }
         all.end = self.next;
         self.tallies.insert(node.id, all);
-        if (SHORTEST_NAME..=self.longest_name).contains(&all.text) && self.says_title(node) {
-            self.named.push(node);
+        let can_be_name = (SHORTEST_NAME..=self.longest_name).contains(&all.text);
+        if (can_be_name || level.is_some())
+            && !self.titles.is_empty()
+            && self.titles.contains(&letters(&plain_text(node)))
+        {
+            self.titled.insert(node.id);
+            self.named.extend(can_be_name.then_some(node));
         }
         Some(all)
     }
 
     /// The element that has most of the paragraphs.
     fn article(&self) -> Option<&'a Node> {
-        let mut prose = HashMap::new();
+        let mut prose = FxHashMap::default();
         if self.takes_extras {
             let total = self.prose(self.body, &|node| self.is_apart(node), &mut prose);
             return (total >= LEAST).then(|| self.densest(&prose));
@@ -329,7 +362,7 @@ impl<'a> Finder<'a> {
     }
 
     /// Goes to the smallest element that still has most of the paragraphs.
-    fn densest(&self, prose: &HashMap<NodeId, usize>) -> &'a Node {
+    fn densest(&self, prose: &FxHashMap<NodeId, usize>) -> &'a Node {
         let prose = |node: &Node| prose.get(&node.id).copied().unwrap_or(0);
         let mut found = self.body;
         while let Some(most) = self.inside(found).max_by_key(|node| prose(node)) {
@@ -353,7 +386,7 @@ impl<'a> Finder<'a> {
         &self,
         node: &'a Node,
         is_extra: &impl Fn(&Node) -> bool,
-        all: &mut HashMap<NodeId, usize>,
+        all: &mut FxHashMap<NodeId, usize>,
     ) -> usize {
         let mut prose = self.tally(node).prose;
         if prose == 0 || is_extra(node) {
@@ -373,7 +406,9 @@ impl<'a> Finder<'a> {
     /// The heading of the article, if that is before it and not in it.
     fn title(&self, article: &Node) -> Option<&'a Node> {
         let place = self.tally(article);
-        let headings = || self.headings.iter().filter(|node| self.is_heading(node));
+        let headings = self.headings.iter().filter(|node| self.is_heading(node));
+        let headings: Vec<_> = headings.collect();
+        let headings = || headings.iter().copied();
         let inside = || headings().filter(|node| place.has(&self.tally(node)));
         let is_before = |node: &&&Node| self.tally(node).start < place.start;
         let before = || headings().filter(is_before);
@@ -401,8 +436,7 @@ impl<'a> Finder<'a> {
 
     /// The elements that say what the page is called although it has no heading for that.
     fn named(&self) -> impl Iterator<Item = &&'a Node> {
-        let has_heading = self.headings.iter().any(|node| self.says_title(node));
-        let named = self.named.iter().filter(move |_| !has_heading);
+        let named = self.named.iter().filter(|_| !self.has_titled_heading);
         named.filter(|node| self.is_heading(node))
     }
 
@@ -413,7 +447,7 @@ impl<'a> Finder<'a> {
     }
 
     fn says_title(&self, node: &Node) -> bool {
-        self.titles.contains(&letters(&plain_text(node)))
+        self.titled.contains(&node.id)
     }
 
     /// Where a heading leads if it is a link.
@@ -429,20 +463,6 @@ impl<'a> Finder<'a> {
     fn leads_home(&self, heading: &Node) -> bool {
         self.goal(heading)
             .is_some_and(|url| url.path() == "/" && url.query().is_none())
-    }
-
-    /// Whether a heading is a link to another page of this site.
-    fn leads_elsewhere(&self, heading: &Node) -> bool {
-        let here = self.doc.base_url();
-        self.goal(heading).is_some_and(|url| {
-            url.host() == here.host() && (url.path(), url.query()) != (here.path(), here.query())
-        })
-    }
-
-    fn leads_away(&self, heading: &Node) -> bool {
-        let here = self.doc.base_url();
-        self.goal(heading)
-            .is_some_and(|url| url.has_host() && url.host() != here.host())
     }
 
     /// Whether something lists other pages of the site, each with a picture and maybe a few words.
@@ -515,7 +535,7 @@ impl<'a> Finder<'a> {
                     choice.headings.open.clear();
                 }
                 // It would come into view in the column.
-                if self.outside.get(&node.id) == Some(&true) {
+                if self.is_outside(node) == Some(true) {
                     choice.places.push((node.id, Place::Out));
                 }
                 continue;
@@ -539,6 +559,30 @@ impl<'a> Finder<'a> {
                 choice.headings.open.clear();
             }
         }
+    }
+
+    /// Finds an element and everything that starts together with it, and what only makes room above that.
+    fn starts(&self, id: NodeId) -> (Vec<NodeId>, Vec<NodeId>) {
+        let (mut starts, mut room) = (Vec::new(), Vec::new());
+        let mut next = self.doc.get_node(id);
+        while let Some(node) = next.take() {
+            starts.push(node.id);
+            for child in node.children.iter().filter_map(|id| self.doc.get_node(*id)) {
+                let text = child.text_data();
+                if text.is_some_and(|text| !text.content.trim().is_empty()) {
+                    break;
+                }
+                let tally = self.tally(child);
+                if tally.text > 0 || tally.has_picture {
+                    next = tally.has_blocks.then_some(child);
+                    break;
+                }
+                if tally.has_blocks {
+                    room.push(child.id);
+                }
+            }
+        }
+        (starts, room)
     }
 
     /// Whether something in the article or before it belongs there.
@@ -763,11 +807,6 @@ fn titles(title: &str) -> HashSet<String> {
     }
     titles.remove("");
     titles
-}
-
-/// Whether the page has put something where nobody can see it.
-fn is_outside(place: Rect, width: f64) -> bool {
-    place.x1 <= 0.0 || place.x0 >= width || place.y1 <= 0.0
 }
 
 fn is_shown(node: &Node) -> bool {

@@ -574,7 +574,7 @@ fn find(doc: &BaseDocument) -> Vec<NodeId> {
     let mut areas = Vec::new();
     let root = doc.try_root_element().map(|root| root.id);
     look(doc, &mut |node, sight| {
-        let Sight::Box { place, clip } = sight else {
+        let Sight::Box { place, clip, .. } = sight else {
             return;
         };
         let is_page = Some(node.id) == root || (tag(node) == "body" && node.parent == root);

@@ -8,10 +8,11 @@ mod names;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId, QualName, ScrollBehavior, ns};
 use kurbo::Rect;
+use rustc_hash::FxHashSet;
 use style::computed_values::position::T as Position;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
@@ -19,7 +20,7 @@ use crate::cell_font::CELL_W;
 use crate::dom::tag;
 use crate::page::lay_out;
 use crate::paint::{Sight, look};
-use article::Place;
+use article::{Boxes, Found, Place};
 
 /// Marks what is part of the reading view, and how. The styles in `page.rs` use it.
 const READ: &str = "ocelot-read";
@@ -54,10 +55,16 @@ impl Reading {
             marks: HashMap::new(),
             scrolled,
         };
-        let Some((article, places)) = found else {
+        let Some(found) = found else {
             this.restore(doc);
             return None;
         };
+        let Found {
+            article,
+            places,
+            starts,
+            room,
+        } = found;
         this.article = article;
         let mut parts = Vec::new();
         for (id, place) in places {
@@ -66,14 +73,11 @@ impl Reading {
             }
             this.mark(doc, id, place.word());
         }
-        if let Some(first) = parts.first() {
-            let (starts, room) = article::starts(doc, *first);
-            for id in starts {
-                this.mark(doc, id, "top");
-            }
-            for id in room {
-                this.mark(doc, id, Place::Out.word());
-            }
+        for id in starts {
+            this.mark(doc, id, "top");
+        }
+        for id in room {
+            this.mark(doc, id, Place::Out.word());
         }
         lay_out(doc);
         for _ in 0..MAX_ROUNDS {
@@ -138,13 +142,7 @@ fn scrolled(doc: &BaseDocument) -> Vec<(NodeId, f64, f64)> {
 
 /// Finds what has no column or sticks out of it, and paragraphs that do not use enough of it.
 fn unfit(doc: &BaseDocument, parts: &[NodeId]) -> Vec<(NodeId, &'static str)> {
-    let mut boxes = HashMap::new();
-    look(doc, &mut |node, sight| {
-        if let Sight::Box { place, .. } = sight {
-            boxes.insert(node.id, place);
-        }
-    });
-    let texts = article::texts(doc);
+    let (boxes, texts) = article::texts(doc);
     let mut unfit = Unfit {
         doc,
         boxes,
@@ -164,9 +162,9 @@ fn unfit(doc: &BaseDocument, parts: &[NodeId]) -> Vec<(NodeId, &'static str)> {
 
 struct Unfit<'a> {
     doc: &'a BaseDocument,
-    boxes: HashMap<NodeId, Rect>,
+    boxes: Boxes,
     /// What has paragraphs in it.
-    texts: HashSet<NodeId>,
+    texts: FxHashSet<NodeId>,
     found: Vec<(NodeId, &'static str)>,
 }
 

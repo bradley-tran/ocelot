@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId, QualName, ScrollBehavior, ns};
 use kurbo::{Point, Rect};
+use rustc_hash::FxHashMap;
 use style::computed_values::flex_direction::T as FlexDirection;
 use style::properties::ComputedValues;
 use style::values::specified::FlexWrap;
@@ -18,7 +19,7 @@ use style::values::specified::box_::{DisplayInside, Overflow};
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::dom::{attr, is_frame, is_picture, tag};
 use crate::page::lay_out;
-use crate::paint::{Sight, border_box, height, look, text_place};
+use crate::paint::{Sight, border_box, look, measure};
 
 /// Says what has changed about an element, in one word for each of [`WORDS`]. The styles in `page.rs`
 /// use it.
@@ -113,7 +114,7 @@ pub struct Fitted {
     /// The own styles of elements before something was added to them.
     styles: HashMap<NodeId, Option<String>>,
     /// Where everything was on the page before. It is empty if nothing has changed.
-    places: HashMap<NodeId, Rect>,
+    places: FxHashMap<NodeId, Rect>,
     /// How long the page was before.
     height: f64,
     /// How far scripts have scrolled areas to the side in which everything can be seen now.
@@ -134,11 +135,8 @@ impl Fitted {
                 break;
             }
             if this.places.is_empty() {
-                this.height = height(doc);
-                look(doc, &mut |node, sight| {
-                    if let Sight::Box { place, .. } = sight {
-                        this.places.insert(node.id, place);
-                    }
+                this.height = measure(doc, |node, place| {
+                    this.places.insert(node.id, place);
                 });
             }
             for wide in &wide {
@@ -264,12 +262,12 @@ fn name(attribute: &str) -> QualName {
 fn find(doc: &BaseDocument) -> Vec<Wide> {
     let mut all = Vec::new();
     look(doc, &mut |node, sight| {
-        let Sight::Box { place, clip } = sight else {
+        let Sight::Box { place, clip, text } = sight else {
             return;
         };
         let is_whole = is_picture(node) || is_frame(node);
         let whole = is_whole.then(|| Rect::from_origin_size(Point::ZERO, place.size()));
-        let Some(text) = whole.or_else(|| text_place(node)) else {
+        let Some(text) = whole.or(text) else {
             return;
         };
         let end = if clips(node) && !is_frame(node) {

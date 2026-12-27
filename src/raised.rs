@@ -80,7 +80,7 @@ impl<'a, F: Fn(NodeId) -> bool> Reader<'a, F> {
             return;
         }
         if let NodeData::Text(text) = &node.data {
-            self.pieces.push(Piece::Text(&text.content));
+            self.pieces.push(Piece::Text(text.shown()));
             return;
         }
         let Some(style) = node.primary_styles() else {

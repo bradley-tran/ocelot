@@ -7,19 +7,16 @@ mod tests;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use blitz_dom::node::Attribute;
-use blitz_dom::{BaseDocument, DocumentMutator, LocalName, Node, NodeData, NodeId, QualName, ns};
+use blitz_dom::{BaseDocument, NodeData, NodeId};
 
 use super::commands::{braced, command, end};
+use super::drafts::{Draft, Drafts, Part, preview};
 use super::library::{Library, Marks};
 use super::{Rows, tex};
 use crate::dom::{attr, inside, tag};
 
-/// Marks a formula that is written out already. It only has text in it, so it is not what others expect.
-pub const WRITTEN: &str = "ocelot-written";
-
-/// Whether the scripts of a page draw the formulas in its text, if they run. They need the TeX for that.
-pub fn are_drawn(doc: &BaseDocument) -> bool {
+/// Whether the scripts of a page draw the formulas in its text. They need the TeX for that.
+fn are_drawn(doc: &BaseDocument) -> bool {
     // MathJax has these since version 3. Older ones often need more than ten seconds. They can only look for
     // formulas in the text themselves, so nothing is wrong if they find fewer.
     const NEWER: [&str; 8] = [
@@ -65,12 +62,24 @@ fn library_parts(doc: &BaseDocument) -> (Vec<String>, Vec<String>) {
 }
 
 /// Writes the formulas in a page's text as the others. This is for a page that has just been read and whose
-/// scripts do not draw them. What is not known stays as it is.
+/// scripts do not run. What is not known stays as it is.
 pub fn write_in_text(doc: &mut BaseDocument) {
+    draft(doc).keep(doc);
+}
+
+/// The same for a page whose scripts run. If they draw formulas themselves, they find the TeX of all of them.
+pub fn draft_in_text(doc: &mut BaseDocument) -> Drafts {
+    let is_drawn = are_drawn(doc);
+    let drafts = draft(doc);
+    if is_drawn { drafts } else { drafts.keep(doc) }
+}
+
+fn draft(doc: &mut BaseDocument) -> Drafts {
+    let mut drafts = Drafts::default();
     let mut places = Vec::new();
     collect(doc, &mut places);
     if places.is_empty() {
-        return;
+        return drafts;
     }
     let (addresses, scripts) = library_parts(doc);
     let has_library = !addresses.is_empty() || !scripts.is_empty();
@@ -91,8 +100,11 @@ pub fn write_in_text(doc: &mut BaseDocument) {
             _ => false,
         });
     for place in places {
+        let mut draft = Draft::default();
         match place {
-            Place::Text { pieces, is_known } => writer.write_text(doc, &pieces, is_known),
+            Place::Text { pieces, is_known } => {
+                writer.write_text(doc, &pieces, is_known, &mut draft);
+            }
             Place::All {
                 text,
                 tex,
@@ -100,7 +112,7 @@ pub fn write_in_text(doc: &mut BaseDocument) {
             } => {
                 if let Some(formula) = writer.written(&tex) {
                     let part = Part::formula(formula, is_apart);
-                    put(doc, text, vec![part]);
+                    draft.put(doc, text, vec![part]);
                 }
             }
             Place::Script {
@@ -108,9 +120,11 @@ pub fn write_in_text(doc: &mut BaseDocument) {
                 preview,
                 tex,
                 is_apart,
-            } => writer.write_script(doc, script, preview, &tex, is_apart),
+            } => writer.write_script(doc, (script, preview), &tex, is_apart, &mut draft),
         }
+        drafts.push(doc, draft);
     }
+    drafts
 }
 
 /// The equations that a text names, by their names in the TeX.
@@ -256,7 +270,7 @@ fn collect(doc: &BaseDocument, places: &mut Vec<Place>) {
                 if kind.starts_with("math/tex") {
                     places.push(Place::Script {
                         script: id,
-                        preview: preview(doc, node),
+                        preview: preview(doc, id),
                         tex: node.text_content(),
                         is_apart: kind.contains("mode=display"),
                     });
@@ -315,39 +329,6 @@ fn mark(text: &str) -> Option<char> {
     let mut signs = text.chars();
     let mark = signs.next().filter(|c| ".,;:".contains(*c))?;
     signs.next().is_none_or(char::is_whitespace).then_some(mark)
-}
-
-/// The element before a formula that MathJax would empty.
-fn preview(doc: &BaseDocument, script: &Node) -> Option<NodeId> {
-    let siblings = &doc.get_node(script.parent?)?.children;
-    let index = siblings.iter().position(|id| *id == script.id)?;
-    let before = siblings[..index].iter().rev();
-    let mut before = before.filter_map(|id| doc.get_node(*id));
-    let before = before.find(
-        |node| !matches!(&node.data, NodeData::Text(text) if text.content.trim().is_empty()),
-    )?;
-    let classes = attr(before, "class").unwrap_or_default();
-    classes.contains("MathJax_Preview").then_some(before.id)
-}
-
-/// What a text becomes.
-enum Part {
-    Text(String),
-    /// A formula that has lines of its own.
-    Lines {
-        rows: Rows,
-        is_apart: bool,
-    },
-}
-
-impl Part {
-    fn formula(rows: Rows, is_apart: bool) -> Self {
-        if is_apart || rows.cells.len() > 1 {
-            Self::Lines { rows, is_apart }
-        } else {
-            Self::Text(rows.text())
-        }
-    }
 }
 
 struct Found {
@@ -501,7 +482,13 @@ impl Writer {
         is_formula.then_some((length, inner, marks.is_apart))
     }
 
-    fn write_text(&mut self, doc: &mut BaseDocument, pieces: &[Piece], is_known: bool) {
+    fn write_text(
+        &mut self,
+        doc: &mut BaseDocument,
+        pieces: &[Piece],
+        is_known: bool,
+        draft: &mut Draft,
+    ) {
         let text = whole(pieces);
         let found = self.find(&text, self.has_library || is_known);
         let has_escapes = self.library.marks.iter().any(|marks| {
@@ -529,11 +516,11 @@ impl Writer {
             }
             if piece.text.is_none() {
                 if at >= end {
-                    doc.mutate().remove_and_drop_node(piece.node);
+                    draft.cover(doc, piece.node);
                 }
             } else {
                 parts.push(Part::Text(plain(&text[at.clamp(start, end)..end])));
-                put(doc, piece.node, parts);
+                draft.put(doc, piece.node, parts);
             }
             start = end;
         }
@@ -542,10 +529,10 @@ impl Writer {
     fn write_script(
         &mut self,
         doc: &mut BaseDocument,
-        script: NodeId,
-        preview: Option<NodeId>,
+        (script, preview): (NodeId, Option<NodeId>),
         tex: &str,
         is_apart: bool,
+        draft: &mut Draft,
     ) {
         // Programs that read the page as XML need this. It has a line with a comment as its other half.
         let tex = tex.trim();
@@ -557,11 +544,11 @@ impl Writer {
             if formula.is_none() && is_shown {
                 return;
             }
-            doc.mutate().remove_and_drop_all_children(preview);
+            draft.cover(doc, preview);
         }
+        draft.is_unknown = formula.is_none();
         let part = Part::formula(formula.unwrap_or_else(|| Rows::from(tex)), is_apart);
-        let node = create(doc, part);
-        doc.mutate().insert_nodes_after(script, &[node]);
+        draft.put_after(doc, script, part);
     }
 }
 
@@ -623,64 +610,4 @@ fn has_words(text: &str) -> bool {
         is_word(pair[0]) && pair[1].starts_with(is_value)
             || is_word(pair[1]) && pair[0].ends_with(is_value)
     })
-}
-
-/// Puts these where a text was.
-fn put(doc: &mut BaseDocument, text: NodeId, parts: Vec<Part>) {
-    let mut joined: Vec<Part> = Vec::new();
-    for part in parts {
-        match (joined.last_mut(), part) {
-            (Some(Part::Text(before)), Part::Text(text)) => before.push_str(&text),
-            (_, part) => joined.push(part),
-        }
-    }
-    let mut joined = joined.into_iter().peekable();
-    let first = match joined.next_if(|part| matches!(part, Part::Text(_))) {
-        Some(Part::Text(text)) => text,
-        _ => String::new(),
-    };
-    doc.mutate().set_node_text(text, &first);
-    let others: Vec<_> = joined.map(|part| create(doc, part)).collect();
-    if !others.is_empty() {
-        doc.mutate().insert_nodes_after(text, &others);
-    }
-}
-
-fn create(doc: &mut BaseDocument, part: Part) -> NodeId {
-    let mut doc = doc.mutate();
-    let (rows, is_apart) = match part {
-        Part::Text(text) => return doc.create_text_node(&text),
-        Part::Lines { rows, is_apart } => (rows, is_apart),
-    };
-    let inner = if rows.cells.len() > 1 {
-        let table = element(&mut doc, "mtable", &[]);
-        for texts in &rows.cells {
-            let row = element(&mut doc, "mtr", &[]);
-            for (column, text) in texts.iter().enumerate() {
-                let side = ("columnalign", rows.side(column).name());
-                let cell = element(&mut doc, "mtd", &[side]);
-                let text = doc.create_text_node(text);
-                doc.append_children(cell, &[text]);
-                doc.append_children(row, &[cell]);
-            }
-            doc.append_children(table, &[row]);
-        }
-        table
-    } else {
-        doc.create_text_node(&rows.text())
-    };
-    let manner = [(WRITTEN, ""), ("display", "block")];
-    let count = 1 + usize::from(is_apart);
-    let math = element(&mut doc, "math", &manner[..count]);
-    doc.append_children(math, &[inner]);
-    math
-}
-
-fn element(doc: &mut DocumentMutator, name: &str, attributes: &[(&str, &str)]) -> NodeId {
-    let name = QualName::new(None, ns!(mathml), LocalName::from(name));
-    let attributes = attributes.iter().map(|(name, value)| Attribute {
-        name: QualName::new(None, ns!(), LocalName::from(*name)),
-        value: (*value).into(),
-    });
-    doc.create_element(name, attributes.collect())
 }

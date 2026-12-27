@@ -50,6 +50,9 @@ What is different from the original:
 - A `<video>` loads the picture in its `poster` like an `<img>` the one in its `src`. `image_source_attr` in
   `src/node/element.rs` and three places in `src/mutator.rs` do this. The original shows nothing.
 - `svg_matrix`, `svg_text_lines` and `view_transform` tell scripts where the parts of a picture are.
+- A text can have another one that is laid out instead of it, until a script changes the text. Ocelot shows
+  formulas like this where scripts have to find the TeX. `stand_in` in `src/node/node.rs` holds it, and
+  `set_stand_in` in `src/mutator.rs` sets it.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a
 new copy with the same changes, unless it does this itself. These tests fail without them:
@@ -66,4 +69,5 @@ new copy with the same changes, unless it does this itself. These tests fail wit
 `texts_are_as_large_as_pictures_say`, `changes_of_styles_show_in_pictures`,
 `html_in_pictures_can_be_read`, `pictures_fit_the_place_that_they_have`, `badges_can_be_read`,
 `shapes_have_sizes`, `texts_in_pictures_have_sizes`, `scripts_find_their_way_in_pictures`,
-`videos_show_their_preview_pictures` and `scripts_can_change_the_preview_picture`.
+`videos_show_their_preview_pictures`, `scripts_can_change_the_preview_picture` and
+`formulas_are_readable_until_scripts_draw_them`.

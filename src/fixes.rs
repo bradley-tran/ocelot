@@ -438,10 +438,11 @@ fn collect_items(doc: &BaseDocument, fixes: &Fixes, node: &Node, items: &mut Vec
         return;
     }
     if let NodeData::Text(text) = &node.data {
-        if !text.content.is_empty() {
+        let text = text.shown();
+        if !text.is_empty() {
             items.push(Item::Text {
-                starts_word: text.content.starts_with(char::is_alphanumeric),
-                ends_word: text.content.ends_with(char::is_alphanumeric),
+                starts_word: text.starts_with(char::is_alphanumeric),
+                ends_word: text.ends_with(char::is_alphanumeric),
             });
         }
         return;

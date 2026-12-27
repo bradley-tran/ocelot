@@ -235,7 +235,7 @@ pub(crate) fn build_inline_layout_into(
                     }
                 };
             }
-            NodeData::Text(data) => builder.push_text(node_id.as_u64(), &data.content),
+            NodeData::Text(data) => builder.push_text(node_id.as_u64(), data.shown()),
             NodeData::Comment { .. } => {
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             }

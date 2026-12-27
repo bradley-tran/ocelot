@@ -1221,39 +1221,186 @@ fn scripts_do_not_see_the_marks_of_raised_text() {
 
 #[test]
 fn formulas_in_text_are_left_to_the_libraries_that_draw_them() {
-    let shown = |scripts: &str| {
+    let log = |scripts: &str| {
         let page = Running::start(&format!(
             r"<p id=p>So $$a^2 \\ b$$ and \(\frac12\).</p>{scripts}
             <math id=own><mi>x</mi></math>
             <script>
                 const all = [document.getElementsByTagName('math'), document.querySelectorAll('p > *, math')];
                 console.log(p.childElementCount, ...all.map((list) => list.length), document.querySelector('math').id);
+                console.log(p.textContent);
+                const box = p.getBoundingClientRect();
+                console.log(document.elementFromPoint(innerWidth / 2, (box.top + box.bottom) / 2).id);
             </script>"
         ));
         let text = page.text();
         let words: Vec<_> = text.split_whitespace().collect();
-        let log = page.log.iter().find(|line| line.starts_with("log: "));
-        (log.unwrap().clone(), words.join(" "))
+        let text = words.join(" ");
+        assert!(text.contains("So a^2 b and 1/2."), "{scripts}: {text}");
+        let log = page.log.iter().filter(|line| line.starts_with("log: "));
+        log.map(|line| &line[5..]).collect::<Vec<_>>().join(", ")
     };
     for scripts in [
-        "<script src='https://cdn.example/mathjax@3/es5/mml.js'></script>",
-        "<script async src='/MathJax/3.2/es5/tex-mml-chtml.js'></script>",
-        "<link rel=stylesheet href='/katex.min.css'>",
+        "<script src='https://a.example/mathjax@3/es5/tex-chtml.js'></script>",
+        "<script src='/MathJax/es5/tex-mml-svg.js'></script>",
+        "<link rel=stylesheet href='/katex@0.16/dist/katex.min.css'>",
         "<script>if (0) load('mathjax@4/startup.js');</script>",
     ] {
-        let (log, text) = shown(scripts);
-        assert_eq!(log, "log: 0 1 1 own", "{scripts}");
-        assert!(text.contains(r"So $$a^2 \\ b$$ and \(\frac12\)."), "{text}");
+        let expected = r"0 1 1 own, So $$a^2 \\ b$$ and \(\frac12\)., p";
+        assert_eq!(log(scripts), expected, "{scripts}");
     }
     // This one takes too long, and must not find those that are written already.
     for scripts in [
         "",
         "<script src='/MathJax/2.7.5/MathJax.js?config=TeX-MML-AM_CHTML'></script>",
     ] {
-        let (log, text) = shown(scripts);
-        assert_eq!(log, "log: 1 1 1 own", "{scripts}");
-        assert!(text.contains("So a^2 b and 1/2."), "{text}");
+        // The formula is a part of the page.
+        let expected = "1 1 1 own, So a^2b and 1/2., ";
+        assert_eq!(log(scripts), expected, "{scripts}");
     }
+}
+
+#[test]
+fn formulas_are_readable_until_scripts_draw_them() {
+    // Each step starts with a new text.
+    let after = |step: &str| {
+        let mut page = Running::start(&format!(
+            r#"<link rel=stylesheet href="/katex.css"><style>p {{ margin: 0 }}</style><button>Go</button>
+            <div id=all><p id=p>a \(x^2<br>+ y\) b $$\frac12$$ c</p><p id=q>\[\sqrt2\]</p></div>
+            <script>
+                const [text, line, rest] = p.childNodes;
+                document.querySelector('button').onclick = () => {{ {step}; console.log(all.innerHTML); }};
+            </script>"#
+        ));
+        let read = |page: &Running| {
+            let text = page.text();
+            let words = text.split_whitespace().filter(|word| *word != "Go");
+            words.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(read(&page), "a x^2 + y b 1/2 c √2", "{step}");
+        page.click("Go");
+        let log = page.log.last().unwrap().trim_start_matches("log: ");
+        (read(&page), log.to_owned())
+    };
+    let first = r"a \(x^2<br>+ y\) b $$\frac12$$ c";
+    let page =
+        |first: &str, second: &str| format!("<p id=\"p\">{first}</p><p id=\"q\">{second}</p>");
+    let root = r"\[\sqrt2\]";
+    for (step, text, html) in [
+        ("", "a x^2 + y b 1/2 c √2", page(first, root)),
+        // A script draws one or takes it away.
+        (
+            "q.textContent = 'drawn'",
+            "a x^2 + y b 1/2 c drawn",
+            page(first, "drawn"),
+        ),
+        (
+            "q.firstChild.replaceWith(document.createElement('b'))",
+            "a x^2 + y b 1/2 c",
+            page(first, "<b></b>"),
+        ),
+        (
+            "text.data = 'new'; line.remove(); rest.remove()",
+            "new √2",
+            page("new", root),
+        ),
+        // This one is not right anymore.
+        (
+            "rest.splitText(5).data = '!'",
+            r"a \(x^2 + y\)! √2",
+            page(r"a \(x^2<br>+ y\)!", root),
+        ),
+        // They stay where their text is.
+        (
+            "all.prepend(q); all.insertBefore(new Text('-'), p); p.firstChild.before('+')",
+            "√2 - +a x^2 + y b 1/2 c",
+            format!("<p id=\"q\">{root}</p>-<p id=\"p\">+{first}</p>"),
+        ),
+        (
+            "p.append(q.firstChild)",
+            r"a x^2 + y b 1/2 c\[\sqrt2\]",
+            page(&format!("{first}{root}"), ""),
+        ),
+        (
+            "const it = p; it.remove(); all.append(it)",
+            "√2 a x^2 + y b 1/2 c",
+            format!("<p id=\"q\">{root}</p><p id=\"p\">{first}</p>"),
+        ),
+        (
+            "p.normalize(); q.innerHTML += ''",
+            r"a x^2 + y b 1/2 c \[\sqrt2\]",
+            page(first, root),
+        ),
+    ] {
+        assert_eq!(after(step), (text.to_owned(), html), "{step}");
+    }
+}
+
+#[test]
+fn formulas_look_the_same_before_scripts_draw_them() {
+    let head =
+        "<!doctype html><style>body { margin: 0 }</style><link rel=stylesheet href='/katex.css'>";
+    for html in [
+        r"<p>\(x\)<b style='margin-left: 2px'>y</b>, x<b style='margin-right: 2px'>y</b>\(z\)</p>",
+        r"<p>\(x\)<sup>2</sup>, \(+\)<sup>2</sup>, 2<sup>\(n + 1\)</sup></p>",
+        r"<p>One</p><p style='white-space: pre-wrap'>\[\sqrt x\]</p><p>Two</p>",
+        r"<style>math { margin: 0 32px }</style><p>so \(\begin{aligned} a &= b \\ c &= d \end{aligned}\) and</p>",
+        r"<p>so \(\begin{aligned} a &= b \\ c &= d \end{aligned}\)</p><p>\begin{align} a &= b \\ &= c \end{align}</p>",
+        r"<p>$$\frac12$$<br>and</p><div class='math display'>x^2</div><p>So <var>x_{10}</var></p>",
+        r"<ul><li>\(x\)<li>\[x\]<li>a \$5 \(b\)</ul><table><tr><td>\(x\)<td>\[\sqrt x\]</table>",
+        r"<p>so <span class=MathJax_Preview>x</span><script type='math/tex'>\frac12</script>, <script type='math/tex; mode=display'>\foo</script></p>",
+    ] {
+        // They stay when something else changes.
+        let change = "<p id=more></p><script>setTimeout(() => more.title = 'x', 50)</script>";
+        let html = format!("{head}{html}{change}");
+        let page = Running::start(&html);
+        assert_eq!(
+            page.text(),
+            crate::tests::render(&html, 60).to_text(),
+            "{html}"
+        );
+    }
+}
+
+#[test]
+fn formulas_in_scripts_are_there_once() {
+    // This is how the second version of MathJax works.
+    let draw = |class: &str, preview: &str| {
+        format!(
+            "for (const script of document.querySelectorAll('script[type^=math]')) {{
+                script.id = 'MathJax-Element-1';
+                document.getElementById('MathJax-Element-1-Frame')?.parentNode.remove();
+                if (!script.previousElementSibling) script.insertAdjacentHTML('beforebegin', '<span class=MathJax_Preview></span>');
+                script.previousElementSibling.textContent = '{preview}';
+                script.insertAdjacentHTML('beforebegin', '<b class={class}><span id=MathJax-Element-1-Frame>drawn</span></b>');
+                console.log(script.text);
+            }}"
+        )
+    };
+    let mut page = Running::start(&format!(
+        r"<style>.MathJax_Processing {{ display: none }}</style><button>Start</button> <button>End</button>
+        <p>One <span class=MathJax_Preview>[one]</span><script type='math/tex'>\frac12</script>
+        and <i><script type='math/tex'>\foo x</script></i>, or</p>
+        <script>
+            const [start, end] = document.querySelectorAll('button');
+            start.onclick = () => {{ {} }};
+            end.onclick = () => {{ {} }};
+        </script>",
+        draw("MathJax_Processing", "Wait"),
+        draw("MathJax", ""),
+    ));
+    let line = |page: &Running| {
+        let text = page.text();
+        let line = text.lines().find(|line| line.contains("One")).unwrap();
+        line.trim().to_owned()
+    };
+    assert_eq!(line(&page), r"One 1/2 and \foo x, or");
+    page.click("Start");
+    assert_eq!(line(&page), r"One 1/2 and \foo x, or");
+    page.click("End");
+    assert_eq!(line(&page), "One 1/2 and drawn, or");
+    // It does not find the one that is known.
+    assert_eq!(page.log, [r"log: \foo x"; 2]);
 }
 
 #[test]

@@ -594,7 +594,7 @@ impl Node {
 
     pub fn is_whitespace_node(&self) -> bool {
         match &self.data {
-            NodeData::Text(data) => data.content.chars().all(|c| c.is_ascii_whitespace()),
+            NodeData::Text(data) => data.shown().chars().all(|c| c.is_ascii_whitespace()),
             _ => false,
         }
     }
@@ -605,10 +605,10 @@ impl Node {
         let NodeData::Text(data) = &self.data else {
             return false;
         };
-        if data.content.is_empty() {
+        if data.shown().is_empty() {
             return true;
         }
-        if !data.content.chars().all(|c| c.is_ascii_whitespace()) {
+        if !data.shown().chars().all(|c| c.is_ascii_whitespace()) {
             return false;
         }
         let white_space_collapse = self
@@ -621,7 +621,7 @@ impl Node {
                 | WhiteSpaceCollapse::BreakSpaces
                 | WhiteSpaceCollapse::PreserveSpaces,
             ) => false,
-            Some(WhiteSpaceCollapse::PreserveBreaks) => !data.content.contains('\n'),
+            Some(WhiteSpaceCollapse::PreserveBreaks) => !data.shown().contains('\n'),
             Some(WhiteSpaceCollapse::Collapse) | None => true,
         }
     }
@@ -1008,11 +1008,21 @@ impl NodeData {
 pub struct TextNodeData {
     /// The textual content of the text node
     pub content: String,
+    /// The text that is laid out instead, until the content changes
+    pub stand_in: Option<String>,
 }
 
 impl TextNodeData {
     pub fn new(content: String) -> Self {
-        Self { content }
+        Self {
+            content,
+            stand_in: None,
+        }
+    }
+
+    /// The text that is laid out
+    pub fn shown(&self) -> &str {
+        self.stand_in.as_deref().unwrap_or(&self.content)
     }
 }
 

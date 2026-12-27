@@ -186,7 +186,7 @@ audio[controls] {
 }
 /* Text says what these show. It is before a picture, and in a formula. See `fixes.rs`. */
 img[ocelot-said], math[ocelot-said] > *, mjx-container[ocelot-said] > *, mtd[ocelot-said] > *,
-span[ocelot-said] > *,
+span[ocelot-said] > *, [ocelot-covered],
 [ocelot-around] > :not([ocelot-around], [ocelot-rows]) {
     display: none !important;
 }

@@ -95,7 +95,7 @@ pub fn run(
     let charset = start.markup.charset;
     let shared = Rc::new(Shared::new(base, charset, Some(PATIENCE), outbox, inbox));
     let resources = Arc::new(Resources(shared.outbox.clone()));
-    let doc = page::guarded(|| {
+    let (doc, drafts) = page::guarded(|| {
         let mut doc = page::parse(
             &start.markup,
             start.cols,
@@ -104,10 +104,8 @@ pub fn run(
             Some(resources),
             &start.hiding,
         );
-        if !formulas::are_drawn(&doc) {
-            formulas::write_in_text(&mut doc);
-        }
-        doc
+        let drafts = formulas::draft_in_text(&mut doc);
+        (doc, drafts)
     })?;
     let ground = Ground {
         cols: start.cols,
@@ -116,7 +114,12 @@ pub fn run(
     let is_framed = start.framing.is_some();
     let stage = Rc::new(Stage::new(
         shared.clone(),
-        Document::new(doc, charset, shared.drawings.clone(), start.has_pictures),
+        Document::new(
+            (doc, drafts),
+            charset,
+            shared.drawings.clone(),
+            start.has_pictures,
+        ),
     ));
     let page = Rc::downgrade(&stage);
     let find_base = move || page.upgrade().map(|stage| stage.base()).unwrap_or_default();

@@ -4,6 +4,7 @@
 //! a terminal, and without them the text would say something else: ½ would be 12.
 
 mod commands;
+mod drafts;
 mod in_text;
 mod library;
 #[cfg(test)]
@@ -13,7 +14,8 @@ mod tex;
 use blitz_dom::{BaseDocument, Node, NodeData, NodeId};
 
 use crate::dom::{attr, tag};
-pub use in_text::{WRITTEN, are_drawn, write_in_text};
+pub use drafts::{Drafts, WRITTEN};
+pub use in_text::{draft_in_text, write_in_text};
 
 /// How much holds a part of a formula together. What comes later needs parentheses earlier.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

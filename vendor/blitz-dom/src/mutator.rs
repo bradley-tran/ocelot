@@ -245,27 +245,44 @@ impl DocumentMutator<'_> {
             self.mutations_occurred |= node_is_in_document;
             text.content.clear();
             text.content.push_str(value);
-            node.insert_damage(ALL_DAMAGE);
+            text.stand_in = None;
             if node_is_in_document {
                 devtools!(
                     self,
                     MutationRecord::CharacterDataChanged(CharacterDataChanged { node_id })
                 );
             }
-            // Mark ancestors dirty so the style traversal visits this subtree.
-            // Without this, the traversal may skip nodes with pending damage.
-            node.mark_ancestors_dirty();
-            let parent_id = node.parent;
-
-            // Also insert damage on the parent element, since text content changes
-            // affect the parent's layout (text may wrap differently, change size, etc.)
-            if let Some(parent_id) = parent_id {
-                let parent = &mut self.doc.nodes[parent_id];
-                parent.insert_damage(ALL_DAMAGE);
-            }
-
-            self.maybe_record_node(parent_id);
+            self.damage_text(node_id);
         }
+    }
+
+    /// Lay out another text instead of the content of a text node, until the content changes
+    pub fn set_stand_in(&mut self, node_id: NodeId, value: Option<&str>) {
+        let NodeData::Text(text) = &mut self.doc.nodes[node_id].data else {
+            return;
+        };
+        if text.stand_in.as_deref() != value {
+            text.stand_in = value.map(str::to_owned);
+            self.damage_text(node_id);
+        }
+    }
+
+    fn damage_text(&mut self, node_id: NodeId) {
+        let node = &mut self.doc.nodes[node_id];
+        node.insert_damage(ALL_DAMAGE);
+        // Mark ancestors dirty so the style traversal visits this subtree.
+        // Without this, the traversal may skip nodes with pending damage.
+        node.mark_ancestors_dirty();
+        let parent_id = node.parent;
+
+        // Also insert damage on the parent element, since text content changes
+        // affect the parent's layout (text may wrap differently, change size, etc.)
+        if let Some(parent_id) = parent_id {
+            let parent = &mut self.doc.nodes[parent_id];
+            parent.insert_damage(ALL_DAMAGE);
+        }
+
+        self.maybe_record_node(parent_id);
     }
 
     pub fn append_text_to_node(
@@ -281,6 +298,7 @@ impl DocumentMutator<'_> {
         match node.text_data_mut() {
             Some(data) => {
                 data.content += text;
+                data.stand_in = None;
                 self.mutations_occurred |= node_is_in_document;
                 if node_is_in_document {
                     devtools!(

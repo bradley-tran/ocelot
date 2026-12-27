@@ -31,7 +31,7 @@ use crate::dom::{DRAWN, around, attr, inside, tag};
 use crate::drawing::{Drawings, Memory, scale_in};
 use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
-use crate::formulas;
+use crate::formulas::{self, Drafts};
 use crate::page::{NO_TRANSITIONS, guarded, lay_out, viewport};
 use crate::paint::{self, Ground, Painting, Scripted};
 use crate::reading::Reading;
@@ -170,6 +170,8 @@ pub struct Document {
     pub charset: Charset,
     pub entered: Entered,
     fixes: Fixes,
+    /// The formulas that are shown until scripts have drawn them.
+    drafts: Drafts,
     /// Nodes that scripts must not come across. See [`SHADOW`].
     hidden: HashSet<NodeId>,
     /// Boxes that were checked or cleared before they became part of the page.
@@ -221,7 +223,7 @@ pub struct Document {
 
 impl Document {
     pub fn new(
-        mut doc: BaseDocument,
+        (mut doc, drafts): (BaseDocument, Drafts),
         charset: Charset,
         memory: Memory,
         has_pictures: bool,
@@ -235,6 +237,7 @@ impl Document {
             charset,
             entered: Entered::default(),
             fixes: Fixes::new(has_pictures),
+            drafts,
             hidden: HashSet::new(),
             checks: HashMap::new(),
             listening: HashSet::new(),
@@ -430,6 +433,7 @@ impl Document {
     ) -> std::result::Result<(Painting, Option<usize>), String> {
         let page = self;
         guarded(move || {
+            page.drafts.check(&mut page.doc);
             page.restyle();
             page.lay_out();
             page.fixes.apply(&mut page.doc);
@@ -604,7 +608,7 @@ impl Document {
     }
 
     fn is_seen(&self, node: NodeId) -> bool {
-        !self.fixes.is_added(node) && !self.hidden.contains(&node)
+        !self.fixes.is_added(node) && !self.drafts.is_added(node) && !self.hidden.contains(&node)
     }
 
     fn node(&self, id: Id) -> Option<&Node> {
@@ -621,8 +625,8 @@ impl Document {
     }
 
     /// Whether a search from the first node may come across the second one. What is inside a shadow
-    /// tree is only found from there. Formulas that are written out already are not found at all, because
-    /// MathJax would try to draw them.
+    /// tree is only found from there. Formulas that the page keeps are not found at all, because MathJax
+    /// would draw them once more.
     fn may_find(&self, from: NodeId, found: NodeId) -> bool {
         let node = self.doc.get_node(found);
         if node.is_some_and(|node| attr(node, formulas::WRITTEN).is_some()) {
@@ -1763,7 +1767,9 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         inner_sizes = |it, id: Id| it.inner_sizes(id);
         at_point = |it, x: f64, y: f64| {
             it.lay_out();
-            Id::from(it.doc.element_from_point(x as f32, (y + it.scroll) as f32))
+            let found = it.doc.element_from_point(x as f32, (y + it.scroll) as f32);
+            let mut found = std::iter::successors(found, |id| it.doc.get_node(*id)?.parent);
+            Id::from(found.find(|id| it.is_seen(*id)))
         };
         window = |it| {
             let (width, height) = it.doc.viewport().window_size;

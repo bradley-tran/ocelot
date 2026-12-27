@@ -4,7 +4,6 @@
 //! events and custom elements, are written in JavaScript on top of them, in the `web` folder.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -17,11 +16,11 @@ use blitz_dom::{
 use blitz_html::HtmlDocument;
 use blitz_traits::events::DomEventData;
 use blitz_traits::net::Request;
-use kurbo::{Affine, Point, Vec2};
+use kurbo::{Affine, Vec2};
 use rquickjs::{Array, Ctx, FromJs, Function, IntoJs, Object, Result, TypedArray, Value};
 use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpace;
-use style::values::specified::box_::{Display, DisplayInside, DisplayOutside, Float, Overflow};
+use style::values::specified::box_::{Display, DisplayOutside};
 use style::values::specified::ui::CursorKind;
 use url::Url;
 
@@ -45,79 +44,6 @@ use super::html;
 use super::scroll::Areas;
 use super::shapes::{self, Shapes};
 use super::stage::Stage;
-
-/// A number for each part of a page with floating boxes, which changes when something moves that can
-/// be beside them.
-fn float_places(doc: &BaseDocument) -> Vec<u64> {
-    let mut places = Vec::new();
-    add_part(doc, doc.root_node(), &mut places);
-    places
-}
-
-/// Text is only beside the floating boxes that are in the same part of a page.
-#[derive(Default)]
-struct Part {
-    /// How far down the first floating box is. If all that follows moves along, nothing changes.
-    start: Option<f64>,
-    places: DefaultHasher,
-}
-
-/// Adds the part of a page that is in the given node, and the parts in there.
-fn add_part(doc: &BaseDocument, node: &Node, places: &mut Vec<u64>) {
-    let mut part = Part::default();
-    add_places(doc, node, Point::ZERO, &mut part, places);
-    if part.start.is_some() {
-        places.push(part.places.finish());
-    }
-}
-
-/// Adds where everything in a node is to the part of the page that it belongs to.
-fn add_places(
-    doc: &BaseDocument,
-    node: &Node,
-    origin: Point,
-    part: &mut Part,
-    places: &mut Vec<u64>,
-) {
-    for child in node.children.iter().filter_map(|id| doc.get_node(*id)) {
-        let Some(style) = child.primary_styles() else {
-            continue;
-        };
-        let shape = style.get_box();
-        if shape.display.outside() == DisplayOutside::None {
-            continue;
-        }
-        if shape.position.is_absolutely_positioned() {
-            // Nothing moves out of the way for it.
-            add_part(doc, child, places);
-            continue;
-        }
-        let layout = child.unrounded_layout();
-        let place = origin + Vec2::new(layout.location.x.into(), layout.location.y.into());
-        let is_float = shape.float != Float::None;
-        if is_float {
-            part.start.get_or_insert(place.y);
-        }
-        if let Some(start) = part.start {
-            let (width, height) = (layout.size.width.into(), layout.size.height.into());
-            for length in [place.x, place.y - start, width, height] {
-                // Rounded, because adding up lengths is not exact.
-                ((length * 8.0).round() as i64).hash(&mut part.places);
-            }
-        }
-        let is_part = is_float
-            || shape.overflow_y != Overflow::Visible
-            || !matches!(
-                shape.display.inside(),
-                DisplayInside::Flow | DisplayInside::Contents
-            );
-        if is_part {
-            add_part(doc, child, places);
-        } else {
-            add_places(doc, child, place, part, places);
-        }
-    }
-}
 
 /// Names of elements that stand for other kinds of nodes, which Blitz does not have. No real
 /// element can have a name like this.
@@ -196,8 +122,6 @@ pub struct Document {
     is_stale: bool,
     /// What scripts have to learn about animations and transitions.
     motions: Vec<Motion>,
-    /// What [`float_places`] gave at the last drawing.
-    float_places: Vec<u64>,
     /// How long the page is, if someone has asked since the last layout.
     height: Option<f64>,
     /// Whether anything but the drawings has changed since the page was last drawn.
@@ -231,9 +155,6 @@ impl Document {
         memory: Memory,
         has_pictures: bool,
     ) -> Self {
-        // Scripts often measure something after each change, which is only bearable if that does
-        // not lay out the whole page again.
-        doc.set_incremental_layout(true);
         doc.set_html_parser_provider(Arc::new(Reader));
         Self {
             doc,
@@ -253,7 +174,6 @@ impl Document {
             has_hidden_drawing: false,
             is_stale: true,
             motions: Vec::new(),
-            float_places: Vec::new(),
             height: None,
             has_changed: true,
             row: 0,
@@ -388,21 +308,6 @@ impl Document {
         }
     }
 
-    /// Lays out the whole page if something has moved in a part of it with floating boxes. What
-    /// Blitz keeps of the last layout does not take these into account, so the text beside them
-    /// would keep the width it had when they were somewhere else.
-    fn wrap_beside_floats(&mut self) {
-        if float_places(&self.doc) == self.float_places {
-            return;
-        }
-        self.height = None;
-        let is_incremental = self.doc.incremental_layout();
-        self.doc.set_incremental_layout(false);
-        self.doc.resolve_at_frame_time();
-        self.doc.set_incremental_layout(is_incremental);
-        self.float_places = float_places(&self.doc);
-    }
-
     /// Finds the components that have no slot for their own content, which is only there for
     /// browsers that do not know components.
     fn mark_replaced(&mut self) {
@@ -448,16 +353,11 @@ impl Document {
             page.restyle();
             page.lay_out();
             page.fixes.apply(&mut page.doc);
-            page.wrap_beside_floats();
             page.is_stale = false;
             page.has_changed = false;
             (page.has_new_drawing, page.has_hidden_drawing) = (false, false);
             for drawing in page.drawings.values() {
                 drawing.borrow_mut().is_new = false;
-            }
-            if page.reads {
-                // What Blitz keeps of the last layout is wrong beside floating boxes that have moved.
-                page.doc.set_incremental_layout(false);
             }
             let reading = page.reads.then(|| Reading::new(&mut page.doc)).flatten();
             let mut unfolded = Unfolded::new(&mut page.doc, &page.frame_rows);
@@ -492,9 +392,6 @@ impl Document {
                 page.excerpt = None;
                 page.find_row(unfolded, painting.grid.height())
             };
-            if page.reads {
-                page.doc.set_incremental_layout(true);
-            }
             // Animations also start again when something was hidden for the drawing.
             while page.doc.pop_pending_event().is_some() {}
             (painting, row)

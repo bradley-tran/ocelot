@@ -7,6 +7,7 @@ use crate::document::PendingImage;
 use crate::net::ResourceHandler;
 use crate::node::NodeFlags;
 use crate::stylo::BlitzNode;
+use crate::text::parley::stylo_to_parley::vertical_align;
 use crate::tree::NodeTree;
 use crate::{
     BaseDocument, net::ImageHandler, node::ImageResourceData, node::Status, util::ImageLayerKind,
@@ -426,10 +427,16 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
             return true;
         }
 
+        // Ocelot: the built text also has these.
+        if vertical_align(old) != vertical_align(new) {
+            return true;
+        }
+
         let old_text = old.get_inherited_text();
         let new_text = new.get_inherited_text();
         !std::ptr::eq(old_text, new_text)
             && (old_text.white_space_collapse != new_text.white_space_collapse
+                || old_text.text_wrap_mode != new_text.text_wrap_mode
                 || old_text.text_transform != new_text.text_transform
                 || old_text.word_break != new_text.word_break
                 || old_text.line_break != new_text.line_break
@@ -440,7 +447,7 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
     };
 
     // Table layout bakes the sizes of the table and its internal boxes into the table
-    // context when the table is constructed.
+    // context when the table is constructed. Ocelot: also how they are spaced and cut off.
     let table_needs_rebuild = || {
         matches!(
             new.get_box().display.inside(),
@@ -454,7 +461,11 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
                 | DisplayInside::TableCell
         ) && (old.get_position() != new.get_position()
             || old.get_padding() != new.get_padding()
-            || old.get_border() != new.get_border())
+            || old.get_border() != new.get_border()
+            || old.get_inherited_table() != new.get_inherited_table()
+            || old.get_box().overflow_x != new.get_box().overflow_x
+            || old.get_box().overflow_y != new.get_box().overflow_y
+            || old.clone_table_layout() != new.clone_table_layout())
     };
 
     #[allow(

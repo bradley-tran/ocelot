@@ -130,6 +130,8 @@ fn links_within_the_page_reach_what_is_not_in_the_article() {
     assert_eq!(entries(&viewer), [false; 3]);
     press(&mut viewer, "a");
     assert_eq!(entries(&viewer), [true; 3]);
+    go(&mut viewer, "p5");
+    assert_eq!(entries(&viewer), [true; 4]);
     // This one does not exist, so there is no reason to show more.
     go(&mut viewer, "nowhere");
     assert_eq!(

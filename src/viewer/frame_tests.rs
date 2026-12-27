@@ -762,6 +762,30 @@ fn searches_wait_for_frames() {
 }
 
 #[test]
+fn searches_find_what_the_user_opens_in_a_frame() {
+    let server = serve_pages(&[
+        (
+            "/",
+            "<p id=p>needle</p><iframe sandbox src=/more></iframe><script>p.append(' one')</script>",
+        ),
+        (
+            "/more",
+            "<details style='height: 48px'><summary>More</summary><p>needle two</details>",
+        ),
+    ]);
+    let mut session = Session::open(&server);
+    session.until("both", |viewer| {
+        has_all(viewer, &["needle one", "More"]) && is_quiet(viewer)
+    });
+    session.press("/needle\n");
+    let found = |session: &Session| session.viewer.tab.find.as_ref().unwrap().found.len();
+    assert_eq!(found(&session), 1);
+    // This does not have to wait for the scripts of the page around it.
+    session.pick("More");
+    assert_eq!(found(&session), 2);
+}
+
+#[test]
 fn messages_wait_for_the_pages_in_frames() {
     let server = serve_pages(&[
         (
@@ -791,7 +815,7 @@ fn pages_do_not_wait_for_frames_that_stay_empty() {
     let server = serve_pages(&[
         (
             "/",
-            "<p id=p>0<script>let count = 0; const done = () => { p.textContent = ++count; };\
+            "<p id=p>0<script>let count = 0; const done = () => { p.textContent = `${++count} loaded`; };\
              const add = (address) => {\
              const it = document.createElement('iframe');\
              it.onload = done; it.height = 16; it.src = address; document.body.append(it); };\
@@ -801,7 +825,7 @@ fn pages_do_not_wait_for_frames_that_stay_empty() {
         ("/leaf", "<p>leaf"),
     ]);
     let mut session = Session::open(&server);
-    session.until_shown("22");
+    session.until_shown("22 loaded");
 }
 
 #[test]

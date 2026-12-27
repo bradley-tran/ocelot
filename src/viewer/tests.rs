@@ -1,12 +1,8 @@
 use super::*;
 use crate::cell_font::char_width;
-use crate::page;
 
 pub fn page(url: &str, html: &str, cols: usize) -> Page {
-    let base = Some(url.to_owned());
-    let mut doc = page::parse_still(&html.to_owned().into(), cols, 9, base, None, "");
-    doc.resolve_at_time_origin();
-    Page::new(Url::parse(url).unwrap(), doc, cols).unwrap()
+    Page::new(Url::parse(url).unwrap(), html.to_owned(), cols, 9).unwrap()
 }
 
 /// A browser of 80x10 cells that shows a 50-row page with two links.
@@ -621,6 +617,21 @@ fn found_places_move_with_the_page() {
             .all(|text| text.trim_start_matches('*') == "words")
     );
     assert!(marked(&viewer).contains(&"*words".to_owned()));
+}
+
+#[test]
+fn the_page_can_change_while_the_user_types_what_to_find() {
+    let mut viewer = viewer();
+    press(&mut viewer, "/row 4");
+    assert_eq!(viewer.tab.find.as_ref().unwrap().found.len(), 7);
+    let before = viewer.tab.find.as_ref().unwrap().found[3].row();
+    // The links at the top take more rows now.
+    viewer.event(Event::Resize(8, 10));
+    viewer.fit_page();
+    press(&mut viewer, "2");
+    let found = &viewer.tab.find.as_ref().unwrap().found;
+    assert!(found.len() == 1 && found[0].row() > before);
+    assert_eq!(marked(&viewer), ["*row 42"]);
 }
 
 /// The first rows on screen, without colors and spaces at the end.

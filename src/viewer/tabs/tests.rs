@@ -259,7 +259,7 @@ fn links_can_ask_for_a_tab_in_front() {
         assert_eq!(place(&session), (1, 5));
         session.pick("Missing");
         // Nothing comes of the tab, so the user is back where they were, maybe before anybody can see it.
-        session.until_shown("404");
+        session.until_shown("The server answered 404");
         assert!(screen(&session.viewer).contains("front page"));
         assert_eq!(place(&session), (1, 5));
     }
@@ -770,6 +770,39 @@ fn pages_go_on_loading_when_the_user_leaves_them() {
 }
 
 #[test]
+fn tabs_in_the_background_wait_for_late_pictures() {
+    let (server, _) = serve_with(|request| {
+        let (kind, content) = match request.split(' ').nth(1) {
+            Some("/late.svg") => {
+                std::thread::sleep(IMAGE_PATIENCE * 2);
+                let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='32'>\
+                           <text y='16'>a late picture</text></svg>";
+                ("image/svg+xml", svg)
+            }
+            Some("/slow") => (
+                "text/html",
+                "<title>Slow</title><p>text<p><img src=/late.svg>",
+            ),
+            _ => ("text/html", "<p>front page <a href=/slow>Slow</a>"),
+        };
+        format!("200 OK\r\nContent-Type: {kind}\r\n\r\n{content}")
+    });
+    let mut session = open_plain(&server);
+    session.until_shown("front page");
+    session.pick_with("F", "Slow");
+    load(&mut session);
+    let page = session.viewer.others[0].page().unwrap();
+    assert!(!page.borrow().awaits_refit() && !page.borrow().is_stale());
+    assert!(
+        page.borrow()
+            .painting
+            .grid
+            .to_text()
+            .contains("a late picture")
+    );
+}
+
+#[test]
 fn tabs_that_nobody_visits_give_up_their_pages() {
     let server = serve_pages(&[
         (
@@ -1115,11 +1148,7 @@ fn with_titles(cols: u16, rows: u16, titles: &[&str]) -> Viewer {
         }
         let url = Url::parse("https://www.a.test/page").unwrap();
         let html = format!("<title>{title}</title><p>text");
-        let base = Some(url.to_string());
-        let mut doc =
-            crate::page::parse_still(&html.into(), cols.into(), rows.into(), base, None, "");
-        doc.resolve_at_time_origin();
-        let page = Page::new(url, doc, cols.into()).unwrap();
+        let page = Page::new(url, html, cols.into(), rows.into()).unwrap();
         viewer.tab.take_in(page, Target::New);
     }
     viewer.fit_rows();

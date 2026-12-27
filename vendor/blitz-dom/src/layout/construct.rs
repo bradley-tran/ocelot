@@ -451,6 +451,7 @@ fn collect_layout_children_with_wrap(
     }
 
     flush_pseudo_elements(doc, container_node_id);
+    flush_pseudos_of_contents(doc, container_node_id);
 
     if let Some(el) = doc.nodes[container_node_id].data.downcast_element() {
         // Handle text inputs
@@ -524,7 +525,10 @@ fn collect_layout_children_with_wrap(
         } else {
             (0, false)
         };
-        collect_list_item_children(doc, &mut index, reversed, container_node_id);
+        // Ocelot: items right inside others have got their numbers with these.
+        if el.list_item_data.is_none() {
+            collect_list_item_children(doc, &mut index, reversed, container_node_id);
+        }
     }
 
     // Skip further construction if the node has no children or psuedo-children
@@ -869,12 +873,14 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                 .first()
                 .copied()
                 .filter(|&child_id| doc.nodes[child_id].is_text_node());
+            let mut has_changed = false;
             match (existing_text_node_id, new_text) {
                 (Some(text_node_id), Some(new_text)) => {
                     let text_data = doc.nodes[text_node_id].text_data_mut().unwrap();
                     if text_data.content != new_text {
                         text_data.content = new_text;
                         doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+                        has_changed = true;
                     }
                 }
                 (None, Some(new_text)) => {
@@ -882,6 +888,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                     doc.nodes[text_node_id].parent = Some(pe_node_id);
                     doc.nodes[pe_node_id].children.push(text_node_id);
                     doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+                    has_changed = true;
                 }
                 (Some(text_node_id), None) => {
                     doc.nodes[pe_node_id]
@@ -889,6 +896,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                         .retain(|&child_id| child_id != text_node_id);
                     doc.remove_node_from_tree(text_node_id);
                     doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+                    has_changed = true;
                 }
                 (None, None) => {}
             }
@@ -898,16 +906,32 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                 .try_stylo_element_data_mut()
                 .and_then(|s| s.get_mut());
             let node_styles = &mut node_styles.as_mut().unwrap();
-            node_styles.damage.insert(ALL_DAMAGE);
             let primary_styles = &mut node_styles.styles.primary;
 
             if !std::ptr::eq(&**primary_styles.as_ref().unwrap(), &*pe_style) {
                 *primary_styles = Some(pe_style);
                 node_styles.set_restyled();
+                node_styles.damage.insert(ALL_DAMAGE);
                 doc.pending_style_image_nodes.push(pe_node_id);
+            } else if has_changed {
+                // Ocelot: the original built the text again each time. But the damage has been spread
+                // already, so the boxes around it kept what they had cached, and it got no lines.
+                node_styles.damage.insert(ALL_DAMAGE);
             }
         }
     }
+}
+
+/// Ocelot: makes the pseudo-elements of children with `display: contents`, which are among the ones that
+/// decide how the container is laid out. The original only noticed them the next time.
+fn flush_pseudos_of_contents(doc: &mut BaseDocument, node_id: NodeId) {
+    doc.iter_children_mut(node_id, |child_id, doc| {
+        let display = doc.nodes[child_id].display_style();
+        if display.is_some_and(|display| display.inside() == DisplayInside::Contents) {
+            flush_pseudo_elements(doc, child_id);
+            flush_pseudos_of_contents(doc, child_id);
+        }
+    });
 }
 
 /// Whether the `display: contents` node `node_id` holds in-flow inline content and nothing

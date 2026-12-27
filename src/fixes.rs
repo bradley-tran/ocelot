@@ -16,6 +16,7 @@ use crate::cell_font::CELL_W;
 use crate::dom::{around, attr, inside, tag};
 use crate::forms::{self, Control};
 use crate::formulas;
+use crate::page::lay_out;
 use crate::raised;
 use crate::screen::width;
 
@@ -110,9 +111,9 @@ pub fn refit(doc: &mut BaseDocument) {
     const MAX_PASSES: usize = 5;
     let mut widened = HashMap::new();
     for _ in 0..MAX_PASSES {
-        doc.resolve_at_time_origin();
+        lay_out(doc);
         if set_rows(doc) {
-            doc.resolve_at_time_origin();
+            lay_out(doc);
         }
         // With wide enough columns, most tables need nothing else.
         let columns = narrow_columns(doc);
@@ -148,7 +149,7 @@ pub fn refit(doc: &mut BaseDocument) {
             }
         }
     }
-    doc.resolve_at_time_origin();
+    lay_out(doc);
 }
 
 fn mark(doc: &mut BaseDocument, node: NodeId, name: &str) {

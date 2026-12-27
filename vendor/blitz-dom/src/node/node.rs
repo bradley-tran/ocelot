@@ -62,6 +62,9 @@ bitflags! {
         const IS_IN_DOCUMENT = 0b00000100;
         /// Whether the node is an inline box whose in-flow content is block-level only
         const IS_INLINE_WITH_ONLY_BLOCK_CHILDREN = 0b00001000;
+        /// Ocelot: whether this box or one inside it got another place or size, which matters for
+        /// `resolve_transforms`. Boxes change without damage if the ones around them do.
+        const HAS_NEW_PLACES = 0b00010000;
     }
 }
 

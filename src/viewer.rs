@@ -26,7 +26,7 @@ use crate::downloads::parts::{Shelf, Unfinished};
 use crate::downloads::{self, Download, Failure, Offer, size_text};
 use crate::external::{self, Exports, Programs};
 use crate::files;
-use crate::find::{self, Found};
+use crate::find::{Found, PageText};
 use crate::forms::{self, Choice, Control};
 use crate::grid::{Id, Spot};
 use crate::icons;
@@ -70,6 +70,8 @@ const FOUND_CURRENT: &str = "\x1b[0;38;2;0;0;0;48;2;255;150;40m";
 const IMAGE_PATIENCE: Duration = Duration::from_millis(500);
 /// How often a page is laid out again while images arrive.
 const REFRESH: Duration = Duration::from_millis(700);
+/// The user waits this long at most for a new layout of a page before they go on with the old one.
+const LAYOUT_PATIENCE: Duration = Duration::from_millis(100);
 /// Terminals ignore or cut off what is longer than about 100,000 letters, and it takes four for three bytes.
 const LONGEST_COPY: usize = 64 * 1024;
 const NO_FOLDER: &str = "There is no folder to save this file in";
@@ -149,6 +151,8 @@ pub struct Viewer {
     unread: Option<String>,
     /// What the user has been asked since they last did something else than answer.
     questions: usize,
+    /// How long to wait for a new layout of a page. Without a limit, nothing else happens until it is there.
+    patience: Option<Duration>,
     cols: usize,
     /// All rows of the terminal.
     height: usize,
@@ -237,6 +241,8 @@ struct Find {
     current: Option<usize>,
     /// Which drawing of the page this is about.
     drawing: usize,
+    /// The letters of that drawing, while the user types.
+    page_text: Option<PageText>,
     /// The row at the top of the screen when the search started.
     start: usize,
     /// Whether the user wants to know what comes of it once all frames have arrived.
@@ -339,6 +345,7 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     let screen = Screen::enter().map_err(explain)?;
     let mut events = read_events();
     let mut viewer = Viewer::new(cols, rows, loader);
+    viewer.patience = Some(LAYOUT_PATIENCE);
     let bookmarks = files::data_dir().ok().map(|dir| dir.join("bookmarks"));
     viewer.bookmarks = Bookmarks::open(bookmarks);
     viewer.folder = files::downloads_dir().ok();
@@ -397,6 +404,7 @@ async fn browse(
         }
         shown_frame = frame;
         let page = viewer.changing_page();
+        let shown_again = page.clone();
         let shown = viewer.page();
         let can_listen = page.is_some() && viewer.can_listen();
         let awake = viewer.awake_pages();
@@ -458,6 +466,11 @@ async fn browse(
             request = page_leaves(shown, is_idle) => viewer.go_on(request),
             () = late_images(page, refresh_at) => {
                 viewer.refresh();
+                refresh_at = Instant::now() + REFRESH;
+            }
+            () = refitted(shown_again) => {
+                viewer.show_refit(Some(Duration::ZERO));
+                viewer.check_article();
                 refresh_at = Instant::now() + REFRESH;
             }
         }
@@ -549,6 +562,14 @@ async fn late_images(page: Option<Rc<RefCell<Page>>>, not_before: Instant) {
     }
 }
 
+/// Waits until a page is ready to show its new layout.
+async fn refitted(page: Option<Rc<RefCell<Page>>>) {
+    let Some(page) = page else {
+        return std::future::pending().await;
+    };
+    poll_fn(|cx| page.borrow_mut().poll_refit(cx)).await;
+}
+
 fn read_events() -> UnboundedReceiver<Event> {
     let (sender, receiver) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
@@ -604,6 +625,7 @@ impl Viewer {
             has_entered: false,
             unread: None,
             questions: 0,
+            patience: None,
             cols: 0,
             height: 0,
             rows: 0,
@@ -870,6 +892,9 @@ impl Viewer {
     /// Stores what the user has typed in the page.
     fn keep_text(&mut self, field: Element, prompt: &Prompt) {
         let text = prompt.text().to_owned();
+        if self.look(field.frame, |page| page.text(field.node) == text) == Some(false) {
+            self.catch_up(None);
+        }
         let result = self.change(field.frame, |page| page.set_text(field.node, text));
         self.report(result.unwrap_or(Ok(())));
     }
@@ -1037,6 +1062,7 @@ impl Viewer {
                 let option = menu.shown().get(menu.picked).map(|choice| choice.id);
                 if let Some(option) = option {
                     let Element { frame, node } = menu.select;
+                    self.catch_up(None);
                     let result = self.change(frame, |page| page.choose(node, option));
                     self.report(result.unwrap_or(Ok(())));
                     if !self.takes_several(menu.select) {
@@ -1101,6 +1127,7 @@ impl Viewer {
             [file] => Some(format!("Chosen: {}", file.name)),
             several => Some(format!("Chosen: {} files", several.len())),
         };
+        self.catch_up(None);
         let result = self.change(field.frame, |page| page.attach(field.node, files));
         if let Some(Err(message)) = result {
             self.message = Some(message);
@@ -1211,7 +1238,8 @@ impl Viewer {
 
     /// Goes on with what the user has found.
     fn keep_found(&mut self) {
-        if let Some(find) = &self.tab.find {
+        if let Some(find) = &mut self.tab.find {
+            find.page_text = None;
             self.last_find = find.text.clone();
             self.check_found();
         }
@@ -1246,12 +1274,18 @@ impl Viewer {
     fn start_find(&mut self, text: String) {
         self.load_all_frames();
         let entry = self.tab.history.get(self.tab.current);
+        let start = entry.map_or(0, |entry| entry.scroll);
+        let page = self.page().map(|page| page.borrow().drawings);
+        let last = self.tab.find.take();
+        let last = last.filter(|find| Some(find.drawing) == page);
+        let page_text = last.and_then(|find| find.page_text);
         self.tab.find = (!text.trim().is_empty()).then_some(Find {
             text,
             found: Vec::new(),
             current: None,
             drawing: 0,
-            start: entry.map_or(0, |entry| entry.scroll),
+            page_text,
+            start,
             is_awaited: false,
         });
         self.update_find(0);
@@ -1313,7 +1347,13 @@ impl Viewer {
         else {
             return;
         };
-        let found = find::find(&page.painting.grid, &find.text);
+        // A search that has just started can have the letters from the one before it.
+        let page_text = find.page_text.take().filter(|_| find.drawing == 0);
+        let page_text = page_text.unwrap_or_else(|| PageText::new(&page.painting.grid));
+        let found = page_text.find(&find.text);
+        if matches!(self.mode, Mode::Find { .. }) {
+            find.page_text = Some(page_text);
+        }
         if found.len() != find.found.len() {
             // Stay near the one that the user has got to.
             let row = find.current.map(|current| find.found[current].row());
@@ -1606,11 +1646,13 @@ impl Viewer {
         if row.is_none() && self.shows_article() {
             // It can be in the rest of the page.
             self.show_article(false);
+            self.catch_up(None);
             row = find();
         }
+        let wants_article = |page: &Rc<RefCell<Page>>| page.borrow().wants_article();
         match row {
             Some(row) => self.push(Entry {
-                is_article: self.shows_article(),
+                is_article: page.as_ref().is_some_and(wants_article),
                 url,
                 page,
                 scroll: row,
@@ -1751,6 +1793,14 @@ impl Viewer {
     fn awaits_article(&self) -> bool {
         self.page()
             .is_some_and(|page| page.borrow().awaits_article())
+    }
+
+    /// Whether the user has seen enough of the article, but the whole page is not laid out yet.
+    fn leaves_article(&self) -> bool {
+        self.page().is_some_and(|page| {
+            let page = page.borrow();
+            page.shows_article() && !page.wants_article() && page.awaits_refit()
+        })
     }
 
     /// Goes back to the whole page if it turns out that it has no article.
@@ -2157,8 +2207,8 @@ impl Viewer {
             }
         };
         if loading.target == Target::Back {
-            self.tab.take_in(page, loading.target);
-            return self.fit_page();
+            self.take_in(page, loading.target);
+            return;
         }
         self.leave_page();
         if loading.target == Target::New {
@@ -2169,7 +2219,14 @@ impl Viewer {
         if let Some(note) = self.about(&page) {
             self.message = Some(note);
         }
-        self.tab.take_in(page, loading.target);
+        self.take_in(page, loading.target);
+    }
+
+    /// Shows a page that has loaded.
+    fn take_in(&mut self, page: Page, target: Target) {
+        self.tab.take_in(page, target);
+        // Its article may be on its way already.
+        self.catch_up(self.patience);
         self.fit_page();
     }
 
@@ -2282,21 +2339,40 @@ impl Viewer {
         self.scroll_by(0);
     }
 
-    /// Lays the current page out again, keeping the same content at the top of the screen.
+    /// Lays the current page out again, keeping the same content at the top of the screen. If that takes
+    /// a while, the page looks as before until then.
     fn refresh(&mut self) {
+        if let Some(page) = self.page() {
+            page.borrow_mut().begin_refit(self.cols, self.rows);
+            self.show_refit(self.patience);
+        }
+    }
+
+    /// Shows the new layout of the current page if it is ready within the limit.
+    fn show_refit(&mut self, limit: Option<Duration>) {
         let Some(page) = self.page() else { return };
         let shows_found = self.shows_found();
         let sees_active = self.sees_active();
         let entry = &mut self.tab.history[self.tab.current];
         let before = entry.scroll;
-        match page.borrow_mut().refit(self.cols, self.rows, entry.scroll) {
-            Ok(row) => entry.scroll = row,
-            Err(message) => self.message = Some(message),
+        let row = page.borrow_mut().show_refit(before, limit);
+        match row {
+            Some(Ok(row)) => entry.scroll = row,
+            Some(Err(message)) => self.message = Some(message),
+            None => return,
         }
         self.follow_found(before, shows_found);
         self.scroll_by(0);
         if sees_active {
             self.show_active();
+        }
+    }
+
+    /// Waits for the new layout of the current page if there is one on its way, but not longer than the
+    /// limit. What the user changes has to come after it, so that is without one.
+    fn catch_up(&mut self, limit: Option<Duration>) {
+        if self.page().is_some_and(|page| page.borrow().awaits_refit()) {
+            self.show_refit(limit);
         }
     }
 
@@ -2765,6 +2841,8 @@ impl Viewer {
             .into()
         } else if self.awaits_article() {
             "Looking for the article  (a to stop)".into()
+        } else if self.leaves_article() {
+            "Going back to the whole page".into()
         } else if let Some(entry) = entry {
             let title = self
                 .page()
@@ -2882,6 +2960,8 @@ mod videos;
 mod article_tests;
 #[cfg(test)]
 mod frame_tests;
+#[cfg(test)]
+mod layout_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]

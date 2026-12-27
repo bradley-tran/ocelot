@@ -177,6 +177,22 @@ fn scripts_only_run_where_the_user_wants_them() {
 }
 
 #[test]
+fn only_pages_without_much_to_read_need_scripts() {
+    let script = "<script src=/app.js></script>";
+    let story = "The margay is a small wild cat. ".repeat(12);
+    for (text, is_empty) in [("A few words", true), (story.as_str(), false)] {
+        for (script, has_script) in [(script, true), ("", false)] {
+            let page = crate::viewer::tests::page(
+                "https://a.test/",
+                &format!("<p>{text}</p>{script}"),
+                80,
+            );
+            assert_eq!(page.needs_scripts(), is_empty && has_script);
+        }
+    }
+}
+
+#[test]
 fn people_can_use_what_scripts_have_made() {
     let server = serve(&[(
         "/",

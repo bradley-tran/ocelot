@@ -81,6 +81,26 @@ fn frames_are_as_tall_as_what_is_in_them() {
 }
 
 #[test]
+fn frames_get_taller_when_the_page_gets_narrower() {
+    let words = "margay ".repeat(60);
+    let (server, _) = serve_with(move |request| match path(request) {
+        "/" => html("<p>before<iframe src=/text height=16></iframe><p>after"),
+        "/text" => html(&format!("<p>{words}")),
+        _ => "404 Not Found\r\n\r\n".into(),
+    });
+    let mut page = load_all(&server, 80);
+    for cols in [80, 20, 50, 10, 80] {
+        page.refit(cols, 40, 0).unwrap();
+        let lines = lines_of(&page);
+        assert_eq!(lines.last().map(String::as_str), Some("after"));
+        assert_eq!(lines.concat().matches("margay").count(), 60);
+        // Everything has a row of its own, and there are no others.
+        assert_eq!(page.painting.grid.height(), lines.len(), "{cols}");
+        assert_eq!(page.painting.grid.collisions, 0);
+    }
+}
+
+#[test]
 fn things_in_frames_belong_to_their_page() {
     let (server, _) = serve_with(|request| match path(request) {
         "/" => html(

@@ -551,7 +551,11 @@ async fn complete(
         if page.is_finished() && !page.is_waiting() {
             if page.is_stale() {
                 let cols = page.painting.grid.cols;
-                page.refit(cols, rows, 0).ok()?;
+                page.begin_refit(cols, rows);
+                if page.awaits_refit() {
+                    poll_fn(|cx| page.poll_refit(cx)).await;
+                }
+                page.show_refit(0, None)?.ok()?;
                 continue;
             }
             return None;
@@ -786,6 +790,8 @@ impl Viewer {
         } else if self.tab.page().is_none() {
             self.load_entry(self.tab.current);
         }
+        // The page may have been laid out again since the user was here.
+        self.catch_up(self.patience);
         self.visit(self.tab.current);
         if self.page().is_some_and(|page| page.borrow().is_stale()) {
             // Pictures have arrived since.

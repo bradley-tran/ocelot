@@ -1,4 +1,4 @@
-//! Shorthand for reading a page's elements.
+//! Shorthand for a page's elements.
 
 use blitz_dom::traversal::{AncestorTraverser, TreeTraverser};
 use blitz_dom::{BaseDocument, Node, NodeId};
@@ -46,6 +46,59 @@ pub fn around(doc: &BaseDocument, node: NodeId) -> impl Iterator<Item = &Node> {
 pub fn plain_text(node: &Node) -> String {
     let text = node.text_content();
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Elements are not in more others than this. Chrome and Safari have the same limit.
+const DEEPEST: usize = 512;
+
+/// Puts elements next to each other that are in too many others, where they would take the time and the
+/// memory of a whole book. This is for documents that have not been laid out yet.
+pub fn flatten(doc: &mut BaseDocument) {
+    let mut rest = vec![(doc.root_node().id, 1)];
+    while let Some((id, depth)) = rest.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        if depth < DEEPEST {
+            rest.extend(node.children.iter().map(|child| (*child, depth + 1)));
+        } else if node.children.iter().any(|child| has_children(doc, *child)) {
+            put_side_by_side(doc, id);
+        }
+    }
+}
+
+fn has_children(doc: &BaseDocument, id: NodeId) -> bool {
+    doc.get_node(id)
+        .is_some_and(|node| !node.children.is_empty())
+}
+
+/// Leaves only text in the children of an element. The order of everything stays the same.
+fn put_side_by_side(doc: &mut BaseDocument, parent: NodeId) {
+    let mut rest = take_children(doc, parent, 0);
+    let mut children = Vec::new();
+    while let Some(id) = rest.pop() {
+        let is_text = |id: &NodeId| doc.get_node(*id).is_some_and(|node| node.is_text_node());
+        let inner = doc.get_node(id).map(|node| node.children.iter());
+        let texts = inner.map_or(0, |inner| inner.take_while(|id| is_text(id)).count());
+        rest.extend(take_children(doc, id, texts));
+        children.push(id);
+    }
+    for id in &children {
+        if let Some(node) = doc.get_node_mut(*id) {
+            node.parent = Some(parent);
+        }
+    }
+    if let Some(node) = doc.get_node_mut(parent) {
+        node.children = children.into();
+    }
+}
+
+/// Takes the children of an element out of it that come after the first few. The first is at the end.
+fn take_children(doc: &mut BaseDocument, id: NodeId, first: usize) -> Vec<NodeId> {
+    let node = doc.get_node_mut(id);
+    node.map_or(Vec::new(), |node| {
+        node.children.drain(first..).rev().collect()
+    })
 }
 
 /// Sends element ids to and from the process of a page.

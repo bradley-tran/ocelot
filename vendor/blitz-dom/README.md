@@ -55,6 +55,24 @@ What is different from the original:
   `set_stand_in` in `src/mutator.rs` sets it.
 - A `<style>` only has an effect while it is part of the page. `flush` in `src/mutator.rs` makes sure of
   that. The original also uses those in templates, and those that a script has made but not added.
+- A page that has changed looks like a new one with the same content. The original left some boxes as they
+  were, or gave them wrong places:
+  - `compute_block_child_layout` in `src/layout/mod.rs` only caches boxes without floating boxes beside or
+    in them. The lines beside a box that was gone kept their place.
+  - `compute_layout_damage` in `src/layout/damage.rs` also notices new values of `text-wrap-mode`,
+    `vertical-align`, `border-spacing` and `table-layout`, and of `overflow` in tables.
+  - `round_layout_inner` in `src/layout/round.rs` marks boxes that have moved, and `resolve_transforms` in
+    `src/resolve.rs` works out again how far the page reaches there. Pages stayed as long as before.
+  - `flush_pseudo_elements` in `src/layout/construct.rs` leaves `::before` and `::after` alone if they are the
+    same. Their texts disappeared when something else changed. `flush_pseudos_of_contents` makes those of
+    elements with `display: contents` in time.
+  - Items right in other items are counted once, and numbers in the text of an item follow the items before
+    it. These are in `src/layout/construct.rs` and `src/layout/list.rs`.
+  - What is hidden is not laid out, see `dispatch_child_layout` in `src/layout/mod.rs`. The original crashed
+    if it had been a part of a line.
+- A floating box in a word is placed once if the word moves to the next line, and percentages of a height that
+  depends on the content count as `auto`. Both are in `src/layout/inline/layout.rs`.
+- `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a
 new copy with the same changes, unless it does this itself. These tests fail without them:
@@ -72,4 +90,6 @@ new copy with the same changes, unless it does this itself. These tests fail wit
 `html_in_pictures_can_be_read`, `pictures_fit_the_place_that_they_have`, `badges_can_be_read`,
 `shapes_have_sizes`, `texts_in_pictures_have_sizes`, `scripts_find_their_way_in_pictures`,
 `videos_show_their_preview_pictures`, `scripts_can_change_the_preview_picture`,
-`formulas_are_readable_until_scripts_draw_them` and `styles_only_count_as_part_of_the_page`.
+`formulas_are_readable_until_scripts_draw_them`, `styles_only_count_as_part_of_the_page` and
+`updated_layouts_look_like_new_ones`. The last one has a page for each of the changes that it is about, and
+also makes random ones. Without `build_on_threads`, everything works, but long pages take longer.

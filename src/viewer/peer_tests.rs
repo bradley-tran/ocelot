@@ -71,7 +71,9 @@ fn tabs_of_a_site_share_what_is_stored() {
 
     // The same happens again after the page has been loaded again.
     session.press("r");
-    session.until_shown("count 1");
+    session.until("the new page", |viewer| {
+        has_all(viewer, &["front page", "user undefined, count 1"])
+    });
     session.press("3r");
     session.until_shown("done undefined");
     session.press("1");

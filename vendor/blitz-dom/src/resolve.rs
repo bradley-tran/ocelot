@@ -33,8 +33,11 @@ use crate::{
         damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
         inline::build_inline_layout_into,
     },
-    node::TextBrush,
+    node::{NodeFlags, TextBrush},
 };
+
+/// Ocelot: how many texts there have to be for building them on several threads.
+const MANY_TEXTS: usize = 256;
 
 impl BaseDocument {
     /// Start a new frame at `now` (on the same clock as the document's
@@ -141,7 +144,8 @@ impl BaseDocument {
         self.nodes.bump_geometry_generation();
 
         // Resolve transforms
-        let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
+        let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS)
+            || cfg!(feature = "writing-mode");
         self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
         self.resolve_transforms(root_node_id, resolve_all);
         timer.record_time("transform");
@@ -208,7 +212,10 @@ impl BaseDocument {
         // Anonymous boxes are never skipped: damage marking walks the DOM
         // parent chain, which bypasses them, so a damaged descendant may be
         // reachable only through an undamaged anonymous box.
+        let has_new_places = self.nodes[node_id].flags.contains(NodeFlags::HAS_NEW_PLACES);
+        self.nodes[node_id].flags.remove(NodeFlags::HAS_NEW_PLACES);
         if !resolve_all
+            && !has_new_places
             && !self.nodes[node_id].is_anonymous()
             && !self.nodes[node_id]
                 .damage()
@@ -429,6 +436,14 @@ impl BaseDocument {
         deferred_construction_nodes.sort_unstable_by_key(|task| task.node_id);
         deferred_construction_nodes.dedup_by_key(|task| task.node_id);
 
+        // Ocelot: this is most of the work for a long page.
+        if deferred_construction_nodes.len() >= MANY_TEXTS {
+            let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
+            let results = self.build_on_threads(deferred_construction_nodes, threads.min(8));
+            self.take_built(results);
+            return;
+        }
+
         #[cfg(feature = "parallel-construct")]
         let iter = deferred_construction_nodes.into_par_iter();
         #[cfg(not(feature = "parallel-construct"))]
@@ -494,6 +509,10 @@ impl BaseDocument {
             })
             .collect();
 
+        self.take_built(results);
+    }
+
+    fn take_built(&mut self, results: Vec<ConstructionTaskResult>) {
         for result in results {
             match result.data {
                 ConstructionTaskResultData::InlineLayout(layout) => {
@@ -507,6 +526,62 @@ impl BaseDocument {
         }
 
         self.deferred_construction_nodes.clear();
+    }
+
+    /// Ocelot: builds texts on several threads. Unlike with `parallel-construct`, these only exist as
+    /// long as they have something to do, so they can have large stacks. They need these for texts
+    /// with thousands of elements inside each other.
+    fn build_on_threads(
+        &self,
+        tasks: Vec<ConstructionTask>,
+        threads: usize,
+    ) -> Vec<ConstructionTaskResult> {
+        /// How many texts a thread takes at once.
+        const BATCH: usize = 64;
+        const STACK: usize = 64 << 20;
+        let (nodes, scale) = (&self.nodes, self.viewport.scale());
+        let fonts = || self.font_ctx.lock().unwrap().clone();
+        let tasks = std::sync::Mutex::new(tasks.into_iter());
+        let work = |mut font_ctx| {
+            let mut layout_ctx = LayoutContext::new();
+            let mut scratch = parley_web::InlineBuilderScratch::default();
+            let mut results = Vec::new();
+            loop {
+                let batch: Vec<_> = tasks.lock().unwrap().by_ref().take(BATCH).collect();
+                if batch.is_empty() {
+                    return results;
+                }
+                for ConstructionTask { node_id, data } in batch {
+                    let ConstructionTaskData::InlineLayout(mut layout) = data;
+                    layout.content_widths = None;
+                    build_inline_layout_into(
+                        nodes,
+                        &mut layout_ctx,
+                        &mut font_ctx,
+                        &mut scratch,
+                        &mut layout,
+                        scale,
+                        node_id,
+                    );
+                    let data = ConstructionTaskResultData::InlineLayout(layout);
+                    results.push(ConstructionTaskResult { node_id, data });
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            let start = |_| {
+                let font_ctx = fonts();
+                let thread = std::thread::Builder::new().stack_size(STACK);
+                thread.spawn_scoped(scope, || work(font_ctx)).ok()
+            };
+            let others: Vec<_> = (1..threads).filter_map(start).collect();
+            let mut results = work(fonts());
+            for other in others {
+                let more = other.join();
+                results.extend(more.unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+            }
+            results
+        })
     }
 
     /// Walk the nodes now that they're properly styled and transfer their styles to the taffy style system

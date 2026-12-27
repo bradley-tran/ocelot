@@ -25,35 +25,87 @@ impl Found {
     }
 }
 
-/// A character of the page. Marks are on their own, after the letter that they belong to.
+/// A character of the page. Marks are on their own, after the letter that they belong to. There can be
+/// millions, so these are small.
 struct Letter {
     c: char,
-    row: usize,
-    cols: Range<usize>,
+    row: u32,
+    col: u32,
+    width: u8,
 }
 
-/// Finds all places that have a text, from the top of the page to the bottom.
-pub fn find(grid: &Grid, text: &str) -> Vec<Found> {
-    let words: Vec<_> = text.split_whitespace().collect();
-    let wanted: Vec<char> = simplify(&words.join(" ")).collect();
-    if wanted.is_empty() {
-        return Vec::new();
-    }
-    let mut found = Vec::new();
-    for letters in pieces(grid).values() {
-        let mut start = 0;
-        while start < letters.len() {
-            let text = letters[start..].iter().map(|letter| letter.c);
-            if let Some(length) = match_length(text, &wanted) {
-                found.push(place(&letters[start..start + length]));
-                start += length;
-            } else {
-                start += 1;
+/// All letters of a page, for finding something in it more than once.
+pub struct PageText {
+    /// The text of each paragraph and the like, with one space between words.
+    pieces: Vec<Vec<Letter>>,
+}
+
+impl PageText {
+    pub fn new(grid: &Grid) -> Self {
+        let mut pieces: Vec<Vec<Letter>> = Vec::new();
+        let mut places: HashMap<Id, usize> = HashMap::new();
+        // Most letters belong to the same piece as the one before them.
+        let mut last = None;
+        for shown in grid.text_cells() {
+            let piece = shown.piece;
+            let index = match last {
+                Some((id, index)) if id == piece.id => index,
+                _ => *places.entry(piece.id).or_insert_with(|| {
+                    pieces.push(Vec::new());
+                    pieces.len() - 1
+                }),
+            };
+            last = Some((piece.id, index));
+            let letters = &mut pieces[index];
+            let letter = |c| Letter {
+                c,
+                row: shown.row as u32,
+                col: shown.col as u32,
+                width: char_width(shown.letter) as u8,
+            };
+            let is_new_line = letters
+                .last()
+                .is_some_and(|last| last.row != shown.row as u32);
+            let is_space = shown.is_space();
+            if is_space || (is_new_line && !piece.goes_on) {
+                if letters.last().is_some_and(|last| last.c != ' ') {
+                    letters.push(letter(' '));
+                }
+                if is_space {
+                    continue;
+                }
+            }
+            match shown.only_ascii() {
+                Some(c) => letters.push(letter(c.to_ascii_lowercase())),
+                None => letters.extend(simplify_letters(shown.text()).map(letter)),
             }
         }
+        Self { pieces }
     }
-    found.sort_by_key(|found: &Found| (found.row(), found.parts[0].1.start));
-    found
+
+    /// Finds all places that have a text, from the top of the page to the bottom.
+    pub fn find(&self, text: &str) -> Vec<Found> {
+        let words: Vec<_> = text.split_whitespace().collect();
+        let wanted: Vec<char> = simplify(&words.join(" ")).collect();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        for letters in &self.pieces {
+            let mut start = 0;
+            while start < letters.len() {
+                let text = letters[start..].iter().map(|letter| letter.c);
+                if let Some(length) = match_length(text, &wanted) {
+                    found.push(place(&letters[start..start + length]));
+                    start += length;
+                } else {
+                    start += 1;
+                }
+            }
+        }
+        found.sort_by_key(|found: &Found| (found.row(), found.parts[0].1.start));
+        found
+    }
 }
 
 /// Whether a text has all of these words, or words that they are a part of.
@@ -104,33 +156,6 @@ impl Letters {
     }
 }
 
-/// The text of each paragraph and the like, with one space between words.
-fn pieces(grid: &Grid) -> HashMap<Id, Vec<Letter>> {
-    let mut pieces: HashMap<Id, Vec<Letter>> = HashMap::new();
-    for shown in grid.text_cells() {
-        let (row, piece) = (shown.row, shown.piece);
-        let letters = pieces.entry(piece.id).or_default();
-        let cols = shown.col..shown.col + char_width(shown.letter);
-        let is_new_line = letters.last().is_some_and(|last| last.row != row);
-        let is_space = shown.is_space();
-        if is_space || (is_new_line && !piece.goes_on) {
-            if letters.last().is_some_and(|last| last.c != ' ') {
-                let cols = cols.clone();
-                letters.push(Letter { c: ' ', row, cols });
-            }
-            if is_space {
-                continue;
-            }
-        }
-        letters.extend(simplify_letters(shown.text()).map(|c| Letter {
-            c,
-            row,
-            cols: cols.clone(),
-        }));
-    }
-    pieces
-}
-
 /// How many letters at the start of a text are what the user wants, if they are.
 fn match_length(text: impl Iterator<Item = char>, wanted: &[char]) -> Option<usize> {
     let mut rest = wanted.iter().peekable();
@@ -148,12 +173,14 @@ fn match_length(text: impl Iterator<Item = char>, wanted: &[char]) -> Option<usi
 fn place(letters: &[Letter]) -> Found {
     let mut parts: Vec<(usize, Range<usize>)> = Vec::new();
     for letter in letters.iter().filter(|letter| letter.c != ' ') {
+        let (row, start) = (letter.row as usize, letter.col as usize);
+        let end = start + usize::from(letter.width);
         match parts.last_mut() {
-            Some((row, cols)) if *row == letter.row => {
-                cols.start = cols.start.min(letter.cols.start);
-                cols.end = cols.end.max(letter.cols.end);
+            Some((last, cols)) if *last == row => {
+                cols.start = cols.start.min(start);
+                cols.end = cols.end.max(end);
             }
-            _ => parts.push((letter.row, letter.cols.clone())),
+            _ => parts.push((row, start..end)),
         }
     }
     Found { parts }
@@ -189,6 +216,10 @@ fn simplify_letters(text: impl Iterator<Item = char>) -> impl Iterator<Item = ch
 mod tests {
     use super::*;
     use crate::tests::render;
+
+    fn find(grid: &Grid, text: &str) -> Vec<Found> {
+        PageText::new(grid).find(text)
+    }
 
     /// What is found on a page of 20 cells, with `|` between the lines that it is on.
     fn found(html: &str, text: &str) -> Vec<String> {

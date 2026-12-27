@@ -1,18 +1,22 @@
 //! Fetches a page and lays it out so that its text falls on terminal cells.
 
 pub mod frames;
+mod workshop;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use blitz_dom::{BaseDocument, DocumentConfig, FontContext, NodeId, UserAgentStylesheet};
+use blitz_dom::{
+    BaseDocument, DocumentConfig, FontContext, NodeId, StyleThreading, UserAgentStylesheet,
+};
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{Body, Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
@@ -32,7 +36,7 @@ use crate::cache::Cache;
 use crate::cell_font::{self, CELL_H, CELL_W};
 use crate::charset::{self, Charset};
 use crate::databases::Databases;
-use crate::dom::{attr, inside, plain_text, tag};
+use crate::dom::{attr, flatten, inside, plain_text, tag};
 use crate::downloads::{self, Offer, Origin};
 use crate::external;
 use crate::files;
@@ -44,7 +48,7 @@ use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock,
 use crate::paint::{self, Field, Ground, Painting, Start};
 use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::reading::Reading;
-use crate::refresh::{Next, Refresh, of_markup};
+use crate::refresh::{Next, Refresh, may_refresh, of_markup};
 use crate::script::html;
 use crate::storage::{Memory, Sites, Storage};
 use crate::unfold::{FrameRows, Unfolded};
@@ -54,6 +58,7 @@ use crate::wire::{
     Extent, FileWish, Framing, FromPage, Kind, Opener, Reuse, ToPage, Upload, View, Window,
 };
 use frames::{FrameId, Frames, World, next_id};
+use workshop::{Answer, Workshop, wait_for};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The user waits this long at most for the article of a page that goes on loading.
@@ -66,6 +71,8 @@ const ACCEPT_PAGE: HeaderValue =
     HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
 /// Stylesheets and images that take longer than this are left out.
 pub const RESOURCE_TIMEOUT: Duration = Duration::from_secs(10);
+
+const CRASHED: &str = "This page crashed the layout engine";
 
 /// How many pages can send the user on before one shows something.
 pub const MAX_FORWARDS: usize = 10;
@@ -477,47 +484,157 @@ enum Source {
 }
 
 struct Still {
-    entered: Entered,
-    doc: BaseDocument,
-    unfolded: Unfolded,
-    ground: Ground,
+    workshop: Workshop<Sheet>,
+    /// What the user can operate. This stays the same without scripts.
+    controls: HashMap<NodeId, Control>,
+    has_scripts: bool,
+    /// Whether the user has entered something.
+    is_used: bool,
     counts: Arc<Counts>,
     /// How many resources had arrived when the page was last laid out.
     used: usize,
+    /// How many rows the terminal had then.
+    height: usize,
     /// How tall its frames were then.
     rows: FrameRows,
+    redraw: Option<Redraw>,
+}
+
+/// What a page without scripts is laid out for.
+#[derive(Clone)]
+struct Fit {
+    cols: usize,
+    rows: usize,
+    is_article: bool,
+    frame_rows: FrameRows,
+}
+
+/// A new layout of a page without scripts that is on its way.
+struct Redraw {
+    fit: Fit,
+    /// How many layouts there will have been for the same reason.
+    round: usize,
+    answer: Answer<Drawn>,
+    drawn: Option<Result<Drawn, String>>,
+}
+
+struct Drawn {
+    painting: Painting,
+    extent: Extent,
+    /// How many resources had arrived.
+    used: usize,
+}
+
+/// The document of a page without scripts, and what else its drawing depends on. It stays on a thread of
+/// its own.
+struct Sheet {
+    doc: BaseDocument,
+    entered: Entered,
+    unfolded: Unfolded,
+    ground: Ground,
     /// Set if it only shows its article.
     reading: Option<Reading>,
+    counts: Arc<Counts>,
+}
+
+/// What there is to know about a page without scripts when it is shown for the first time.
+struct Opened {
+    title: String,
+    painting: Painting,
+    controls: HashMap<NodeId, Control>,
+    has_scripts: bool,
+}
+
+impl Sheet {
+    fn new(doc: BaseDocument, ground: Ground, counts: Arc<Counts>) -> Self {
+        Self {
+            doc,
+            entered: Entered::default(),
+            unfolded: Unfolded::default(),
+            ground,
+            reading: None,
+            counts,
+        }
+    }
+
+    /// Draws the page for the first time, after it has been laid out.
+    fn open(&mut self, has_pictures: bool) -> Opened {
+        let doc = &mut self.doc;
+        let title = doc.find_title_node().map(plain_text).unwrap_or_default();
+        let nodes = || inside(doc, doc.root_node().id);
+        let controls = nodes().filter_map(|node| Some((node.id, Control::of(node)?)));
+        let controls = controls.collect();
+        let has_scripts = nodes().any(|node| tag(node) == "script" && attr(node, "src").is_some());
+        Fixes::new(has_pictures).apply(doc);
+        self.unfolded = Unfolded::new(doc, &FrameRows::default());
+        Opened {
+            title,
+            painting: self.draw(),
+            controls,
+            has_scripts,
+        }
+    }
+
+    fn draw(&self) -> Painting {
+        paint::paint(&self.doc, &self.entered, None, &self.unfolded, self.ground)
+    }
+
+    /// Lays the page out again.
+    fn refit(&mut self, fit: &Fit) -> Drawn {
+        let used = self.counts.finished();
+        self.ground.cols = fit.cols;
+        let doc = &mut self.doc;
+        self.unfolded.fold(doc);
+        if let Some(reading) = self.reading.take() {
+            reading.undo(doc);
+        }
+        doc.set_viewport(viewport(fit.cols, fit.rows));
+        fixes::refit(doc);
+        if fit.is_article {
+            self.reading = Reading::new(doc);
+        }
+        self.unfolded = Unfolded::new(doc, &fit.frame_rows);
+        Drawn {
+            painting: self.draw(),
+            extent: match self.reading {
+                Some(_) => Extent::Article,
+                None if fit.is_article => Extent::NoArticle,
+                None => Extent::Whole,
+            },
+            used,
+        }
+    }
 }
 
 impl Page {
     #[cfg(test)]
-    pub fn new(url: Url, doc: BaseDocument, cols: usize) -> Result<Self, String> {
-        Self::still_on(Ground::white(cols), url, doc, true)
+    pub fn new(url: Url, html: String, cols: usize, rows: usize) -> Result<Self, String> {
+        let base = Some(url.to_string());
+        let make = move || {
+            let mut doc = parse_still(&html.into(), cols, rows, base, None, "");
+            doc.resolve_at_time_origin();
+            Sheet::new(doc, Ground::white(cols), Arc::default())
+        };
+        let open = async { Self::still_on(Workshop::open(make).await?, url, rows, true).await };
+        wait_for(open, None).unwrap()
     }
 
     /// A page that does not run scripts.
-    fn still_on(
-        ground: Ground,
+    async fn still_on(
+        workshop: Workshop<Sheet>,
         url: Url,
-        mut doc: BaseDocument,
+        rows: usize,
         has_pictures: bool,
     ) -> Result<Self, String> {
-        let title = doc.find_title_node().map(plain_text).unwrap_or_default();
-        let entered = Entered::default();
-        let mut unfolded = Unfolded::default();
-        let painting = guarded(|| {
-            Fixes::new(has_pictures).apply(&mut doc);
-            unfolded = Unfolded::new(&mut doc, &FrameRows::default());
-            paint::paint(&doc, &entered, None, &unfolded, ground)
-        })?;
+        let open = move |sheet: &mut Sheet| (sheet.open(has_pictures), sheet.counts.clone());
+        let (opened, counts) = workshop.ask(open).await?;
         Ok(Self {
             id: next_id(),
             url,
             charset: UTF_8,
-            title,
+            title: opened.title,
             problem: None,
-            painting,
+            painting: opened.painting,
             drawings: 1,
             picture: None,
             is_answer: false,
@@ -525,14 +642,15 @@ impl Page {
             with_scripts: None,
             ties: Ties::Any,
             source: Source::Still(Box::new(Still {
-                entered,
-                doc,
-                unfolded,
-                ground,
-                counts: Arc::default(),
+                workshop,
+                controls: opened.controls,
+                has_scripts: opened.has_scripts,
+                is_used: false,
+                counts,
                 used: 0,
+                height: rows,
                 rows: FrameRows::default(),
-                reading: None,
+                redraw: None,
             })),
             has_view: true,
             is_settled: true,
@@ -611,18 +729,10 @@ impl Page {
     pub fn needs_scripts(&self) -> bool {
         /// A page with fewer letters than this has nothing to read.
         const LITTLE: usize = 250;
-        self.still().is_some_and(|still| {
-            let mut all = inside(&still.doc, still.doc.root_node().id);
-            all.any(|node| tag(node) == "script" && attr(node, "src").is_some())
-                && self
-                    .painting
-                    .grid
-                    .to_text()
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .count()
-                    < LITTLE
-        })
+        let letters = self.painting.grid.text_cells();
+        let letters = letters.flat_map(|shown| shown.text().collect::<Vec<_>>());
+        let letters = letters.filter(|c| c.is_alphanumeric());
+        self.still().is_some_and(|still| still.has_scripts) && letters.take(LITTLE).count() < LITTLE
     }
 
     /// Notes that the page wants to do something by itself. Only the first time counts.
@@ -660,7 +770,7 @@ impl Page {
     /// Whether the user has entered something.
     pub fn is_used(&self) -> bool {
         match &self.source {
-            Source::Still(still) => !still.entered.is_empty(),
+            Source::Still(still) => still.is_used,
             Source::Live(live) => live.is_used,
         }
     }
@@ -701,14 +811,14 @@ impl Page {
         }
     }
 
-    /// The same for a page that has just loaded, and that starts at a row of its article.
+    /// The same for a page that has just loaded, and that starts at a row of its article. A page without
+    /// scripts needs a [`Page::show_refit`] afterwards.
     pub fn open_article(&mut self, row: usize) {
         self.read(true);
         self.starts_at = Some(row);
         if !self.is_live() {
             let (cols, rows) = self.size();
-            // If this fails, the user sees the whole page.
-            let _ = self.refit(cols, rows, 0);
+            self.begin_refit(cols, rows);
         }
     }
 
@@ -739,65 +849,149 @@ impl Page {
     /// Lays the page out again, for another terminal size or with resources that have arrived.
     /// Takes the row at the top of the screen, and gives the row where the same content is now.
     /// Pages with scripts do this themselves when they get to it.
-    pub fn refit(&mut self, cols: usize, rows: usize, mut top: usize) -> Result<usize, String> {
-        /// Frames can get narrower when they get taller. This is for pages where that never ends.
-        const MOST_ROUNDS: usize = 3;
-        let has_new_frames = self.renew_frames();
-        for _ in 0..MOST_ROUNDS {
-            let frame_rows = self.frames.rows();
-            let still = match &mut self.source {
-                Source::Still(still) => still,
-                Source::Live(live) => {
-                    live.resize(cols, rows);
-                    if has_new_frames {
-                        self.draw_frames();
-                    }
-                    return Ok(top);
-                }
-            };
-            let used = still.counts.finished();
-            still.ground.cols = cols;
-            let doc = &mut still.doc;
-            let painting = guarded(|| {
-                still.unfolded.fold(doc);
-                if let Some(reading) = still.reading.take() {
-                    reading.undo(doc);
-                }
-                doc.set_viewport(viewport(cols, rows));
-                fixes::refit(doc);
-                if self.wants_article {
-                    still.reading = Reading::new(doc);
-                }
-                still.unfolded = Unfolded::new(doc, &frame_rows);
-                paint::paint(doc, &still.entered, None, &still.unfolded, still.ground)
-            })?;
-            let extent = match still.reading {
-                Some(_) => Extent::Article,
-                None if self.wants_article => Extent::NoArticle,
-                None => Extent::Whole,
-            };
-            still.used = used;
-            if let Some(picture) = &mut self.picture {
-                picture.rows = rows;
-            }
-            top = self.follow_row(top, &painting, extent);
-            self.extent = extent;
-            self.set_painting(painting);
-            if self.frames.rows() == frame_rows {
-                break;
-            }
-        }
-        let frame_rows = self.frames.rows();
-        if let Source::Still(still) = &mut self.source {
-            still.rows = frame_rows;
-        }
-        Ok(top)
+    pub fn refit(&mut self, cols: usize, rows: usize, top: usize) -> Result<usize, String> {
+        self.begin_refit(cols, rows);
+        self.show_refit(top, None).unwrap_or(Ok(top))
     }
 
-    /// Whether the page is laid out for this terminal size and shows what the user wants to see. Only pictures
-    /// depend on the height.
+    /// Starts to lay the page out again. It looks as before until [`Page::show_refit`].
+    pub fn begin_refit(&mut self, cols: usize, rows: usize) {
+        let has_new_frames = self.renew_frames();
+        match &mut self.source {
+            Source::Still(_) => {
+                let fit = Fit {
+                    cols,
+                    rows,
+                    is_article: self.wants_article,
+                    frame_rows: self.frames.rows(),
+                };
+                self.begin_round(fit, 1);
+            }
+            Source::Live(live) => {
+                live.resize(cols, rows);
+                if has_new_frames {
+                    self.draw_frames();
+                }
+            }
+        }
+    }
+
+    fn begin_round(&mut self, fit: Fit, round: usize) {
+        if let Source::Still(still) = &mut self.source {
+            let wanted = fit.clone();
+            let answer = still.workshop.ask(move |sheet| sheet.refit(&wanted));
+            // If there is one on its way already, nobody needs that any more.
+            still.redraw = Some(Redraw {
+                fit,
+                round,
+                answer,
+                drawn: None,
+            });
+        }
+    }
+
+    /// Keeps the page from being laid out until the guard is gone.
+    #[cfg(test)]
+    pub fn hold_up(&self) -> std::sync::mpsc::Sender<()> {
+        let (guard, end) = std::sync::mpsc::channel();
+        if let Some(still) = self.still() {
+            still.workshop.tell(move |_| {
+                let _ = end.recv();
+            });
+        }
+        guard
+    }
+
+    /// Does as if a picture had arrived.
+    #[cfg(test)]
+    pub fn get_picture(&self) {
+        if let Some(still) = self.still() {
+            still.counts.started.fetch_add(1, Ordering::SeqCst);
+            drop(InFlight(still.counts.clone()));
+        }
+    }
+
+    /// Whether a new layout is on its way.
+    pub fn awaits_refit(&self) -> bool {
+        self.still().is_some_and(|still| still.redraw.is_some())
+    }
+
+    /// Waits until the new layout is ready.
+    pub fn poll_refit(&mut self, cx: &mut Context) -> Poll<()> {
+        let Source::Still(still) = &mut self.source else {
+            return Poll::Pending;
+        };
+        let Some(redraw) = &mut still.redraw else {
+            return Poll::Pending;
+        };
+        if redraw.drawn.is_none() {
+            redraw.drawn = Some(ready!(Pin::new(&mut redraw.answer).poll(cx)));
+        }
+        Poll::Ready(())
+    }
+
+    /// Shows the new layout, but does not wait for it longer than the limit. Takes the row at the top of
+    /// the screen, and gives the row where the same content is now, or nothing if the page looks as before.
+    pub fn show_refit(
+        &mut self,
+        mut top: usize,
+        limit: Option<Duration>,
+    ) -> Option<Result<usize, String>> {
+        /// Frames can get narrower when they get taller. This is for pages where that never ends.
+        const MOST_ROUNDS: usize = 3;
+        let start = Instant::now();
+        let mut has_come = self.is_live();
+        while self.awaits_refit() {
+            let left = limit.map(|limit| limit.saturating_sub(start.elapsed()));
+            let ready = poll_fn(|cx| self.poll_refit(cx));
+            if wait_for(ready, left).is_none() {
+                break;
+            }
+            let Source::Still(still) = &mut self.source else {
+                break;
+            };
+            let Redraw {
+                fit, round, drawn, ..
+            } = still.redraw.take()?;
+            let drawn = match drawn? {
+                Ok(drawn) => drawn,
+                Err(message) => {
+                    // There is no use in trying again until something else arrives.
+                    still.used = still.counts.finished();
+                    return Some(Err(message));
+                }
+            };
+            (still.used, still.height) = (drawn.used, fit.rows);
+            if let Some(picture) = &mut self.picture {
+                picture.rows = fit.rows;
+            }
+            let is_start = drawn.extent.is_article() && self.starts_at.take() == Some(top);
+            if !is_start {
+                top = self.follow_row(top, &drawn.painting, drawn.extent);
+            }
+            self.extent = drawn.extent;
+            self.set_painting(drawn.painting);
+            has_come = true;
+            let frame_rows = self.frames.rows();
+            if fit.frame_rows != frame_rows && round < MOST_ROUNDS {
+                self.begin_round(Fit { frame_rows, ..fit }, round + 1);
+            } else if let Source::Still(still) = &mut self.source {
+                still.rows = frame_rows;
+            }
+        }
+        has_come.then_some(Ok(top))
+    }
+
+    /// Whether the page is laid out for this terminal size and shows what the user wants to see, or will be
+    /// soon. Only pictures depend on the height.
     pub fn fits(&self, cols: usize, rows: usize) -> bool {
         let picture = self.picture.as_ref();
+        if let Some(redraw) = self.still().and_then(|still| still.redraw.as_ref()) {
+            let has_rows = picture.is_none() || redraw.fit.rows == rows;
+            return redraw.fit.cols == cols
+                && has_rows
+                && redraw.fit.is_article == self.wants_article;
+        }
         let is_right = self.is_live() || self.wants_article == self.shows_article();
         let has_rows = picture.is_none_or(|picture| picture.rows == rows);
         self.painting.grid.cols == cols && has_rows && is_right
@@ -805,11 +999,8 @@ impl Page {
 
     /// How many columns and rows a page without scripts is laid out for.
     pub fn size(&self) -> (usize, usize) {
-        let rows = self.still().map_or(0.0, |still| {
-            let (_, height) = still.doc.viewport().window_size;
-            f64::from(height) / CELL_H
-        });
-        (self.painting.grid.cols, rows as usize)
+        let rows = self.still().map_or(0, |still| still.height);
+        (self.painting.grid.cols, rows)
     }
 
     fn set_painting(&mut self, painting: Painting) {
@@ -820,20 +1011,31 @@ impl Page {
 
     /// Draws the page again without changing its layout, to show what the user has entered.
     fn repaint(&mut self) -> Result<(), String> {
+        // What is on its way does not show it yet, and must not come later.
+        let _ = self.show_refit(0, None);
         if let Source::Still(still) = &self.source {
-            let (unfolded, ground) = (&still.unfolded, still.ground);
-            let painting =
-                guarded(|| paint::paint(&still.doc, &still.entered, None, unfolded, ground))?;
+            let painting = still.workshop.ask(|sheet| sheet.draw()).wait()?;
             self.set_painting(painting);
         }
         Ok(())
+    }
+
+    /// Changes what the user has entered in a page without scripts.
+    fn enter(&mut self, change: impl FnOnce(&mut Sheet) + Send + 'static) {
+        if let Source::Still(still) = &mut self.source {
+            let change = still.workshop.ask(|sheet| {
+                change(sheet);
+                !sheet.entered.is_empty()
+            });
+            still.is_used = change.wait().unwrap_or(true);
+        }
     }
 
     /// What an element of the page is to the user. In a page with scripts, only text fields and
     /// menus that can be used are anything, because the page itself decides what the others do.
     pub fn control(&self, id: NodeId) -> Option<Control> {
         match &self.source {
-            Source::Still(still) => Control::of(still.doc.get_node(id)?),
+            Source::Still(still) => still.controls.get(&id).copied(),
             Source::Live(_) => {
                 let field = self.field(id).filter(|field| field.is_usable)?;
                 Some(field.control)
@@ -855,8 +1057,8 @@ impl Page {
         match &mut self.source {
             // It has learned about every key already.
             Source::Live(live) => live.tell(ToPage::Leave(field)),
-            Source::Still(still) if self.painting.text_of(field) != Some(&text) => {
-                still.entered.set_text(field, text);
+            Source::Still(_) if self.painting.text_of(field) != Some(&text) => {
+                self.enter(move |sheet| sheet.entered.set_text(field, text));
                 self.repaint()?;
             }
             Source::Still(_) => {}
@@ -881,8 +1083,8 @@ impl Page {
 
     /// What to choose for a file field on a page without scripts.
     pub fn file_wish(&self, field: NodeId) -> Option<FileWish> {
-        let node = self.still()?.doc.get_node(field)?;
-        Some(FileWish::of(node))
+        let wish = move |sheet: &mut Sheet| sheet.doc.get_node(field).map(FileWish::of);
+        self.still()?.workshop.ask(wish).wait().ok()?
     }
 
     /// Whether the user has just used this page, so that it may ask for files.
@@ -897,8 +1099,8 @@ impl Page {
     pub fn attach(&mut self, field: NodeId, files: Vec<Upload>) -> Result<(), String> {
         match &mut self.source {
             Source::Live(live) => live.tell(ToPage::Attach { field, files }),
-            Source::Still(still) => {
-                still.entered.set_files(field, files);
+            Source::Still(_) => {
+                self.enter(move |sheet| sheet.entered.set_files(field, files));
                 self.repaint()?;
             }
         }
@@ -908,10 +1110,12 @@ impl Page {
     pub fn choose(&mut self, select: NodeId, option: NodeId) -> Result<(), String> {
         match &mut self.source {
             Source::Live(live) => live.tell(ToPage::Choose { select, option }),
-            Source::Still(still) => {
-                if let Some(node) = still.doc.get_node(select) {
-                    still.entered.choose(&still.doc, node, option);
-                }
+            Source::Still(_) => {
+                self.enter(move |Sheet { doc, entered, .. }| {
+                    if let Some(node) = doc.get_node(select) {
+                        entered.choose(doc, node, option);
+                    }
+                });
                 self.repaint()?;
             }
         }
@@ -921,28 +1125,32 @@ impl Page {
     /// Operates a control that has only one use. The page needs a [`Page::refit`] afterwards,
     /// because this can show or hide other parts of it.
     pub fn toggle(&mut self, control: NodeId) {
-        if let Source::Still(still) = &mut self.source {
-            forms::toggle(&mut still.doc, control);
+        if let Some(still) = self.still() {
+            let toggle = move |sheet: &mut Sheet| forms::toggle(&mut sheet.doc, control);
+            still.workshop.tell(toggle);
         }
     }
 
     /// Undoes everything the user entered in the form that a button belongs to. The page needs a
     /// [`Page::refit`] afterwards.
     pub fn reset(&mut self, button: NodeId) {
-        if let Source::Still(still) = &mut self.source {
-            let node = still.doc.get_node(button);
-            if let Some(form) = node.and_then(|node| forms::owner(&still.doc, node)) {
-                still.entered.reset(&mut still.doc, form);
+        self.enter(move |Sheet { doc, entered, .. }| {
+            let node = doc.get_node(button);
+            if let Some(form) = node.and_then(|node| forms::owner(doc, node)) {
+                entered.reset(doc, form);
             }
-        }
+        });
     }
 
     /// The request that sends the form a control belongs to.
     pub fn submit(&self, control: NodeId) -> Result<Request, String> {
         match &self.source {
             Source::Still(still) => {
-                let page = (&self.url, self.charset);
-                still.entered.send(&still.doc, page, control)
+                let (url, charset) = (self.url.clone(), self.charset);
+                let send = move |Sheet { doc, entered, .. }: &mut Sheet| {
+                    entered.send(doc, (&url, charset), control)
+                };
+                still.workshop.ask(send).wait()?
             }
             Source::Live(_) => Err("This page sends its forms itself".into()),
         }
@@ -950,8 +1158,9 @@ impl Page {
 
     /// The name of the window that shows the answer to the form that a control belongs to.
     pub fn form_window(&self, control: NodeId) -> String {
-        let still = self.still();
-        still.map_or(String::new(), |it| forms::window(&it.doc, control))
+        let window = move |sheet: &mut Sheet| forms::window(&sheet.doc, control);
+        let window = self.still().map(|still| still.workshop.ask(window).wait());
+        window.and_then(Result::ok).unwrap_or_default()
     }
 
     /// Finds the row in a new painting that shows what is in the given row now.
@@ -990,10 +1199,11 @@ impl Page {
         self.still().is_some_and(is_waiting) || self.frames.are_waiting()
     }
 
-    /// Whether resources have arrived that the page does not show yet.
+    /// Whether resources have arrived that the page neither shows yet nor will show soon.
     pub fn is_stale(&self) -> bool {
         let has_new = |still: &Still| {
-            still.counts.finished() > still.used || still.rows != self.frames.rows()
+            let is_old = still.counts.finished() > still.used || still.rows != self.frames.rows();
+            is_old && still.redraw.is_none()
         };
         self.still().is_some_and(has_new) || self.frames.are_stale()
     }
@@ -1452,7 +1662,12 @@ impl Loader {
         let found = match &html.refresh {
             Some(refresh) => Some((refresh.clone(), false)),
             None if runs_scripts => None,
-            None => of_markup(&html.markup, &url),
+            None if may_refresh(&html.markup.text) => {
+                let (markup, url) = (html.markup.clone(), url.clone());
+                let found = Workshop::open(move || of_markup(&markup, &url)).await;
+                found?.ask(Option::take).await?
+            }
+            None => None,
         };
         let mut found = found
             .filter(|_| trail.is_free)
@@ -1593,16 +1808,15 @@ impl Loader {
             has_pictures: manner.has_pictures,
             picture: picture.as_ref().map(|picture| picture.bytes.clone()),
         };
-        let mut doc = guarded(|| {
-            parse_still(
-                &markup,
-                cols,
-                rows,
-                Some(url.to_string()),
-                Some(Arc::new(resources)),
-                &hiding,
-            )
-        })?;
+        let base = Some(url.to_string());
+        let charset = markup.charset;
+        let arrived = counts.clone();
+        let workshop = Workshop::open(move || {
+            let resources: Arc<dyn NetProvider> = Arc::new(resources);
+            let doc = parse_still(&markup, cols, rows, base, Some(resources), &hiding);
+            Sheet::new(doc, ground, arrived)
+        });
+        let workshop = workshop.await?;
 
         // Laying out the page can ask for more resources, such as backgrounds named in a stylesheet
         // that has just arrived, so repeat until a layout asks for nothing new.
@@ -1611,8 +1825,11 @@ impl Loader {
             let mut out_of_time = false;
             while counts.pending() > 0 && !out_of_time {
                 sleep(Duration::from_millis(5)).await;
-                guarded(|| doc.handle_messages())?;
-                let limit = if doc.has_pending_critical_resources() {
+                let is_blocked = workshop.ask(|sheet| {
+                    sheet.doc.handle_messages();
+                    sheet.doc.has_pending_critical_resources()
+                });
+                let limit = if is_blocked.await? {
                     RESOURCE_TIMEOUT
                 } else {
                     patience
@@ -1620,13 +1837,13 @@ impl Loader {
                 out_of_time = start.elapsed() >= limit;
             }
             let (started, used) = (counts.started(), counts.finished());
-            guarded(|| doc.resolve_at_time_origin())?;
+            let lay_out = |sheet: &mut Sheet| sheet.doc.resolve_at_time_origin();
+            workshop.ask(lay_out).await?;
             if counts.started() == started || out_of_time {
-                let mut page = Page::still_on(ground, url, doc, manner.has_pictures)?;
-                (page.problem, page.charset) = (problem, markup.charset);
-                page.picture = picture;
+                let mut page = Page::still_on(workshop, url, rows, manner.has_pictures).await?;
+                (page.problem, page.charset, page.picture) = (problem, charset, picture);
                 if let Source::Still(still) = &mut page.source {
-                    (still.counts, still.used) = (counts, used);
+                    still.used = used;
                 }
                 return Ok(page);
             }
@@ -1740,8 +1957,7 @@ pub fn lay_out(doc: &mut BaseDocument) {
 /// Runs layout code, turning a crash into an error. Blitz is still in beta, and one bad page should
 /// not take the browser down.
 pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
-    catch_unwind(AssertUnwindSafe(work))
-        .map_err(|_| "This page crashed the layout engine".to_string())
+    catch_unwind(AssertUnwindSafe(work)).map_err(|_| CRASHED.to_owned())
 }
 
 /// Waits for something from a server that the user wants to see.
@@ -2031,12 +2247,10 @@ fn parse(
         ],
         net_provider,
         font_ctx: Some(cell_fonts()),
-        // Incremental layout keeps the old height of text that rewraps because a float beside it
-        // changed size, which cuts off the end of the page.
-        incremental: Some(false),
         // What is in frames are pages of their own, see `page/frames.rs`.
         subdocument_depth: usize::MAX,
         svg_zoom: Some(vector::zoom),
+        style_threading: StyleThreading::Parallel,
         ..Default::default()
     };
     if markup.is_xml {
@@ -2072,6 +2286,7 @@ pub fn parse_still(
 ) -> BaseDocument {
     let read = |html: &str, config| HtmlDocument::from_html(html, config).into_inner();
     let mut doc = parse(markup, read, cols, rows, base_url, net_provider, hiding);
+    flatten(&mut doc);
     formulas::write_in_text(&mut doc);
     doc
 }

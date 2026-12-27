@@ -630,6 +630,12 @@ impl LayoutPassState<'_> {
                     return output;
                 }
 
+                // Ocelot: what is hidden can still have the lines from before it was, and what is in
+                // these has no styles anymore. The original laid them out and crashed.
+                if node.taffy_display() == Display::None {
+                    return taffy::LayoutOutput::HIDDEN;
+                }
+
                 if node.flags.is_inline_root() {
                     return self.compute_inline_layout(dom_node_id(node_id), inputs, block_ctx);
                 }
@@ -834,6 +840,26 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         inputs: taffy::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::LayoutOutput {
+        // Ocelot: the cache does not know which floats a box was beside, and a cached box would not
+        // put its own floats into the context. So only boxes without any are cached. Laying out one
+        // with floats moves its lines, so what was cached before does not fit them anymore.
+        #[cfg(feature = "floats")]
+        if let Some(block_ctx) = block_ctx {
+            let is_beside_floats = block_ctx.has_active_floats(0.0);
+            if !is_beside_floats
+                && let Some(output) = taffy::CacheTree::cache_get(self, node_id, &inputs)
+            {
+                return output;
+            }
+            let mark = block_ctx.float_mark();
+            let output = self.compute_child_layout_internal(node_id, inputs, Some(block_ctx));
+            if !is_beside_floats && block_ctx.floats_placed_since(mark).next().is_none() {
+                taffy::CacheTree::cache_store(self, node_id, &inputs, output.clone());
+            } else if inputs.run_mode == RunMode::PerformLayout {
+                taffy::CacheTree::cache_clear(self, node_id);
+            }
+            return output;
+        }
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
             tree.compute_child_layout_internal(node_id, inputs, block_ctx)
         })

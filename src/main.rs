@@ -271,6 +271,8 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
             let mut page = loader.clone().load(request, manner).await?;
             if args.article {
                 page.open_article(0);
+                // If this fails, there is still the whole page.
+                let _ = page.show_refit(0, None);
             }
             tokio::select! {
                 next = finish(&mut page) => match next? {

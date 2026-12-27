@@ -11,7 +11,9 @@ What is different from the original:
   boxes inside, and then put the box at the end of an older floating box, on top of the text there.
 - `CoreStyle::stretches_as_root` in `src/style/mod.rs` is new. It lets the styles say whether the box for
   the whole page is as wide as the window. `src/compute/mod.rs` uses it instead of `is_block`.
+- `Measured` in `src/tree/cache.rs` keeps the baselines of a measured box with its size. In the original, what
+  is around a box could get another height when the size of the box came from the cache.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. It is no longer needed once Taffy
-does this itself. The tests `boxes_below_floats_do_not_cover_text` and
-`pages_are_as_wide_as_the_window` fail without it.
+does this itself. The tests `boxes_below_floats_do_not_cover_text`, `pages_are_as_wide_as_the_window` and
+`updated_layouts_look_like_new_ones` fail without it.

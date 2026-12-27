@@ -520,10 +520,14 @@ impl LayoutPassState<'_> {
             parent_size: Size {
                 width: available_space.width.into_option(),
                 // Anonymous blocks do not establish the containing block for percentages.
+                // Ocelot: only a certain height counts. The original also took the one that there is
+                // room for, so half of the height was half of the window in many popups.
                 height: if self.nodes[node_id].is_anonymous() {
                     parent_size.height
                 } else {
-                    available_space.height.into_option()
+                    let is_certain = inputs.known_dimensions_are_definite.height;
+                    let height = known_dimensions.height.or(node_size.height);
+                    height.filter(|_| is_certain).and(available_space.height.into_option())
                 },
             },
             // Atomic inlines (e.g. inline-block) establish independent formatting
@@ -881,6 +885,9 @@ impl LayoutPassState<'_> {
             let mut line_slot = block_ctx.find_content_slot(0.0, 0.0, Clear::None, None);
             let mut has_active_floats = line_slot.segment_id.is_some();
             let mut pending_floats: Vec<PendingFloat> = Vec::new();
+            // Ocelot: a float within a word comes again if the word moves to the next line. The
+            // original placed it a second time then, and drew what is in it twice.
+            let mut placed_floats = std::collections::HashSet::new();
             let state = breaker.state_mut();
             state.set_layout_max_advance(max_advance);
             set_line_slot(state, &line_slot, scale, slack);
@@ -920,6 +927,7 @@ impl LayoutPassState<'_> {
                         if !pending_floats.is_empty() {
                             let min_y = state.line_y() as f32 / scale;
                             for float in pending_floats.drain(..) {
+                                placed_floats.insert(float.node_id);
                                 self.place_inline_float(
                                     &mut block_ctx,
                                     float,
@@ -953,6 +961,9 @@ impl LayoutPassState<'_> {
                     YieldData::FloatedBox(box_break_data) => {
                         let state = breaker.state_mut();
                         let node_id = NodeId::from_u64(box_break_data.id);
+                        if placed_floats.contains(&node_id) {
+                            continue;
+                        }
 
                         let (direction, clear, width_style, margin) = {
                             let style = self.child_layout_style(&self.nodes[node_id]);
@@ -995,6 +1006,7 @@ impl LayoutPassState<'_> {
                             pending_floats.push(float);
                         } else {
                             let min_y = state.line_y() as f32 / scale;
+                            placed_floats.insert(node_id);
                             self.place_inline_float(
                                 &mut block_ctx,
                                 float,

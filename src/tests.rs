@@ -7,6 +7,7 @@ use blitz_traits::net::Request;
 use url::Url;
 
 use crate::blocker::Blocker;
+use crate::dom::{around, inside};
 use crate::files::{self, Temp};
 use crate::grid::Grid;
 use crate::page::{self, Page};
@@ -16,15 +17,14 @@ use crate::unfold::{FrameRows, Unfolded};
 
 mod frames;
 mod media;
+mod updates;
 mod vector;
 mod wide;
 
 pub fn open(html: &str, cols: usize) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
     let url = Url::parse("https://example.com/dir/page").unwrap();
-    let mut doc = page::parse_still(&html.into(), cols, 40, Some(url.to_string()), None, "");
-    doc.resolve_at_time_origin();
-    Page::new(url, doc, cols).unwrap()
+    Page::new(url, html, cols, 40).unwrap()
 }
 
 pub fn render(html: &str, cols: usize) -> Grid {
@@ -1009,6 +1009,55 @@ fn a_crash_in_the_layout_engine_becomes_an_error() {
     assert!(page::guarded(|| -> i32 { panic!("expected by this test") }).is_err());
 }
 
+#[test]
+fn elements_can_be_nested_as_deeply_as_a_page_wants() {
+    // Without a limit, this takes minutes and more memory than there is for it.
+    let count = 9_000;
+    for name in ["div", "b"] {
+        let parts = (0..count).map(|n| match n % 1000 {
+            0 => format!("<{name}>t{n} "),
+            _ => format!("<{name}>"),
+        });
+        let html = parts.collect::<String>() + &format!("deep</{name}> after");
+        let text = render(&html, 80).to_text();
+        let expected: Vec<_> = (0..count).step_by(1000).map(|n| format!("t{n}")).collect();
+        let expected = expected.join(" ") + " deep after";
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>().join(" "),
+            expected
+        );
+    }
+    let html = format!("{}a<i>b</i>c<i><u>d</u>e</i>f", "<b>".repeat(600));
+    let doc = page::parse_still(&html.into(), 40, 40, None, None, "");
+    let nodes = || inside(&doc, doc.root_node().id);
+    let elements = nodes().filter(|node| node.element_data().is_some());
+    let depth = elements.map(|node| around(&doc, node.id).count()).max();
+    assert_eq!(depth, Some(512));
+    let knows_parent = |node: &blitz_dom::Node| {
+        let mut children = node.children.iter();
+        children.all(|id| doc.get_node(*id).unwrap().parent == Some(node.id))
+    };
+    assert!(nodes().all(knows_parent));
+    let text: String = nodes()
+        .filter_map(|node| node.text_data())
+        .map(|text| &*text.content)
+        .collect();
+    assert_eq!(text, "abcdef");
+}
+
+#[test]
+fn many_texts_are_built_at_once_and_stay_in_order() {
+    let rows = (0..700).map(|n| match n % 3 {
+        0 => format!("<p>row <b>number</b> {n}"),
+        1 => format!("<p>row {}number {n}", "<i>".repeat(200)),
+        _ => format!("<p>row <span style='display: inline-block'>number {n}</span>"),
+    });
+    let html = "<style>p { margin: 0 }</style>".to_owned() + &rows.collect::<String>();
+    let text = render(&html, 40).to_text();
+    let expected = (0..700).map(|n| format!("row number {n}"));
+    assert!(text.lines().map(str::trim_end).eq(expected), "{text}");
+}
+
 /// A picture that is red on the left and blue on the right, as a `data:` address.
 fn red_and_blue() -> String {
     let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='64'>\
@@ -1710,12 +1759,14 @@ fn backgrounds_stay_behind_their_own_text() {
             let grid = render(&format!("<style>{style}</style>{paragraphs}"), 40);
             let what = format!("{display} {padding}:\n{}", grid.to_text());
             assert_eq!(
-                crate::find::find(&grid, "epsilon zeta eta").len(),
+                crate::find::PageText::new(&grid)
+                    .find("epsilon zeta eta")
+                    .len(),
                 80,
                 "{what}"
             );
             for word in ["delta", "iota"] {
-                let found = crate::find::find(&grid, word);
+                let found = crate::find::PageText::new(&grid).find(word);
                 assert_eq!(found.len(), 80, "{what}");
                 for (row, cols) in found.iter().flat_map(|found| &found.parts) {
                     let color = grid.background(cols.start as i64, *row as i64);
@@ -1737,7 +1788,7 @@ fn assert_even(designs: &[(usize, &str, &str, &str, &str)]) {
                  {before}{}{after}",
                 item.repeat(30)
             );
-            let found = crate::find::find(&render(&html, 60), "item");
+            let found = crate::find::PageText::new(&render(&html, 60)).find("item");
             let starts: Vec<_> = found.iter().map(|found| found.parts[0].0).collect();
             let steps: Vec<_> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
             assert_eq!(steps, [*rows; 29], "{above}px, {style} {item}");

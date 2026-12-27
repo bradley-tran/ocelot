@@ -451,12 +451,16 @@ layout. This needs a changed copy of a small part of Blitz, which is in
 [vendor/stylo_taffy](vendor/stylo_taffy).
 
 The library that places the boxes of a page is also a changed copy, in [vendor/taffy](vendor/taffy). It
-has one correction, without which some boxes would cover the text above them.
+has a few corrections, without which some boxes would cover the text above them or be too tall.
 
 Blitz leaves out the captions of tables, and whatever is in a table but not in a cell. Many sites frame
 their pictures that way, so the part of Blitz that keeps the page is a changed copy as well, in
 [vendor/blitz-dom](vendor/blitz-dom). It also draws the charts in a page with the styles of that page, and
 goes to the end of animations.
+
+Very long pages, such as a whole book, take a few seconds to lay out again when pictures arrive, when the
+terminal gets another size, or when you press `a`. You can go on reading and searching in the meantime, and see
+the page as it was until then.
 
 Nothing moves on a page. An animation that ends is shown the way it ends, so text that would fade in is there
 from the start, and scripts that wait for the end go on at once. The same goes for changes that a page wants

@@ -304,6 +304,11 @@ impl Shown<'_> {
     pub fn is_space(&self) -> bool {
         self.letter.is_whitespace() && self.marks.is_empty()
     }
+
+    /// The letter, if it is one that all keyboards have.
+    pub fn only_ascii(&self) -> Option<char> {
+        (self.letter.is_ascii() && self.marks.is_empty()).then_some(self.letter)
+    }
 }
 
 /// Identifies an action, image or frame by its position in the page's list of them.

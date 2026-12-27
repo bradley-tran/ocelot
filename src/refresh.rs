@@ -88,11 +88,9 @@ fn after_name(text: &str) -> Option<&str> {
         .map(after_space)
 }
 
-/// What a page without scripts does by itself, and whether it only does so because they are off.
+/// What a page without scripts does by itself, and whether it only does so because they are off. See also
+/// [`may_refresh`].
 pub fn of_markup(markup: &Markup, page: &Url) -> Option<(Refresh, bool)> {
-    if !may_refresh(&markup.text) {
-        return None;
-    }
     // Nothing is laid out here, so the size makes no difference.
     let (cols, rows) = (80, 24);
     let doc = guarded(|| parse_still(markup, cols, rows, Some(page.to_string()), None, "")).ok()?;
@@ -115,7 +113,7 @@ pub fn of_markup(markup: &Markup, page: &Url) -> Option<(Refresh, bool)> {
 }
 
 /// Whether it is worth looking for this. Few pages have it, and they would all have to be read twice.
-fn may_refresh(text: &str) -> bool {
+pub fn may_refresh(text: &str) -> bool {
     let has = |text: &[u8], word: &str| {
         let mut parts = text.windows(word.len());
         parts.any(|part| part.eq_ignore_ascii_case(word.as_bytes()))

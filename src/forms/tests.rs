@@ -1,14 +1,12 @@
 use super::*;
+use crate::page::Page;
 use crate::page::frames::Element;
-use crate::page::{self, Page};
 use crate::paint::{Action, Area};
 
 fn open(html: &str) -> Page {
     let html = format!("<!doctype html><style>body {{ margin: 0 }}</style>{html}");
     let url = Url::parse("https://user:pw@a.test/dir/page?old=1#part").unwrap();
-    let mut doc = page::parse_still(&html.into(), 60, 40, Some(url.to_string()), None, "");
-    doc.resolve_at_time_origin();
-    Page::new(url, doc, 60).unwrap()
+    Page::new(url, html, 60, 40).unwrap()
 }
 
 /// The controls that the user can pick, in the order they are drawn.

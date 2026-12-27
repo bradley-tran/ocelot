@@ -10,6 +10,7 @@ use stylo_taffy::CopyStyleGetters;
 
 use crate::{
     BaseDocument,
+    layout::damage::ALL_DAMAGE,
     node::{ListItemLayout, ListItemLayoutPosition, Marker},
     text::parley::stylo_to_parley,
 };
@@ -29,7 +30,15 @@ pub(super) fn collect_list_item_children(
     for child in children.into_iter() {
         if let Some(layout) = node_list_item_child(doc, child, *index) {
             let node = &mut doc.nodes[child];
-            node.element_data_mut().unwrap().list_item_data = Some(Box::new(layout));
+            let old = &mut node.element_data_mut().unwrap().list_item_data;
+            // Ocelot: numbers inside are a part of the text, which has to be built again with new ones.
+            let has_new_text = matches!(layout.position, ListItemLayoutPosition::Inside)
+                && old.as_ref().is_some_and(|old| old.marker != layout.marker);
+            *old = Some(Box::new(layout));
+            if has_new_text {
+                node.insert_damage(ALL_DAMAGE);
+                node.invalidate_layout_cache();
+            }
             *index += 1;
             collect_list_item_children(doc, index, reversed, child);
         } else {

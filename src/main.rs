@@ -19,6 +19,7 @@ mod forms;
 mod formulas;
 mod grid;
 mod hiding;
+mod html;
 mod icons;
 mod labels;
 mod late;

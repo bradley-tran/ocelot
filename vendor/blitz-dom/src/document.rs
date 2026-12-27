@@ -11,7 +11,7 @@ use crate::node::scrollbar::ScrollbarFade;
 use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
 use crate::scrolling::{ScrollAnimationState, ScrollTarget};
 use crate::selection::TextSelection;
-use crate::slots::Slots;
+use crate::shadow::ShadowRoots;
 use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
 use crate::stylo::{DeviceChanges, make_device, make_media_data};
 use crate::stylo_to_cursor_icon::stylo_to_cursor_icon;
@@ -435,7 +435,7 @@ pub struct BaseDocument {
     /// The least pixels that a picture should have for one of the page
     pub(crate) image_density: Option<f32>,
     /// What components with a shadow tree show
-    pub(crate) slots: Slots,
+    pub(crate) shadow_roots: ShadowRoots,
     /// The versions that `<img>` elements with more than a `src` use
     pub(crate) chosen_images: HashMap<NodeId, ChosenImage>,
 
@@ -632,7 +632,7 @@ impl BaseDocument {
             #[cfg(feature = "svg")]
             svg_zoom: config.svg_zoom,
             image_density: config.image_density,
-            slots: Slots::default(),
+            shadow_roots: ShadowRoots::default(),
             chosen_images: HashMap::new(),
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
@@ -1676,7 +1676,11 @@ impl BaseDocument {
         // The document parser already supplies the style element's text.
         // HTML raw text and XML CDATA must retain literal entity spellings.
         let css = self.nodes[target_id].text_content();
-        let sheet = self.make_stylesheet(&css, Origin::Author);
+        let sheet = if self.nodes[target_id].containing_shadow_root().is_some() {
+            self.make_shared_stylesheet(&css)
+        } else {
+            self.make_stylesheet(&css, Origin::Author)
+        };
         self.add_stylesheet_for_node(sheet, target_id);
     }
 
@@ -1750,11 +1754,17 @@ impl BaseDocument {
         }) {
             self.set_stylesheet_media(&stylesheet, &media.value);
         }
-        let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
+        self.remove_stylesheet_of_node(node_id);
+        self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
         self.stylesheet_generation += 1;
 
-        if let Some(old) = old {
-            self.stylist.remove_stylesheet(old, &self.guard.read())
+        // Store data on element
+        let element = &mut self.nodes[node_id].element_data_mut().unwrap();
+        element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
+
+        // Fonts in shadow trees have no effect in browsers.
+        if self.scope_stylesheet(node_id) {
+            return;
         }
 
         // Fetch @font-face fonts
@@ -1769,15 +1779,11 @@ impl BaseDocument {
             self.abort_signal.as_ref(),
         );
 
-        // Store data on element
-        let element = &mut self.nodes[node_id].element_data_mut().unwrap();
-        element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
-
         // TODO: Nodes could potentially get reused so ordering by node_id might be wrong.
         let insertion_point = self
             .nodes_to_stylesheet
             .range((Bound::Excluded(node_id), Bound::Unbounded))
-            .next()
+            .find(|(id, _)| !self.is_scoped(**id))
             .map(|(_, sheet)| sheet);
 
         if let Some(insertion_point) = insertion_point {
@@ -1789,6 +1795,17 @@ impl BaseDocument {
         } else {
             self.stylist
                 .append_stylesheet(stylesheet, &self.guard.read())
+        }
+    }
+
+    /// Takes the stylesheet of an element away, wherever it counts.
+    pub(crate) fn remove_stylesheet_of_node(&mut self, node_id: NodeId) {
+        let Some(old) = self.nodes_to_stylesheet.remove(&node_id) else {
+            return;
+        };
+        self.stylesheet_generation += 1;
+        if !self.unscope_stylesheet(node_id) {
+            self.stylist.remove_stylesheet(old, &self.guard.read());
         }
     }
 
@@ -1860,6 +1877,7 @@ impl BaseDocument {
                 drop(guard);
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
+                self.note_scoped_import();
             }
             Resource::Image(_kind, width, height, image_data) => {
                 // Create the ImageData and cache it
@@ -2153,7 +2171,8 @@ impl BaseDocument {
     /// Returns whether any style rule depends on any of the given [`ElementState`] bits.
     /// If not, changing those bits cannot affect styling and snapshotting can be skipped.
     pub fn style_depends_on_state(&self, state: ElementState) -> bool {
-        self.stylist.iter_origins().any(|(data, _)| {
+        let origins = self.stylist.iter_origins().map(|(data, _)| data);
+        origins.chain(self.all_shadow_styles()).any(|data| {
             data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
         })
     }
@@ -3123,6 +3142,8 @@ impl BaseDocument {
         if !origins.is_empty() {
             self.stylist.force_stylesheet_origins_dirty(origins);
         }
+        // This only restyles the components where something is different then.
+        self.note_all_scoped_changes();
 
         // Styles that resolve viewport units (vw/vh/etc) still need recomputing
         // when the viewport size changes, even if no media query results

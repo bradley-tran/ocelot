@@ -3,7 +3,7 @@
 use blitz_dom::{BaseDocument, Node, NodeData, text};
 
 use crate::cell_font::char_width;
-use crate::dom::{attr, inside, is_described, tag};
+use crate::dom::{attr, is_described, shown_inside, tag};
 use crate::screen::{fit, width};
 
 /// Characters that can stand for icons, each with the names of such icons in the fonts of Google.
@@ -90,7 +90,7 @@ pub fn name(doc: &BaseDocument, icon: &Node) -> Option<String> {
         return None;
     }
     let mut words = String::new();
-    for part in inside(doc, icon.id) {
+    for part in shown_inside(doc, icon.id) {
         let parent = part.parent.and_then(|id| doc.get_node(id));
         if let NodeData::Text(content) = &part.data
             // The description of a missing picture only counts if there is no better name.
@@ -103,7 +103,7 @@ pub fn name(doc: &BaseDocument, icon: &Node) -> Option<String> {
             words.push_str(&content.content);
         }
     }
-    let labels = inside(doc, icon.id).flat_map(|node| {
+    let labels = shown_inside(doc, icon.id).flat_map(|node| {
         ["aria-label", "title", "alt"]
             .into_iter()
             .filter_map(|name| attr(node, name).map(str::to_owned))

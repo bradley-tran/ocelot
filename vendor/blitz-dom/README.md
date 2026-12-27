@@ -18,7 +18,8 @@ What is different from the original:
   table anymore, for example after a script gave the table `display: block`.
 - `node_to_paint_order` in `src/layout/paint_tree.rs` draws a box that floats and has a `position` in the
   order of the page. The original drew it over what the page puts on top of it, such as the labels of a
-  map.
+  map. Everything with a stacking context of its own counts as positioned there. In the original, the
+  backgrounds of some buttons covered their labels.
 - `ImageHandler::parse` in `src/net.rs` turns photos the way that the camera has noted. The original
   showed many photos from phones sideways.
 - `overflow_to_pass_on` in `src/resolve.rs` leaves out what a box cuts off when it works out how large the
@@ -70,6 +71,8 @@ What is different from the original:
     it. These are in `src/layout/construct.rs` and `src/layout/list.rs`.
   - What is hidden is not laid out, see `dispatch_child_layout` in `src/layout/mod.rs`. The original crashed
     if it had been a part of a line.
+- `::before` and `::after` are also shown for elements inside of others in a line, such as an icon in a link.
+  `find_inline_layout_embedded_boxes` in `src/layout/construct.rs` left them out.
 - A floating box in a word is placed once if the word moves to the next line, and percentages of a height that
   depends on the content count as `auto`. Both are in `src/layout/inline/layout.rs`.
 - An `<img>` uses the version of its picture that fits best, out of `srcset`, `sizes` and the `<source>` elements
@@ -83,8 +86,14 @@ What is different from the original:
 - All text can be shown in one font while styles keep the fonts of the page. In fonts that draw a symbol for its
   name, another text can take the place of the name. `set_up_text` in `src/text/setup.rs` sets both up.
 - What is in a component appears in the slots of its shadow tree. `set_shadow_trees` in `src/slots.rs` says what
-  belongs where, and `fill_slots` and `empty_slots` swap the children only while boxes are made. Styles and
-  scripts see the page as it was written.
+  belongs where, and `fill_slots` and `empty_slots` swap the children only while boxes are made. Selectors and
+  scripts see the page as it was written, but what is in a slot inherits from the slot.
+- Shadow trees have styles of their own, with `:host`, `::slotted()` and `::part()`. The original has no shadow
+  trees at all. Here they are elements called `ocelot-shadow`, one of the children of their component.
+  `src/shadow.rs` keeps the stylesheets of each one, and `src/stylo/dom.rs` tells Stylo where they are. Equal
+  stylesheets share what is in them, so that hundreds of the same component take little time.
+- Custom elements only match `:defined` after `set_defined` in `src/mutator.rs` was called for them. In the
+  original, nothing matches it.
 - A new `order` counts for the box around, also if there are elements with `display: contents` in between. See
   `propagate_damage_flags` in `src/layout/damage.rs`.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
@@ -108,6 +117,9 @@ copy with the same changes, unless it does this itself. These tests fail without
 `pictures_come_in_a_kind_and_shape_that_suits`, `versions_of_pictures_have_their_own_size`,
 `scripts_know_which_version_of_a_picture_is_shown`, `icon_fonts_do_not_show_the_names_of_icons`,
 `missing_pictures_have_their_description`, `descriptions_come_and_go_in_every_kind_of_box`,
-`content_appears_where_its_slot_is`, `content_moves_between_slots`, `articles_can_be_made_of_components` and
-`updated_layouts_look_like_new_ones`. The last one has a page for each of the changes that it is about, and
-also makes random ones. Without `build_on_threads`, everything works, but long pages take longer.
+`content_appears_where_its_slot_is`, `content_moves_between_slots`, `articles_can_be_made_of_components`,
+`boxes_with_a_layer_are_above_others`, `texts_of_styles_can_be_anywhere_in_a_line`,
+`updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
+and most of the other tests in `src/tests/components.rs` and `src/script/tests/components.rs`.
+`updated_layouts_look_like_new_ones` has a page for each of the changes that it is about, and also makes
+random ones. Without `build_on_threads`, everything works, but long pages take longer.

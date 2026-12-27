@@ -5,21 +5,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use blitz_dom::node::{Attribute, ImageData};
 use blitz_dom::{
-    BaseDocument, BoundingRect, CopyStyleGetters, DocumentConfig, DocumentMutator,
-    HtmlParserProvider, LocalName, Node, NodeData, NodeId, QualName, RestyleHint, ScrollBehavior,
-    ns, parse_media_query,
+    BaseDocument, BoundingRect, CopyStyleGetters, LocalName, Node, NodeData, NodeId, QualName,
+    RestyleHint, ScrollBehavior, ns, parse_media_query,
 };
-use blitz_html::HtmlDocument;
 use blitz_traits::events::DomEventData;
 use blitz_traits::net::Request;
 use kurbo::{Affine, Vec2};
 use rquickjs::{Array, Ctx, FromJs, Function, IntoJs, Object, Result, TypedArray, Value};
 use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpace;
+use style::stylesheets::DocumentStyleSheet;
 use style::values::specified::box_::{Display, DisplayOutside};
 use style::values::specified::ui::CursorKind;
 use url::Url;
@@ -31,6 +29,7 @@ use crate::drawing::{Drawings, Memory, scale_in};
 use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
 use crate::formulas::{self, Drafts, TextWriter};
+use crate::html;
 use crate::page::{NO_TRANSITIONS, guarded, lay_out, viewport};
 use crate::paint::{self, Ground, Painting, Scripted};
 use crate::reading::Reading;
@@ -41,7 +40,6 @@ use crate::wire::{Extent, FileWish, Upload};
 use super::canvas::Sheet;
 use super::engine::bytes_of;
 use super::excerpt::Excerpt;
-use super::html;
 use super::scroll::Areas;
 use super::shapes::{self, Shapes};
 use super::stage::Stage;
@@ -70,25 +68,6 @@ pub struct Motion {
     pub pseudo: String,
 }
 
-/// Reads the HTML that scripts put into the page.
-struct Reader;
-
-impl HtmlParserProvider for Reader {
-    fn parse_inner_html<'m, 'doc>(
-        &self,
-        mutator: &'m mut DocumentMutator<'doc>,
-        element: NodeId,
-        html: &str,
-    ) {
-        html::read_part(mutator, element, html);
-    }
-
-    /// Pages inside the page are not shown, so there is no use in loading their images.
-    fn parse_document(&self, _: &str, config: DocumentConfig) -> Box<dyn blitz_dom::Document> {
-        Box::new(HtmlDocument::from_html("", config))
-    }
-}
-
 pub struct Document {
     pub doc: BaseDocument,
     pub charset: Charset,
@@ -101,6 +80,10 @@ pub struct Document {
     hidden: HashSet<NodeId>,
     /// What the components show.
     slots: Slots,
+    /// Shadow trees that came with the HTML of the page. Scripts have not heard of them yet.
+    new_trees: Vec<NodeId>,
+    /// Stylesheets that scripts have made for shadow trees, by their numbers.
+    sheets: HashMap<u32, DocumentStyleSheet>,
     /// Boxes that were checked or cleared before they became part of the page.
     checks: HashMap<NodeId, bool>,
     /// Elements whose scripts wait for clicks.
@@ -148,13 +131,13 @@ pub struct Document {
 
 impl Document {
     pub fn new(
-        mut doc: BaseDocument,
+        doc: BaseDocument,
         (drafts, writer): (Drafts, TextWriter),
         charset: Charset,
         memory: Memory,
         has_pictures: bool,
     ) -> Self {
-        doc.set_html_parser_provider(Arc::new(Reader));
+        let trees = slots::trees(&doc);
         Self {
             doc,
             charset,
@@ -162,8 +145,10 @@ impl Document {
             fixes: Fixes::new(has_pictures),
             drafts,
             writer,
-            hidden: HashSet::new(),
+            hidden: trees.iter().copied().collect(),
             slots: Slots::default(),
+            new_trees: trees,
+            sheets: HashMap::new(),
             checks: HashMap::new(),
             listening: HashSet::new(),
             loose: HashSet::new(),
@@ -738,20 +723,19 @@ impl Document {
         }
     }
 
-    fn set_html(&mut self, id: Id, html: &str) {
+    fn set_html(&mut self, id: Id, html: &str, has_trees: bool) {
         self.clear(id);
         let Some(node) = self.node(id) else { return };
         // What a component shows stays when its content is replaced.
-        let shadow = node.children.iter().find(|id| self.hidden.contains(id));
-        let shadow = shadow.copied();
+        let old = node.children.iter().filter(|id| !self.hidden.contains(id));
+        let old: Vec<_> = old.copied().collect();
         let mut mutator = self.doc.mutate();
-        if let Some(shadow) = shadow {
-            mutator.remove_node(shadow);
+        for child in old {
+            mutator.remove_and_drop_node(child);
         }
-        mutator.set_inner_html(id.0, html);
-        if let Some(shadow) = shadow {
-            mutator.append_children(id.0, &[shadow]);
-        }
+        let trees = html::read_part(&mut mutator, id.0, html, has_trees);
+        self.hidden.extend(&trees);
+        self.new_trees.extend(trees);
         // What is inside a template is kept apart from the page.
         if mutator
             .element_name(id.0)
@@ -797,6 +781,18 @@ impl Document {
             && let Some(text) = self.entered.changed_text(node)
         {
             self.entered.set_text(new, text);
+        }
+        // Shadow trees are only copied if they say so.
+        let trees = children.iter().filter(|id| {
+            let node = self.doc.get_node(**id).filter(|node| tag(node) == SHADOW);
+            node.is_some_and(|node| attr(node, "shadowrootclonable").is_some())
+        });
+        for tree in trees.copied().collect::<Vec<_>>() {
+            if let Some(tree) = self.copy(tree, true) {
+                self.doc.mutate().append_children(new, &[tree]);
+                self.hidden.insert(tree);
+                self.new_trees.push(tree);
+            }
         }
         if is_deep {
             let copy_all = |page: &mut Self, children: Vec<NodeId>, into: NodeId| {
@@ -1497,10 +1493,34 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         };
         create_shadow = |it, host: Id| {
             let shadow = it.create_element(SHADOW, "");
-            it.set_attr(Id(shadow), "style", "display:contents");
-            it.insert(host, vec![shadow], Id::from(None));
+            let first = it.node(host).and_then(|host| host.children.first().copied());
+            it.insert(host, vec![shadow], Id::from(first));
             it.hidden.insert(shadow);
             Id(shadow)
+        };
+        // The shadow trees that came with HTML since the last time.
+        new_trees = |it| {
+            let trees = std::mem::take(&mut it.new_trees);
+            Ids(trees)
+        };
+        // Makes a stylesheet for shadow trees, or changes one.
+        fill_sheet = |it, number: u32, css: Text| {
+            let sheet = it.doc.make_shared_stylesheet(&css.0);
+            it.sheets.insert(number, sheet);
+        };
+        // Gives a shadow tree some of these.
+        adopt = |it, tree: Id, numbers: Vec<u32>| {
+            let sheets = numbers.iter().filter_map(|number| it.sheets.get(number).cloned());
+            let sheets = sheets.collect();
+            it.doc.set_adopted_stylesheets(tree.0, sheets);
+            it.touch();
+        };
+        // Notes that a script has said what an element of its own does.
+        set_defined = |it, id: Id| {
+            it.doc.mutate().set_defined(id.0);
+            if it.is_shown(id.0) {
+                it.touch();
+            }
         };
         insert = |it, parent: Id, nodes: Ids, before: Id| it.insert(parent, nodes.0, before);
         remove = |it, id: Id| it.remove(id.0);
@@ -1520,10 +1540,12 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
 
         text = |it, id: Id| {
             let mut text = String::new();
-            if let Some(NodeData::Comment { contents }) = it.node(id).map(|node| &node.data) {
-                text.push_str(contents);
-            } else {
-                it.write_text(id.0, &mut text);
+            let Some(node) = it.node(id) else { return text };
+            match &node.data {
+                NodeData::Comment { contents } => text.push_str(contents),
+                NodeData::Text(_) => it.write_text(id.0, &mut text),
+                // This can be a shadow tree, which is only found by those who ask for it.
+                _ => node.children.iter().for_each(|child| it.write_text(*child, &mut text)),
             }
             text
         };
@@ -1536,7 +1558,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             }
             html
         };
-        set_html = |it, id: Id, html: Text| it.set_html(id, &html.0);
+        set_html = |it, id: Id, html: Text, has_trees: bool| it.set_html(id, &html.0, has_trees);
         inner_text = |it, id: Id| it.inner_text(id);
 
         attr = |it, id: Id, name: Text| {

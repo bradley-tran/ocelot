@@ -1880,6 +1880,27 @@ fn dates_can_be_from_other_time_zones() {
 }
 
 #[test]
+fn many_timers_come_in_order() {
+    let html = "<body><script>
+        let random = 7, last = 0, expected = 0, ticks = 0;
+        const below = (limit) => (random = (random * 48271) % 2147483647) % limit, seen = [];
+        for (let i = 0; i < 4000; i++) {
+            const delay = 20 * below(4), id = setTimeout(() => seen.push({ i, delay }), delay);
+            if (below(3) === 0) clearTimeout(id); else expected++;
+            if (below(5) === 0) { clearTimeout(last); last = setTimeout(() => {}, 1e6); }
+        }
+        const every = setInterval(() => {
+            if (++ticks < 3) return;
+            clearInterval(every);
+            // However slow the computer is: none comes after a later one that has to wait as long or longer.
+            const isLate = ({ i, delay }, at) => seen.slice(0, at).some((one) => one.i > i && one.delay >= delay);
+            setTimeout(() => console.log(seen.filter(isLate).length, seen.length === expected, ticks), 60);
+        }, 10);
+    </script>";
+    assert_eq!(logged(html), ["0 true 3"]);
+}
+
+#[test]
 fn text_keeps_the_mark_at_its_start() {
     let out = js(r#"
         const p = document.createElement('p'); p.innerHTML = '\ufeffone<b>\ufefftwo</b>\ufeff';

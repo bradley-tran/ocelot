@@ -66,6 +66,31 @@ pub fn shown_around(doc: &BaseDocument, node: NodeId) -> impl Iterator<Item = &N
     })
 }
 
+/// The element and everything inside it as people see it, in the order of the page.
+pub fn shown_inside(doc: &BaseDocument, node: NodeId) -> impl Iterator<Item = &Node> {
+    let mut rest = vec![node];
+    std::iter::from_fn(move || {
+        while let Some(id) = rest.pop() {
+            if let Some(node) = doc.get_node(id) {
+                rest.extend(doc.shown_children(node).iter().rev());
+                return Some(node);
+            }
+        }
+        None
+    })
+}
+
+/// The text inside an element as people see it.
+pub fn shown_text(doc: &BaseDocument, node: NodeId) -> String {
+    let texts = shown_inside(doc, node).filter_map(|node| {
+        let parent = node.parent.and_then(|id| doc.get_node(id));
+        let text = &node.text_data()?.content;
+        let is_text = parent.is_none_or(|parent| !matches!(tag(parent), "style" | "script"));
+        is_text.then_some(text.as_str())
+    });
+    texts.collect()
+}
+
 /// The element's text, with each run of whitespace as one space.
 pub fn plain_text(node: &Node) -> String {
     let text = node.text_content();

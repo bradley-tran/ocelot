@@ -33,6 +33,7 @@ use super::{Attribute, Attributes};
 use crate::layout::table::TableContext;
 use crate::mutator::is_data_url;
 use crate::node::{TextBrush, TextInputData, TextLayout};
+use crate::shadow::ShadowRootData;
 use crate::{Document, ExpandedName, nsname};
 
 #[cfg(feature = "custom-widget")]
@@ -400,6 +401,8 @@ pub enum SpecialElementData {
     /// Selected files
     #[cfg(feature = "file-input")]
     FileInput(FileData),
+    /// A shadow tree
+    ShadowRoot(Box<ShadowRootData>),
     /// No data (for nodes that don't need any node-specific data)
     #[default]
     None,
@@ -420,6 +423,7 @@ impl Clone for SpecialElementData {
             Self::CheckboxInput(data) => Self::CheckboxInput(*data),
             #[cfg(feature = "file-input")]
             Self::FileInput(data) => Self::FileInput(data.clone()),
+            Self::ShadowRoot(_) => Self::ShadowRoot(Box::default()),
             Self::None => Self::None,
         }
     }
@@ -464,7 +468,7 @@ impl ElementData {
             stylo_element_data: Default::default(),
             selector_flags: AtomicSelectorFlags::default(),
             guard: None,
-            element_state: ElementState::empty(),
+            element_state: ElementState::DEFINED,
             has_snapshot: false,
             snapshot_handled: AtomicBool::new(false),
             dirty_descendants: AtomicBool::new(true),
@@ -1046,6 +1050,7 @@ impl std::fmt::Debug for SpecialElementData {
             SpecialElementData::CheckboxInput(_) => f.write_str("NodeSpecificData::CheckboxInput"),
             #[cfg(feature = "file-input")]
             SpecialElementData::FileInput(_) => f.write_str("NodeSpecificData::FileInput"),
+            SpecialElementData::ShadowRoot(_) => f.write_str("NodeSpecificData::ShadowRoot"),
             SpecialElementData::None => f.write_str("NodeSpecificData::None"),
         }
     }

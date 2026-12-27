@@ -46,6 +46,7 @@ use crate::files;
 use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::formulas;
+use crate::html;
 use crate::icons;
 use crate::late;
 use crate::live::{self, Live, Scripts};
@@ -54,7 +55,7 @@ use crate::paint::{self, Field, Ground, Painting, Start};
 use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::reading::Reading;
 use crate::refresh::{Next, Refresh, may_refresh, of_markup};
-use crate::script::html;
+use crate::slots::{self, Slots};
 use crate::storage::{Memory, Sites, Storage};
 use crate::unfold::{FrameRows, Unfolded};
 use crate::uploads::Uploads;
@@ -89,6 +90,8 @@ pub const MAX_FORWARDS: usize = 10;
 ///
 /// Columns are off because they would have to be read by scrolling down and back up, and because
 /// Blitz loses text in columns beside a float.
+///
+/// Selectors with ancestors like `:root` would not match in components, which are trees of their own.
 const CELL_CSS: &str = r#"
 @namespace svg url("http://www.w3.org/2000/svg");
 svg|* {
@@ -101,8 +104,8 @@ svg|* {
     column-count: auto !important;
     column-width: auto !important;
 }
-:root :not(svg|*), :root :not(svg|*) > svg|svg,
-:root *::before, :root *::after, :root *::marker {
+:not(:root, svg|*), svg|svg:not(:root, svg|* > svg|svg),
+:not(:root)::before, :not(:root)::after, :not(:root)::marker {
     font-size: 16px !important;
 }
 h1, h2, h3, h4, h5, h6 {
@@ -112,7 +115,7 @@ sub, sup, a, b, i, em, strong, small, span, code, label {
     vertical-align: baseline !important;
 }
 /* Keeps boxes that hide what does not fit level with the text beside them. */
-:root * {
+:not(:root) {
     baseline-source: last !important;
 }
 /* Sites hide all of a page until their scripts have picked a variant of it or loaded its fonts. */
@@ -179,19 +182,19 @@ audio[controls] {
     display: block;
 }
 /* Components have no place for these. */
-:root [ocelot-unplaced][ocelot-unplaced] {
+[ocelot-unplaced][ocelot-unplaced][ocelot-unplaced] {
     display: none !important;
 }
 /* Names that stand sideways next to the rows of a table have their letters below each other. The
    margins take back the width of the letters, because pages leave no room for it. */
-:root [ocelot-upright] {
+[ocelot-upright][ocelot-upright] {
     position: static !important;
     transform: none !important;
     width: 8px !important;
     margin: 0 -4px !important;
     text-align: center !important;
 }
-:root [ocelot-upright], :root [ocelot-upright] * {
+[ocelot-upright][ocelot-upright], [ocelot-upright][ocelot-upright] * {
     white-space: normal !important;
     word-break: break-all !important;
     line-break: anywhere !important;
@@ -331,7 +334,7 @@ mjx-container:has(> mjx-assistive-mml) > :not(mjx-assistive-mml),
     grid-auto-rows: auto !important;
 }
 /* Shows only the article of a page, in one column. See `reading.rs`. */
-:root [ocelot-read~="out"][ocelot-read~="out"] {
+[ocelot-read~="out"][ocelot-read~="out"][ocelot-read~="out"] {
     display: none !important;
 }
 [ocelot-read~="way"], [ocelot-read~="part"], [ocelot-read~="held"] {
@@ -358,7 +361,7 @@ mjx-container:has(> mjx-assistive-mml) > :not(mjx-assistive-mml),
     overflow: visible !important;
 }
 /* Text that has no element of its own cannot be hidden in another way. */
-body[ocelot-read~="way"], body [ocelot-read~="way"] {
+:not(html)[ocelot-read~="way"] {
     font-size: 0 !important;
 }
 [ocelot-read~="way"]::before, [ocelot-read~="way"]::after {
@@ -445,7 +448,7 @@ pre[ocelot-fit~="text"], pre [ocelot-fit~="text"] {
     border-left-width: 0 !important;
     border-right-width: 0 !important;
 }
-:root [ocelot-fit~="table"] [ocelot-upright] {
+[ocelot-fit~="table"] [ocelot-upright][ocelot-upright] {
     margin: 0 !important;
 }
 [ocelot-fit~="tight"] :is(td, th) {
@@ -2283,7 +2286,7 @@ const IMAGE_DENSITY: f32 = 0.5;
 /// stylesheet that hides ads.
 fn parse(
     markup: &Markup,
-    read_html: fn(&str, DocumentConfig) -> BaseDocument,
+    runs_scripts: bool,
     cols: usize,
     rows: usize,
     base_url: Option<String>,
@@ -2320,7 +2323,7 @@ fn parse(
     if markup.is_xml {
         HtmlDocument::from_xml(&markup.text, config).into_inner()
     } else {
-        read_html(&markup.text, config)
+        html::read_page(&markup.text, config, runs_scripts)
     }
 }
 
@@ -2333,8 +2336,7 @@ pub fn parse_live(
     net_provider: Option<Arc<dyn NetProvider>>,
     hiding: &str,
 ) -> BaseDocument {
-    let read = html::read_page;
-    let mut doc = parse(markup, read, cols, rows, base_url, net_provider, hiding);
+    let mut doc = parse(markup, true, cols, rows, base_url, net_provider, hiding);
     doc.add_user_agent_stylesheet(NO_NOSCRIPT.clone());
     doc
 }
@@ -2348,11 +2350,13 @@ pub fn parse_still(
     net_provider: Option<Arc<dyn NetProvider>>,
     hiding: &str,
 ) -> BaseDocument {
-    let read = |html: &str, config| HtmlDocument::from_html(html, config).into_inner();
-    let mut doc = parse(markup, read, cols, rows, base_url, net_provider, hiding);
+    let mut doc = parse(markup, false, cols, rows, base_url, net_provider, hiding);
     flatten(&mut doc);
     formulas::write_in_text(&mut doc);
     late::show(&mut doc);
+    // Without scripts, everything in a component stays in the same slot.
+    let trees = slots::trees(&doc);
+    Slots::default().fill(&mut doc, trees.into_iter(), |_| true);
     doc
 }
 

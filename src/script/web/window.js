@@ -85,10 +85,7 @@ class Document extends Node {
   get scripts() { return collect(this, "scripts", "script"); }
   get embeds() { return collect(this, "embeds", "embed"); }
   get plugins() { return this.embeds; }
-  get styleSheets() {
-    const sheets = wrapAll(host.find_all(this[ID], "style,link") ?? []).map((el) => el.sheet).filter(Boolean);
-    return Object.assign(sheets, { item: (index) => sheets[index] ?? null });
-  }
+  get styleSheets() { return sheetsIn(this); }
   get adoptedStyleSheets() { return this === document ? adopted : []; }
   set adoptedStyleSheets(sheets) { if (this === document) adopt(sheets); }
   get fonts() { return fonts; }
@@ -151,7 +148,7 @@ class Document extends Node {
   }
   close() {}
   write(...parts) {
-    const content = fragmentOf(parts.join(""), true), { body } = this;
+    const content = fragmentOf(parts.join(""), true, true), { body } = this;
     if (this === document && currentScript?.isConnected && body?.contains(currentScript)) {
       const place = keep(currentScript, "written", () => currentScript);
       const last = content.lastChild;
@@ -186,17 +183,19 @@ class XPathExpression { evaluate() { return new XPathResult(); } }
 class XPathEvaluator { createExpression() { return new XPathExpression(); } evaluate() { return new XPathResult(); } }
 const document = wrap(host.root());
 Object.setPrototypeOf(document, HTMLDocument.prototype);
+findTrees();
 /** What addresses that scripts give are relative to. */
 const baseUrl = () => document.baseURI;
 const selection = new Selection();
 
 /** A document that is never shown. */
-const otherDocument = (html) => {
+const otherDocument = (html, hasTrees = false) => {
   const made = wrap(host.create("#document", "")), root = makeElement("html");
   host.insert(made[ID], [root[ID]], 0);
-  setHtml(root, html);
+  setHtml(root, html, hasTrees);
   return made;
 };
+hide(Document, { parseHTMLUnsafe: (html) => otherDocument(String(html), true) });
 class DOMParser {
   parseFromString(text, type) {
     text = String(text);

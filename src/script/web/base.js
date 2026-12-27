@@ -72,37 +72,71 @@ const report = (what, error) => {
 
 // === Timers ===
 const timers = new Map();
+/** The same timers as a heap: the one at `n` comes before those at `2n + 1` and `2n + 2`. Pages can have thousands.
+ *  One that was stopped stays in here until it would be next. */
+let waiting = [];
 let lastTimer = 0;
+let lastTurn = 0;
 let timerDepth = 0;
+
+const comesBefore = (a, b) => a.time < b.time || (a.time === b.time && a.turn < b.turn);
+const addTimer = (id, timer) => {
+  Object.assign(timer, { id, turn: ++lastTurn });
+  timers.set(id, timer);
+  if (waiting.length > 2 * timers.size + 100) {
+    waiting = [...timers.values()].sort((a, b) => (comesBefore(a, b) ? -1 : 1));
+    return;
+  }
+  let at = waiting.length;
+  while (at > 0) {
+    const above = (at - 1) >> 1;
+    if (!comesBefore(timer, waiting[above])) break;
+    waiting[at] = waiting[above];
+    at = above;
+  }
+  waiting[at] = timer;
+};
+const dropFirst = () => {
+  const last = waiting.pop(), count = waiting.length;
+  if (!count) return;
+  let at = 0;
+  for (;;) {
+    let below = 2 * at + 1;
+    if (below + 1 < count && comesBefore(waiting[below + 1], waiting[below])) below++;
+    if (below >= count || comesBefore(last, waiting[below])) break;
+    waiting[at] = waiting[below];
+    at = below;
+  }
+  waiting[at] = last;
+};
 
 const setTimer = (callback, delay, repeats, args) => {
   const depth = timerDepth + 1;
   delay = Math.max(Number(delay) || 0, depth > 5 || repeats ? 4 : 0);
   const id = ++lastTimer;
-  timers.set(id, { callback, delay, repeats, args, depth, time: host.now() + delay });
+  addTimer(id, { callback, delay, repeats, args, depth, time: host.now() + delay });
   return id;
 };
 
 /** Does something as soon as the scripts that are running now are done. */
 const later = (callback) => {
-  timers.set(++lastTimer, { callback, delay: 0, repeats: false, args: [], depth: 0, time: host.now() });
+  addTimer(++lastTimer, { callback, delay: 0, repeats: false, args: [], depth: 0, time: host.now() });
 };
 
 const nextTimer = () => {
-  let next = null;
-  for (const [id, timer] of timers) if (!next || timer.time < next.time) next = { id, time: timer.time };
-  return next;
+  while (waiting.length && timers.get(waiting[0].id) !== waiting[0]) dropFirst();
+  return waiting[0] ?? null;
 };
 
 const runTimer = () => {
-  const next = nextTimer();
-  if (!next || next.time > host.now()) return;
-  const timer = timers.get(next.id);
+  const timer = nextTimer();
+  if (!timer || timer.time > host.now()) return;
+  dropFirst();
+  timers.delete(timer.id);
   if (timer.repeats) {
-    timers.delete(next.id);
     timer.time = host.now() + timer.delay;
-    timers.set(next.id, timer);
-  } else timers.delete(next.id);
+    addTimer(timer.id, timer);
+  }
   timerDepth = timer.depth;
   try {
     if (typeof timer.callback === "function") timer.callback.apply(g, timer.args);

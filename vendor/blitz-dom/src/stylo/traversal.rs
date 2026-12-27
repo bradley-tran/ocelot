@@ -48,6 +48,8 @@ impl crate::document::BaseDocument {
     }
 
     fn restyle(&mut self, now: f64) {
+        self.flush_shadow_styles();
+        self.list_slotted_nodes();
         style::thread_state::enter(ThreadState::LAYOUT);
 
         let guard = &self.guard;
@@ -120,6 +122,7 @@ impl crate::document::BaseDocument {
         self.snapshots.clear();
         drop(ua_or_user);
         drop(author);
+        self.forget_slotted_nodes();
 
         for event in animation_driver.finish(self) {
             self.queue_event(event);

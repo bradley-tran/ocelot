@@ -175,6 +175,7 @@ const upgrade = (el) => {
     reportError(error, `<${el[NAME]}> constructor`);
   }
   if (upgrading.at(-1) === el) upgrading.pop();
+  host.set_defined(el[ID]);
   for (const name of definition.observed) {
     const value = el.getAttribute(name);
     if (value !== null) react(el, "attributeChangedCallback", name, null, value, null);
@@ -286,8 +287,9 @@ const refill = (node, fill) => {
   }
   slotsMayChange(node);
 };
-const setHtml = (node, html) => {
-  refill(node, () => host.set_html(node[ID], String(html)));
+const setHtml = (node, html, hasTrees = false) => {
+  refill(node, () => host.set_html(node[ID], String(html), hasTrees));
+  if (hasTrees) findTrees();
   const within = node[NAME] === "template" ? host.contents(node[ID]) : node[ID];
   const isShown = host.is_shown(node[ID]);
   if (/\sid\s*=/i.test(html)) for (const id of host.find_all(within, "[id]")) nameGlobally(host.attr(id, "id"));
@@ -300,9 +302,9 @@ const setHtml = (node, html) => {
     else if (isShown) loadPart(el);
   }
 };
-const fragmentOf = (html, mayRun = false) => {
+const fragmentOf = (html, mayRun = false, hasTrees = false) => {
   const template = makeElement("template");
-  setHtml(template, html);
+  setHtml(template, html, hasTrees);
   const content = wrap(host.contents(template[ID]));
   if (mayRun) for (const el of content.querySelectorAll("script")) el[HAS_RUN] = false;
   return content;
@@ -352,6 +354,7 @@ class Node extends EventTarget {
     for (const id of isDeep || this[NAME] === "script" ? host.special(copy[ID]) : []) {
       if (host.name(id) === "script") wrap(id)[HAS_RUN] = false;
     }
+    if (hasTrees) findTrees();
     if (this[DEFINITION]) upgrade(copy);
     return copy;
   }
@@ -500,29 +503,50 @@ class DocumentFragment extends Node {
   getElementById(id) { return OWN.querySelector.call(this, "#" + CSS.escape(id)); }
 }
 hide(DocumentFragment.prototype, within);
-/** What a component shows in place of its content. It is part of the page like everything else, so
- *  its styles have to be kept from applying to the rest. */
+/** What a component shows in place of its content. */
 class ShadowRoot extends DocumentFragment {
   constructor() { illegal(); }
   get host() { return this[SHADOW_HOST]; }
   get mode() { return this[STATE].mode; }
   get delegatesFocus() { return this[STATE].delegatesFocus; }
+  get clonable() { return this[STATE].clonable; }
+  get serializable() { return this[STATE].serializable; }
   get slotAssignment() { return "named"; }
   get innerHTML() { return host.html(this[ID], false); }
-  set innerHTML(html) { setHtml(this, html); }
-  setHTMLUnsafe(html) { this.innerHTML = html; }
+  set innerHTML(html) { setHtml(this, html ?? ""); }
+  setHTMLUnsafe(html) { setHtml(this, html, true); }
   getHTML() { return this.innerHTML; }
   get activeElement() { const el = document.activeElement; return el && OWN.contains.call(this, el) ? el : null; }
-  get styleSheets() { return []; }
+  get styleSheets() { return sheetsIn(this); }
   get adoptedStyleSheets() { return this[STATE].sheets; }
-  set adoptedStyleSheets(sheets) { this[STATE].sheets = [...sheets]; setShadowSheets(this, this[STATE].sheets); }
+  set adoptedStyleSheets(sheets) { setTreeSheets(this, needSheets(sheets)); }
   elementFromPoint(x, y) { return document.elementFromPoint(x, y); }
   elementsFromPoint(x, y) { return document.elementsFromPoint(x, y); }
   getSelection() { return document.getSelection(); }
 }
 expose({ Node, CharacterData, Text, CDATASection, Comment, ProcessingInstruction, DocumentFragment, ShadowRoot });
 
-// === Attributes ===
+// === Shadow trees ===
+const treeOf = (el, id, state) => {
+  const root = Object.create(ShadowRoot.prototype);
+  Object.assign(root, { [ID]: id, [KIND]: 11, [NAME]: "", [SPACE]: "" });
+  hide(root, { [SHADOW_HOST]: el, [STATE]: { sheets: [], ...state } });
+  nodes.set(id, root);
+  hide(el, { [SHADOW]: root });
+  lookAtSlots(root);
+  return root;
+};
+/** Shows scripts the shadow trees that are written in the HTML. */
+const findTrees = () => {
+  for (const id of host.new_trees()) {
+    const has = (name) => (host.attr(id, name) ?? null) !== null;
+    treeOf(wrap(host.parent(id)), id, {
+      mode: host.attr(id, "shadowrootmode"), isWritten: true, delegatesFocus: has("shadowrootdelegatesfocus"),
+      clonable: has("shadowrootclonable"), serializable: has("shadowrootserializable"),
+    });
+  }
+};
+
 // === Slots ===
 const slotsIn = (root) => wrapAll(host.slots(root[ID]));
 const nodesFor = (slot) => wrapAll(host.content(slot[ID]));
@@ -764,7 +788,7 @@ class Element extends Node {
   get outerHTML() { return host.html(this[ID], true); }
   set outerHTML(html) { OWN.replaceWith.call(this, fragmentOf(html)); }
   getHTML() { return this.innerHTML; }
-  setHTMLUnsafe(html) { this.innerHTML = html; }
+  setHTMLUnsafe(html) { setHtml(this, html, true); }
   insertAdjacentElement(where, el) {
     const place = String(where).toLowerCase();
     if (place === "beforebegin") OWN.before.call(this, el);
@@ -788,15 +812,19 @@ class Element extends Node {
     return wrap(found);
   }
   attachShadow(options = {}) {
-    if (this[SHADOW]) throw new DOMException("This element already has a shadow tree", "NotSupportedError");
-    const id = host.create_shadow(this[ID]);
-    const root = Object.create(ShadowRoot.prototype);
-    Object.assign(root, { [ID]: id, [KIND]: 11, [NAME]: "", [SPACE]: "" });
-    hide(root, { [SHADOW_HOST]: this, [STATE]: { mode: options.mode ?? "open", delegatesFocus: !!options.delegatesFocus, sheets: [] } });
-    nodes.set(id, root);
-    hide(this, { [SHADOW]: root });
-    lookAtSlots(root);
-    return root;
+    const mode = options.mode ?? "open", old = this[SHADOW];
+    if (old) {
+      // One that was only written in the HTML makes room once.
+      if (!old[STATE].isWritten || old.mode !== mode) throw new DOMException("This element already has a shadow tree", "NotSupportedError");
+      old[STATE].isWritten = false;
+      setHtml(old, "");
+      return old;
+    }
+    const id = host.create_shadow(this[ID]), state = { mode, isWritten: false };
+    for (const name of ["delegatesFocus", "clonable", "serializable"]) state[name] = !!options[name];
+    // Copies are found by what they say, like the ones in the HTML.
+    if (state.clonable) for (const name in state) if (state[name]) host.set_attr(id, `shadowroot${name.toLowerCase()}`, name === "mode" ? mode : "");
+    return treeOf(this, id, state);
   }
   get shadowRoot() { return this[SHADOW]?.mode === "open" ? this[SHADOW] : null; }
   get assignedSlot() { const root = this.parentNode?.shadowRoot; return root ? wrap(host.place(root[ID], this[ID])) : null; }

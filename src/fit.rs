@@ -17,9 +17,10 @@ use style::values::specified::FlexWrap;
 use style::values::specified::box_::{DisplayInside, Overflow};
 
 use crate::cell_font::{CELL_H, CELL_W};
-use crate::dom::{attr, is_frame, is_picture, tag};
+use crate::dom::{around, attr, is_frame, is_picture, tag};
 use crate::page::lay_out;
 use crate::paint::{Sight, border_box, look, measure};
+use crate::slots;
 
 /// Says what has changed about an element, in one word for each of [`WORDS`]. The styles in `page.rs`
 /// use it.
@@ -198,6 +199,7 @@ impl Fitted {
         for wide in all {
             round.mark(wide);
         }
+        round.mark_components();
         let mut next = round.next;
         next.retain(|id, marks| self.marks.get(id) != Some(marks) && *marks != Marks::default());
         for (id, marks) in &next {
@@ -366,6 +368,24 @@ impl<'a> Round<'a> {
     fn add(&mut self, id: NodeId, words: u16) {
         let marks = self.marks(id);
         self.next.entry(id).or_insert(marks).words |= words;
+    }
+
+    /// Lines also have to wrap in components, which the styles for what is around them do not reach.
+    fn mark_components(&mut self) {
+        for tree in slots::trees(self.doc) {
+            let wraps = |node: &Node| {
+                let marks = self.next.get(&node.id);
+                marks.is_some_and(|marks| marks.words & (TEXT | TIGHT) != 0)
+            };
+            if around(self.doc, tree).any(wraps) {
+                let children = self.doc.get_node(tree).map(|tree| tree.children.clone());
+                for id in children.into_iter().flatten() {
+                    if self.doc.get_node(id).is_some_and(Node::is_element) {
+                        self.add(id, TEXT);
+                    }
+                }
+            }
+        }
     }
 
     /// Splits a grid into parts below each other if it is a table. Tells whether it is one.

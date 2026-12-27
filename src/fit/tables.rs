@@ -11,7 +11,7 @@ use style::values::specified::box_::DisplayInside;
 
 use super::{BREAK, LEAST_CELLS, NARROW, Parts, Round, TABLE, TIGHT, Wide};
 use crate::cell_font::{CELL_W, char_width};
-use crate::dom::{self, inside, tag};
+use crate::dom::{shown_around, shown_inside, shown_text, tag};
 
 /// Words are only broken if they take up more of the room than this, and are longer than this.
 const LONG_WORD: f64 = 1.0 / 3.0;
@@ -239,23 +239,25 @@ fn is_layout(doc: &BaseDocument, table: &Node) -> bool {
     else {
         return false;
     };
-    let has_title = |cell: &Node| inside(doc, cell.id).any(|node| HEADINGS.contains(&tag(node)));
+    let has_title =
+        |cell: &Node| shown_inside(doc, cell.id).any(|node| HEADINGS.contains(&tag(node)));
     let cells = data.cells.iter().filter(|cell| cell.copy_of.is_none());
     let mut cells = cells.filter_map(|cell| doc.get_node(cell.node_id));
-    cells.any(|cell| has_title(cell) || cell.text_content().len() > LONG_TEXT)
+    cells.any(|cell| has_title(cell) || shown_text(doc, cell.id).len() > LONG_TEXT)
 }
 
 /// Whether a table has names for its rows in the first column.
 fn has_names(doc: &BaseDocument, table: &Node) -> bool {
     let cells = first_column(doc, table);
-    let has_table = |cell: &&Node| inside(doc, cell.id).any(|node| node.flags.is_table_root());
+    let has_table =
+        |cell: &&Node| shown_inside(doc, cell.id).any(|node| node.flags.is_table_root());
     cells.len() > 1 && !cells.iter().any(has_table)
 }
 
 /// Whether the first column of a table only counts its rows, below a title for that.
 fn has_numbers(doc: &BaseDocument, table: &Node) -> bool {
     let cells = first_column(doc, table);
-    let mut texts = cells.iter().skip(1).map(|cell| cell.text_content());
+    let mut texts = cells.iter().skip(1).map(|cell| shown_text(doc, cell.id));
     let is_number = |text: &str| {
         text.contains(|c: char| c.is_ascii_digit()) && !text.contains(char::is_alphabetic)
     };
@@ -264,9 +266,9 @@ fn has_numbers(doc: &BaseDocument, table: &Node) -> bool {
 
 /// Whether there is a word in a cell that is wider than this, but not only in another table there.
 fn has_long_word(doc: &BaseDocument, id: NodeId, limit: f64) -> bool {
-    let texts = inside(doc, id).filter_map(|node| {
+    let texts = shown_inside(doc, id).filter_map(|node| {
         let text = node.element_data()?.inline_layout_data.as_ref()?;
-        let mut boxes = dom::around(doc, node.id).take_while(|around| around.id != id);
+        let mut boxes = shown_around(doc, node.id).take_while(|around| around.id != id);
         let is_own = node.id == id || !(is_part(node) || boxes.any(is_part));
         (node.flags.is_inline_root() && is_own).then_some(&text.text)
     });

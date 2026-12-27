@@ -131,12 +131,13 @@ const WORDS: [&str; 8] = [
 
 /// What the shadow trees of components have in them. The names of the elements get the number of the component.
 const SHADOWS: [&str; 7] = [
-    "<slot id=eN0></slot>",
+    "<style>.a { float: left } :host(.b) { display: flex } ::slotted(.a) { width: 50% }</style><slot id=eN0></slot>",
     "<b id=eN1>only this</b>",
     "one <slot id=eN0 name=s>two <i>three</i></slot><p id=eN1 class=a><slot id=eN2>four</slot></p>",
     "<div id=eN1 style='display: flex'><slot id=eN0></slot><b class=c id=eN2><slot name=s></slot></b></div>",
     "<table><tr><td id=eN1><slot id=eN0></slot><td id=eN2><slot name=s>five</slot></table>",
-    "<slot id=eN0 name=s></slot><div id=eN1 class=d><slot id=eN2></slot><u>six</u></div>",
+    "<style>.d + * { clear: both } :host > .a { display: inline } ::slotted(:first-child) { margin: 16px }</style>\
+     <slot id=eN0 name=s></slot><div id=eN1 class=d><slot id=eN2></slot><u>six</u></div>",
     "<div id=eN1><ocelot-shadow style='display: contents'>in <b id=eN2><slot></slot></b></ocelot-shadow><slot id=eN0></slot></div>",
 ];
 
@@ -428,8 +429,7 @@ fn lay_out(doc: &mut BaseDocument, slots: &mut Slots) {
     // The parser moves some of them out of tables, but a component only has one.
     let mut hosts = std::collections::HashSet::new();
     roots.retain(|id| hosts.insert(doc.get_node(*id).unwrap().parent));
-    let shadows = doc.query_selector_all(SHADOW).unwrap();
-    slots.fill(doc, roots.into_iter(), |id| !shadows.contains(&id));
+    slots.fill(doc, roots.into_iter(), |_| true);
     doc.resolve_at_time_origin();
 }
 

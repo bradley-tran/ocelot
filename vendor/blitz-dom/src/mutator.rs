@@ -15,8 +15,8 @@ use crate::node::{CanvasData, NodeFlags, SpecialElementData};
 use crate::stylo::DeviceChanges;
 use crate::util::ImageType;
 use crate::{
-    Attribute, BaseDocument, Document, ElementData, Node, NodeData, QualName, local_name, nsname,
-    qual_name,
+    Attribute, BaseDocument, Document, ElementData, Node, NodeData, QualName, SHADOW_ROOT, local_name,
+    nsname, qual_name,
 };
 use blitz_traits::shell::Viewport;
 use selectors::matching::ElementSelectorFlags;
@@ -173,11 +173,30 @@ impl DocumentMutator<'_> {
 
     pub fn create_element(&mut self, name: QualName, attrs: Vec<Attribute>) -> NodeId {
         let mut data = ElementData::new(name, attrs);
+        if &*data.name.local == SHADOW_ROOT {
+            data.special_data = SpecialElementData::ShadowRoot(Box::default());
+        }
+        let is_custom = data.name.ns == ns!(html) && data.name.local.contains('-');
+        if is_custom {
+            data.element_state.remove(ElementState::DEFINED);
+        }
         data.flush_style_attribute(self.doc.guard(), &self.doc.url.url_extra_data());
 
         // Stylo data is created by the style traversal (`ensure_data`): Stylo treats an
         // element having data as it having been styled.
         self.doc.create_node(NodeData::Element(Box::new(data)))
+    }
+
+    /// Notes that a script has said what a custom element does.
+    pub fn set_defined(&mut self, node_id: NodeId) {
+        let state = ElementState::DEFINED;
+        let node = &self.doc.nodes[node_id];
+        if node.is_element() && !node.element_state().contains(state) {
+            self.doc.snapshot_node_and(node_id, state, |node| {
+                node.element_state_mut().insert(state);
+                node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            });
+        }
     }
 
     pub fn deep_clone_node(&mut self, node_id: NodeId) -> NodeId {
@@ -886,7 +905,10 @@ impl DocumentMutator<'_> {
             // removal; text nodes don't count for `:first-child`/`:last-child`.
             let mut edge = [None, None];
             if flags.contains(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
-                let is_element = |id: &NodeId| self.doc.nodes[*id].is_element();
+                let is_element = |id: &NodeId| {
+                    let node = &self.doc.nodes[*id];
+                    node.is_element() && !node.is_shadow_root()
+                };
                 if !children[..changed.start].iter().any(is_element) {
                     edge[0] = children[changed.end..].iter().copied().find(is_element);
                 }
@@ -977,8 +999,10 @@ impl DocumentMutator<'_> {
         // would remove both the old and the newly-inserted entries from the
         // parent's child list, and anchor indices would be computed against a
         // child list that still contains the moved nodes.
+        let mut old_scopes = Vec::with_capacity(child_ids.len());
         for child_id in child_ids.iter().copied() {
             let child = &self.doc.nodes[child_id];
+            old_scopes.push(self.doc.scope_inside(child.parent));
             if child.contains_focus() {
                 focus_within_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
             }
@@ -1009,6 +1033,8 @@ impl DocumentMutator<'_> {
             self.maybe_record_node(old_parent_id);
         }
 
+        let new_scope = self.doc.scope_inside(Some(parent_id));
+
         let new_parent = &mut self.doc.nodes[parent_id];
         new_parent.insert_damage(ALL_DAMAGE);
         let index = insert_children_fn(new_parent, child_ids);
@@ -1020,7 +1046,7 @@ impl DocumentMutator<'_> {
             );
         }
 
-        for child_id in child_ids.iter().copied() {
+        for (child_id, old_scope) in child_ids.iter().copied().zip(old_scopes) {
             let child = &mut self.doc.nodes[child_id];
             let child_was_in_doc = child.flags.is_in_document();
             child.parent = Some(parent_id);
@@ -1044,6 +1070,8 @@ impl DocumentMutator<'_> {
                 self.process_added_subtree(child_id);
             } else if !new_parent_is_in_document && child_was_in_doc {
                 self.process_removed_subtree(child_id);
+            } else if new_parent_is_in_document && old_scope != new_scope {
+                self.doc.update_scopes(child_id);
             }
         }
 
@@ -1308,8 +1336,10 @@ impl<'doc> DocumentMutator<'doc> {
             let node = &mut doc.nodes[node_id];
             node.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
             node.insert_damage(ALL_DAMAGE);
+            doc.note_shadow_tree(node_id);
 
             // If the node has an "id" attribute, store it in the ID map.
+            let node = &mut doc.nodes[node_id];
             if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
                 doc.add_to_id_map(&id_attr, node_id);
             }
@@ -1383,6 +1413,7 @@ impl<'doc> DocumentMutator<'doc> {
             // ancestor chain, IME disable on blur of a focused input).
             doc.clear_interaction_state_for_removed_node(node_id);
 
+            doc.forget_shadow_tree(node_id);
             let node = &mut doc.nodes[node_id];
 
             // Remove any snapshot for this node to prevent stale snapshot references
@@ -1426,6 +1457,7 @@ impl<'doc> DocumentMutator<'doc> {
                 }
                 SpecialElementData::TableRoot(_) => {}
                 SpecialElementData::CopyOf(_) => {}
+                SpecialElementData::ShadowRoot(_) => {}
                 SpecialElementData::TextInput(_) => {}
                 SpecialElementData::CheckboxInput(_) => {}
                 #[cfg(feature = "file-input")]
@@ -1529,22 +1561,21 @@ impl<'doc> DocumentMutator<'doc> {
         };
         // An icon link never holds a stylesheet, and a stylesheet link holds none
         // until its fetch has completed.
-        let stylesheet = match element.special_data.take() {
-            SpecialElementData::Stylesheet(stylesheet) => stylesheet,
+        match element.special_data.take() {
+            SpecialElementData::Stylesheet(_) => {}
             other => {
                 element.special_data = other;
                 return;
             }
-        };
+        }
 
-        let guard = self.doc.guard.read();
-        self.doc.stylist.remove_stylesheet(stylesheet, &guard);
-        self.doc
-            .stylist
-            .force_stylesheet_origins_dirty(Origin::Author.into());
-
-        self.doc.nodes_to_stylesheet.remove(&node_id);
-        self.doc.stylesheet_generation += 1;
+        let is_scoped = self.doc.is_scoped(node_id);
+        self.doc.remove_stylesheet_of_node(node_id);
+        if !is_scoped {
+            self.doc
+                .stylist
+                .force_stylesheet_origins_dirty(Origin::Author.into());
+        }
     }
 
     /// Load another version of the image of an `<img>` if it should use another one now.

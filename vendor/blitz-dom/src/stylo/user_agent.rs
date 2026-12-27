@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use crate::DEFAULT_CSS;
+use crate::{DEFAULT_CSS, SHADOW_ROOT};
 use crate::url::DocumentUrl;
 use style::media_queries::MediaList;
 use style::servo_arc::Arc as ServoArc;
@@ -38,12 +38,14 @@ impl UserAgentStylesheet {
         Self(DocumentStyleSheet(ServoArc::new(data)))
     }
 
-    /// The default user-agent stylesheet ([`DEFAULT_CSS`] and the style of anonymous tables),
+    /// The default user-agent stylesheet ([`DEFAULT_CSS`] and the styles of anonymous tables
+    /// and shadow trees),
     /// parsed once.
     pub fn default_sheet() -> Self {
         static SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
             const ANONYMOUS_TABLE: &str = "*|*::-servo-anonymous-table { display: table }";
-            UserAgentStylesheet::parse(&format!("{DEFAULT_CSS}\n{ANONYMOUS_TABLE}"))
+            let shadow_root = format!("{SHADOW_ROOT} {{ display: contents }}");
+            UserAgentStylesheet::parse(&format!("{DEFAULT_CSS}\n{ANONYMOUS_TABLE}\n{shadow_root}"))
         });
         SHEET.clone()
     }

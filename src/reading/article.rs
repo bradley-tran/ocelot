@@ -14,7 +14,8 @@ use url::Url;
 
 use super::names::{self, Source, Word};
 use crate::dom::{
-    attr, is_described, is_frame, is_picture, is_shown, plain_text, shown_around, tag,
+    attr, is_described, is_frame, is_picture, is_shown, plain_text, shown_around, shown_inside,
+    shown_text, tag,
 };
 use crate::forms::Control;
 use crate::paint::{Sight, look};
@@ -339,7 +340,9 @@ impl<'a> Finder<'a> {
         let can_be_name = (SHORTEST_NAME..=self.longest_name).contains(&all.text);
         if (can_be_name || level.is_some())
             && !self.titles.is_empty()
-            && self.titles.contains(&letters(&plain_text(node)))
+            && self
+                .titles
+                .contains(&letters(&shown_text(self.doc, node.id)))
         {
             self.titled.insert(node.id);
             self.named.extend(can_be_name.then_some(node));
@@ -461,7 +464,7 @@ impl<'a> Finder<'a> {
 
     /// Where a heading leads if it is a link.
     fn goal(&self, heading: &Node) -> Option<Url> {
-        let inside = crate::dom::inside(self.doc, heading.id);
+        let inside = shown_inside(self.doc, heading.id);
         let around = shown_around(self.doc, heading.id);
         let mut links = inside.chain(around).filter(|node| tag(node) == "a");
         let link = links.find_map(|node| attr(node, "href"))?;
@@ -630,7 +633,7 @@ impl<'a> Finder<'a> {
 
     /// Whether there is a list in an element with a mark for each of its items, which menus do not have.
     fn has_list(&self, node: &Node) -> bool {
-        crate::dom::inside(self.doc, node.id).any(|node| {
+        shown_inside(self.doc, node.id).any(|node| {
             let data = node
                 .element_data()
                 .and_then(|it| it.list_item_data.as_ref());

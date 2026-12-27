@@ -132,73 +132,49 @@ const ruleAt = (sheet, index) => {
 const sheetOf = (el) => hide(Object.create(CSSStyleSheet.prototype), { [STATE]: { owner: el, rules: [], users: new Map(), media: "" } });
 expose({ StyleSheet, CSSStyleSheet, CSSRule, CSSGroupingRule, CSSRuleList, ...ruleClasses, StyleSheetList: emptyClass("StyleSheetList"), MediaList: emptyClass("MediaList") });
 
-const SLOTTED_STYLE = /(^|[{},;])\s*([^{},;]*?)::slotted\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/g;
-/** Makes styles only apply inside one kind of shadow tree, which they are not aware of. */
-const scoped = (text, name) => {
-  text = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/@(import|charset)[^;]*;/g, "");
-  // The end is always true. It is there because a selector without `&` would only be about what is inside.
-  const owner = `[ocelot-host~="${name}"]:where(&, *)`;
-  text = text.replace(/:host-context\(([^()]*)\)/g, `:is($1) ${owner}`).replace(/:host\(((?:[^()]|\([^()]*\))*)\)/g, `:is($1)${owner}`).replace(/:host\b/g, owner);
-  // This is about what is in the component, which is not in its shadow tree here.
-  text = text.replace(SLOTTED_STYLE, (all, start, slot, what) => {
-    const place = /\[\s*name\s*=\s*["']?([^"'\]]+)["']?\s*\]/.exec(slot)?.[1];
-    const isPart = place ? `[slot="${place}"]` : /^slot:not\(\[name\]\)$/.test(slot) ? ":not([slot])" : "";
-    return `${start}${owner} > :is(${what})${isPart}:not(ocelot-shadow)`;
-  });
-  return `[ocelot-shadow~="${name}"] {\n${text}\n}`;
+const sheetsIn = (tree) => {
+  const sheets = wrapAll(host.find_all(tree[ID], "style,link") ?? []).map((el) => el.sheet).filter(Boolean);
+  return Object.assign(sheets, { item: (index) => sheets[index] ?? null });
 };
-const shadowStyles = new Map();
-/** Shows styles in a shadow tree. Many components of the same kind share them. */
-const addShadowStyle = (root, text) => {
-  if (!text.trim()) return;
-  let known = shadowStyles.get(text);
-  if (!known) {
-    known = { name: `s${shadowStyles.size + 1}` };
-    shadowStyles.set(text, known);
-    const el = makeElement("style");
-    host.set_text(el[ID], scoped(text, known.name));
-    host.hide(el[ID]);
-    host.insert((document.head ?? document.documentElement)[ID], [el[ID]], 0);
-  }
-  for (const [id, mark] of [[root[ID], "ocelot-shadow"], [root[SHADOW_HOST][ID], "ocelot-host"]]) {
-    const names = (host.attr(id, mark) ?? "").split(" ");
-    if (!names.includes(known.name)) host.set_attr(id, mark, [...names, known.name].join(" ").trim());
-  }
-};
-const setShadowSheets = (root, sheets) => {
+let sheetCount = 0;
+/** Gives a shadow tree stylesheets that scripts have made. */
+const setTreeSheets = (root, sheets) => {
+  for (const old of root[STATE].sheets) old[STATE].users.delete(root);
   for (const sheet of sheets) {
-    sheet[STATE].users.set(root, true);
-    addShadowStyle(root, sheet[STATE].rules.join("\n"));
+    const state = sheet[STATE];
+    if (!state.number) {
+      state.number = ++sheetCount;
+      host.fill_sheet(state.number, textOfSheet(sheet));
+    }
+    state.users.set(root, null);
   }
+  root[STATE].sheets = sheets;
+  host.adopt(root[ID], sheets.map((sheet) => sheet[STATE].number));
 };
-/** Limits a style element to the shadow tree that it is in. */
-const scopeStyle = (el) => {
-  const root = el.getRootNode();
-  if (!root[SHADOW_HOST]) return;
-  const text = host.text(el[ID]);
-  addShadowStyle(root, text);
-  // What is left has no effect, but the script that made it still finds it.
-  host.set_text(el[ID], "");
+const textOfSheet = ({ [STATE]: { rules, isOff } }) => (isOff ? "" : rules.join("\n"));
+const needSheets = (sheets) => {
+  sheets = [...sheets];
+  if (!sheets.every((sheet) => sheet instanceof CSSStyleSheet)) throw new TypeError("This is not a stylesheet");
+  return sheets;
 };
 /** Puts what a script has made into the page. */
 const showSheet = (sheet) => {
-  const { rules, users, isOff } = sheet[STATE];
-  const text = isOff ? "" : rules.join("\n");
+  const { number, users } = sheet[STATE], text = textOfSheet(sheet);
+  if (number) host.fill_sheet(number, text);
   for (const [user, el] of users) {
     if (user === document) host.set_text(el[ID], text);
-    else addShadowStyle(user, text);
+    else host.adopt(user[ID], user[STATE].sheets.map((sheet) => sheet[STATE].number));
   }
 };
 let adopted = [];
 const adopt = (sheets) => {
-  sheets = [...sheets];
+  sheets = needSheets(sheets);
   for (const sheet of adopted) {
     if (sheets.includes(sheet)) continue;
     host.remove(sheet[STATE].users.get(document)[ID]);
     sheet[STATE].users.delete(document);
   }
   for (const sheet of sheets) {
-    if (!(sheet instanceof CSSStyleSheet)) throw new TypeError("This is not a stylesheet");
     if (sheet[STATE].users.has(document)) continue;
     const el = makeElement("style");
     sheet[STATE].users.set(document, el);

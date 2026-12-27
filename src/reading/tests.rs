@@ -560,3 +560,35 @@ fn links_and_fields_still_work() {
     assert_eq!(page.painting.anchors["part"], below);
     assert!(row < below && !page.painting.actions.is_empty());
 }
+
+#[test]
+fn components_can_hold_everything_in_an_article() {
+    let component = |tree: &str, content: &str| {
+        format!("<x-a><template shadowrootmode=open>{tree}</template>{content}</x-a>")
+    };
+    let page = |heading: &str, text: &str| {
+        format!(
+            "<title>The margay - Cats of the world</title><nav><a href=/>Home</a></nav>{heading}{text}"
+        )
+    };
+    // So little text is only an article if there is a heading that says what the page is called.
+    let text = format!("<p>{TEXT}</p>").repeat(2);
+    let heading = component(
+        "<style>h1 { color: red }</style><h1><slot></slot></h1>",
+        "The margay",
+    );
+    let shown = lines(&read(&page(&heading, &text), 60));
+    assert_eq!(shown[0], "The margay");
+    assert_eq!(
+        shown[1..],
+        lines(&read(&page("<h1>The margay</h1>", &text), 60))[1..]
+    );
+
+    // Links in a list are no menu.
+    let list = "<ul><li><a href=/1>One source</a></li><li><a href=/2>Other source</a></li></ul>";
+    let list = component("<div><slot></slot></div>", list);
+    assert_eq!(
+        extra(&article("", &list, "")),
+        "• One source • Other source"
+    );
+}

@@ -322,7 +322,7 @@ impl BaseDocument {
         let Some(sheet) = self.nodes_to_stylesheet.get(&node_id) else {
             return false;
         };
-        if sheet.0.set_disabled(disabled) {
+        if sheet.0.set_disabled(disabled) && !self.shadow_roots.note_change(node_id) {
             self.stylist
                 .force_stylesheet_origins_dirty(OriginSet::all());
         }
@@ -449,6 +449,7 @@ impl BaseDocument {
         rule: &str,
         index: usize,
     ) -> Result<usize, CssomError> {
+        self.stop_sharing_stylesheet(node_id);
         let sheet = self
             .nodes_to_stylesheet
             .get(&node_id)
@@ -533,8 +534,10 @@ impl BaseDocument {
             ),
         };
         let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-        self.stylist
-            .rule_changed(&sheet, &new_rule, &guard, change_kind, &ancestor_refs);
+        if !self.shadow_roots.note_change(node_id) {
+            self.stylist
+                .rule_changed(&sheet, &new_rule, &guard, change_kind, &ancestor_refs);
+        }
         Ok(index)
     }
 
@@ -547,6 +550,7 @@ impl BaseDocument {
         path: &[usize],
         index: usize,
     ) -> Result<(), CssomError> {
+        self.stop_sharing_stylesheet(node_id);
         let sheet = self
             .nodes_to_stylesheet
             .get(&node_id)
@@ -585,8 +589,10 @@ impl BaseDocument {
 
         let guard = lock.read();
         let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-        self.stylist
-            .rule_changed(&sheet, &removed_rule, &guard, change_kind, &ancestor_refs);
+        if !self.shadow_roots.note_change(node_id) {
+            self.stylist
+                .rule_changed(&sheet, &removed_rule, &guard, change_kind, &ancestor_refs);
+        }
         Ok(())
     }
 
@@ -724,6 +730,7 @@ impl BaseDocument {
         value: &str,
         important: bool,
     ) -> Result<(), CssomError> {
+        self.stop_sharing_stylesheet(node_id);
         if value.trim().is_empty() {
             self.stylesheet_rule_style_remove_property(node_id, path, property)?;
             return Ok(());
@@ -787,8 +794,10 @@ impl BaseDocument {
 
         let guard = lock.read();
         let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-        self.stylist
-            .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
+        if !self.shadow_roots.note_change(node_id) {
+            self.stylist
+                .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
+        }
         Ok(())
     }
 
@@ -801,6 +810,7 @@ impl BaseDocument {
         path: &[usize],
         property: &str,
     ) -> Result<String, CssomError> {
+        self.stop_sharing_stylesheet(node_id);
         let (sheet, ancestors, rule, target) = self
             .rule_declaration_target_mut(node_id, path)
             .ok_or(CssomError::NotFound)?;
@@ -841,8 +851,10 @@ impl BaseDocument {
 
         let guard = lock.read();
         let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-        self.stylist
-            .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
+        if !self.shadow_roots.note_change(node_id) {
+            self.stylist
+                .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
+        }
         Ok(removed_value)
     }
 
@@ -855,6 +867,7 @@ impl BaseDocument {
         path: &[usize],
         selectors: &str,
     ) -> Result<(), CssomError> {
+        self.stop_sharing_stylesheet(node_id);
         let sheet = self
             .nodes_to_stylesheet
             .get(&node_id)
@@ -913,13 +926,15 @@ impl BaseDocument {
         let guard = lock.read();
         let rule = CssRule::Style(style_rule);
         let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-        self.stylist.rule_changed(
-            &sheet,
-            &rule,
-            &guard,
-            RuleChangeKind::Generic,
-            &ancestor_refs,
-        );
+        if !self.shadow_roots.note_change(node_id) {
+            self.stylist.rule_changed(
+                &sheet,
+                &rule,
+                &guard,
+                RuleChangeKind::Generic,
+                &ancestor_refs,
+            );
+        }
         Ok(())
     }
 
@@ -931,6 +946,7 @@ impl BaseDocument {
         path: &[usize],
         css: &str,
     ) -> Result<(), CssomError> {
+        self.stop_sharing_stylesheet(node_id);
         let (sheet, ancestors, rule, target) = self
             .rule_declaration_target_mut(node_id, path)
             .ok_or(CssomError::NotFound)?;
@@ -955,8 +971,10 @@ impl BaseDocument {
             CssRuleType::PositionTry => RuleChangeKind::PositionTryDeclarations,
             _ => RuleChangeKind::StyleRuleDeclarations,
         };
-        self.stylist
-            .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
+        if !self.shadow_roots.note_change(node_id) {
+            self.stylist
+                .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
+        }
         Ok(())
     }
 }

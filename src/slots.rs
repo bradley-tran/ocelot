@@ -5,12 +5,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use blitz_dom::{BaseDocument, LocalName, Node, NodeData, NodeId, QualName, ShadowTree, ns};
+use blitz_dom::{
+    BaseDocument, LocalName, Node, NodeData, NodeId, QualName, SHADOW_ROOT, ShadowTree, ns,
+};
 
 use crate::dom::{around, attr, tag};
 
-/// Holds what a component shows in place of its own content. Blitz has no such shadow trees.
-pub const SHADOW: &str = "ocelot-shadow";
+/// Holds what a component shows in place of its own content.
+pub const SHADOW: &str = SHADOW_ROOT;
 /// Marks what a component does not show. The styles in `page.rs` use it.
 const UNPLACED: &str = "ocelot-unplaced";
 
@@ -70,6 +72,13 @@ impl Slots {
     }
 }
 
+/// All shadow trees that there are, also those that are not a part of the page.
+pub fn trees(doc: &BaseDocument) -> Vec<NodeId> {
+    let nodes = doc.tree().iter();
+    let trees = nodes.filter(|(_, node)| node.is_shadow_root());
+    trees.map(|(id, _)| id).collect()
+}
+
 /// The slots of a shadow tree. The trees of components in it have their own.
 pub fn slots(doc: &BaseDocument, root: NodeId) -> Vec<NodeId> {
     let (mut slots, mut rest) = (Vec::new(), vec![root]);
@@ -105,6 +114,7 @@ pub fn places(
     let places = children.filter(|id| is_seen(**id)).filter_map(|id| {
         let node = doc.get_node(*id)?;
         let name = match &node.data {
+            NodeData::Element(_) if tag(node) == SHADOW => return None,
             NodeData::Element(_) => attr(node, "slot").unwrap_or_default(),
             NodeData::Text(_) => "",
             _ => return None,

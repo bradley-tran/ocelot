@@ -22,7 +22,7 @@ use style::shared_lock::Locked;
 use style::values::specified::box_::{DisplayInside, Overflow};
 
 use crate::cell_font::{CELL_H, CELL_W};
-use crate::dom::{around, inside, is_frame, is_picture, tag};
+use crate::dom::{is_frame, is_picture, shown_around, shown_inside, tag};
 use crate::fit::Fitted;
 use crate::forms::Control;
 use crate::page::lay_out;
@@ -447,7 +447,7 @@ impl Unfolded {
                 let style = node.primary_styles();
                 style.is_some_and(|style| style.clone_display().inside() == DisplayInside::Grid)
             };
-            if let Some(grid) = around(doc, node.id).find(is_grid)
+            if let Some(grid) = shown_around(doc, node.id).find(is_grid)
                 && let Some(opened) = self.opened.get_mut(&grid.id)
                 && !opened.has_rows
             {
@@ -501,7 +501,7 @@ impl Unfolded {
                     && both.height() >= CELL_H / 2.0
                     && !covering.contains(area)
                     && node.id != *id
-                    && !around(doc, node.id).any(|around| around.id == *id)
+                    && !shown_around(doc, node.id).any(|around| around.id == *id)
                 {
                     covering.insert(*area);
                 }
@@ -641,7 +641,7 @@ fn has_more(doc: &BaseDocument, area: &Node) -> bool {
     let start = if is_reversed(area) { f64::MIN } else { 0.0 };
     let end = f64::from(size.height) + CELL_H / 4.0;
     let room = Rect::new(0.0, start, size.width.into(), f64::MAX);
-    inside(doc, area.id).any(|node| {
+    shown_inside(doc, area.id).any(|node| {
         let Some(style) = node.primary_styles() else {
             return false;
         };

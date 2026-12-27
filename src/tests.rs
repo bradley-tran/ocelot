@@ -15,10 +15,12 @@ use crate::paint::Action;
 use crate::storage::Sites;
 use crate::unfold::{FrameRows, Unfolded};
 
+mod components;
 mod frames;
 mod media;
 mod order;
 mod pictures;
+mod scopes;
 mod updates;
 mod vector;
 mod wide;
@@ -738,6 +740,44 @@ fn boxes_that_float_can_have_labels() {
         i { position: absolute; left: 16px; top: 16px }</style>
         <div><b>map</b><i>label</i></div>";
     assert_eq!(lines(html, 20), ["map", "  label"]);
+}
+
+#[test]
+fn texts_of_styles_can_be_anywhere_in_a_line() {
+    let style = "<style>b::before { content: '<' } b::after { content: '>' } .c { display: contents }</style>";
+    for html in [
+        "<p>a <b>text</b>",
+        "<p>a <a href=/><b>text</b></a>",
+        "<p>a <a href=/><i><u><b>text</b></u></i></a>",
+        "<p>a <u class=c><u class=c><b>text</b></u></u>",
+        "<p>a <u class=c><i><b>text</b></i></u>",
+        "<p>a <u style='display:inline-block'><i><b>text</b></i></u>",
+    ] {
+        assert_eq!(lines(&format!("{style}{html}"), 40), ["a <text>"], "{html}");
+    }
+}
+
+#[test]
+fn boxes_with_a_layer_are_above_others() {
+    // Buttons often have their background in a box that comes before the text.
+    for (outer, inner) in [
+        ("display: inline-flex", "z-index: 0"),
+        ("display: inline-grid", "z-index: 0"),
+        ("display: inline-block", "opacity: 0.9"),
+        ("display: inline-block", "transform: translateX(0)"),
+        ("display: inline-block", "position: relative"),
+    ] {
+        let html = format!(
+            "<style>a {{ {outer}; position: relative }} i {{ position: absolute; inset: 0; background: red }}
+            b {{ display: block; {inner} }}</style><a><i></i><span><b>go</b></span></a><a><i></i><b>on</b></a>"
+        );
+        let shown = if inner.starts_with('z') {
+            "  on"
+        } else {
+            "goon"
+        };
+        assert_eq!(lines(&html, 20), [shown], "{inner}");
+    }
 }
 
 #[test]

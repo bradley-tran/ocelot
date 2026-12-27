@@ -65,6 +65,10 @@ bitflags! {
         /// Ocelot: whether this box or one inside it got another place or size, which matters for
         /// `resolve_transforms`. Boxes change without damage if the ones around them do.
         const HAS_NEW_PLACES = 0b00010000;
+        /// Ocelot: whether the node has a shadow tree, or had one
+        const IS_SHADOW_HOST = 0b00100000;
+        /// Ocelot: whether the node is in a shadow tree, while it is in the document
+        const IS_IN_SHADOW_TREE = 0b01000000;
     }
 }
 
@@ -671,9 +675,8 @@ impl Node {
     /// This propagates the dirty flag up the tree so that the style traversal
     /// knows to visit the subtree containing this node.
     pub fn mark_ancestors_dirty(&self) {
-        let mut current_id = self.parent;
-        while let Some(parent_id) = current_id {
-            let parent = &self.tree()[parent_id];
+        let mut current = self.styled_parent();
+        while let Some(parent) = current {
             // If this ancestor already has dirty_descendants set, we can stop
             // because all further ancestors must also have it set
             if let Some(flag) = parent.dirty_descendants_flag() {
@@ -681,7 +684,7 @@ impl Node {
                     break;
                 }
             }
-            current_id = parent.parent;
+            current = parent.styled_parent();
         }
     }
 

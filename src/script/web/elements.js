@@ -97,7 +97,10 @@ class HTMLElement extends Element {
     // This is either called to make an element, or to improve one that is already there.
     let el = upgrading.at(-1);
     if (el?.[DEFINITION] === definition) upgrading.pop();
-    else el = hide(makeElement(definition.name), { [DEFINITION]: definition });
+    else {
+      el = hide(makeElement(definition.name), { [DEFINITION]: definition });
+      host.set_defined(el[ID]);
+    }
     return Object.setPrototypeOf(el, new.target.prototype);
   }
   get innerText() { return host.inner_text(this[ID]); }
@@ -415,7 +418,14 @@ reflect(elementKind("HTMLSourceElement", "source"), "text", "type srcset sizes m
 reflect(classes.get("source"), "url", "src");
 reflect(classes.get("source"), "number", "width height");
 hide(elementKind("HTMLTitleElement", "title").prototype, { get text() { return this.textContent; }, set text(value) { this.textContent = value; } });
-hide(elementKind("HTMLTemplateElement", "template").prototype, { get content() { return wrap(host.contents(this[ID])); } });
+const HTMLTemplateElement = elementKind("HTMLTemplateElement", "template");
+hide(HTMLTemplateElement.prototype, { get content() { return wrap(host.contents(this[ID])); } });
+reflect(HTMLTemplateElement, "flag", "shadowRootDelegatesFocus shadowRootClonable shadowRootSerializable");
+Object.defineProperty(HTMLTemplateElement.prototype, "shadowRootMode", {
+  configurable: true, enumerable: true,
+  get() { const mode = this.getAttribute("shadowrootmode")?.toLowerCase(); return mode === "open" || mode === "closed" ? mode : ""; },
+  set(mode) { this.setAttribute("shadowrootmode", mode); },
+});
 reflect(elementKind("HTMLObjectElement", "object"), "text", "type name width height");
 reflect(classes.get("object"), "url", "data");
 reflect(elementKind("HTMLEmbedElement", "embed"), "text", "type width height");
@@ -634,7 +644,7 @@ const loadPart = (el) => {
       if (url !== null && (usesPictures || /^(blob|data):/.test(url))) { el[HAS_LOADED] = false; return loadPicture(el, url); }
       url = null;
     }
-  } else if (name === "style") scopeStyle(el);
+  }
   el[HAS_LOADED] = false;
   const state = url === null ? 2 : host.part_state(url);
   if (state >= 2) { later(() => partDone(el, state === 2)); return; }

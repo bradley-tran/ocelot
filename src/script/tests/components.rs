@@ -212,6 +212,295 @@ fn components_have_styles_for_what_is_in_their_slots() {
     );
 }
 
+/// A shadow tree that comes with the HTML.
+fn tree(html: &str) -> String {
+    format!("<template shadowrootmode=open>{html}</template>")
+}
+
+#[test]
+fn scripts_find_the_trees_in_the_html() {
+    let html = format!(
+        "<body style='margin:0'><x-a id=a>{}content</x-a>
+        <div id=closed><template shadowrootmode=closed shadowrootdelegatesfocus shadowrootclonable shadowrootserializable>secret</template></div>
+        <x-b id=b><template shadowrootmode=closed><i>kept</i></template></x-b><x-c id=c>{}</x-c><script>
+        const {{ shadowRoot: root }} = a;
+        console.log(root.mode, root.host === a, root.innerHTML, '|', a.innerHTML, a.childNodes.length, a.firstChild.data);
+        console.log(root instanceof ShadowRoot, root.delegatesFocus, root.clonable, root.serializable, root.querySelector('slot').assignedNodes().length);
+        console.log(document.querySelectorAll('b, template, ocelot-shadow').length, root.firstChild.getRootNode() === root);
+        console.log(document.getElementById('closed').shadowRoot);
+        customElements.define('x-b', class extends HTMLElement {{
+            constructor() {{
+                super(); const inner = this.attachInternals().shadowRoot;
+                console.log(inner.mode, inner.innerHTML, this.shadowRoot);
+            }}
+        }});
+        customElements.define('x-c', class extends HTMLElement {{
+            constructor() {{
+                super(); const old = this.shadowRoot;
+                try {{ this.attachShadow({{ mode: 'closed' }}); }} catch (e) {{ console.log(e.name); }}
+                const root = this.attachShadow({{ mode: 'open' }});
+                console.log(root === old, root.innerHTML === ''); root.innerHTML = '<u>made</u>';
+                try {{ this.attachShadow({{ mode: 'open' }}); }} catch (e) {{ console.log(e.name); }}
+            }}
+        }});
+        </script>",
+        tree("<b>tree</b><slot></slot>"),
+        tree("written")
+    );
+    let page = Running::start(&html);
+    assert_eq!(
+        page.log,
+        [
+            "open true <b>tree</b><slot></slot> | content 1 content",
+            "true false false false 1",
+            "0 true",
+            "null",
+            "closed <i>kept</i> null",
+            "NotSupportedError",
+            "true true",
+            "NotSupportedError",
+        ]
+        .map(|line| format!("log: {line}"))
+    );
+    assert_eq!(shown(&page), ["treecontent", "secret", "keptmade"]);
+}
+
+#[test]
+fn only_some_html_of_scripts_has_trees() {
+    let html = "<body style='margin:0'><div id=a></div><div id=b></div><div id=c></div><div id=d></div><script>
+        const tree = (more = '') => `<x-a><template shadowrootmode=open${more}>tree <slot></slot></template>text</x-a>`;
+        const tell = (part) => { const el = part.querySelector('x-a'); console.log(!!el.shadowRoot, el.childNodes.length, el.textContent); };
+        a.innerHTML = tree(); tell(a);
+        a.insertAdjacentHTML('beforeend', tree()); tell(a.lastChild.parentNode);
+        b.setHTMLUnsafe(tree()); tell(b);
+        tell(new DOMParser().parseFromString(tree(), 'text/html'));
+        const other = Document.parseHTMLUnsafe(tree()); tell(other); c.append(other.querySelector('x-a'));
+        // Copies only have a tree if it says so.
+        const copy = b.firstChild.cloneNode(true); console.log(copy.shadowRoot, copy.childNodes.length);
+        d.setHTMLUnsafe(tree(' shadowrootclonable')); const [first] = d.children;
+        first.shadowRoot.firstChild.data = 'changed ';
+        const same = first.cloneNode(true); console.log(same.shadowRoot.innerHTML, same.shadowRoot !== first.shadowRoot, same.shadowRoot.clonable);
+        d.append(same); first.remove();
+        const made = document.createElement('p'), bare = made.cloneNode(); made.attachShadow({ mode: 'open', clonable: true, delegatesFocus: true }).append('own');
+        bare.attachShadow({ mode: 'open' }); const { shadowRoot: its } = made.cloneNode(); console.log(its.textContent, its.delegatesFocus, its.serializable, bare.cloneNode().shadowRoot);
+        made.shadowRoot.setHTMLUnsafe(tree()); console.log(!!made.shadowRoot.firstChild.shadowRoot);
+        document.write(tree()); const written = document.querySelectorAll('x-a'); console.log(!!written[written.length - 1].shadowRoot);
+        const template = document.createElement('template'); template.setHTMLUnsafe(tree());
+        console.log(template.content.firstChild.shadowRoot.host.localName);
+        const { shadowRootMode, shadowRootClonable } = Object.assign(document.createElement('template'), { shadowRootMode: 'open', shadowRootClonable: true });
+        console.log(shadowRootMode, shadowRootClonable, a.querySelector('template').shadowRootMode);
+        a.remove();
+    </script>";
+    let page = Running::start(html);
+    assert_eq!(
+        page.log,
+        [
+            "false 2 text",
+            "false 2 text",
+            "true 1 text",
+            "false 2 text",
+            "true 1 text",
+            "null 1",
+            "changed <slot></slot> true true",
+            "own true false null",
+            "true",
+            "true",
+            "x-a",
+            "open true open",
+        ]
+        .map(|line| format!("log: {line}"))
+    );
+    assert_eq!(
+        shown(&page),
+        ["tree text", "tree text", "changed text", "tree text"]
+    );
+}
+
+#[test]
+fn scripts_can_change_the_styles_of_trees() {
+    let component = |name: &str| {
+        format!(
+            "<x-a id={name}>{}<i>i</i></x-a>",
+            tree("<style>b { color: red }</style><b>b</b><slot></slot>")
+        )
+    };
+    let html = format!(
+        "<body><style>b, i {{ color: lime }}</style><b id=page>page</b>{}{}<script>
+        const color = (el) => getComputedStyle(el).color;
+        const tell = () => console.log(...[one, two].flatMap((el) => [el.shadowRoot.querySelector('b'), el.querySelector('i')]).concat(page).map(color));
+        const root = one.shadowRoot, [sheet] = root.styleSheets; tell();
+        console.log(document.styleSheets.length, root.styleSheets.length, sheet.cssRules.length, sheet.cssRules[0].cssText);
+        // The other one has the same text, but it is not the same stylesheet.
+        sheet.insertRule('::slotted(i) {{ color: blue !important }}', 1); tell();
+        sheet.deleteRule(0); tell();
+        sheet.disabled = true; tell(); sheet.disabled = false;
+        root.querySelector('style').textContent = ':host {{ color: red }}'; tell();
+        root.querySelector('style').remove(); tell();
+        const made = new CSSStyleSheet(); made.replaceSync('b {{ color: blue }}');
+        for (const el of [one, two]) el.shadowRoot.adoptedStyleSheets = [made]; tell();
+        made.insertRule('b {{ color: red !important }}'); tell();
+        made.replaceSync('b {{ color: lime }}'); tell();
+        two.shadowRoot.adoptedStyleSheets = []; tell();
+        // The tree takes its styles along, and what is in it can go somewhere else.
+        const moved = root.querySelector('b'); page.append(one); tell(); page.append(moved); console.log(color(moved));
+        try {{ root.adoptedStyleSheets = [1]; }} catch (e) {{ console.log(e.name, root.adoptedStyleSheets.length); }}
+        </script>",
+        component("one"),
+        component("two")
+    );
+    let (red, lime, blue, black) = (
+        "rgb(255, 0, 0)",
+        "rgb(0, 255, 0)",
+        "rgb(0, 0, 255)",
+        "rgb(0, 0, 0)",
+    );
+    let rest = format!("{red} {lime} {lime}");
+    let two = |first: &str, second: &str| format!("{first} {second} {rest}");
+    assert_eq!(
+        logged(&html),
+        [
+            two(red, lime),
+            "1 1 1 b { color: red; }".into(),
+            two(red, blue),
+            two(black, blue),
+            two(black, lime),
+            two(red, lime),
+            two(black, lime),
+            // What is adopted comes last.
+            format!("{blue} {lime} {blue} {lime} {lime}"),
+            two(red, lime),
+            format!("{lime} {lime} {lime} {lime} {lime}"),
+            two(lime, lime),
+            two(lime, lime),
+            lime.into(),
+            "TypeError 1".into(),
+        ]
+    );
+}
+
+#[test]
+fn styles_of_trees_follow_changes() {
+    let html = format!(
+        "<body><style>x-a > i:first-child {{ color: red }}</style><x-a id=a>{}<i>i</i></x-a><script>
+        const root = a.shadowRoot, find = (query) => root.querySelector(query), [i] = a.children;
+        const color = (el) => console.log(getComputedStyle(el).color);
+        // In front of the others. Its number is higher than the ones of all others.
+        const unused = [...'some'].map((name) => document.createElement(name)), style = document.createElement('style'); style.textContent = 'b {{ color: red }} u {{ color: red }}'; find('style').before(style);
+        color(find('b')); color(find('u'));
+        // Under another condition.
+        style.media = 'print'; color(find('u')); style.media = 'all'; color(find('u'));
+        // Only styles in the tree ask for this.
+        color(find('s')); find('input').checked = true; color(find('s'));
+        // A tree is not the first one that is in a component.
+        color(i); const first = document.createElement('i'); a.prepend(first); color(i); color(first);
+        // Another slot in the same tree.
+        i.slot = 'one'; color(i); i.slot = 'two'; color(i);
+        </script>",
+        tree(
+            "<style>b { color: blue } :checked + s { color: lime } div { color: lime } p { color: blue }</style>
+            <b>b</b><u>u</u><input type=checkbox><s>s</s><div><slot name=one></slot></div><p><slot name=two></slot></p>"
+        )
+    );
+    let (black, red, lime, blue) = (
+        "rgb(0, 0, 0)",
+        "rgb(255, 0, 0)",
+        "rgb(0, 255, 0)",
+        "rgb(0, 0, 255)",
+    );
+    assert_eq!(
+        logged(&html),
+        [
+            blue, red, black, red, black, lime, red, black, red, lime, blue
+        ]
+    );
+}
+
+#[test]
+fn stylesheets_of_trees_can_come_late() {
+    let mut page = Running::start(&format!(
+        "<body style='margin:0'><x-a>{0}</x-a><x-a>{0}</x-a><button onclick='add()'>add</button><script>
+        const styles = [...document.querySelectorAll('x-a')].map((el) => el.shadowRoot.querySelector('style'));
+        // The size makes sure that there are styles without it before it arrives.
+        const add = () => {{ for (const style of styles) style.textContent = '@import \"/held.css\";'; styles[0].getRootNode().host.offsetWidth; }};
+        </script>",
+        tree("<style></style><b>bold </b>text ")
+    ));
+    let button = page.find("add");
+    page.tell(ToPage::Click(button));
+    let id = loop {
+        page.next();
+        if let Some(FromPage::Fetch(fetch)) = page.said.last() {
+            break fetch.id;
+        }
+    };
+    assert_eq!(shown(&page), ["bold text bold text  add"]);
+    page.tell(ToPage::Answer {
+        id,
+        result: Ok(Answer {
+            status: 200,
+            url: "https://a.test/held.css".into(),
+            headers: vec![("content-type".into(), "text/css".into())],
+            body: b"b { display: none }".to_vec(),
+            is_whole: true,
+        }),
+    });
+    page.catch_up();
+    assert_eq!(shown(&page), ["text text  add"]);
+}
+
+#[test]
+fn elements_of_scripts_are_defined_later() {
+    let html = "<body style='margin:0'><style>:not(:defined) { display: none } x-a:defined { color: red }</style>
+        <x-a>one</x-a><x-b>never</x-b><p>text</p><script>
+            const defined = () => document.querySelectorAll('body > :defined').length;
+            const [a] = document.getElementsByTagName('x-a'), early = document.createElement('x-a');
+            console.log(a.matches(':defined'), defined(), getComputedStyle(a).display);
+            customElements.define('x-a', class extends HTMLElement {});
+            console.log(a.matches(':defined'), defined(), getComputedStyle(a).color, early.matches(':defined'));
+            document.body.append(early, document.createElement('x-a'), new (customElements.get('x-a'))());
+            console.log(document.querySelectorAll('x-a:defined').length, a.cloneNode().matches(':defined'));
+        </script>";
+    let page = Running::start(html);
+    assert_eq!(
+        page.log,
+        ["false 3 none", "true 4 rgb(255, 0, 0) false", "4 true",]
+            .map(|line| format!("log: {line}"))
+    );
+    assert_eq!(shown(&page), ["one", "text"]);
+}
+
+#[test]
+fn parts_and_classes_of_components_can_change() {
+    let html = format!(
+        "<body><style>x-a::part(big) {{ color: red }} .on::part(big) {{ color: blue }}</style>
+        <section><x-a id=a><b>slotted</b>{}</x-a></section><script>
+        const root = a.shadowRoot, own = root.querySelector('i'), [slotted] = a.children, slot = root.querySelector('slot');
+        const tell = () => console.log(...[own, slotted].map((el) => getComputedStyle(el).color.replace('rgb', '')), own.part.value);
+        tell(); own.part.add('big'); tell(); a.className = 'on'; tell(); own.part.remove('big'); tell();
+        a.className = ''; tell(); a.slot = 'any'; tell(); slot.name = 'other'; tell(); slotted.slot = 'other'; tell();
+        </script>",
+        tree(
+            "<style>:host(.on) i { color: lime } :host([slot]) { color: red } slot:not([name])::slotted(b) { color: blue }</style>
+            <i>own</i><slot></slot>"
+        )
+    );
+    let (black, red, lime, blue) = ("(0, 0, 0)", "(255, 0, 0)", "(0, 255, 0)", "(0, 0, 255)");
+    assert_eq!(
+        logged(&html),
+        [
+            format!("{black} {blue} "),
+            format!("{red} {blue} big"),
+            // The page wins against the component.
+            format!("{blue} {blue} big"),
+            format!("{lime} {blue} "),
+            format!("{black} {blue} "),
+            format!("{red} {blue} "),
+            format!("{red} {red} "),
+            format!("{red} {red} "),
+        ]
+    );
+}
+
 #[test]
 fn articles_can_be_made_of_components() {
     let sentence =

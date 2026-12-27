@@ -8,16 +8,22 @@ use blitz_dom::{BaseDocument, DocumentConfig, DocumentMutator, NodeId};
 use blitz_html::DocumentHtmlParser;
 use html5ever::driver::{ParseOpts, parse_document, parse_fragment_for_element};
 use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tokenizer::TokenizerOpts;
 use html5ever::tree_builder::TreeBuilderOpts;
 
 fn options() -> ParseOpts {
     ParseOpts {
+        // A byte order mark only says something at the start of a file, and has gone by now. The parser
+        // would also leave it out at the start of each part, where it belongs to the text.
+        tokenizer: TokenizerOpts {
+            discard_bom: false,
+            ..Default::default()
+        },
         tree_builder: TreeBuilderOpts {
             scripting_enabled: true,
             drop_doctype: true,
             ..Default::default()
         },
-        ..Default::default()
     }
 }
 

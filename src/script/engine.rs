@@ -28,6 +28,7 @@ use super::news::answer_values;
 use super::packing::Packing;
 use super::programs::{self, Programs};
 use super::stream::Stream;
+use super::zones;
 use crate::charset::{self, Charset};
 use crate::drawing::Memory;
 use crate::net::{decode_data, for_layout};
@@ -860,6 +861,12 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
     host_steps! { ctx, host, shared;
         report = |it, message: Text| it.report(message.0);
         now = |it| it.start.elapsed().as_secs_f64() * 1000.0;
+        dates = |_it| include_str!("web/dates.json");
+        zone_name = |_it, name: Text| zones::name_of(&name.0);
+        zone_names = |_it| zones::all();
+        zone_clocks = |_it, name: Text, time: f64| {
+            zones::clocks_in(&name.0, time).map(|(ahead, is_summer)| vec![ahead, is_summer.into()])
+        };
         delete_database = |it, name: Text| it.change_database(DatabaseWish::Delete(name.0));
         leave_databases = |it| it.outbox.send(&FromPage::LeaveDatabases(it.outbox.me));
         database_names = |it| match it.database(DatabaseWish::Names) {

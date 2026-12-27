@@ -510,6 +510,9 @@ process of its own, which cannot open files, connect to servers or start program
 Ocelot, which follows the same rules between sites as other browsers do. A script is stopped after
 10 seconds without a break, and a page can use up to 1 GB of memory for its scripts.
 
+Scripts can write dates for any time zone, and in the way of each English-speaking country or of Sweden, which
+many use for dates like 2026-12-27. For all other languages, dates and numbers look American.
+
 Scripts can read an answer while it is still arriving, which chats with an AI use to show text word by
 word. If they do not keep up, the server has to wait. They can also pack and unpack data (gzip, deflate and
 Brotli), piece by piece, so that a small file that becomes a huge one does not fill the memory.

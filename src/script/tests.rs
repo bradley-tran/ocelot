@@ -1778,6 +1778,112 @@ fn pages_can_add_to_what_observers_tell() {
     );
 }
 
+/// What these are in other browsers. `dates.mjs` takes the patterns from Node, so that is where these are from.
+#[test]
+fn dates_look_like_in_the_language() {
+    let out = js(r#"
+        const day = new Date(Date.UTC(2026, 11, 5, 3, 4, 9)), show = (options, ...languages) => console.log(languages.map((name) => new Intl.DateTimeFormat(name, { timeZone: 'UTC', ...options }).format(day)).join(' | '));
+        show({}, 'en-US', 'en-GB', 'en-CA', 'en-AU', 'en-ZA', 'sv-SE', 'en-SG', 'xx');
+        show({ year: 'numeric', month: '2-digit', day: '2-digit' }, 'en-US', 'en-CA', 'sv');
+        show({ weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }, 'en-US', 'en-GB', 'en-CA', 'sv');
+        show({ dateStyle: 'full', timeStyle: 'short' }, 'en-US', 'en-GB', 'en-IE', 'sv');
+        show({ timeStyle: 'medium', hour12: true }, 'en-US', 'en-GB', 'en-AU', 'sv');
+        show({ hour: 'numeric', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 2 }, 'en-US', 'en-GB', 'sv');
+        show({ hour: '2-digit', hourCycle: 'h11' }, 'en-US'); show({ hour: '2-digit', hour12: false }, 'en-US'); show({ weekday: 'narrow', month: 'long', year: '2-digit' }, 'en-US');
+        show({ minute: 'numeric', fractionalSecondDigits: 1 }, 'en-US', 'en-GB'); show({ weekday: 'narrow', hour: 'numeric' }, 'en-US', 'en-AU');
+        const noon = new Date(Date.UTC(2026, 11, 5, 12)), midnight = new Date(Date.UTC(2026, 11, 5));
+        for (const options of [{}, { hour12: false }, { hourCycle: 'h11' }, { hourCycle: 'h23' }, { hourCycle: 'h24' }]) console.log([midnight, noon].map((time) => time.toLocaleTimeString('en-US', { timeZone: 'UTC', hour: 'numeric', minute: '2-digit', ...options })).join(' | '));
+        console.log(day.toLocaleString('en-US', { dateStyle: 'short', timeZone: 'UTC' }), '|', day.toLocaleString('en-US', { timeStyle: 'short', timeZone: 'UTC' }));
+        console.log(day.toLocaleString('sv-SE', { timeZone: 'UTC' }), day.toLocaleDateString(['fr', 'en-GB'], { timeZone: 'UTC' }), day.toLocaleTimeString('en-GB', { timeZone: 'UTC', timeStyle: 'short' }));
+        console.log(day.toLocaleDateString('en-US', { hour: 'numeric', timeZone: 'UTC' }), day.toLocaleTimeString('en-US', { fractionalSecondDigits: 1, timeZone: 'UTC' }));
+        const { locale, hourCycle, month, day: days, minute, hour12 } = new Intl.DateTimeFormat('en-GB', { month: 'long', day: 'numeric', hour: 'numeric', minute: 'numeric' }).resolvedOptions();
+        console.log(locale, hourCycle, month, days, minute, hour12, new Intl.DateTimeFormat('en', { dateStyle: 'short' }).resolvedOptions().month);
+        console.log(new Intl.DateTimeFormat('en-GB', { hour: 'numeric', day: 'numeric', timeZone: 'UTC' }).formatToParts(day).map(({ type, value }) => `${type}=${value}`).join(';'), Intl.DateTimeFormat.supportedLocalesOf(['en-CA', 'de', 'sv']).join());
+    "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "12/5/2026 | 05/12/2026 | 2026-12-05 | 05/12/2026 | 2026/12/05 | 2026-12-05 | 05/12/2026 | 12/5/2026",
+            "12/05/2026 | 2026-12-05 | 2026-12-05",
+            "Sat, Dec 5, 3:04 AM | Sat 5 Dec, 3:04 | Sat, Dec 5, 3:04 a.m. | lör 5 dec. 3:04",
+            "Saturday, December 5, 2026 at 3:04 AM | Saturday, 5 December 2026 at 03:04 | Saturday 5 December 2026 at 03:04 | lördag 5 december 2026 kl. 03:04",
+            "3:04:09 AM | 03:04:09 am | 3:04:09 am | 03:04:09 fm",
+            "3:04:09.00 AM | 3:04:09.00 | 3:04:09,00",
+            "03 AM",
+            "03",
+            "December 26 S",
+            "04:09.0 | 04:09.0",
+            "S 3 AM | Sa. 3 am",
+            "12:00 AM | 12:00 PM",
+            "00:00 | 12:00",
+            "0:00 AM | 0:00 PM",
+            "00:00 | 12:00",
+            "24:00 | 12:00",
+            "12/5/26 | 3:04 AM",
+            "2026-12-05 03:04:09 05/12/2026 03:04",
+            "12/5/2026, 3 AM 0",
+            "en-GB h23 long numeric 2-digit false undefined",
+            "day=5;literal=, ;hour=03 en-CA,sv",
+        ]
+    );
+}
+
+#[test]
+fn dates_can_be_from_other_time_zones() {
+    let out = js(r#"
+        const winter = Date.UTC(2026, 11, 27, 3, 4), summer = Date.UTC(2026, 6, 5, 23, 59);
+        const show = (language, options) => { const made = new Intl.DateTimeFormat(language, { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', ...options }); console.log(made.format(winter), '|', made.format(summer)); };
+        for (const timeZone of ['America/New_York', 'asia/ho_chi_minh', 'Asia/Kolkata', 'Australia/Sydney', '+05:30', '-0330', 'UTC']) show('en-US', { timeZone, timeZoneName: 'short' });
+        show('en-GB', { timeZone: 'Europe/Paris', timeZoneName: 'short' }); show('en-GB', { timeZone: 'America/New_York', timeZoneName: 'long' }); show('en-US', { timeZone: 'Europe/London', timeZoneName: 'longOffset' });
+        show('en-US', { timeZone: 'America/Los_Angeles', timeZoneName: 'shortGeneric' }); show('en-US', { timeZone: 'America/Los_Angeles', timeZoneName: 'longGeneric' }); show('sv', { timeZone: 'America/New_York', timeZoneName: 'shortOffset' });
+        const hour = new Intl.DateTimeFormat('en-GB', { hour: 'numeric' }).format(winter); console.log(Number(hour) === new Date(winter).getHours(), new Intl.DateTimeFormat('en', { year: 'numeric', timeZone: undefined, timeZoneName: 'long' }).format(winter));
+        for (const timeZone of ['Etc/UTC', 'GMT', 'europe/berlin', '+0530', 'Nowhere/Land', '+25:00', '']) { try { console.log(new Intl.DateTimeFormat('en', { timeZone }).resolvedOptions().timeZone); } catch (error) { console.log(error.name); } }
+        const zones = Intl.supportedValuesOf('timeZone'); console.log(zones.length > 400, zones.includes('Asia/Tokyo'), zones.includes('UTC'), zones.includes('Etc/GMT+3'));
+        for (const timeZoneName of ['short', 'long']) console.log(new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/London', hour: 'numeric', timeZoneName }).format(Date.UTC(1970, 0, 5)));
+        const far = new Intl.DateTimeFormat('en', { timeZone: 'America/New_York' }); console.log(far.format(8.64e15), far.format(-8.64e15).length > 0);
+    "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "12/26, 10:04 PM EST | 7/5, 7:59 PM EDT",
+            "12/27, 10:04 AM GMT+7 | 7/6, 6:59 AM GMT+7",
+            "12/27, 8:34 AM GMT+5:30 | 7/6, 5:29 AM GMT+5:30",
+            "12/27, 2:04 PM GMT+11 | 7/6, 9:59 AM GMT+10",
+            "12/27, 8:34 AM GMT+5:30 | 7/6, 5:29 AM GMT+5:30",
+            "12/26, 11:34 PM GMT-3:30 | 7/5, 8:29 PM GMT-3:30",
+            "12/27, 3:04 AM UTC | 7/5, 11:59 PM UTC",
+            "27/12, 04:04 CET | 06/07, 01:59 CEST",
+            "26/12, 22:04 Eastern Standard Time | 05/07, 19:59 Eastern Daylight Time",
+            "12/27, 3:04 AM GMT+00:00 | 7/6, 12:59 AM GMT+01:00",
+            "12/26, 7:04 PM PT | 7/5, 4:59 PM PT",
+            "12/26, 7:04 PM Pacific Time | 7/5, 4:59 PM Pacific Time",
+            "26/12 22:04 GMT−5 | 5/7 19:59 GMT−4",
+            "true 2026, Central European Standard Time",
+            "UTC",
+            "UTC",
+            "Europe/Berlin",
+            "+05:30",
+            "RangeError",
+            "RangeError",
+            "RangeError",
+            "true true true false",
+            "1 AM GMT+1",
+            "1 AM GMT+01:00",
+            "9/12/275760 true",
+        ]
+    );
+}
+
+#[test]
+fn text_keeps_the_mark_at_its_start() {
+    let out = js(r#"
+        const p = document.createElement('p'); p.innerHTML = '\ufeffone<b>\ufefftwo</b>\ufeff';
+        console.log(p.textContent.length, p.firstChild.data.length, p.innerHTML.length);
+        p.insertAdjacentHTML('beforeend', '\ufeffmore'); console.log(p.textContent.length, new DOMParser().parseFromString('<p>\ufeffa', 'text/html').body.textContent.length);
+    "#);
+    assert_eq!(out, "9 4 16\n14 2");
+}
+
 #[test]
 fn numbers_and_dates_look_american() {
     let out = js(r#"

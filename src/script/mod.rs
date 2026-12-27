@@ -18,6 +18,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 mod worker;
+mod zones;
 
 use std::io::{Read, Write};
 use std::rc::Rc;

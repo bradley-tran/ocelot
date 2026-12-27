@@ -40,63 +40,133 @@ class Format {
 const join = (parts) => parts.map((part) => part.value).join("");
 const two = (number) => String(number).padStart(2, "0");
 
+// === How dates look ===
+// The patterns are in `dates.json`, which `dates.mjs` has made.
+let looks = null;
+/** How a language writes dates. It takes what it does not say from its parent. */
+const lookOf = (name) => {
+  looks ??= { ...JSON.parse(host.dates()), whole: {} };
+  if (!Object.hasOwn(looks.languages, name)) return null;
+  return (looks.whole[name] ??= (() => {
+    const { parent, ...own } = looks.languages[name], base = parent ? lookOf(parent) : {};
+    return { ...base, ...own, dates: { ...base.dates, ...own.dates }, times: { ...base.times, ...own.times } };
+  })());
+};
+/** The first of these languages that is known, or else American English. */
+const findLook = (locales) => {
+  for (const tag of [locales ?? []].flat()) {
+    const { language, region, baseName } = new Locale(tag), locale = region ? `${language}-${region}` : language;
+    // Countries without rules of their own write English like most of the world does.
+    const look = lookOf(locale) ?? lookOf(language) ?? (language === "en" ? lookOf(region ? "en-001" : "en-US") : null);
+    if (look) return { locale: baseName, look };
+  }
+  return { locale: "en-US", look: lookOf("en-US") };
+};
+/** The names of a time zone: the long ones, then the short ones in each language, each time without and with
+ * summer time. */
+const zoneNamesOf = (zone) => {
+  if (!looks.zoneNames) {
+    looks.zoneNames = new Map();
+    for (const [names, zones] of Object.entries(looks.zones)) for (const one of zones.split(" ")) looks.zoneNames.set(one, names.split("|"));
+  }
+  return looks.zoneNames.get(zone) ?? [];
+};
+/** Finds a time zone, which can also be a distance such as `+05:30`. */
+const zoneOf = (wanted) => {
+  const [, sign, hours, minutes = "00"] = /^([+-])([01]\d|2[0-3])(?::?([0-5]\d))?$/.exec(wanted) ?? [];
+  const zone = sign ? `${sign}${hours}:${minutes}` : /^(etc\/)?(utc|gmt|uct|zulu|universal|greenwich|gmt[+-]?0)$/i.test(wanted) ? "UTC" : host.zone_name(wanted);
+  if (!zone) throw new RangeError(`There is no time zone "${wanted}"`);
+  return zone;
+};
+const isDistance = (zone) => /^[+-]/.test(zone);
+/** How many minutes a time zone is ahead at a time, and whether that is summer time. */
+const clocksIn = (zone, time) => {
+  if (isDistance(zone)) return [minutesOf(zone), false];
+  const [ahead, isSummer] = host.zone_clocks(zone, time);
+  return [ahead / 60, !!isSummer];
+};
+const distanceText = (minutes, isLong, minus = "-") => {
+  const size = Math.abs(Math.trunc(minutes)), hours = Math.floor(size / 60), rest = size % 60;
+  return `GMT${minutes < 0 ? minus : "+"}${isLong ? two(hours) : hours}${rest || isLong ? `:${two(rest)}` : ""}`;
+};
+const zoneText = (look, zone, how, [ahead, isSummer]) => {
+  const isLong = how.startsWith("long"), first = isLong ? 0 : look.zoneNames, distance = distanceText(ahead, isLong, look.minus);
+  const name = /Offset$/.test(how) || first === null ? "" : zoneNamesOf(zone)[first + isSummer] ?? "";
+  if (/Generic$/.test(how)) return isLong ? name.replace(/ (Standard|Daylight|Summer) Time$/, " Time") || distance : /^[A-Z]{1,2}[SD]T$/.test(name) ? name.replace(/[SD]T$/, "T") : distance;
+  // London was ahead of Greenwich all year for some time.
+  if (name && !(ahead && /^(GMT|Greenwich)/.test(name))) return name;
+  return ahead || /Offset$/.test(how) ? distance : "GMT";
+};
+const LETTERS = { y: "year", M: "month", L: "month", E: "weekday", c: "weekday", d: "day", h: "hour", m: "minute", s: "second", S: "fractionalSecond", a: "dayPeriod", z: "timeZoneName" };
+const WIDTHS = { short: "s", long: "l", narrow: "w", numeric: "n", "2-digit": "2" };
+const patterns = new Map();
+/** The letters of a pattern and the texts between them. */
+const piecesOf = (pattern) => {
+  if (!patterns.has(pattern)) patterns.set(pattern, [...pattern.matchAll(/\{(\w)(\w*)\}|[^{]+/g)].map(([text, letter, more]) => ({ text, letter, width: (more?.length ?? 0) + 1 })));
+  return patterns.get(pattern);
+};
+const DATE_FIELDS = ["weekday", "year", "month", "day"], TIME_FIELDS = ["hour", "minute", "second"];
+
 class DateTimeFormat extends Format {
   constructor(locales, options = {}) {
     super(locales, options);
-    const own = this[KINDS];
-    const has = (...names) => names.some((name) => own[name] !== undefined);
-    if (own.dateStyle || own.timeStyle) {
-      const date = { full: { weekday: "long", month: "long", day: "numeric", year: "numeric" }, long: { month: "long", day: "numeric", year: "numeric" }, medium: { month: "short", day: "numeric", year: "numeric" }, short: { month: "numeric", day: "numeric", year: "2-digit" } }[own.dateStyle];
-      const time = own.timeStyle && { hour: "numeric", minute: "2-digit", ...(own.timeStyle !== "short" && { second: "2-digit" }), ...(/full|long/.test(own.timeStyle) && { timeZoneName: "short" }) };
-      hide(this, { [STATE]: { ...date, ...time, timeZone: own.timeZone, hour12: own.hour12, hourCycle: own.hourCycle, isWordy: /full|long/.test(own.dateStyle) } });
-    } else {
-      if (!has("weekday", "year", "month", "day", "hour", "minute", "second", "fractionalSecondDigits", "dayPeriod")) Object.assign(own, { year: "numeric", month: "numeric", day: "numeric" });
-      hide(this, { [STATE]: { ...own } });
-    }
-    own.timeZone ??= host.time_zone || "UTC";
-    own.calendar = "gregory";
-    if (own.hour) own.hour12 ??= !/^h2/.test(own.hourCycle ?? "");
+    const own = this[KINDS], { locale, look } = findLook(locales);
+    for (const name of Object.keys(own)) if (own[name] === undefined) delete own[name];
+    const isStyled = own.dateStyle || own.timeStyle;
+    if (!isStyled && ![...DATE_FIELDS, ...TIME_FIELDS, "dayPeriod", "fractionalSecondDigits"].some((name) => own[name])) Object.assign(own, DATE_PARTS);
+    if (own.fractionalSecondDigits && own.minute) own.second ??= "2-digit";
+    const keyOf = (names) => names.map((name) => WIDTHS[own[name]] ?? "-").join("");
+    const clock = own.hour12 === undefined ? own.hourCycle?.slice(1) : own.hour12 ? "12" : "23";
+    const [date, glue, before] = look.dates[own.dateStyle ?? keyOf(DATE_FIELDS)] ?? [""];
+    const style = own.timeStyle && (own.timeStyle === "short" ? "short" : "medium");
+    const timeKey = style || keyOf(TIME_FIELDS);
+    const zoneName = own.timeZoneName ?? { full: "long", long: "short" }[own.timeStyle], ending = zoneName && !isStyled ? "z" : "";
+    let time = (clock && look.times[timeKey + (clock < 13 ? "12" : "23") + ending]) ?? look.times[timeKey + ending] ?? "";
+    if (own.fractionalSecondDigits && !isStyled) time = time ? time.replace(/\{s+\}/, (second) => `${second}${look.point}{S}`) : "{S}";
+    if (own.dayPeriod && !time) time = "{a}";
+    let pattern = date && time ? (before ?? date + glue) + time : date + time;
+    if (zoneName && !time.includes("{z}")) pattern += `${look.zone[time ? 1 : 0]}{z}`;
+    // Without a wish, the page gets what the rest of the engine takes for the time here.
+    const zone = own.timeZone === undefined ? null : zoneOf(String(own.timeZone));
+    const pieces = piecesOf(pattern);
+    hide(this, { [STATE]: { look, zone, zoneName, pieces, clock: clock ?? look.clock, digits: own.fractionalSecondDigits } });
+    const shown = pieces.filter(({ letter }) => letter && !/[aSz]/.test(letter)).map(({ letter, width }) => [LETTERS[letter], ["numeric", "2-digit", "short", "long", "narrow"][width - 1]]);
+    const kinds = { locale, calendar: "gregory", numberingSystem: "latn", timeZone: zone ?? (host.time_zone || "UTC") };
+    if (/\{h/.test(pattern)) Object.assign(kinds, { hourCycle: `h${this[STATE].clock}`, hour12: this[STATE].clock < 13 });
+    if (!isStyled) Object.assign(kinds, Object.fromEntries(shown), own.fractionalSecondDigits && { fractionalSecondDigits: own.fractionalSecondDigits }, own.timeZoneName && { timeZoneName: own.timeZoneName });
+    hide(this, { [KINDS]: { ...kinds, ...(own.dateStyle && { dateStyle: own.dateStyle }), ...(own.timeStyle && { timeStyle: own.timeStyle }) } });
   }
   formatToParts(value) {
-    const date = new Date(value === undefined ? Date.now() : value);
-    if (Number.isNaN(date.getTime())) throw new RangeError("The date is not valid");
-    const own = this[STATE], isUtc = /^(utc|gmt|etc\/(utc|gmt)|z)$/i.test(own.timeZone ?? "");
-    const get = (name) => date[`get${isUtc ? "UTC" : ""}${name}`]();
-    const parts = [], add = (type, value) => parts.push({ type, value: String(value) }), text = (value) => add("literal", value);
-    const isNamed = /long|short|narrow/.test(own.month);
-    const names = { long: (name) => name, short: (name) => name.slice(0, 3), narrow: (name) => name[0] };
-    const digits = (number, how) => (how === "2-digit" ? two(number % 100) : String(number));
-    if (own.weekday) add("weekday", names[own.weekday](DAYS[get("Day")]));
-    if (own.weekday && (own.month || own.day || own.year)) text(", ");
-    const year = own.year && digits(get("FullYear"), own.year);
-    if (isNamed) {
-      add("month", names[own.month](MONTHS[get("Month")]));
-      if (own.day) { text(" "); add("day", digits(get("Date"), own.day)); }
-      if (year) { text(own.day ? ", " : " "); add("year", year); }
-    } else {
-      const numbers = [["month", own.month && digits(get("Month") + 1, own.month)], ["day", own.day && digits(get("Date"), own.day)], ["year", year]];
-      numbers.filter(([, value]) => value).forEach(([type, value], index) => { if (index) text("/"); add(type, value); });
-    }
-    if (!own.hour && !own.minute && !own.second) return parts;
-    if (parts.length) text(own.isWordy ? " at " : ", ");
-    const is12 = own.hour12 ?? !/^h2/.test(own.hourCycle ?? ""), hour = get("Hours");
-    const times = [];
-    if (own.hour) times.push(["hour", is12 ? (own.hour === "2-digit" ? two(hour % 12 || 12) : hour % 12 || 12) : two(hour)]);
-    if (own.minute) times.push(["minute", own.hour || own.second ? two(get("Minutes")) : get("Minutes")]);
-    if (own.second) times.push(["second", own.minute ? two(get("Seconds")) : get("Seconds")]);
-    times.forEach(([type, value], index) => { if (index) text(":"); add(type, value); });
-    if (own.fractionalSecondDigits) { text("."); add("fractionalSecond", String(get("Milliseconds")).padStart(3, "0").slice(0, own.fractionalSecondDigits)); }
-    if (own.hour && is12) { text(" "); add("dayPeriod", hour < 12 ? "AM" : "PM"); }
-    if (own.timeZoneName) {
-      const minutes = isUtc ? 0 : -date.getTimezoneOffset(), size = Math.abs(minutes);
-      text(" ");
-      add("timeZoneName", isUtc ? "UTC" : `GMT${minutes ? `${minutes < 0 ? "-" : "+"}${Math.floor(size / 60)}${size % 60 ? `:${two(size % 60)}` : ""}` : ""}`);
-    }
-    return parts;
+    const time = value === undefined ? EngineDate.now() : new EngineDate(value).getTime(), { look, zone, zoneName, pieces, clock, digits } = this[STATE];
+    if (Number.isNaN(time)) throw new RangeError("The date is not valid");
+    const clocks = zone ? clocksIn(zone, time) : [-new EngineDate(time).getTimezoneOffset(), false];
+    const date = new EngineDate(time + clocks[0] * 60000), hour = date.getUTCHours();
+    const number = (number, width) => (width === 2 ? two(number % 100) : String(number));
+    const named = (names, index, width) => names[{ 3: 1, 4: 0, 5: 2 }[width]][index];
+    const month = date.getUTCMonth(), day = date.getUTCDay();
+    const read = {
+      y: (width) => number(date.getUTCFullYear(), width),
+      M: (width) => (width < 3 ? number(month + 1, width) : named(look.months, month, width)),
+      L: (width) => named(look.monthsAlone, month, width),
+      E: (width) => named(look.days, day, width),
+      c: (width) => named(look.daysAlone, day, width),
+      d: (width) => number(date.getUTCDate(), width),
+      h: (width) => number({ 11: hour % 12, 12: hour % 12 || 12, 23: hour, 24: hour || 24 }[clock], width),
+      m: (width) => number(date.getUTCMinutes(), width),
+      s: (width) => number(date.getUTCSeconds(), width),
+      S: () => String(date.getUTCMilliseconds()).padStart(3, "0").slice(0, digits),
+      a: () => look.halves[hour < 12 ? 0 : 1],
+      z: () => {
+        const here = zone ?? host.zone_name(host.time_zone);
+        return here ? zoneText(look, here, zoneName, clocksIn(here, time)) : distanceText(clocks[0], zoneName.startsWith("long"), look.minus);
+      },
+    };
+    return pieces.map(({ text, letter, width }) => (letter ? { type: LETTERS[letter], value: read[letter](width) } : { type: "literal", value: text }));
   }
   get format() { return (this[KEPT] ??= (value) => join(this.formatToParts(value))); }
   formatRange(from, to) { const [a, b] = [this.format(from), this.format(to)]; return a === b ? a : `${a} – ${b}`; }
   formatRangeToParts(from, to) { return [{ type: "literal", value: this.formatRange(from, to), source: "shared" }]; }
+  static supportedLocalesOf(locales) { return [locales ?? []].flat().filter((name) => /^(en|sv)\b/i.test(name)); }
 }
 
 const SYMBOLS = { USD: "$", EUR: "€", GBP: "£", JPY: "¥", INR: "₹", CNY: "CN¥", KRW: "₩", VND: "₫", BRL: "R$", CAD: "CA$", AUD: "A$", MXN: "MX$", NZD: "NZ$", ILS: "₪", TWD: "NT$", HKD: "HK$" };
@@ -281,14 +351,14 @@ const Intl = { PluralRules, RelativeTimeFormat, ListFormat, Segmenter, DisplayNa
 for (const [name, made] of Object.entries({ DateTimeFormat, NumberFormat, Collator })) Intl[name] = new Proxy(made, { apply: (target, _, args) => new target(...args) });
 hide(Intl, {
   getCanonicalLocales(locales) { return [locales ?? []].flat().map((tag) => new Locale(tag).baseName); },
-  supportedValuesOf(kind) { return kind === "timeZone" ? [host.time_zone || "UTC"] : []; },
+  supportedValuesOf(kind) { return kind === "timeZone" ? [...host.zone_names().filter((name) => /^(Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\//.test(name)), "UTC"].sort() : []; },
   [Symbol.toStringTag]: "Intl",
 });
 expose({ Intl });
-const DATE_PARTS = { year: "numeric", month: "numeric", day: "numeric" }, TIME_PARTS = { hour: "numeric", minute: "2-digit", second: "2-digit" };
+const DATE_PARTS = { year: "numeric", month: "numeric", day: "numeric" }, TIME_PARTS = { hour: "numeric", minute: "numeric", second: "numeric" };
 const dateText = (date, locales, options, wanted) => {
   if (Number.isNaN(date.getTime())) return "Invalid Date";
-  const names = ["weekday", ...Object.keys(wanted), "dateStyle", "timeStyle", "fractionalSecondDigits"];
+  const names = ["dateStyle", "timeStyle", ...("day" in wanted ? DATE_FIELDS : []), ...("hour" in wanted ? [...TIME_FIELDS, "dayPeriod", "fractionalSecondDigits"] : [])];
   return new DateTimeFormat(locales, names.some((name) => options?.[name] !== undefined) ? options : { ...options, ...wanted }).format(date);
 };
 hide(EngineDate.prototype, {

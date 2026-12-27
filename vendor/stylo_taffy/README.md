@@ -16,7 +16,11 @@ What is different from the original:
   Without this, a box made exactly wide enough for a word can be a tiny bit too narrow and break it.
 - `stretches_as_root` in `src/wrapper.rs` makes pages with `display: flex` or `display: grid` as wide as
   the window. In the original, their text could go on far to the right of it.
+- `convert::contain` also looks at `container-type`. Boxes whose size styles can ask for keep the floating boxes and
+  the margins in them inside. `establishes_fixed_containing_block` no longer looks at it, because what has
+  `position: fixed` in such a box still belongs to the window. CSS once said otherwise.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs
 a new copy with the same changes. The tests with `even_gaps` in their name,
-`boxes_made_for_a_word_do_not_break_it` and `pages_are_as_wide_as_the_window` fail without them.
+`boxes_made_for_a_word_do_not_break_it`, `pages_are_as_wide_as_the_window` and
+`containers_keep_floats_and_margins_inside` fail without them.

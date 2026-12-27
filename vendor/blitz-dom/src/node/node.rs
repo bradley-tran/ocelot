@@ -139,6 +139,8 @@ pub struct Node {
     /// Written by the style traversal from the node's new primary style, so that layout
     /// passes can test it without reading styles.
     pub out_of_flow: AtomicBool,
+    /// Ocelot: whether the style of something in here depends on the size of this container.
+    pub(crate) is_asked_for_size: AtomicBool,
 
     /// Node type (Element, TextNode, etc) specific data.
     ///
@@ -487,6 +489,7 @@ impl Node {
 
             flags: NodeFlags::empty(),
             out_of_flow: AtomicBool::new(false),
+            is_asked_for_size: AtomicBool::new(false),
             data,
         }
     }

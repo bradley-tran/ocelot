@@ -7,6 +7,7 @@ use blitz_traits::node_id::NodeId;
 use slotmap::{Key as _, KeyData, SlotMap};
 
 use crate::Node;
+use crate::containers::Containers;
 use crate::slots::Slots;
 
 slotmap::new_key_type! {
@@ -45,6 +46,8 @@ pub struct NodeTree {
     /// Ocelot: what components with a shadow tree show. Styles depend on it, and they are worked out with
     /// nodes only.
     pub(crate) slots: Slots,
+    /// Ocelot: how large the containers are that styles depend on.
+    pub(crate) containers: Containers,
 }
 
 impl NodeTree {
@@ -54,6 +57,7 @@ impl NodeTree {
             geometry_generation: AtomicU64::new(1),
             viewport_scroll: crate::Point::ZERO,
             slots: Slots::default(),
+            containers: Containers::default(),
         }
     }
 

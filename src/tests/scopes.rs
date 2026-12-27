@@ -69,15 +69,45 @@ const DECLARATIONS: [&str; 12] = [
     "text-transform: uppercase",
     "display: block",
 ];
+/// What makes containers, and depends on them.
+const CONTAINERS: [&str; 14] = [
+    "container-type: inline-size; display: block",
+    "container-type: inline-size; display: block",
+    "container-type: inline-size; display: block; width: 50%",
+    "container: n / inline-size; display: block; width: 80px",
+    "container-type: inline-size; float: left",
+    "container-type: normal",
+    "container-type: size; display: block; height: 32px; width: 160px",
+    "container-name: n",
+    "container-name: none",
+    "width: 160px; display: block",
+    "margin-left: 10cqw",
+    "margin-left: 50cqh",
+    "padding-left: 5cqi; display: block",
+    "display: inline-block; width: 25cqw",
+];
+const CONDITIONS: [&str; 8] = [
+    "(width > 100px)",
+    "(width < 100px)",
+    "(200px < width < 330px)",
+    "n (width > 100px)",
+    "n (width < 160px)",
+    "n",
+    "(height < 100px)",
+    "style(--v: teal)",
+];
 const CLASSES: [&str; 5] = ["a", "b", "a b", "", ""];
 
-struct Random(usize);
+struct Random {
+    number: usize,
+    has_containers: bool,
+}
 
 impl Random {
     fn below(&mut self, limit: usize) -> usize {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005);
-        self.0 = self.0.wrapping_add(1);
-        (self.0 >> 33) % limit
+        self.number = self.number.wrapping_mul(6_364_136_223_846_793_005);
+        self.number = self.number.wrapping_add(1);
+        (self.number >> 33) % limit
     }
 
     fn pick<'a>(&mut self, all: &[&'a str]) -> &'a str {
@@ -87,11 +117,15 @@ impl Random {
     fn rules(&mut self, selectors: &[&str]) -> String {
         let count = 1 + self.below(4);
         let rule = |_| {
-            format!(
-                "{} {{ {} }}",
-                self.pick(selectors),
-                self.pick(&DECLARATIONS)
-            )
+            let declaration = match self.has_containers && self.below(2) == 0 {
+                true => self.pick(&CONTAINERS),
+                false => self.pick(&DECLARATIONS),
+            };
+            let rule = format!("{} {{ {declaration} }}", self.pick(selectors));
+            match self.has_containers && self.below(3) == 0 {
+                true => format!("@container {} {{ {rule} }}", self.pick(&CONDITIONS)),
+                false => rule,
+            }
         };
         (0..count).map(rule).collect()
     }
@@ -220,10 +254,14 @@ fn styles(doc: &BaseDocument) -> Vec<(String, Option<String>)> {
         let style = node.primary_styles().map(|style| {
             let color = style.clone_color().components;
             let slope = style.get_font().font_style;
-            let left = &style.get_margin().margin_left;
+            let left = (
+                &style.get_margin().margin_left,
+                &style.get_padding().padding_left,
+            );
+            let width = &style.get_position().width;
             let case = style.get_inherited_text().text_transform;
             format!(
-                "{color:?} {slope:?} {left:?} {:?} {case:?}",
+                "{color:?} {slope:?} {left:?} {width:?} {:?} {case:?}",
                 style.clone_display()
             )
         });
@@ -256,13 +294,17 @@ fn write_html(doc: &BaseDocument, id: NodeId, html: &mut String) {
     write!(html, "</{}>", tag(node)).unwrap();
 }
 
-fn read(html: &str) -> BaseDocument {
-    page::parse_still(&html.to_owned().into(), 40, 40, None, None, "")
+fn read(html: &str, cols: usize) -> BaseDocument {
+    page::parse_still(&html.to_owned().into(), cols, 40, None, None, "")
 }
 
 /// Changes a page a few times. Says what is wrong with it if something is.
-fn difference(seed: usize) -> Option<String> {
-    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(7));
+fn difference(seed: usize, has_containers: bool) -> Option<String> {
+    let mut random = Random {
+        number: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(7),
+        has_containers,
+    };
+    let mut cols = 40;
     let mut html = format!(
         "<!doctype html><style>{}</style><body>",
         random.rules(&OUTSIDE)
@@ -271,10 +313,14 @@ fn difference(seed: usize) -> Option<String> {
     while count < 12 {
         random.element(0, &mut count, &mut html);
     }
-    let (mut doc, mut slots) = (read(&html), Slots::default());
+    let (mut doc, mut slots) = (read(&html, cols), Slots::default());
     let mut said = html;
     for index in 0..8 {
-        if index > 0 {
+        if has_containers && random.below(4) == 0 {
+            cols = [20, 30, 40, 60][random.below(4)];
+            doc.set_viewport(page::viewport(cols, 40));
+            write!(said, "\n{index}: {cols} columns").unwrap();
+        } else if index > 0 {
             let change = random.change(&mut doc, &mut count);
             write!(said, "\n{index}: {change}").unwrap();
         }
@@ -283,7 +329,7 @@ fn difference(seed: usize) -> Option<String> {
         doc.resolve_at_time_origin();
         let mut now = String::new();
         write_html(&doc, doc.root_element().id, &mut now);
-        let mut new = read(&now);
+        let mut new = read(&now, cols);
         new.resolve_at_time_origin();
         let (old, new) = (styles(&doc), styles(&new));
         for (old, new) in old.iter().zip(&new) {
@@ -302,7 +348,16 @@ fn difference(seed: usize) -> Option<String> {
 #[test]
 fn changed_components_have_the_styles_of_new_ones() {
     for seed in 0..30 {
-        if let Some(difference) = difference(seed) {
+        if let Some(difference) = difference(seed, false) {
+            panic!("{seed}: {difference}");
+        }
+    }
+}
+
+#[test]
+fn changed_containers_have_the_styles_of_new_ones() {
+    for seed in 0..30 {
+        if let Some(difference) = difference(seed, true) {
             panic!("{seed}: {difference}");
         }
     }

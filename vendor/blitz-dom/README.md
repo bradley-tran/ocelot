@@ -96,6 +96,12 @@ What is different from the original:
   original, nothing matches it.
 - A new `order` counts for the box around, also if there are elements with `display: contents` in between. See
   `propagate_damage_flags` in `src/layout/damage.rs`.
+- Styles can depend on the size of the box that something is in (container queries). `src/containers.rs` keeps the
+  sizes, and `query_container_size` in `src/stylo/dom.rs` hands them to Stylo. `resolve_at_frame_time` in
+  `src/resolve.rs` works out the styles in a container again when its size turns out to be another one, before
+  anyone sees the page. `contain_width` in `src/layout/mod.rs` makes sure that the width of a container does not
+  depend on what is in it. `is_asked_for_size` in `src/node/node.rs` saves the work where no style depends on a
+  container. The original does not have any of this.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a new
@@ -120,6 +126,8 @@ copy with the same changes, unless it does this itself. These tests fail without
 `content_appears_where_its_slot_is`, `content_moves_between_slots`, `articles_can_be_made_of_components`,
 `boxes_with_a_layer_are_above_others`, `texts_of_styles_can_be_anywhere_in_a_line`,
 `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
-and most of the other tests in `src/tests/components.rs` and `src/script/tests/components.rs`.
+`changed_containers_have_the_styles_of_new_ones`, the tests in `src/tests/containers.rs` and
+`src/script/tests/containers.rs`, and most of the other tests in `src/tests/components.rs` and
+`src/script/tests/components.rs`.
 `updated_layouts_look_like_new_ones` has a page for each of the changes that it is about, and also makes
-random ones. Without `build_on_threads`, everything works, but long pages take longer.
+random ones. Without `build_on_threads` and `is_asked_for_size`, everything works, but some pages take longer.

@@ -564,6 +564,10 @@ impl Contain {
     /// effects don't affect layout.
     /// <https://drafts.csswg.org/css-contain-2/#containment-paint>
     pub const PAINT: Contain = Contain(1 << 1);
+    /// Added for Ocelot: the box establishes an independent formatting context, and nothing else. That is
+    /// how boxes whose size styles can ask for are.
+    /// <https://drafts.csswg.org/css-conditional-5/#container-type>
+    pub const FORMATTING: Contain = Contain(1 << 2);
     /// The containment implied by `contain: content` (`layout paint`, ignoring style containment)
     pub const CONTENT: Contain = Contain(Contain::LAYOUT.0 | Contain::PAINT.0);
 
@@ -592,7 +596,7 @@ impl Contain {
     /// (both layout and paint containment do)
     #[inline(always)]
     pub const fn establishes_independent_formatting_context(self) -> bool {
-        self.intersects(Contain::LAYOUT.union(Contain::PAINT))
+        self.intersects(Contain::LAYOUT.union(Contain::PAINT).union(Contain::FORMATTING))
     }
 
     /// Whether this containment suppresses the box's baseline for baseline-alignment purposes

@@ -27,7 +27,7 @@ fn tag_inside(parent: &str, number: usize) -> &'static str {
 }
 
 /// Everything that has a meaning for boxes and texts, except what the stylesheet of all pages fixes.
-const STYLES: [(&str, &[&str]); 50] = [
+const STYLES: [(&str, &[&str]); 51] = [
     (
         "display",
         &[
@@ -61,6 +61,7 @@ const STYLES: [(&str, &[&str]); 50] = [
     ),
     ("opacity", &["1", "0.5"]),
     ("contain", &["none", "layout", "size"]),
+    ("container-type", &["normal", "inline-size", "size"]),
     ("left", &["auto", "8px", "40px"]),
     ("top", &["auto", "16px", "32px"]),
     ("width", &["auto", "80px", "200px", "50%", "max-content"]),
@@ -114,7 +115,9 @@ const RULES: &str = "body { margin: 0 }
     .c > * { float: left } .c + * { clear: both } .a .b { white-space: nowrap }
     .d { display: flex } .d:has(.a) { flex-direction: column } .d.b::before { content: none }
     .e { width: 50% } .e:empty { height: 32px } .e::before { content: 'x'; position: absolute; right: 0 }
-    @media (max-width: 300px) { .e { width: auto; float: right } }";
+    @media (max-width: 300px) { .e { width: auto; float: right } }
+    @container (width > 160px) { .a { padding-left: 10cqw } .b { display: block } }
+    @container (width < 100px) { .d { flex-wrap: wrap } .c { width: 24px } }";
 
 const CLASSES: [&str; 10] = ["a", "b", "c", "d", "e", "a b", "b d", "a e", "c d", ""];
 

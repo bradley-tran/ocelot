@@ -13,7 +13,7 @@ pub(crate) mod stylo {
     pub(crate) use style::values::computed::length_percentage::CalcLengthPercentage;
     pub(crate) use style::values::computed::length_percentage::Unpacked as UnpackedLengthPercentage;
     pub(crate) use style::values::computed::{
-        BorderSideWidth, Contain, LengthPercentage, Percentage,
+        BorderSideWidth, Contain, ContainerType, LengthPercentage, Percentage,
     };
     pub(crate) use style::values::generics::NonNegative;
     pub(crate) use style::values::generics::length::{
@@ -336,7 +336,7 @@ pub fn position(input: stylo::Position) -> taffy::Position {
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_positioned_layout/Containing_block#identifying_the_containing_block>
 pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool {
     use style::values::computed::{Perspective, Rotate, Scale, Translate};
-    use style::values::specified::box_::{Contain, ContainerType, WillChangeBits};
+    use style::values::specified::box_::{Contain, WillChangeBits};
 
     let box_style = style.get_box();
     if !box_style.transform.0.is_empty()
@@ -358,12 +358,6 @@ pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool
     if box_style
         .contain
         .intersects(Contain::LAYOUT | Contain::PAINT)
-    {
-        return true;
-    }
-    if box_style
-        .container_type
-        .intersects(ContainerType::SIZE | ContainerType::INLINE_SIZE)
     {
         return true;
     }
@@ -436,7 +430,11 @@ pub fn overflow(input: stylo::Overflow) -> taffy::Overflow {
 }
 
 #[inline]
-pub fn contain(input: stylo::Contain, display: stylo::Display) -> taffy::Contain {
+pub fn contain(
+    input: stylo::Contain,
+    container_type: stylo::ContainerType,
+    display: stylo::Display,
+) -> taffy::Contain {
     // Layout and paint containment do not apply to non-atomic inline-level boxes
     // (https://drafts.csswg.org/css-contain-1/#containment-layout)
     if display.outside() == stylo::DisplayOutside::Inline
@@ -450,6 +448,9 @@ pub fn contain(input: stylo::Contain, display: stylo::Display) -> taffy::Contain
     }
     if input.contains(stylo::Contain::PAINT) {
         result |= taffy::Contain::PAINT;
+    }
+    if container_type.is_size_container_type() {
+        result |= taffy::Contain::FORMATTING;
     }
     result
 }
@@ -1049,7 +1050,11 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
         },
         direction: self::direction(style.clone_direction()),
         scrollbar_width: 0.0,
-        contain: self::contain(style.clone_contain(), style.clone_display()),
+        contain: self::contain(
+            style.clone_contain(),
+            style.get_box().container_type,
+            style.clone_display(),
+        ),
 
         #[cfg(feature = "floats")]
         float: self::float(style.clone_float(), style.writing_mode.is_bidi_ltr()),

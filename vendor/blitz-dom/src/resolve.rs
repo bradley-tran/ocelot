@@ -23,6 +23,7 @@ use taffy::AvailableSpace;
 
 use crate::{
     BaseDocument,
+    containers::MOST_LAYOUTS,
     document::DocumentFlags,
     layout::{
         LayoutPassState,
@@ -105,65 +106,77 @@ impl BaseDocument {
         // accumulated since the last resolve as a single device rebuild.
         self.flush_pending_device_changes();
 
-        // we need to resolve stylist first since it will need to drive our layout bits
-        self.resolve_stylist(current_time_for_animations);
-        timer.record_time("style");
+        // Ocelot: what is in containers can need other styles once their sizes are known.
+        for layouts in 1.. {
+            // we need to resolve stylist first since it will need to drive our layout bits
+            self.resolve_stylist(current_time_for_animations);
+            timer.record_time("style");
 
-        // Non-incremental mode is "every node is damaged every frame": mark the
-        // whole tree and let the same damage pipeline reconstruct and relayout
-        // everything.
-        if !self.incremental_layout {
-            self.mark_all_damaged();
-            timer.record_time("mark_all");
+            // Non-incremental mode is "every node is damaged every frame": mark the
+            // whole tree and let the same damage pipeline reconstruct and relayout
+            // everything.
+            if !self.incremental_layout {
+                self.mark_all_damaged();
+                timer.record_time("mark_all");
+            }
+
+            self.fill_slots();
+
+            // Propagate damage flags (from mutation and restyles) up and down the tree
+            self.propagate_damage_flags(root_node_id);
+            timer.record_time("damage");
+
+            // Fix up tree for layout (insert anonymous blocks as necessary, etc)
+            self.resolve_layout_children();
+            #[cfg(debug_assertions)]
+            self.assert_layout_parents_consistent();
+            timer.record_time("construct");
+
+            self.resolve_deferred_tasks();
+            timer.record_time("pconstruct");
+
+            // Next we resolve layout with the data resolved by stlist
+            self.resolve_layout();
+            let outdated = self.measure_containers();
+            let is_last = outdated.is_empty() || layouts == MOST_LAYOUTS;
+            if is_last {
+                // Flush background/mask images from style to dedicated storage on the
+                // nodes whose style changed (queued by the style traversal and by
+                // pseudo-element box construction), fetching any not-yet-loaded images.
+                self.flush_pending_style_images();
+                self.clamp_viewport_scroll();
+                self.clamp_scroll_animation();
+                self.queue_scrollend_events();
+                self.check_resize_observers();
+            }
+            timer.record_time("layout");
+            self.nodes.bump_geometry_generation();
+
+            // Resolve transforms
+            let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS)
+                || cfg!(feature = "writing-mode");
+            self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
+            self.resolve_transforms(root_node_id, resolve_all);
+            timer.record_time("transform");
+
+            // Build paint children / stacking contexts for damaged subtrees. Runs
+            // after layout and transforms so that stacking-context roots created by
+            // this frame's transforms are picked up, and before damage is cleared.
+            self.build_paint_tree(root_node_id);
+            timer.record_time("paint_tree");
+
+            // Clear all damage and dirty flags, walking only subtrees which are
+            // marked as (potentially) containing damage.
+            let doc_node_id = self.root_node().id;
+            self.clear_damage_and_dirty_flags(doc_node_id);
+            self.empty_slots();
+            timer.record_time("c_damage");
+
+            if is_last {
+                break;
+            }
+            self.restyle_containers(outdated);
         }
-
-        self.fill_slots();
-
-        // Propagate damage flags (from mutation and restyles) up and down the tree
-        self.propagate_damage_flags(root_node_id);
-        timer.record_time("damage");
-
-        // Fix up tree for layout (insert anonymous blocks as necessary, etc)
-        self.resolve_layout_children();
-        #[cfg(debug_assertions)]
-        self.assert_layout_parents_consistent();
-        timer.record_time("construct");
-
-        self.resolve_deferred_tasks();
-        // Flush background/mask images from style to dedicated storage on the
-        // nodes whose style changed (queued by the style traversal and by
-        // pseudo-element box construction), fetching any not-yet-loaded images.
-        self.flush_pending_style_images();
-        timer.record_time("pconstruct");
-
-        // Next we resolve layout with the data resolved by stlist
-        self.resolve_layout();
-        self.clamp_viewport_scroll();
-        self.clamp_scroll_animation();
-        self.queue_scrollend_events();
-        self.check_resize_observers();
-        timer.record_time("layout");
-        self.nodes.bump_geometry_generation();
-
-        // Resolve transforms
-        let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS)
-            || cfg!(feature = "writing-mode");
-        self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
-        self.resolve_transforms(root_node_id, resolve_all);
-        timer.record_time("transform");
-
-        // Build paint children / stacking contexts for damaged subtrees. Runs
-        // after layout and transforms so that stacking-context roots created by
-        // this frame's transforms are picked up, and before damage is cleared.
-        self.build_paint_tree(root_node_id);
-        timer.record_time("paint_tree");
-
-        // Clear all damage and dirty flags, walking only subtrees which are
-        // marked as (potentially) containing damage.
-        let doc_node_id = self.root_node().id;
-        self.clear_damage_and_dirty_flags(doc_node_id);
-        self.empty_slots();
-        timer.record_time("c_damage");
 
         // Re-resolve the hover node from the pointer position against the fresh
         // layout. This must run *after* the damage/dirty flags are cleared

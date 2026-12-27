@@ -4,6 +4,7 @@ use blitz_traits::node_id::NodeId;
 use std::sync::Mutex;
 
 use crate::StyleThreading;
+use crate::containers::{is_container, is_other_container};
 use crate::node::Node;
 use style::global_style_data::STYLE_THREAD_POOL;
 use style::properties::ComputedValues;
@@ -109,6 +110,10 @@ impl crate::document::BaseDocument {
             for node_id in traverser.newly_hidden_nodes.into_inner().unwrap() {
                 self.clear_subtree_hoisted_children(node_id);
             }
+            self.nodes.containers.note(
+                traverser.containers.into_inner().unwrap(),
+                traverser.changed_containers.into_inner().unwrap(),
+            );
         }
         self.pending_style_image_nodes
             .extend(nodes_needing_style_image_flush);
@@ -213,6 +218,10 @@ pub struct RecalcStyle<'a> {
     /// because their style changed during this traversal.
     nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
     newly_hidden_nodes: Mutex<Vec<NodeId>>,
+    /// Ocelot: the elements whose size styles can ask for, and the ones that others can now find as a
+    /// container, or not anymore.
+    containers: Mutex<Vec<NodeId>>,
+    changed_containers: Mutex<Vec<NodeId>>,
 }
 
 impl<'a> RecalcStyle<'a> {
@@ -221,6 +230,8 @@ impl<'a> RecalcStyle<'a> {
             context,
             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
             newly_hidden_nodes: Mutex::new(Vec::new()),
+            containers: Mutex::new(Vec::new()),
+            changed_containers: Mutex::new(Vec::new()),
         }
     }
 }
@@ -238,6 +249,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             let mut data = unsafe { el.ensure_data() };
             let was_displayed =
                 data.styles.get_primary().is_some() && !data.styles.is_display_none();
+            let old_style = data.styles.get_primary().cloned();
             recalc_style_at(self, context, el, &mut data, note_child);
 
             if was_displayed && data.styles.is_display_none() {
@@ -251,6 +263,12 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             );
             if let Some(style) = data.styles.get_primary() {
                 el.record_out_of_flow(style);
+                if is_container(style) {
+                    self.containers.lock().unwrap().push(el.id);
+                }
+                if old_style.is_some_and(|old_style| is_other_container(&old_style, style)) {
+                    self.changed_containers.lock().unwrap().push(el.id);
+                }
             }
 
             if !data.damage.is_empty() {

@@ -533,6 +533,9 @@ process of its own, which cannot open files, connect to servers or start program
 Ocelot, which follows the same rules between sites as other browsers do. A script is stopped after
 10 seconds without a break, and a page can use up to 1 GB of memory for its scripts.
 
+On newer sites, how something looks can depend on the room that it has, and not only on the size of the window
+(container queries). Ocelot follows that, so cards are beside each other where there is room for it, for example.
+
 Many sites are built from their own components (custom elements with shadow trees and slots). If a component is
 written out in the HTML of a page, Ocelot also shows it without scripts. Others only appear when a script makes
 them. Their content appears where the component has its place for it, and their styles only apply inside of them.

@@ -22,10 +22,11 @@ use stylo_taffy::CopyStyleGetters;
 use stylo_taffy::TaffyStyloStyle;
 use taffy::{
     AxisStaticEdge, AxisStaticPosition, BlockContext, CalcHandle, CoreStyle as _,
-    DetailedLayoutInfo, FlexDirection, LayoutContainingBlock, LayoutPartialTree, MaybeMath as _,
-    NodeId, OofCandidate, ResolveOrZero, RoundTree, RunMode, TraversePartialTree, TraverseTree,
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_lanes_layout,
-    compute_grid_layout, compute_leaf_layout, compute_oof_layout, prelude::*,
+    DetailedLayoutInfo, FlexDirection, LayoutContainingBlock, LayoutInput, LayoutPartialTree,
+    MaybeMath as _, MaybeResolve as _, NodeId, OofCandidate, ResolveOrZero, RoundTree, RunMode,
+    SizingMode, TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
+    compute_flexbox_layout, compute_grid_lanes_layout, compute_grid_layout, compute_leaf_layout,
+    compute_oof_layout, prelude::*,
 };
 
 pub(crate) mod construct;
@@ -267,12 +268,50 @@ impl LayoutPassState<'_> {
         }
     }
 
+    /// Added for Ocelot: how wide a container is never depends on what is in it. Where that would decide, it is
+    /// as wide as an empty box.
+    fn contain_width(&self, node_id: NodeId, mut inputs: LayoutInput) -> LayoutInput {
+        let node = &self.nodes[dom_node_id(node_id)];
+        if inputs.known_dimensions.width.is_some() || !node.is_container_with_box() {
+            return inputs;
+        }
+        let style = node.layout_style();
+        let parent_size = inputs.parent_size;
+        let edges = style
+            .padding()
+            .resolve_or_zero(parent_size.width, resolve_calc_value)
+            + style
+                .border()
+                .resolve_or_zero(parent_size.width, resolve_calc_value);
+        let edges = edges.sum_axes();
+        let outside = match style.box_sizing() {
+            BoxSizing::ContentBox => edges,
+            BoxSizing::BorderBox => taffy::Size::ZERO,
+        };
+        let full_width = |size: taffy::Size<Option<f32>>| {
+            size.maybe_apply_aspect_ratio(style.aspect_ratio())
+                .maybe_add(outside)
+                .width
+        };
+        let size = style.size().maybe_resolve(parent_size, resolve_calc_value);
+        let has_own_width =
+            inputs.sizing_mode == SizingMode::InherentSize && full_width(size).is_some();
+        if !has_own_width {
+            let least = style
+                .min_size()
+                .maybe_resolve(parent_size, resolve_calc_value);
+            inputs.known_dimensions.width = Some(edges.width.maybe_max(full_width(least)));
+        }
+        inputs
+    }
+
     fn dispatch_child_layout(
         &mut self,
         node_id: NodeId,
         inputs: taffy::tree::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::tree::LayoutOutput {
+        let inputs = self.contain_width(node_id, inputs);
         let orthogonal_percent_basis = self.orthogonal_percent_basis_of(dom_node_id(node_id));
         let image_density = self.image_density(dom_node_id(node_id));
         let node = &mut self.nodes[dom_node_id(node_id)];

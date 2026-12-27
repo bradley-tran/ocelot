@@ -21,6 +21,7 @@ use crate::wire::{
 
 mod canvas;
 mod components;
+mod containers;
 mod crypto;
 mod languages;
 mod packing;

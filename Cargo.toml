@@ -90,3 +90,6 @@ taffy = { path = "vendor/taffy" }
 # A copy of the part of Blitz that keeps the page and its boxes, with captions and other missing parts
 # of tables, see its README.md.
 blitz-dom = { path = "vendor/blitz-dom" }
+# A copy of the part of Firefox that works out styles, which also reads container queries here, see its
+# README.md.
+stylo = { path = "vendor/stylo" }

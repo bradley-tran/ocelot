@@ -13,7 +13,9 @@ What is different from the original:
   the whole page is as wide as the window. `src/compute/mod.rs` uses it instead of `is_block`.
 - `Measured` in `src/tree/cache.rs` keeps the baselines of a measured box with its size. In the original, what
   is around a box could get another height when the size of the box came from the cache.
+- `Contain::FORMATTING` in `src/style/mod.rs` is new. It is for boxes that keep the floating boxes and the margins
+  in them inside, and are like any other box otherwise. CSS asks for that where styles depend on the size of a box.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. It is no longer needed once Taffy
-does this itself. The tests `boxes_below_floats_do_not_cover_text`, `pages_are_as_wide_as_the_window` and
-`updated_layouts_look_like_new_ones` fail without it.
+does this itself. The tests `boxes_below_floats_do_not_cover_text`, `pages_are_as_wide_as_the_window`,
+`updated_layouts_look_like_new_ones` and `containers_keep_floats_and_margins_inside` fail without it.

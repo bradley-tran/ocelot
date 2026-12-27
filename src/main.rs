@@ -11,6 +11,7 @@ mod dom;
 mod downloads;
 mod drawing;
 mod external;
+mod faults;
 mod files;
 mod find;
 mod fit;
@@ -46,6 +47,7 @@ mod session;
 mod settings;
 mod slots;
 mod sockets;
+mod states;
 mod storage;
 mod suggest;
 #[cfg(test)]

@@ -1859,6 +1859,7 @@ dependencies = [
  "postcard",
  "psl",
  "rav1d",
+ "regex",
  "reqwest",
  "resvg",
  "rquickjs",

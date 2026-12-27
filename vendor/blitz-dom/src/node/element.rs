@@ -115,6 +115,8 @@ pub struct ElementData {
     /// [`Node`](super::Node) is constructed.
     pub guard: Option<SharedRwLock>,
     pub element_state: ElementState,
+    /// The states that the script of a component has given it, for `:state()`
+    pub custom_states: ThinVec<Atom>,
     pub has_snapshot: bool,
     pub snapshot_handled: AtomicBool,
     /// Whether any descendant of this node needs restyling.
@@ -346,6 +348,7 @@ impl Clone for ElementData {
             selector_flags: AtomicSelectorFlags::default(),
             guard: self.guard.clone(),
             element_state: self.element_state,
+            custom_states: ThinVec::new(),
             has_snapshot: false,
             snapshot_handled: AtomicBool::new(false),
             dirty_descendants: AtomicBool::new(true),
@@ -468,7 +471,9 @@ impl ElementData {
             stylo_element_data: Default::default(),
             selector_flags: AtomicSelectorFlags::default(),
             guard: None,
-            element_state: ElementState::DEFINED,
+            // Only what the user can write in is not like this.
+            element_state: ElementState::DEFINED | ElementState::READONLY,
+            custom_states: ThinVec::new(),
             has_snapshot: false,
             snapshot_handled: AtomicBool::new(false),
             dirty_descendants: AtomicBool::new(true),

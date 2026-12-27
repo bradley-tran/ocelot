@@ -21,6 +21,10 @@ What is different from the original:
   `::file-selector-button` and `::before` follow `::slotted()`. `CSS.supports()` and `@supports` still say no to
   everything that has no effect.
 - `:dir()`, `:paused` and `:muted` are new in `servo/selector_parser.rs`. Blitz finds out what they match.
+- `:lang()` takes several languages, see `servo/selector_parser.rs`. The original drops such rules. It also found
+  `zh-XX` in `zh-Hant-TW`, and `*` in texts without a language. Both are corrected in `extended_filtering`.
+- `get_lang` in `invalidation/element/element_wrapper.rs` finds the language that the elements around had before a
+  script changed it. The original looks at the wrong element, so that styles do not change.
 - `stylesheets/rule_parser.rs` also reads `@page`, `@counter-style` and `@position-try`. They have no effect.
 - `set_scope_root` in `stylesheets/stylesheet.rs` says which element a stylesheet is in. A `@scope` without a
   selector is about that element. In the original, it is about the whole page.
@@ -28,4 +32,5 @@ What is different from the original:
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. It is no longer needed once Stylo reads
 these for Servo too. Another version of Blitz can need another version of Stylo, and then a new copy with the same
 changes. Without it, most of the tests in `src/tests/containers.rs`, `src/script/tests/containers.rs`,
-`src/tests/selectors.rs` and `src/script/tests/selectors.rs` fail.
+`src/tests/selectors.rs` and `src/script/tests/selectors.rs` fail, and also `texts_have_a_language` and
+`languages_can_change`.

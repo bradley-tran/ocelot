@@ -43,6 +43,8 @@ psl = "2"
 # Decodes AVIF pictures. The parts of it that are written in assembly would need another program to build.
 rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 reqwest = { version = "0.13", default-features = false, features = ["brotli", "cookies", "gzip", "http2", "rustls"] }
+# Checks the patterns of fields. Unlike the scripts' expressions, these always end soon.
+regex = "1"
 resvg = { version = "0.51", default-features = false, features = ["text"] }
 rquickjs = { version = "0.15", default-features = false, features = ["std", "loader"] }
 rustc-hash = "2"

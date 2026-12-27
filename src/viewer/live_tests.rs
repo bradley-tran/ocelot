@@ -323,6 +323,18 @@ fn scripts_and_people_share_the_history() {
 }
 
 #[test]
+fn scripts_and_styles_know_the_part_that_an_address_names() {
+    let mut server = serve(&[(
+        "/",
+        "200 OK\r\nContent-Type: text/html\r\n\r\n<style>p { display: none } :target { display: block }</style><p>One</p><p id=two>Two \
+         <script>onload = () => two.append(document.querySelector('p:target') === two ? 'found' : 'missed')</script>",
+    )]);
+    server.set_fragment(Some("two"));
+    let mut session = Session::open(&server);
+    session.until_shown("Two found");
+}
+
+#[test]
 fn copying_an_address_does_not_click() {
     let (server, _) = serve_with(|_| {
         "200 OK\r\nContent-Type: text/html\r\n\r\n<a id=a href=/there>Link</a><p id=p>unused</p>\

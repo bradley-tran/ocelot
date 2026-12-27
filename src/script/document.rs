@@ -9,7 +9,7 @@ use std::rc::Rc;
 use blitz_dom::node::{Attribute, ImageData};
 use blitz_dom::{
     BaseDocument, BoundingRect, CopyStyleGetters, LocalName, Node, NodeData, NodeId, QualName,
-    RestyleHint, ScrollBehavior, ns, parse_media_query,
+    ScrollBehavior, ns, parse_media_query,
 };
 use blitz_traits::events::DomEventData;
 use blitz_traits::net::Request;
@@ -19,12 +19,14 @@ use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpace;
 use style::values::specified::box_::{Display, DisplayOutside};
 use style::values::specified::ui::CursorKind;
+use stylo_dom::ElementState;
 use url::Url;
 
 use crate::cell_font::CELL_H;
 use crate::charset::Charset;
 use crate::dom::{DRAWN, around, attr, inside, tag};
 use crate::drawing::{Drawings, Memory, scale_in};
+use crate::faults::{self, Group};
 use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
 use crate::formulas::{self, Drafts, TextWriter};
@@ -33,6 +35,7 @@ use crate::page::{NO_TRANSITIONS, guarded, lay_out, viewport};
 use crate::paint::{self, Ground, Painting, Scripted};
 use crate::reading::Reading;
 use crate::slots::{self, SHADOW, Slots};
+use crate::states::{self, Places};
 use crate::unfold::{FrameRows, Unfolded, place};
 use crate::wire::{Extent, FileWish, Upload};
 
@@ -49,8 +52,6 @@ pub const FRAGMENT: &str = "#document-fragment";
 const DOCUMENT: &str = "#document";
 /// Attributes that start like this are Ocelot's own, so scripts do not see them.
 const OWN: &str = "ocelot-";
-/// Marks popovers that are open, which Blitz has no notion of. The styles in `page.rs` use it.
-const OPEN_POPOVER: &str = "ocelot-open";
 
 /// More than this at once can only be decoration.
 const MAX_MOTIONS: usize = 1000;
@@ -71,6 +72,10 @@ pub struct Document {
     pub doc: BaseDocument,
     pub charset: Charset,
     pub entered: Entered,
+    /// Where the user is.
+    places: Places,
+    /// Whether the styles know what has been entered.
+    is_settled: bool,
     fixes: Fixes,
     /// The formulas that are shown until scripts have drawn them.
     drafts: Drafts,
@@ -139,6 +144,8 @@ impl Document {
             doc,
             charset,
             entered: Entered::default(),
+            places: Places::default(),
+            is_settled: false,
             fixes: Fixes::new(has_pictures),
             drafts,
             writer,
@@ -187,6 +194,47 @@ impl Document {
         self.height = None;
     }
 
+    /// Notes that something has been entered, which most styles do not depend on.
+    fn enter(&mut self) {
+        self.has_changed = true;
+        self.is_settled = false;
+    }
+
+    /// Notes that these nodes come or go.
+    fn note_move(&mut self, parent: NodeId, nodes: &[NodeId]) {
+        let doc = &self.doc;
+        let holds = |id: NodeId| doc.get_node(id).is_some_and(states::matters_inside);
+        let matters = |id: &NodeId| {
+            let old = doc.get_node(*id).and_then(|node| node.parent);
+            old.is_some_and(holds) || inside(doc, *id).any(states::matters)
+        };
+        if self.is_settled && (holds(parent) || nodes.iter().any(matters)) {
+            self.is_settled = false;
+        }
+    }
+
+    /// Notes that some states of elements are different now.
+    fn note_states(&mut self, changed: ElementState) {
+        if self.doc.style_depends_on_state(changed) {
+            (self.is_stale, self.has_changed) = (true, true);
+            self.height = None;
+        }
+    }
+
+    /// Lets the styles know what has been entered and where the user is.
+    fn settle(&mut self) {
+        let mut changed = self.places.settle(&mut self.doc);
+        // Looking at a long page takes a while, so this has to know when nothing can be different.
+        if !self.is_settled || cfg!(debug_assertions) {
+            let root = self.doc.root_node().id;
+            let new = states::settle(&mut self.doc, &self.entered, root);
+            debug_assert!(!self.is_settled || new.is_empty(), "missed {new:?}");
+            changed |= new;
+            self.is_settled = true;
+        }
+        self.note_states(changed);
+    }
+
     /// Whether the page has the styles that it cannot be shown without.
     pub fn has_styles(&self) -> bool {
         !self.doc.has_pending_critical_resources()
@@ -223,6 +271,7 @@ impl Document {
 
     /// Makes styles and positions match what scripts have changed.
     fn lay_out(&mut self) {
+        self.settle();
         if self.is_stale {
             self.fill_slots();
             lay_out(&mut self.doc);
@@ -278,17 +327,6 @@ impl Document {
         *self.height.get_or_insert_with(|| paint::height(&self.doc))
     }
 
-    /// Makes the next layout look at the styles of the whole page. Blitz only does that for what
-    /// has changed, which misses what `:has()` makes of the elements around it.
-    fn restyle(&mut self) {
-        if let Some(root) = self.doc.try_root_element().map(|root| root.id)
-            && self.is_stale
-            && let Some(root) = self.doc.get_node_mut(root)
-        {
-            root.set_restyle_hint(RestyleHint::restyle_subtree());
-        }
-    }
-
     /// Finds out where the components show what is in them.
     fn fill_slots(&mut self) {
         let roots = self.hidden.iter().copied();
@@ -324,7 +362,10 @@ impl Document {
         let page = self;
         guarded(move || {
             page.drafts.check(&mut page.doc);
-            page.restyle();
+            page.settle();
+            if page.is_stale {
+                states::restyle(&mut page.doc);
+            }
             page.lay_out();
             page.fixes.apply(&mut page.doc);
             page.is_stale = false;
@@ -534,6 +575,11 @@ impl Document {
         Some(found)
     }
 
+    /// The outermost node of the tree that a node is in.
+    fn top(&self, id: NodeId) -> NodeId {
+        around(&self.doc, id).last().map_or(id, |node| node.id)
+    }
+
     fn is_shown(&self, id: NodeId) -> bool {
         let node = self.doc.get_node(id);
         node.is_some_and(|node| node.flags.is_in_document())
@@ -662,6 +708,9 @@ impl Document {
         let shows = self.is_shown(parent.0) || nodes.iter().any(|id| self.is_shown(*id));
         let anchor = self.node(before).filter(|n| n.parent == Some(parent.0));
         let anchor = anchor.map(|node| node.id);
+        if shows {
+            self.note_move(parent.0, &nodes);
+        }
         let mut mutator = self.doc.mutate();
         match anchor {
             Some(anchor) => mutator.insert_nodes_before(anchor, &nodes),
@@ -688,6 +737,7 @@ impl Document {
     fn remove(&mut self, id: NodeId) {
         if self.is_shown(id) {
             self.touch();
+            self.note_move(NodeId::default(), &[id]);
         }
         if self.doc.get_node(id).is_some() {
             self.doc.mutate().remove_node(id);
@@ -716,6 +766,9 @@ impl Document {
         }
         if self.is_shown(id.0) {
             self.touch();
+            let parent = self.doc.get_node(id.0).and_then(|node| node.parent);
+            self.note_move(id.0, &[]);
+            self.note_move(parent.unwrap_or_default(), &[]);
         }
     }
 
@@ -751,6 +804,7 @@ impl Document {
         }
         if self.is_shown(id.0) {
             self.touch();
+            self.note_move(id.0, &[id.0]);
         }
     }
 
@@ -808,16 +862,24 @@ impl Document {
         Some(new)
     }
 
-    fn set_attr(&mut self, id: Id, name: &str, value: &str) {
+    fn set_attr(&mut self, id: Id, attr: &str, value: &str) {
         let Some(node) = self.node(id) else { return };
-        let is_box = tag(node) == "input" && name == "checked";
-        let name = find_attr(node, name).map_or_else(|| attr_name(name), |old| old.name.clone());
+        let is_box = tag(node) == "input" && attr == "checked";
+        let name = find_attr(node, attr).map_or_else(|| attr_name(attr), |old| old.name.clone());
         self.doc.mutate().set_attribute(id.0, name, value);
         if is_box {
             forms::set_checked(&mut self.doc, id.0, true);
         }
-        if self.is_shown(id.0) {
+        self.note_attr(id.0, attr);
+    }
+
+    /// Notes that an attribute has changed.
+    fn note_attr(&mut self, id: NodeId, name: &str) {
+        if self.is_shown(id) {
             self.touch();
+            let node = self.doc.get_node(id);
+            let matters = node.is_some_and(|node| states::matters_as_attr(node, name));
+            self.is_settled &= !matters;
         }
     }
 
@@ -826,10 +888,15 @@ impl Document {
             return;
         };
         let name = old.name.clone();
+        let attr = name.local.to_string();
+        self.note_attr(id.0, &attr);
         self.doc.mutate().clear_attribute(id.0, name);
-        if self.is_shown(id.0) {
-            self.touch();
-        }
+    }
+
+    fn set_state(&mut self, id: Id, state: ElementState, is_on: bool) {
+        let now = if is_on { state } else { ElementState::empty() };
+        let changed = self.doc.set_states(id.0, state, now);
+        self.note_states(changed);
     }
 
     /// Runs a query from an element. Gives nothing if the selector is not valid.
@@ -840,6 +907,17 @@ impl Document {
         query: impl Fn(&BaseDocument, NodeId, &str) -> Option<T>,
     ) -> Option<T> {
         self.node(id)?;
+        if selector.contains(":focus") {
+            let changed = self.places.settle(&mut self.doc);
+            self.note_states(changed);
+        }
+        if states::asks_for_states(selector) {
+            self.settle();
+            if !self.is_shown(id.0) {
+                let top = self.top(id.0);
+                states::settle(&mut self.doc, &self.entered, top);
+            }
+        }
         if !selector.contains(":scope") {
             return query(&self.doc, id.0, selector);
         }
@@ -1431,7 +1509,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             Ids(all)
         };
         // The outermost node around this one.
-        top = |it, id: Id| Id(around(&it.doc, id.0).last().map_or(id.0, |node| node.id));
+        top = |it, id: Id| Id(it.top(id.0));
         // The shadow tree that a node is in, or is itself.
         tree = |it, id: Id| {
             let is_tree = it.node(id).is_some_and(|node| tag(node) == SHADOW);
@@ -1620,12 +1698,26 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             .iter()
             .map(|name| (*name).to_owned())
             .collect::<Vec<_>>();
-        set_popover = |it, id: Id, is_open: bool| {
-            if is_open {
-                it.set_attr(id, OPEN_POPOVER, "");
-            } else {
-                it.remove_attr(id, OPEN_POPOVER);
+        set_popover = |it, id: Id, is_open: bool| it.set_state(id, ElementState::POPOVER_OPEN, is_open);
+        set_modal = |it, id: Id, is_open: bool| it.set_state(id, ElementState::MODAL, is_open);
+        set_indeterminate = |it, id: Id, is_on: bool| {
+            it.set_state(id, ElementState::INDETERMINATE, is_on);
+        };
+        // What the script of a component says about it.
+        set_custom_state = |it, id: Id, name: Text, is_on: bool| {
+            if it.node(id).is_some() {
+                it.doc.set_custom_state(id.0, &name.0, is_on);
+                it.touch();
             }
+        };
+        set_focus = |it, id: Id, is_visible: bool| {
+            it.places.set_focus(it.node(id).map(|node| (node.id, is_visible)));
+            let changed = it.places.settle(&mut it.doc);
+            it.note_states(changed);
+        };
+        aim = |it, part: Text| {
+            let changed = it.places.aim(&mut it.doc, Some(&*part.0));
+            it.note_states(changed);
         };
         media = |it, query: Text| parse_media_query(&query.0).matches(&mut it.doc);
         supports = |it, condition: Text| it.doc.css_supports_condition(&condition.0);
@@ -1719,13 +1811,38 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         find_scale = |it, id: Id| it.find_scale(id);
 
         value = |it, id: Id| it.node(id).map_or(String::new(), |node| it.entered.text(node));
-        set_value = |it, id: Id, text: Text| {
-            it.entered.set_text(id.0, text.0);
-            it.has_changed = true;
+        set_value = |it, id: Id, text: Text, is_typed: bool| {
+            if is_typed {
+                it.entered.type_text(id.0, text.0);
+            } else {
+                it.entered.set_text(id.0, text.0);
+            }
+            it.enter();
         };
         set_files = |it, id: Id, files: Files| {
             it.entered.set_files(id.0, files.0);
-            it.has_changed = true;
+            it.enter();
+        };
+        // What is wrong with a control, as names of the fields of a `ValidityState`.
+        faults = |it, id: Id| {
+            let names = |node: &Node| {
+                let group = Group::of(&it.doc, node);
+                let faults = it.entered.faults(&it.doc, node, group);
+                faults.iter().map(|fault| fault.name().to_owned()).collect()
+            };
+            it.node(id).map_or(Vec::new(), names)
+        };
+        is_checked_over = |it, id: Id| {
+            it.node(id).is_some_and(|node| faults::is_checked_over(&it.doc, node))
+        };
+        set_rejected = |it, id: Id, is_rejected: bool| {
+            it.entered.set_rejected(id.0, is_rejected);
+            it.enter();
+        };
+        // The user is done with these.
+        leave_controls = |it, controls: Ids| {
+            it.entered.leave(controls.0);
+            it.enter();
         };
         is_checked = |it, id: Id| match it.checks.get(&id.0) {
             Some(checked) => *checked,
@@ -1738,6 +1855,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             }
             if it.node(id).is_some() {
                 forms::set_checked(&mut it.doc, id.0, checked);
+                it.enter();
                 it.touch();
             }
         };
@@ -1746,6 +1864,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         };
         set_chosen = |it, id: Id, options: Ids| {
             it.entered.set_chosen(id.0, options.0);
+            it.enter();
             it.touch();
         };
         is_disabled = |it, id: Id| {
@@ -1756,6 +1875,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         default_button = |it, form: Id| Id::from(forms::default_button(&it.doc, form.0));
         reset = |it, form: Id| {
             it.entered.reset(&mut it.doc, form.0);
+            it.enter();
             it.touch();
         };
         listen = |it, id: Id| {

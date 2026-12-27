@@ -227,7 +227,10 @@ const hashChanged = (old, state) => {
   dispatch(g, new PopStateEvent("popstate", { state }));
   if (old.hash !== here.hash) dispatch(g, new HashChangeEvent("hashchange", { oldURL: old.href, newURL: here.href }));
 };
+/** Lets the styles know which part of the page the address names. */
+const aim = () => host.aim(here.hash.slice(1));
 const scrollToHash = () => {
+  aim();
   let name = here.hash.slice(1);
   try { name = decodeURIComponent(name); } catch { /* Then it is taken as it is. */ }
   const target = name && (document.getElementById(name) ?? document.querySelector(`a[name="${CSS.escape(name)}"]`));
@@ -291,6 +294,7 @@ const visit = (number, url) => {
   here = new URL(url);
   host.change_address(here.href);
   entry = number;
+  aim();
   hashChanged(old, entries.get(number)?.state ?? null);
 };
 expose({ Location, History, history: Object.create(History.prototype) });

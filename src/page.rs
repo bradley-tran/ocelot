@@ -28,6 +28,7 @@ use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use reqwest::Method;
 use reqwest::header::{ACCEPT, CACHE_CONTROL, HeaderValue};
 use serde::{Deserialize, Serialize};
+use stylo_dom::ElementState;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 use url::Url;
@@ -56,6 +57,7 @@ use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::reading::Reading;
 use crate::refresh::{Next, Refresh, may_refresh, of_markup};
 use crate::slots::{self, Slots};
+use crate::states::{self, Places};
 use crate::storage::{Memory, Sites, Storage};
 use crate::unfold::{FrameRows, Unfolded};
 use crate::uploads::Uploads;
@@ -176,10 +178,6 @@ audio[controls] {
     width: 72px;
     height: 16px;
     overflow: hidden;
-}
-/* This is so long to win against the rule of Blitz that hides them. */
-[popover][ocelot-open][ocelot-open][ocelot-open] {
-    display: block;
 }
 /* Components have no place for these. */
 [ocelot-unplaced][ocelot-unplaced][ocelot-unplaced] {
@@ -526,6 +524,10 @@ struct Still {
     has_scripts: bool,
     /// Whether the user has entered something.
     is_used: bool,
+    /// Whether the styles of the page depend on what has changed since the last layout.
+    has_new_states: bool,
+    /// The part of the page that the user has gone to, by the end of its address.
+    part: Option<String>,
     counts: Arc<Counts>,
     /// How many resources had arrived when the page was last laid out.
     used: usize,
@@ -567,6 +569,7 @@ struct Sheet {
     doc: BaseDocument,
     fixes: Fixes,
     entered: Entered,
+    places: Places,
     unfolded: Unfolded,
     ground: Ground,
     /// Set if it only shows its article.
@@ -584,15 +587,39 @@ struct Opened {
 
 impl Sheet {
     fn new(doc: BaseDocument, ground: Ground, counts: Arc<Counts>, has_pictures: bool) -> Self {
-        Self {
+        let mut sheet = Self {
             doc,
             fixes: Fixes::new(has_pictures),
             entered: Entered::default(),
+            places: Places::default(),
             unfolded: Unfolded::default(),
             ground,
             reading: None,
             counts,
+        };
+        sheet.settle();
+        sheet
+    }
+
+    /// Lets the styles know what has been entered. Tells whether they depend on that.
+    fn settle(&mut self) -> bool {
+        let root = self.doc.root_node().id;
+        let changed = states::settle(&mut self.doc, &self.entered, root);
+        self.has_effect(changed)
+    }
+
+    /// Goes to a part of the page, by the end of its address. Tells whether the page may look different then.
+    fn aim(&mut self, part: Option<&str>) -> bool {
+        let changed = self.places.aim(&mut self.doc, part);
+        self.has_effect(changed)
+    }
+
+    fn has_effect(&mut self, changed: ElementState) -> bool {
+        let has_effect = self.doc.style_depends_on_state(changed);
+        if has_effect {
+            states::restyle(&mut self.doc);
         }
+        has_effect
     }
 
     /// Draws the page for the first time, after it has been laid out.
@@ -651,10 +678,13 @@ impl Page {
     #[cfg(test)]
     pub fn new(url: Url, html: String, cols: usize, rows: usize) -> Result<Self, String> {
         let base = Some(url.to_string());
+        let part = url.fragment().map(str::to_owned);
         let make = move || {
-            let mut doc = parse_still(&html.into(), cols, rows, base, None, "");
-            doc.resolve_at_time_origin();
-            Sheet::new(doc, Ground::white(cols), Arc::default(), true)
+            let doc = parse_still(&html.into(), cols, rows, base, None, "");
+            let mut sheet = Sheet::new(doc, Ground::white(cols), Arc::default(), true);
+            sheet.aim(part.as_deref());
+            sheet.doc.resolve_at_time_origin();
+            sheet
         };
         let open = async { Self::still_on(Workshop::open(make).await?, url, rows).await };
         wait_for(open, None).unwrap()
@@ -664,6 +694,7 @@ impl Page {
     async fn still_on(workshop: Workshop<Sheet>, url: Url, rows: usize) -> Result<Self, String> {
         let open = |sheet: &mut Sheet| (sheet.open(), sheet.counts.clone());
         let (opened, counts) = workshop.ask(open).await?;
+        let part = url.fragment().map(str::to_owned);
         Ok(Self {
             id: next_id(),
             url,
@@ -682,6 +713,8 @@ impl Page {
                 controls: opened.controls,
                 has_scripts: opened.has_scripts,
                 is_used: false,
+                has_new_states: false,
+                part,
                 counts,
                 used: 0,
                 height: rows,
@@ -914,6 +947,7 @@ impl Page {
 
     fn begin_round(&mut self, fit: Fit, round: usize) {
         if let Source::Still(still) = &mut self.source {
+            still.has_new_states = false;
             let wanted = fit.clone();
             let answer = still.workshop.ask(move |sheet| sheet.refit(&wanted));
             // If there is one on its way already, nobody needs that any more.
@@ -1029,6 +1063,7 @@ impl Page {
                 && redraw.fit.is_article == self.wants_article;
         }
         let is_right = self.is_live() || self.wants_article == self.shows_article();
+        let is_right = is_right && !self.has_new_states();
         let has_rows = picture.is_none_or(|picture| picture.rows == rows);
         self.painting.grid.cols == cols && has_rows && is_right
     }
@@ -1056,14 +1091,35 @@ impl Page {
         Ok(())
     }
 
-    /// Changes what the user has entered in a page without scripts.
+    /// Changes what the user has entered in a page without scripts. If it [`Page::has_new_states`] then,
+    /// it needs a [`Page::refit`].
     fn enter(&mut self, change: impl FnOnce(&mut Sheet) + Send + 'static) {
         if let Source::Still(still) = &mut self.source {
             let change = still.workshop.ask(|sheet| {
                 change(sheet);
-                !sheet.entered.is_empty()
+                (!sheet.entered.is_empty(), sheet.settle())
             });
-            still.is_used = change.wait().unwrap_or(true);
+            let (is_used, has_effect) = change.wait().unwrap_or((true, false));
+            still.is_used = is_used;
+            still.has_new_states |= has_effect;
+        }
+    }
+
+    /// Whether the styles of a page without scripts depend on what has changed since the last layout.
+    pub fn has_new_states(&self) -> bool {
+        self.still().is_some_and(|still| still.has_new_states)
+    }
+
+    /// Goes to the part of a page without scripts that an address names. The page needs a [`Page::refit`]
+    /// if it [`Page::has_new_states`] afterwards.
+    pub fn aim(&mut self, url: &Url) {
+        let part = url.fragment().map(str::to_owned);
+        if let Source::Still(still) = &mut self.source
+            && still.part != part
+        {
+            still.part.clone_from(&part);
+            let aim = still.workshop.ask(move |sheet| sheet.aim(part.as_deref()));
+            still.has_new_states |= aim.wait().unwrap_or(false);
         }
     }
 
@@ -1094,7 +1150,10 @@ impl Page {
             // It has learned about every key already.
             Source::Live(live) => live.tell(ToPage::Leave(field)),
             Source::Still(_) if self.painting.text_of(field) != Some(&text) => {
-                self.enter(move |sheet| sheet.entered.set_text(field, text));
+                self.enter(move |sheet| {
+                    sheet.entered.type_text(field, text);
+                    sheet.entered.leave([field]);
+                });
                 self.repaint()?;
             }
             Source::Still(_) => {}
@@ -1136,7 +1195,10 @@ impl Page {
         match &mut self.source {
             Source::Live(live) => live.tell(ToPage::Attach { field, files }),
             Source::Still(_) => {
-                self.enter(move |sheet| sheet.entered.set_files(field, files));
+                self.enter(move |sheet| {
+                    sheet.entered.set_files(field, files);
+                    sheet.entered.leave([field]);
+                });
                 self.repaint()?;
             }
         }
@@ -1150,6 +1212,7 @@ impl Page {
                 self.enter(move |Sheet { doc, entered, .. }| {
                     if let Some(node) = doc.get_node(select) {
                         entered.choose(doc, node, option);
+                        entered.leave([select]);
                     }
                 });
                 self.repaint()?;
@@ -1162,7 +1225,12 @@ impl Page {
     /// because this can show or hide other parts of it.
     pub fn toggle(&mut self, control: NodeId) {
         if let Some(still) = self.still() {
-            let toggle = move |sheet: &mut Sheet| forms::toggle(&mut sheet.doc, control);
+            let toggle = move |sheet: &mut Sheet| {
+                forms::toggle(&mut sheet.doc, control);
+                sheet.entered.leave([control]);
+                sheet.settle();
+                states::restyle(&mut sheet.doc);
+            };
             still.workshop.tell(toggle);
         }
     }
@@ -1852,12 +1920,15 @@ impl Loader {
             tasks: Mutex::default(),
         };
         let base = Some(url.to_string());
+        let part = url.fragment().map(str::to_owned);
         let charset = markup.charset;
         let arrived = counts.clone();
         let workshop = Workshop::open(move || {
             let resources: Arc<dyn NetProvider> = Arc::new(resources);
             let doc = parse_still(&markup, cols, rows, base, Some(resources), &hiding);
-            Sheet::new(doc, ground, arrived, manner.has_pictures)
+            let mut sheet = Sheet::new(doc, ground, arrived, manner.has_pictures);
+            sheet.aim(part.as_deref());
+            sheet
         });
         let workshop = workshop.await?;
 

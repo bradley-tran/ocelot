@@ -73,12 +73,18 @@ const isFocusable = (el) => {
   if ((host.attr(el[ID], "tabindex") ?? null) !== null || (host.attr(el[ID], "contenteditable") ?? "false") !== "false") return true;
   return FOCUSABLE.has(el[NAME]) ? !host.is_disabled(el[ID]) : el[NAME] === "a" && (host.attr(el[ID], "href") ?? null) !== null;
 };
+const takesText = (el) => el[NAME] === "textarea" || (el[NAME] === "input" && !NOT_TEXT.has(el.type)) || (host.attr(el[ID], "contenteditable") ?? "false") !== "false";
+const NOT_TEXT = new Set(["button", "checkbox", "color", "file", "image", "radio", "range", "reset", "submit"]);
 let focused = null;
-const moveFocus = (el, asked = el) => {
+/** Whether the page should show that the user is there. */
+let isVisiblyFocused = true;
+const moveFocus = (el, asked = el, isClick = false) => {
   // Asking for something that cannot have it changes nothing.
   if (el === focused || (asked && !el)) return;
   const old = focused;
   focused = el;
+  isVisiblyFocused = !!el && (takesText(el) || (isClick ? false : isVisiblyFocused || !old));
+  host.set_focus(el ? el[ID] : 0, isVisiblyFocused);
   if (old?.isConnected) {
     tellChange(old);
     dispatch(old, new FocusEvent("blur", { relatedTarget: el, composed: true }));
@@ -157,8 +163,15 @@ const togglePopover = (el, force) => {
   host.set_popover(el[ID], wants);
   later(() => dispatch(el, new ToggleEvent("toggle", { oldState, newState })));
 };
+/** What a component says about itself, for `:state()`. */
+class CustomStateSet extends Set {
+  constructor(el) { super(); hide(this, { [STATE]: el }); }
+  add(name) { host.set_custom_state(this[STATE][ID], String(name), true); return super.add(String(name)); }
+  delete(name) { host.set_custom_state(this[STATE][ID], String(name), false); return super.delete(String(name)); }
+  clear() { for (const name of [...this]) this.delete(name); }
+}
 class ElementInternals {
-  constructor(el) { hide(this, { [STATE]: el }); this.states = new Set(); }
+  constructor(el) { hide(this, { [STATE]: el }); this.states = new CustomStateSet(el); }
   get shadowRoot() { return this[STATE][SHADOW] ?? null; }
   get form() { return wrap(host.form(this[STATE][ID])); }
   get labels() { return NO_NODES; }
@@ -170,7 +183,7 @@ class ElementInternals {
   checkValidity() { return true; }
   reportValidity() { return true; }
 }
-expose({ HTMLElement, DOMStringMap, ElementInternals });
+expose({ HTMLElement, DOMStringMap, CustomStateSet, ElementInternals });
 
 const classes = new Map();
 /** Makes the class for some elements. The names are the elements it is for. */
@@ -795,11 +808,13 @@ hide(HTMLDialogElement.prototype, {
     if (this.open) return;
     if (!this.isConnected) throw new DOMException("The dialog is not part of the page", "InvalidStateError");
     this.open = true;
+    host.set_modal(this[ID], true);
     this.querySelector("[autofocus]")?.focus();
   },
   close(value) {
     if (!this.open) return;
     this.open = false;
+    host.set_modal(this[ID], false);
     if (value !== undefined) this.returnValue = value;
     later(() => dispatch(this, new Event("close")));
   },
@@ -845,6 +860,7 @@ hide(HTMLFormElement.prototype, {
 const submitForm = (form, submitter) => {
   if (!form.isConnected) return;
   const isUnchecked = form.noValidate || (submitter && submitter.hasAttribute("formnovalidate"));
+  if (!isUnchecked) host.leave_controls(host.controls(form[ID]));
   if (!isUnchecked && !form.reportValidity()) return;
   if (dispatch(form, new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }))) sendForm(form, submitter);
 };
@@ -859,42 +875,37 @@ const sendForm = (form, submitter) => {
   host.send_form(document.URL, form[ID], submitter ? submitter[ID] : 0, kind, name);
 };
 
-/** What is wrong with a control, as names of the fields of a `ValidityState`. */
+/** What is wrong with a control, as names of the fields of a `ValidityState`, each with a text for the user. */
 const faultsOf = (el) => {
-  const faults = {};
-  if (el[KEPT]?.customError) faults.customError = el[KEPT].customError;
-  if (host.is_disabled(el[ID]) || el.hasAttribute("readonly")) return faults;
-  const name = el[NAME], type = name === "input" ? el.type : name;
-  if (!["input", "select", "textarea"].includes(name) || ["hidden", "submit", "button", "reset", "image"].includes(type)) return faults;
-  const { value } = el;
-  if (el.hasAttribute("required")) {
-    const isMissing = type === "checkbox" ? !el.checked
-      : type === "radio" ? !el.checked && !groupOf(el).some((other) => other.checked)
-      : value === "";
-    if (isMissing) faults.valueMissing = type === "checkbox" || type === "radio" || type === "select" ? "Please choose this" : "Please fill in this field";
-  }
-  if (value === "" || name === "select") return faults;
-  if (type === "email" && !/^[^\s@]+@[^\s@]+$/.test(value)) faults.typeMismatch = "Please enter an email address";
-  if (type === "url" && !URL.canParse(value)) faults.typeMismatch = "Please enter a web address";
-  if (name === "input" && el.hasAttribute("pattern")) {
+  const faults = {}, type = el[NAME] === "input" ? el.type : el[NAME];
+  const names = new Set(host.faults(el[ID])), limit = (name) => el.getAttribute(name);
+  const pattern = type === "textarea" ? null : limit("pattern");
+  // The engine leaves out some patterns, which scripts can read.
+  if (pattern !== null && el.value !== "" && /^(text|search|url|tel|email|password)$/.test(type) && willValidate(el)) {
     try {
-      if (!new RegExp(`^(?:${el.getAttribute("pattern")})$`, "v").test(value)) faults.patternMismatch = el.title || "Please use the requested format";
-    } catch {
-      // Browsers ignore patterns that make no sense.
-    }
+      const expression = new RegExp(`^(?:${pattern})$`, "v"), values = type === "email" && el.multiple ? el.value.split(",") : [el.value];
+      if (!values.every((value) => expression.test(value))) names.add("patternMismatch");
+    } catch { /* Browsers ignore patterns that make no sense. */ }
   }
-  if (type === "number" || type === "range") {
-    const number = Number(value), limit = (which) => { const text = el.getAttribute(which); return text === null || text === "" ? NaN : Number(text); };
-    if (Number.isNaN(number)) faults.badInput = "Please enter a number";
-    if (number < limit("min")) faults.rangeUnderflow = `This has to be at least ${limit("min")}`;
-    if (number > limit("max")) faults.rangeOverflow = `This can be at most ${limit("max")}`;
+  for (const name of names) {
+    faults[name] = {
+      customError: () => el[KEPT]?.customError,
+      valueMissing: () => /^(checkbox|radio|select|file)$/.test(type) ? "Please choose this" : "Please fill in this field",
+      typeMismatch: () => type === "url" ? "Please enter a web address" : "Please enter an email address",
+      patternMismatch: () => el.title || "Please use the requested format",
+      badInput: () => "Please enter a number",
+      rangeUnderflow: () => `This has to be at least ${limit("min")}`,
+      rangeOverflow: () => `This can be at most ${limit("max")}`,
+      stepMismatch: () => limit("step") ? `This has to go in steps of ${limit("step")}` : "Please enter a whole number",
+      tooShort: () => `Please use at least ${limit("minlength")} characters`,
+      tooLong: () => `Please use at most ${limit("maxlength")} characters`,
+    }[name]();
   }
-  const [least, most] = [parseInt(el.getAttribute("minlength"), 10), parseInt(el.getAttribute("maxlength"), 10)];
-  if (el[HAS_TYPED] && value.length < least) faults.tooShort = `Please use at least ${least} characters`;
-  if (el[HAS_TYPED] && value.length > most) faults.tooLong = `Please use at most ${most} characters`;
+  // Scripts can also ask about controls that nobody can change now.
+  if (el[KEPT]?.customError) faults.customError = el[KEPT].customError;
   return faults;
 };
-const HAS_TYPED = Symbol("has typed");
+const willValidate = (el) => host.is_checked_over(el[ID]);
 class ValidityState { constructor() { illegal(); } }
 const makeValidity = (faults) => {
   const state = Object.create(ValidityState.prototype);
@@ -905,7 +916,7 @@ const makeValidity = (faults) => {
 expose({ ValidityState });
 /** The controls that something is wrong with, after telling them. */
 const checkAll = (controls) =>
-  controls.filter((el) => Object.keys(faultsOf(el)).length && dispatch(el, new Event("invalid", { cancelable: true })));
+  controls.filter((el) => willValidate(el) && Object.keys(faultsOf(el)).length && dispatch(el, new Event("invalid", { cancelable: true })));
 const complain = (wrong) => {
   if (!wrong.length) return true;
   const [first] = wrong, label = first.labels?.[0]?.textContent.trim() || first.getAttribute("aria-label") || first.getAttribute("placeholder") || first.getAttribute("name");
@@ -923,12 +934,16 @@ const controlMembers = {
       return around && !named.includes(around) && !around.hasAttribute("for") ? [around, ...named] : named;
     }));
   },
-  get willValidate() { return !host.is_disabled(this[ID]) && !OWN.hasAttribute.call(this, "readonly"); },
+  get willValidate() { return willValidate(this); },
   get validity() { return makeValidity(faultsOf(this)); },
   get validationMessage() { return Object.values(faultsOf(this))[0] ?? ""; },
   checkValidity() { return checkAll([this]).length === 0; },
   reportValidity() { return complain(checkAll([this])); },
-  setCustomValidity(message) { keep(this, "customError", () => ""); this[KEPT].customError = String(message); },
+  setCustomValidity(message) {
+    keep(this, "customError", () => "");
+    this[KEPT].customError = String(message);
+    host.set_rejected(this[ID], this[KEPT].customError !== "");
+  },
 };
 const control = (name, tags) => {
   const made = elementKind(name, tags);
@@ -977,7 +992,7 @@ accessors(HTMLInputElement, {
       // Pages empty the field this way. Only the user can put something in it.
       if (value === "") setFiles(this, []);
     } else {
-      host.set_value(this[ID], value.replace(/[\r\n]/g, ""));
+      host.set_value(this[ID], value.replace(/[\r\n]/g, ""), false);
       if (this[KEPT]?.selection) this[KEPT].selection = undefined;
     }
   },
@@ -986,7 +1001,7 @@ accessors(HTMLInputElement, {
   get type() { const type = (host.attr(this[ID], "type") ?? "text").toLowerCase(); return INPUT_TYPES.has(type) ? type : "text"; },
   set type(value) { setAttr(this, "type", value); },
   get indeterminate() { return this[KEPT]?.indeterminate ?? false; },
-  set indeterminate(value) { keep(this, "indeterminate", () => false); this[KEPT].indeterminate = !!value; },
+  set indeterminate(value) { keep(this, "indeterminate", () => false); this[KEPT].indeterminate = !!value; host.set_indeterminate(this[ID], !!value); },
   get valueAsNumber() { return this.value === "" ? NaN : /date|time|month|week/.test(this.type) ? Date.parse(this.value) : Number(this.value); },
   set valueAsNumber(value) { this.value = Number.isNaN(value) ? "" : value; },
   get valueAsDate() { const time = Date.parse(this.value); return Number.isNaN(time) ? null : new Date(time); },
@@ -1049,7 +1064,7 @@ const HTMLTextAreaElement = control("HTMLTextAreaElement", "textarea");
 accessors(HTMLTextAreaElement, {
   get value() { return host.value(this[ID]); },
   set value(value) {
-    host.set_value(this[ID], value === null || value === undefined ? "" : String(value).replace(/\r\n?/g, "\n"));
+    host.set_value(this[ID], value === null || value === undefined ? "" : String(value).replace(/\r\n?/g, "\n"), false);
     if (this[KEPT]?.selection) this[KEPT].selection = undefined;
   },
 });
@@ -1223,7 +1238,7 @@ const beforeClick = (el) => {
   const wasChecked = el.checked, others = el.type === "radio" ? groupOf(el).filter((other) => other.checked) : [];
   // Not through the property, because libraries watch that to tell the user from a script.
   host.set_checked(el[ID], el.type === "radio" || !wasChecked);
-  el[KEPT] && (el[KEPT].indeterminate = false);
+  if (el[KEPT]?.indeterminate) el.indeterminate = false;
   return () => {
     host.set_checked(el[ID], wasChecked);
     for (const other of others) host.set_checked(other[ID], true);
@@ -1233,6 +1248,7 @@ const afterClick = (el, target, event) => {
   const name = el[NAME];
   if (isBox(el)) {
     if (!el.isConnected) return;
+    host.leave_controls([el[ID]]);
     dispatch(el, new Event("input", { bubbles: true, composed: true }));
     dispatch(el, new Event("change", { bubbles: true }));
   } else if (name === "a" || name === "area") {

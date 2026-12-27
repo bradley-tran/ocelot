@@ -399,7 +399,7 @@ impl PseudoElement {
     }
 }
 
-/// The type used for storing `:lang` arguments.
+/// The type used for storing `:lang` arguments, with commas between them.
 pub type Lang = Box<str>;
 
 /// The type used to store the state argument to the `:state` pseudo-class.
@@ -492,7 +492,16 @@ impl ToCss for NonTSPseudoClass {
         use self::NonTSPseudoClass::*;
         if let Lang(ref lang) = *self {
             dest.write_str(":lang(")?;
-            serialize_identifier(lang, dest)?;
+            for (index, language) in lang.split(',').enumerate() {
+                if index > 0 {
+                    dest.write_str(", ")?;
+                }
+                if language.is_empty() {
+                    dest.write_str("\"\"")?;
+                } else {
+                    serialize_identifier(language, dest)?;
+                }
+            }
             return dest.write_char(')');
         }
 
@@ -777,7 +786,11 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                 NonTSPseudoClass::Dir(parser.expect_ident()?.to_ascii_lowercase().into())
             },
             "lang" if !after_part => {
-                NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
+                let languages = parser.parse_comma_separated(|parser| {
+                    let language = parser.expect_ident_or_string()?;
+                    Ok::<_, ParseError>(language.as_ref().to_owned())
+                })?;
+                NonTSPseudoClass::Lang(languages.join(",").into())
             },
             "state" => {
                 let result = AtomIdent::from(parser.expect_ident()?.as_ref());
@@ -1131,53 +1144,23 @@ impl ServoElementSnapshot {
 /// Returns whether the language is matched, as defined by
 /// [RFC 4647](https://tools.ietf.org/html/rfc4647#section-3.3.2).
 pub fn extended_filtering(tag: &str, range: &str) -> bool {
-    range.split(',').any(|lang_range| {
-        // step 1
-        let mut range_subtags = lang_range.split('\x2d');
-        let mut tag_subtags = tag.split('\x2d');
-
-        // step 2
-        // Note: [Level-4 spec](https://drafts.csswg.org/selectors/#lang-pseudo) check for wild card
-        if let (Some(range_subtag), Some(tag_subtag)) = (range_subtags.next(), tag_subtags.next()) {
-            if !(range_subtag.eq_ignore_ascii_case(tag_subtag)
-                || range_subtag.eq_ignore_ascii_case("*"))
-            {
-                return false;
-            }
-        }
-
-        let mut current_tag_subtag = tag_subtags.next();
-
-        // step 3
-        for range_subtag in range_subtags {
-            // step 3a
-            if range_subtag == "*" {
-                continue;
-            }
-            match current_tag_subtag.clone() {
-                Some(tag_subtag) => {
-                    // step 3c
-                    if range_subtag.eq_ignore_ascii_case(tag_subtag) {
-                        current_tag_subtag = tag_subtags.next();
-                        continue;
-                    }
-                    // step 3d
-                    if tag_subtag.len() == 1 {
-                        return false;
-                    }
-                    // else step 3e - continue with loop
-                    current_tag_subtag = tag_subtags.next();
-                    if current_tag_subtag.is_none() {
-                        return false;
-                    }
-                },
-                // step 3b
-                None => {
-                    return false;
-                },
-            }
-        }
-        // step 4
-        true
+    range.split(',').any(|range| {
+        let (mut tag, mut range) = (tag.split('-'), range.split('-'));
+        let (language, wanted) = (tag.next().unwrap_or_default(), range.next().unwrap_or_default());
+        let is_same = match wanted {
+            "*" => !language.is_empty(),
+            _ => language.eq_ignore_ascii_case(wanted),
+        };
+        // What comes after that has to be in the tag in the same order, but others can be in between, except
+        // for the parts of an extension, which start with a single letter.
+        is_same
+            && range.filter(|wanted| *wanted != "*").all(|wanted| {
+                tag.by_ref()
+                    .find_map(|part| {
+                        let is_same = part.eq_ignore_ascii_case(wanted);
+                        (is_same || part.len() == 1).then_some(is_same)
+                    })
+                    .unwrap_or(false)
+            })
     })
 }

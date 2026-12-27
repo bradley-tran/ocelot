@@ -116,6 +116,13 @@ What is different from the original:
 - `:dir()` goes by the attribute `dir` of an element and of those around it, or by its text, see `src/direction.rs`.
   `restyle_for_attribute_change` in `src/mutator.rs` notices when it changes. `:paused` matches every video, as none
   plays within the page, and `:muted` those that say so. The original has none of these.
+- `:lang()` goes by `xml:lang` or `lang` of an element and of those around it, see `src/language.rs`. The original
+  has `lang_attr` and `match_element_lang` in `src/stylo/dom.rs`, but they do nothing.
+- Every state that Stylo knows can match, such as `:placeholder-shown`, `:read-only`, `:invalid`, `:target` and
+  `:popover-open`. `match_non_ts_pseudo_class` in `src/stylo/dom.rs` looks at the `element_state` of the element, where
+  the original says no to most of them. `set_states` in `src/document.rs` changes it. Ocelot works out the states of
+  a page, see its `src/states.rs`.
+- Components can have states of their own for `:state()`. `set_custom_state` in `src/document.rs` changes them.
 - `src/stylo/prefs.rs` turns on `@scope`, `:nth-child()` with `of`, and some rules that have no effect but that pages
   and scripts expect to be there. `flush_page_styles` in `src/page_styles.rs` tells Stylo which element a stylesheet
   is in, for `@scope`.
@@ -146,6 +153,7 @@ copy with the same changes, unless it does this itself. These tests fail without
 `changed_containers_have_the_styles_of_new_ones`, the tests in `src/tests/containers.rs` and
 `src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, `src/script/tests/rules.rs`,
 `src/script/tests/selectors.rs` and `src/tests/selectors.rs`, and
-most of the other tests in `src/tests/components.rs` and `src/script/tests/components.rs`.
+most of the other tests in `src/tests/components.rs`, `src/script/tests/components.rs`, `src/tests/states.rs` and
+`src/script/tests/states.rs`.
 `updated_layouts_look_like_new_ones` has a page for each of the changes that it is about, and also makes
 random ones. Without `build_on_threads` and `is_asked_for_size`, everything works, but some pages take longer.

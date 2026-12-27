@@ -2184,6 +2184,52 @@ impl BaseDocument {
         cb(&mut self.nodes[node_id]);
     }
 
+    /// Changes these states of an element to what they are now, and gives the ones that were different.
+    pub fn set_states(
+        &mut self,
+        node_id: NodeId,
+        states: ElementState,
+        now: ElementState,
+    ) -> ElementState {
+        let element = self.nodes.get(node_id).and_then(Node::element_data);
+        let changed = element.map_or(ElementState::empty(), |element| {
+            (element.element_state ^ now) & states
+        });
+        if !changed.is_empty() {
+            self.snapshot_node_and(node_id, changed, |node| {
+                node.element_state_mut().toggle(changed);
+                if node.has_snapshot() {
+                    node.mark_ancestors_dirty();
+                }
+            });
+        }
+        changed
+    }
+
+    /// Gives an element a state for `:state()`, or takes it away.
+    pub fn set_custom_state(&mut self, node_id: NodeId, name: &str, is_on: bool) {
+        let state = Atom::from(name);
+        let element = self.nodes.get_mut(node_id).and_then(Node::element_data_mut);
+        let Some(element) = element.filter(|data| data.custom_states.contains(&state) != is_on)
+        else {
+            return;
+        };
+        if is_on {
+            element.custom_states.push(state);
+        } else {
+            element.custom_states.retain(|other| *other != state);
+        }
+        // Stylo only compares other states with the ones before. This can also change what is in the element
+        // and what comes after it.
+        let parent = self.nodes[node_id].parent;
+        let siblings = parent.map_or(&[][..], |parent| &self.nodes[parent].children[..]);
+        let after = siblings.iter().skip_while(|id| **id != node_id).copied();
+        let changed: Vec<_> = after.filter(|id| self.nodes[*id].is_element()).collect();
+        for id in changed {
+            self.nodes[id].set_restyle_hint(RestyleHint::restyle_subtree());
+        }
+    }
+
     /// Hit-test viewport-relative coordinates in CSS pixels.
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
         self.hit_with_scrollbar(x, y).0

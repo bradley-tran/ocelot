@@ -90,6 +90,7 @@ const start = async () => {
   for (const el of all) if (host.attr(el[ID], "type") === "importmap") { el[HAS_RUN] = true; addImports(el); }
   for (const id of host.find_all(document[ID], "[id]")) nameGlobally(host.attr(id, "id"));
   if (host.find_all(document[ID], "[ontransitionend]").length) listen(document, "transitionend");
+  aim();
   const first = [], last = [];
   for (const el of all) {
     if (el[HAS_RUN]) continue;
@@ -192,7 +193,7 @@ const click = (id) => trusted(() => {
   // Pages stop this to keep the user in the field where they are.
   if (dispatch(el, new MouseEvent("mousedown", { ...init, buttons: 1 })) || !isDown) {
     const target = pathOf(el).find(isFocusable) ?? null;
-    if (target || focused) moveFocus(target);
+    if (target || focused) moveFocus(target, target, true);
   }
   dispatch(el, new PointerEvent("pointerup", init));
   dispatch(el, new MouseEvent("mouseup", init));
@@ -215,7 +216,9 @@ const tellChange = (el) => {
   if (el[TEXT_BEFORE] === undefined) return;
   const hasChanged = el[TEXT_BEFORE] !== host.value(el[ID]);
   el[TEXT_BEFORE] = undefined;
-  if (hasChanged) dispatch(el, new Event("change", { bubbles: true }));
+  if (!hasChanged) return;
+  host.leave_controls([el[ID]]);
+  dispatch(el, new Event("change", { bubbles: true }));
 };
 /** A script was stopped in the middle, so nothing that should follow it has happened. */
 const stopped = () => {
@@ -248,8 +251,7 @@ const type = (id, key, before, text) => trusted(() => {
     const data = key.length === 1 ? key : null;
     if (dispatch(el, new InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, data, inputType }))) {
       // Not through the property, because libraries watch that to tell the user from a script.
-      host.set_value(id, wanted);
-      el[HAS_TYPED] = true;
+      host.set_value(id, wanted, true);
       if (el[KEPT]?.selection) el[KEPT].selection = undefined;
       dispatch(el, new InputEvent("input", { bubbles: true, composed: true, data, inputType }));
     }
@@ -277,6 +279,7 @@ const pick = (id, optionId) => trusted(() => {
   if (el.multiple) option.selected = !option.selected;
   else if (option.selected) return;
   else option.selected = true;
+  host.leave_controls([id]);
   dispatch(el, new Event("input", { bubbles: true, composed: true }));
   dispatch(el, new Event("change", { bubbles: true }));
 });
@@ -285,6 +288,7 @@ const attach = (id, files) => trusted(() => {
   picking = null;
   if (el?.type !== "file") return;
   setFiles(el, files.map(([name, type, lastModified, bytes]) => new File([bytes], name, { type, lastModified })));
+  host.leave_controls([id]);
   dispatch(el, new Event("input", { bubbles: true, composed: true }));
   dispatch(el, new Event("change", { bubbles: true }));
 });

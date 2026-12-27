@@ -1,6 +1,6 @@
 //! Form controls: what they do, what the user has entered in them, and what a form sends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use blitz_dom::{BaseDocument, Node, NodeId};
 use blitz_traits::net::{Body, Method, Request};
@@ -11,6 +11,7 @@ use url::{Url, form_urlencoded};
 
 use crate::charset::Charset;
 use crate::dom::{around, attr, inside, plain_text, tag};
+use crate::faults::Patterns;
 use crate::page::Place;
 use crate::wire::{FileWish, Upload};
 
@@ -166,16 +167,7 @@ pub fn toggle(doc: &mut BaseDocument, id: NodeId) {
         Some(Control::Check) => changes.push((id, !is_checked(node))),
         Some(Control::Radio) => {
             changes.push((id, true));
-            if let Some(name) = attr(node, "name") {
-                let form = owner(doc, node);
-                let others = inside(doc, doc.root_node().id).filter(|other| {
-                    other.id != id
-                        && Control::of(other) == Some(Control::Radio)
-                        && attr(other, "name") == Some(name)
-                        && owner(doc, other) == form
-                });
-                changes.extend(others.map(|other| (other.id, false)));
-            }
+            changes.extend(rivals(doc, node).map(|other| (other.id, false)));
         }
         Some(Control::Summary) => {
             if let Some(details) = details(doc, node) {
@@ -185,6 +177,22 @@ pub fn toggle(doc: &mut BaseDocument, id: NodeId) {
         _ => {}
     }
     check(doc, changes);
+}
+
+/// The other radio buttons of which only one can be picked. Other controls have none.
+pub fn rivals<'a>(doc: &'a BaseDocument, button: &'a Node) -> impl Iterator<Item = &'a Node> {
+    let is_radio = Control::of(button) == Some(Control::Radio);
+    let name = attr(button, "name").filter(|name| is_radio && !name.is_empty());
+    let form = owner(doc, button);
+    let all = name.map(|name| (name, inside(doc, doc.root_node().id)));
+    all.into_iter().flat_map(move |(name, all)| {
+        all.filter(move |other| {
+            other.id != button.id
+                && Control::of(other) == Some(Control::Radio)
+                && attr(other, "name") == Some(name)
+                && owner(doc, other) == form
+        })
+    })
 }
 
 /// Checks or clears a box. Picking a radio button clears the others of its group.
@@ -218,10 +226,18 @@ pub struct Choice {
     pub label: String,
 }
 
+pub fn options<'a>(doc: &'a BaseDocument, select: &Node) -> impl Iterator<Item = &'a Node> {
+    inside(doc, select.id).filter(|node| tag(node) == "option")
+}
+
+/// What a form sends for an option.
+pub fn value_of(option: &Node) -> String {
+    attr(option, "value").map_or_else(|| plain_text(option), str::to_owned)
+}
+
 /// Everything a menu offers, including what cannot be chosen.
 pub fn choices(doc: &BaseDocument, select: &Node) -> Vec<Choice> {
-    inside(doc, select.id)
-        .filter(|node| tag(node) == "option")
+    options(doc, select)
         .map(|node| Choice {
             id: node.id,
             label: attr(node, "label")
@@ -261,6 +277,13 @@ pub struct Entered {
     texts: HashMap<NodeId, String>,
     chosen: HashMap<NodeId, Vec<NodeId>>,
     files: HashMap<NodeId, Vec<Upload>>,
+    /// The fields whose text comes from the user and not from a script
+    typed: HashSet<NodeId>,
+    /// The controls that the user is done with, so that pages can show what is wrong there
+    left: HashSet<NodeId>,
+    /// The controls that a script has found something wrong with
+    rejected: HashSet<NodeId>,
+    pub patterns: Patterns,
 }
 
 /// One name and value that a form sends.
@@ -294,6 +317,39 @@ impl Entered {
 
     pub fn set_text(&mut self, field: NodeId, text: String) {
         self.texts.insert(field, text);
+        self.typed.remove(&field);
+    }
+
+    /// The same for a text that the user has typed.
+    pub fn type_text(&mut self, field: NodeId, text: String) {
+        self.set_text(field, text);
+        self.typed.insert(field);
+    }
+
+    pub fn is_typed(&self, field: NodeId) -> bool {
+        self.typed.contains(&field)
+    }
+
+    /// Notes that the user has gone on from these, or has tried to send them.
+    pub fn leave(&mut self, controls: impl IntoIterator<Item = NodeId>) {
+        self.left.extend(controls);
+    }
+
+    pub fn has_left(&self, control: NodeId) -> bool {
+        self.left.contains(&control)
+    }
+
+    pub fn is_rejected(&self, control: NodeId) -> bool {
+        self.rejected.contains(&control)
+    }
+
+    /// Notes whether a script has found something wrong.
+    pub fn set_rejected(&mut self, control: NodeId, is_rejected: bool) {
+        if is_rejected {
+            self.rejected.insert(control);
+        } else {
+            self.rejected.remove(&control);
+        }
     }
 
     /// A field's text, unless it is still the original one.
@@ -303,7 +359,7 @@ impl Entered {
 
     /// The options that are chosen in a menu.
     pub fn chosen(&self, doc: &BaseDocument, select: &Node) -> Vec<NodeId> {
-        let options = choices(doc, select);
+        let options: Vec<&Node> = options(doc, select).collect();
         if let Some(chosen) = self.chosen.get(&select.id) {
             // Scripts can take away options.
             let is_there = |id: &&NodeId| options.iter().any(|option| option.id == **id);
@@ -312,21 +368,16 @@ impl Entered {
                 return chosen;
             }
         }
-        let is_selected = |option: &&Choice| {
-            doc.get_node(option.id)
-                .is_some_and(|node| attr(node, "selected").is_some())
-        };
-        let selected = options.iter().filter(is_selected).map(|option| option.id);
+        let is_selected = |option: &&&Node| attr(option, "selected").is_some();
+        let mut selected = options.iter().filter(is_selected).map(|option| option.id);
         if takes_several(select) {
             return selected.collect();
         }
         let first = || {
-            options
-                .iter()
-                .map(|option| option.id)
-                .find(|id| is_choosable(doc, *id))
+            let mut ids = options.iter().map(|option| option.id);
+            ids.find(|id| is_choosable(doc, *id))
         };
-        selected.last().or_else(first).into_iter().collect()
+        selected.next_back().or_else(first).into_iter().collect()
     }
 
     pub fn set_chosen(&mut self, select: NodeId, options: Vec<NodeId>) {
@@ -347,6 +398,9 @@ impl Entered {
         self.texts.retain(|id, _| doc.get_node(*id).is_some());
         self.chosen.retain(|id, _| doc.get_node(*id).is_some());
         self.files.retain(|id, _| doc.get_node(*id).is_some());
+        for noted in [&mut self.typed, &mut self.left, &mut self.rejected] {
+            noted.retain(|id| doc.get_node(*id).is_some());
+        }
     }
 
     /// Chooses an option, or takes it back if the menu allows several and has it already.
@@ -355,7 +409,7 @@ impl Entered {
         if takes_several(select) {
             // Forms send the choices in page order, whatever order they were picked in.
             let before = self.chosen(doc, select);
-            chosen = choices(doc, select).iter().map(|c| c.id).collect();
+            chosen = options(doc, select).map(|option| option.id).collect();
             chosen.retain(|id| before.contains(id) != (*id == option));
         }
         self.chosen.insert(select.id, chosen);
@@ -371,6 +425,8 @@ impl Entered {
             self.texts.remove(&node.id);
             self.chosen.remove(&node.id);
             self.files.remove(&node.id);
+            self.typed.remove(&node.id);
+            self.left.remove(&node.id);
             if matches!(control, Control::Check | Control::Radio) {
                 changes.push((node.id, attr(node, "checked").is_some()));
             }
@@ -512,11 +568,7 @@ impl Entered {
                     let chosen = self.chosen(doc, node);
                     for option in chosen.into_iter().filter(|id| is_choosable(doc, *id)) {
                         if let Some(option) = doc.get_node(option) {
-                            let text = || plain_text(option);
-                            add(
-                                name,
-                                &attr(option, "value").map_or_else(text, str::to_owned),
-                            );
+                            add(name, &value_of(option));
                         }
                     }
                 }

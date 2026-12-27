@@ -172,6 +172,81 @@ fn links_within_the_page_scroll_and_can_be_undone() {
 }
 
 #[test]
+fn links_within_the_page_can_open_parts_of_it() {
+    let html = "<style>*{margin:0} #menu, #end { display: none } :target { display: block !important }</style>
+        <a href=#menu>open</a><p id=menu>Menu <a href=#none>close</a></p><p>Text</p><p id=end>End</p><a href=#other>nothing</a>";
+    let mut viewer = viewer();
+    show(&mut viewer, "https://a.test/menu", html);
+    let shown = |viewer: &Viewer| {
+        let text: String = cells(viewer).into_iter().flatten().collect();
+        let words = ["Menu", "Text", "End"].into_iter();
+        words
+            .filter(|word| text.contains(word))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let go = |viewer: &mut Viewer, part: &str| {
+        viewer.open(Url::parse(&format!("https://a.test/menu{part}")).unwrap());
+        shown(viewer)
+    };
+    assert_eq!(shown(&viewer), "Text");
+    assert_eq!(go(&mut viewer, "#menu"), "Menu,Text");
+    // There is no such part, but the menu is not the one any more.
+    assert_eq!(go(&mut viewer, "#none"), "Text");
+    assert_eq!(viewer.message, None);
+    let before = viewer.tab.history.len();
+    assert_eq!(go(&mut viewer, "#other"), "Text");
+    assert!(viewer.message.is_some() && viewer.tab.history.len() == before);
+    assert_eq!(go(&mut viewer, "#end"), "Text,End");
+    for expected in ["Text", "Menu,Text", "Text"] {
+        viewer.go(-1);
+        assert_eq!(shown(&viewer), expected);
+    }
+    viewer.go(1);
+    assert_eq!(shown(&viewer), "Menu,Text");
+}
+
+#[test]
+fn styles_follow_what_the_user_enters() {
+    let html = "<style>p { display: none } input:invalid + p, input:checked ~ p { display: block }</style>
+        <form><input required value=x><p>Please fill this in</p></form><select><option>1<option>2</select><i>-</i>
+        <style>select:has(:checked:last-child) + i { display: none }</style>";
+    let mut viewer = viewer();
+    show(&mut viewer, "https://a.test/form", html);
+    let has = |viewer: &Viewer, text: &str| {
+        cells(viewer)
+            .into_iter()
+            .flatten()
+            .collect::<String>()
+            .contains(text)
+    };
+    assert!(!has(&viewer, "fill this in"));
+    press_key(&mut viewer, KeyCode::Tab);
+    press(&mut viewer, "\x08\x1b");
+    assert!(has(&viewer, "fill this in"));
+    press_key(&mut viewer, KeyCode::Tab);
+    press(&mut viewer, "y\x1b");
+    assert!(!has(&viewer, "fill this in"));
+
+    let mut viewer = form(
+        "<style>select:has(:checked:last-child) + p { display: none }</style><select><option>One<option>Two</select><p>Note</p>",
+    );
+    assert!(has(&viewer, "Note"));
+    press(&mut viewer, "fstwo\n");
+    assert!(has(&viewer, "Two") && !has(&viewer, "Note"));
+
+    let temp = files::Temp::new("states");
+    std::fs::create_dir_all(&temp.0).unwrap();
+    std::fs::write(temp.0.join("a.txt"), "x").unwrap();
+    let mut viewer =
+        form("<style>:valid + p { display: none }</style><input type=file required><p>Note</p>");
+    viewer.source = format!("{}/", temp.0.display());
+    assert!(has(&viewer, "Note"));
+    press(&mut viewer, "fsa.txt\n");
+    assert!(has(&viewer, "a.txt") && !has(&viewer, "Note"));
+}
+
+#[test]
 fn links_the_browser_cannot_open_say_so() {
     let mut viewer = viewer();
     press(&mut viewer, "fd");

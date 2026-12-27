@@ -33,6 +33,7 @@ mod rules;
 mod scroll;
 mod selectors;
 mod shapes;
+mod states;
 mod workers;
 
 const URL: &str = "https://a.test/dir/page?q=1";

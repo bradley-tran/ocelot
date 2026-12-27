@@ -28,7 +28,7 @@ use style::{
     context::{QuirksMode, SharedStyleContext},
     dom::{LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot},
     properties::PropertyDeclarationBlock,
-    selector_parser::{NonTSPseudoClass, SelectorImpl},
+    selector_parser::{NonTSPseudoClass, SelectorImpl, extended_filtering},
     servo_arc::{Arc, ArcBorrow},
     shared_lock::{Locked, SharedRwLock},
     values::{AtomIdent, GenericAtomIdent},
@@ -314,62 +314,22 @@ impl selectors::Element for BlitzNode<'_> {
         pseudo_class: &<Self::Impl as selectors::SelectorImpl>::NonTSPseudoClass,
         _context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
-        match *pseudo_class {
-            NonTSPseudoClass::Active => self.element_state().contains(ElementState::ACTIVE),
-            NonTSPseudoClass::AnyLink => self
-                .element_state()
-                .intersects(ElementState::VISITED_OR_UNVISITED),
-            NonTSPseudoClass::Checked => self.element_state().contains(ElementState::CHECKED),
-            NonTSPseudoClass::Valid => false,
-            NonTSPseudoClass::Invalid => false,
-            NonTSPseudoClass::Defined => self.element_state().contains(ElementState::DEFINED),
-            NonTSPseudoClass::Dir(ref direction) => match &**direction {
+        match pseudo_class {
+            NonTSPseudoClass::CustomState(state) => self.has_custom_state(&state.0),
+            NonTSPseudoClass::Dir(direction) => match &**direction {
                 "ltr" => !self.is_right_to_left(),
                 "rtl" => self.is_right_to_left(),
                 _ => false,
             },
-            NonTSPseudoClass::Disabled => self.element_state().contains(ElementState::DISABLED),
-            NonTSPseudoClass::Enabled => self.element_state().contains(ElementState::ENABLED),
-            NonTSPseudoClass::Focus => self.element_state().contains(ElementState::FOCUS),
-            NonTSPseudoClass::FocusWithin => {
-                self.element_state().contains(ElementState::FOCUS_WITHIN)
-            }
-            NonTSPseudoClass::FocusVisible => false,
-            NonTSPseudoClass::Fullscreen => false,
-            NonTSPseudoClass::Hover => self.element_state().contains(ElementState::HOVER),
-            NonTSPseudoClass::Indeterminate => false,
-            NonTSPseudoClass::Lang(_) => false,
-            NonTSPseudoClass::CustomState(_) => false,
-            NonTSPseudoClass::Link => self.element_state().contains(ElementState::UNVISITED),
-            NonTSPseudoClass::PlaceholderShown => false,
-            NonTSPseudoClass::ReadWrite => false,
-            NonTSPseudoClass::ReadOnly => false,
-            NonTSPseudoClass::MozTableBorderNonzero => false,
-            NonTSPseudoClass::Target => false,
-            NonTSPseudoClass::Visited => false,
-            NonTSPseudoClass::Autofill => false,
-            NonTSPseudoClass::Default => false,
-
-            NonTSPseudoClass::InRange => false,
-            NonTSPseudoClass::Modal => false,
-            NonTSPseudoClass::MozTopmostModal => false,
-            NonTSPseudoClass::MozInert => self.element_state().contains(ElementState::INERT),
-            NonTSPseudoClass::Open => self.element_state().contains(ElementState::OPEN),
-            NonTSPseudoClass::Optional => self.element_state().contains(ElementState::OPTIONAL_),
-            NonTSPseudoClass::OutOfRange => false,
-            NonTSPseudoClass::PopoverOpen => false,
-            NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
-            NonTSPseudoClass::UserInvalid => false,
-            NonTSPseudoClass::UserValid => false,
-            NonTSPseudoClass::MozMeterOptimum => false,
-            NonTSPseudoClass::MozMeterSubOptimum => false,
-            NonTSPseudoClass::MozMeterSubSubOptimum => false,
+            NonTSPseudoClass::Lang(languages) => self.match_element_lang(None, languages),
             // Nothing plays within a page.
             NonTSPseudoClass::Paused => self.is_media(),
             NonTSPseudoClass::Muted => {
                 self.is_media() && self.attr(local_name!("muted")).is_some()
             }
-            NonTSPseudoClass::Never(_) => false,
+            // Ocelot does not say more about tables, and nothing is ever in the other states.
+            NonTSPseudoClass::MozTableBorderNonzero | NonTSPseudoClass::Never(_) => false,
+            _ => self.element_state().intersects(pseudo_class.state_flag()),
         }
     }
 
@@ -470,9 +430,10 @@ impl selectors::Element for BlitzNode<'_> {
 
     fn has_custom_state(
         &self,
-        _name: &<Self::Impl as selectors::SelectorImpl>::Identifier,
+        name: &<Self::Impl as selectors::SelectorImpl>::Identifier,
     ) -> bool {
-        false
+        let states = self.element_data().map(|data| &data.custom_states);
+        states.is_some_and(|states| states.contains(&name.0))
     }
 
     fn add_element_unique_hashes(&self, filter: &mut selectors::bloom::BloomFilter) -> bool {
@@ -759,15 +720,19 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn lang_attr(&self) -> Option<style::selector_parser::AttrValue> {
-        None
+        self.own_language().map(Into::into)
     }
 
     fn match_element_lang(
         &self,
-        _override_lang: Option<Option<style::selector_parser::AttrValue>>,
-        _value: &style::selector_parser::Lang,
+        override_lang: Option<Option<style::selector_parser::AttrValue>>,
+        value: &style::selector_parser::Lang,
     ) -> bool {
-        false
+        let language = match &override_lang {
+            Some(language) => language.as_ref().map(|language| &***language),
+            None => self.language(),
+        };
+        extended_filtering(language.unwrap_or_default(), value)
     }
 
     fn is_html_document_body_element(&self) -> bool {

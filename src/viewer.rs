@@ -897,6 +897,7 @@ impl Viewer {
         }
         let result = self.change(field.frame, |page| page.set_text(field.node, text));
         self.report(result.unwrap_or(Ok(())));
+        self.follow_states(field.frame);
     }
 
     /// Starts typing in the text field after or before the given one. Without one, it starts with
@@ -1065,6 +1066,7 @@ impl Viewer {
                     self.catch_up(None);
                     let result = self.change(frame, |page| page.choose(node, option));
                     self.report(result.unwrap_or(Ok(())));
+                    self.follow_states(frame);
                     if !self.takes_several(menu.select) {
                         return;
                     }
@@ -1132,6 +1134,7 @@ impl Viewer {
         if let Some(Err(message)) = result {
             self.message = Some(message);
         }
+        self.follow_states(field.frame);
     }
 
     /// Moves in a list, or changes what is typed to search it.
@@ -1641,6 +1644,17 @@ impl Viewer {
             return self.load(request, Target::New, Reuse::Allowed);
         };
         let (page, is_answer, is_noted) = (entry.page.clone(), entry.is_answer, entry.is_noted);
+        // What the page shows can depend on where the user is in it.
+        let aim = |page: &Rc<RefCell<Page>>| {
+            let mut page = page.borrow_mut();
+            page.aim(&url);
+            page.has_new_states()
+        };
+        let has_changed = page.as_ref().is_some_and(aim);
+        if has_changed {
+            self.refresh();
+            self.catch_up(None);
+        }
         let find = || fragment_row(&page.as_ref()?.borrow(), &url);
         let mut row = find();
         if row.is_none() && self.shows_article() {
@@ -1648,6 +1662,14 @@ impl Viewer {
             self.show_article(false);
             self.catch_up(None);
             row = find();
+        }
+        if row.is_none() && has_changed {
+            // Pages use names of parts that they do not have to close others.
+            row = self
+                .tab
+                .history
+                .get(self.tab.current)
+                .map(|entry| entry.scroll);
         }
         let wants_article = |page: &Rc<RefCell<Page>>| page.borrow().wants_article();
         match row {
@@ -2328,8 +2350,11 @@ impl Viewer {
 
     /// Lays the current page out again if the terminal's size has changed.
     fn fit_page(&mut self) {
+        let url = self.tab.history.get(self.tab.current);
+        let url = url.map(|entry| entry.url.clone());
         let is_unfit = |page: Rc<RefCell<Page>>| {
-            let page = page.borrow();
+            let mut page = page.borrow_mut();
+            url.iter().for_each(|url| page.aim(url));
             page.is_live() || !page.fits(self.cols, self.rows)
         };
         if self.page().is_some_and(is_unfit) {
@@ -2373,6 +2398,13 @@ impl Viewer {
     fn catch_up(&mut self, limit: Option<Duration>) {
         if self.page().is_some_and(|page| page.borrow().awaits_refit()) {
             self.show_refit(limit);
+        }
+    }
+
+    /// Lays the page in a frame out again if its styles depend on what the user has entered.
+    fn follow_states(&mut self, frame: FrameId) {
+        if self.look(frame, Page::has_new_states) == Some(true) {
+            self.refresh_frame(frame);
         }
     }
 

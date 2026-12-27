@@ -27,6 +27,7 @@ use super::document::Text;
 use super::news::answer_values;
 use super::packing::Packing;
 use super::programs::{self, Programs};
+use super::sorting::Sortings;
 use super::stream::Stream;
 use super::{languages, zones};
 use crate::charset::{self, Charset};
@@ -236,6 +237,7 @@ pub struct Shared {
     /// Functions that the thread calls, by name.
     web: RefCell<Option<Persistent<Object<'static>>>>,
     pub programs: Programs,
+    pub sortings: Sortings,
     pub calculator: Calculator,
     pub start: Instant,
 }
@@ -291,6 +293,7 @@ impl Shared {
             arriving: RefCell::default(),
             web: RefCell::new(None),
             programs: Programs::default(),
+            sortings: Sortings::default(),
             calculator: Calculator::default(),
             start: Instant::now(),
         }
@@ -862,6 +865,13 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
         report = |it, message: Text| it.report(message.0);
         now = |it| it.start.elapsed().as_secs_f64() * 1000.0;
         look = |_it, name: Text| languages::look(&name.0);
+        naming = |_it, language: Text| languages::naming(&language.0);
+        sorting = |it, language: Text, sensitivity: Text, ignores_punctuation: Option<bool>| {
+            it.sortings.add(&language.0, &sensitivity.0, ignores_punctuation)
+        };
+        compare = |it, sorting: usize, one: Text, other: Text| {
+            it.sortings.compare(sorting, &one.0, &other.0)
+        };
         zone_name = |_it, name: Text| zones::name_of(&name.0);
         zone_names = |_it| zones::all();
         zone_clocks = |_it, name: Text, time: f64| {

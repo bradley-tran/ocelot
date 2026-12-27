@@ -1,5 +1,5 @@
-//! Tests of dates and numbers in many languages. `languages.mjs` takes them from Node, so what is expected here is what Node
-//! says. Spaces that keep a number together are shown as `_`.
+//! Tests of dates, numbers, sorting and names in many languages. What is expected here is what Node says. Spaces that keep
+//! a number together are shown as `_`.
 
 use super::*;
 use crate::script::languages;
@@ -242,4 +242,163 @@ fn all_languages_can_be_used() {
     "#
     ));
     assert_eq!(out, "true ");
+}
+
+#[test]
+fn texts_are_sorted_like_in_many_languages() {
+    let out = shown(
+        r#"
+        const sorted = (language, words, options) => show(language + ': ' + words.split(' ').sort(new Intl.Collator(language, options).compare).join(' '));
+        sorted('vi', 'đá da dá dà dạ dã dả đa ăn ân an e ê ơn ôn on ưu u'); sorted('en', 'đá da dá dà ăn ân an zebra Zebra apple Äpfel');
+        for (const name of ['sv', 'de', 'de-u-co-phonebk', 'da', 'et']) sorted(name, 'Ärger zebra Österreich Ofen Oehler Apfel Aerobic Åre Aarhus vak wak');
+        sorted('es', 'nube ñu nota oso llama luz'); sorted('es-u-co-trad', 'llama luz lomo chico cura'); sorted('cs', 'čaj cukr chata hora citron dům'); sorted('tr', 'ılık ilk Işık İzmir jant çay cam');
+        sorted('zh', '东京 北京 上海 李 王 张'); sorted('zh-u-co-stroke', '东京 北京 上海 李 王 张'); sorted('zh-TW', '張 王 李 一'); sorted('ja', 'は ば ぱ ハ キョウ きょう'); sorted('ru', 'ёлка елка еж щука Ёж'); sorted('no', 'å ø æ z a'); sorted('xx', 'ä a z b');
+        sorted('en', 'file10 file9 File9 file-9 file 10 2 1', { numeric: true }); sorted('en-u-kn-kf-upper', 'a10 a2 A2 A10'); sorted('en', 'co-op coop CO-OP co', { ignorePunctuation: true }); sorted('da', 'a A b B'); sorted('da', 'a A b B', { caseFirst: 'lower' }); sorted('th', 'ก-ค กข ก ข'); sorted('th', 'ก-ค กข ก ข', { ignorePunctuation: false }); sorted('de', 'Ärger Apfel Aerobic', { collation: 'phonebk' });
+        show(...[['a', 'á'], ['a', 'A'], ['a', 'b'], ['a', 'a'], ['e\u0301', 'é'], ['\ud83d', '\ud83d'], ['', 'a']].map(([a, b]) => ['base', 'accent', 'case', 'variant'].map((sensitivity) => a.localeCompare(b, 'fr', { sensitivity })).join('')));
+        show('đ'.localeCompare('e', 'vi'), 'đ'.localeCompare('d', 'vi'), 'z'.localeCompare('ä', 'sv'), 'z'.localeCompare('ä', ['de', 'sv']), 'z'.localeCompare('ä'), 'a10'.localeCompare('a9', undefined, { numeric: true }), 'a10'.localeCompare('a9', undefined, { numeric: false }), 'a1'.localeCompare(1), ['b', 'a', 'C'].sort(Intl.Collator().compare).join(''));
+        show(...['vi', 'pl', 'sv', 'de', 'fr', 'ar'].map((name) => { const { compare } = new Intl.Collator(name, { usage: 'search', sensitivity: 'base' }); return name + [['đ', 'd'], ['ł', 'L'], ['ö', 'o'], ['ö', 'oe'], ['é', 'e'], ['أ', 'ا'], ['a', 'b']].map((pair) => (compare(...pair) === 0 ? 'y' : 'n')).join(''); }));
+        for (const [name, options] of [['sv'], ['th'], ['da'], ['zh'], ['zh-TW', { sensitivity: 'base', caseFirst: 'upper' }], ['de-u-co-phonebk-kn'], ['de-u-co-phonebk', { usage: 'search' }], ['de', { collation: 'trad' }], ['en-u-kn', { numeric: false, ignorePunctuation: true }]]) show(Object.values(new Intl.Collator(name, options).resolvedOptions()).join());
+        for (const options of [{ sensitivity: 'x' }, { usage: 'x' }, { caseFirst: 'x' }, { collation: '!' }]) try { 'a'.localeCompare('b', 'en', options); show('fine'); } catch (e) { show(e.name); }
+    "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "vi: an ăn ân da dà dả dã dá dạ đa đá e ê on ôn ơn u ưu",
+            "en: an ăn ân Äpfel apple da dá dà đá zebra Zebra",
+            "sv: Aarhus Aerobic Apfel Oehler Ofen vak wak zebra Åre Ärger Österreich",
+            "de: Aarhus Aerobic Apfel Åre Ärger Oehler Ofen Österreich vak wak zebra",
+            "de-u-co-phonebk: Aarhus Ärger Aerobic Apfel Åre Oehler Österreich Ofen vak wak zebra",
+            "da: Aerobic Apfel Oehler Ofen vak wak zebra Ärger Österreich Åre Aarhus",
+            "et: Aarhus Aerobic Apfel Åre Oehler Ofen zebra vak wak Ärger Österreich",
+            "es: llama luz nota nube ñu oso",
+            "es-u-co-trad: cura chico lomo luz llama",
+            "cs: citron cukr čaj dům hora chata",
+            "tr: cam çay ılık Işık ilk İzmir jant",
+            "zh: 北京 东京 李 上海 王 张",
+            "zh-u-co-stroke: 上海 王 东京 北京 张 李",
+            "zh-TW: 一 王 李 張",
+            "ja: キョウ きょう は ハ ば ぱ",
+            "ru: еж Ёж елка ёлка щука",
+            "no: a z æ ø å",
+            "xx: a ä b z",
+            "en: 1 2 10 file file-9 file9 File9 file10",
+            "en-u-kn-kf-upper: A2 a2 A10 a10",
+            "en: co co-op coop CO-OP",
+            "da: A a B b",
+            "da: a A b B",
+            "th: ก กข ก-ค ข",
+            "th: ก ก-ค กข ข",
+            "de: Ärger Aerobic Apfel",
+            "0-10-1 | 00-1-1 | -1-1-1-1 | 0000 | 0000 | 0000 | -1-1-1-1",
+            "-1 | 1 | -1 | 1 | 1 | 1 | -1 | 1 | abC",
+            "viyyynyyn | plyyynyyn | svyynnyyn | deyynyyyn | fryyynyyn | aryyynyyn",
+            "sv,sort,variant,false,default,false,false",
+            "th,sort,variant,true,default,false,false",
+            "da,sort,variant,false,default,false,upper",
+            "zh,sort,variant,false,pinyin,false,false",
+            "zh-TW,sort,base,false,stroke,false,upper",
+            "de-u-co-phonebk-kn,sort,variant,false,phonebk,true,false",
+            "de-u-co-phonebk,search,variant,false,default,false,false",
+            "de,sort,variant,false,default,false,false",
+            "en,sort,variant,true,default,false,false",
+            "RangeError",
+            "RangeError",
+            "RangeError",
+            "RangeError",
+        ]
+    );
+}
+
+#[test]
+fn countries_and_languages_have_names() {
+    let out = shown(
+        r#"
+        const names = (name, options, ...codes) => { const { of } = Intl.DisplayNames.prototype, list = new Intl.DisplayNames(name, options); show(name + ': ' + codes.map((code) => { try { return of.call(list, code); } catch (e) { return e.name; } }).join('; ')); };
+        for (const name of ['en', 'vi', 'vi-VN', 'de', 'fr', 'ja', 'ar', 'ru', 'zh-TW', 'zh', 'es-MX', 'pt-PT', 'no', 'xx']) { names(name, { type: 'region' }, 'US', 'VN', 'DE', 'GB', '419', 'EU'); names(name, { type: 'language' }, 'en', 'vi', 'en-GB', 'pt-BR', 'de-IT', 'zh-Hant', 'sr-Latn-RS', 'yue'); }
+        names('en', { type: 'region', style: 'short' }, 'US', 'GB', 'HK', 'DE'); names('en', { type: 'language', style: 'short' }, 'en-GB', 'en-US', 'az', 'fr-GB'); names('fr', { type: 'language', style: 'narrow' }, 'en-GB', 'en-US', 'fr-CA');
+        names('en', { type: 'language', languageDisplay: 'standard' }, 'en-GB', 'zh-Hans', 'zh-Hant-TW', 'my-MM', 'iw', 'nb-no'); names('de', { type: 'language', languageDisplay: 'standard' }, 'zh-Hans', 'en-US', 'uz-Cyrl');
+        names('en', { type: 'language' }, 'no', 'zh-Hant-TW', 'zh-Hans-CN', 'sh', 'pt-BR', 'english'); for (const name of ['zh-Hant', 'zh-Hant-HK', 'zh-Hans-CN', 'sr-Latn', 'sr']) names(name, { type: 'region' }, 'CI', 'BA');
+        names('en', { type: 'region' }, 'XX', 'DD', 'USA', '', '1'); names('en', { type: 'region', fallback: 'none' }, 'XX', 'US'); names('en', { type: 'language' }, 'xx', 'xx-FR', 'en-XX', 'EN-gb', 'en_US', 'e', 'en-'); names('en', { type: 'language', fallback: 'none' }, 'xx', 'xx-FR', 'en-XX', 'en-FR');
+        names('vi', { type: 'currency' }, 'VND', 'USD', 'XYZ', 'US'); names('en', { type: 'script' }, 'Latn', 'Cyrl', 'Hans', 'Xxxx', 'La'); names('de', { type: 'calendar' }, 'gregory', 'buddhist'); names('vi', { type: 'dateTimeField' }, 'day', 'month', 'Day'); names('en', { type: 'dateTimeField', style: 'short' }, 'month', 'minute');
+        for (const [name, options] of [['de-AT', { type: 'language' }], ['vi', { type: 'region', style: 'short', fallback: 'none' }]]) show(JSON.stringify(new Intl.DisplayNames(name, options).resolvedOptions()));
+        for (const options of [undefined, {}, { type: 'x' }, { type: 'region', style: 'x' }]) try { new Intl.DisplayNames('en', options); show('fine'); } catch (e) { show(e.name); }
+        show(...['calendar', 'currency', 'unit', 'timeZone', 'collation', 'numberingSystem'].map((kind) => { const list = Intl.supportedValuesOf(kind); return list.length > 10 && list.join() === [...new Set(list)].sort().join(); }), Intl.supportedValuesOf('currency').includes('VND'), Intl.supportedValuesOf('calendar').join());
+        try { Intl.supportedValuesOf('x'); } catch (e) { show(e.name); }
+    "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "en: United States; Vietnam; Germany; United Kingdom; Latin America; European Union",
+            "en: English; Vietnamese; British English; Brazilian Portuguese; German (Italy); Traditional Chinese; Serbian (Latin, Serbia); Cantonese",
+            "vi: Hoa Kỳ; Việt Nam; Đức; Vương quốc Anh; Châu Mỹ La-tinh; Liên Minh Châu Âu",
+            "vi: Tiếng Anh; Tiếng Việt; Tiếng Anh (Anh); Tiếng Bồ Đào Nha (Brazil); Tiếng Đức (Italy); Tiếng Trung (Phồn thể); Tiếng Serbia (Chữ La tinh, Serbia); Tiếng Quảng Đông",
+            "vi-VN: Hoa Kỳ; Việt Nam; Đức; Vương quốc Anh; Châu Mỹ La-tinh; Liên Minh Châu Âu",
+            "vi-VN: Tiếng Anh; Tiếng Việt; Tiếng Anh (Anh); Tiếng Bồ Đào Nha (Brazil); Tiếng Đức (Italy); Tiếng Trung (Phồn thể); Tiếng Serbia (Chữ La tinh, Serbia); Tiếng Quảng Đông",
+            "de: Vereinigte Staaten; Vietnam; Deutschland; Vereinigtes Königreich; Lateinamerika; Europäische Union",
+            "de: Englisch; Vietnamesisch; Englisch (Vereinigtes Königreich); Portugiesisch (Brasilien); Deutsch (Italien); Chinesisch (traditionell); Serbisch (Lateinisch, Serbien); Kantonesisch",
+            "fr: États-Unis; Viêt Nam; Allemagne; Royaume-Uni; Amérique latine; Union européenne",
+            "fr: anglais; vietnamien; anglais britannique; portugais brésilien; allemand (Italie); chinois traditionnel; serbe (latin, Serbie); cantonais",
+            "ja: アメリカ合衆国; ベトナム; ドイツ; イギリス; ラテンアメリカ; 欧州連合",
+            "ja: 英語; ベトナム語; イギリス英語; ポルトガル語 (ブラジル); ドイツ語 (イタリア); 繁体中国語; セルビア語 (ラテン文字、セルビア); 広東語",
+            "ar: الولايات المتحدة; فيتنام; ألمانيا; المملكة المتحدة; أمريكا اللاتينية; الاتحاد الأوروبي",
+            "ar: الإنجليزية; الفيتنامية; الإنجليزية (المملكة المتحدة); البرتغالية البرازيلية; الألمانية (إيطاليا); الصينية التقليدية; الصربية (اللاتينية، صربيا); الكَنْتُونية",
+            "ru: Соединенные Штаты; Вьетнам; Германия; Великобритания; Латинская Америка; Европейский союз",
+            "ru: английский; вьетнамский; британский английский; бразильский португальский; немецкий (Италия); китайский, традиционное письмо; сербский (латиница, Сербия); кантонский",
+            "zh-TW: 美國; 越南; 德國; 英國; 拉丁美洲; 歐盟",
+            "zh-TW: 英文; 越南文; 英文（英國）; 葡萄牙文（巴西）; 德文（義大利）; 繁體中文; 塞爾維亞文（拉丁字母，塞爾維亞）; 粵語",
+            "zh: 美国; 越南; 德国; 英国; 拉丁美洲; 欧盟",
+            "zh: 英语; 越南语; 英国英语; 巴西葡萄牙语; 德语（意大利）; 繁体中文; 塞尔维亚语（拉丁文，塞尔维亚）; 粤语",
+            "es-MX: Estados Unidos; Vietnam; Alemania; Reino Unido; Latinoamérica; Unión Europea",
+            "es-MX: inglés; vietnamita; inglés británico; portugués de Brasil; alemán (Italia); chino tradicional; serbio (latín, Serbia); cantonés",
+            "pt-PT: Estados Unidos; Vietname; Alemanha; Reino Unido; América Latina; União Europeia",
+            "pt-PT: inglês; vietnamita; inglês britânico; português do Brasil; alemão (Itália); chinês tradicional; sérvio (latim, Sérvia); cantonês",
+            "no: USA; Vietnam; Tyskland; Storbritannia; Latin-Amerika; Den europeiske union",
+            "no: engelsk; vietnamesisk; engelsk (Storbritannia); portugisisk (Brasil); tysk (Italia); tradisjonell kinesisk; serbisk (latinsk, Serbia); kantonesisk",
+            "xx: United States; Vietnam; Germany; United Kingdom; Latin America; European Union",
+            "xx: English; Vietnamese; British English; Brazilian Portuguese; German (Italy); Traditional Chinese; Serbian (Latin, Serbia); Cantonese",
+            "en: US; UK; Hong Kong; Germany",
+            "en: UK English; US English; Azeri; French (UK)",
+            "fr: anglais britannique; anglais américain; français canadien",
+            "en: English (United Kingdom); Chinese (Simplified); Chinese (Traditional, Taiwan); Burmese (Myanmar [Burma]); Hebrew; Norwegian Bokmål (Norway)",
+            "de: Chinesisch (Vereinfacht); Englisch (Vereinigte Staaten); Usbekisch (Kyrillisch)",
+            "en: Norwegian; Chinese (Traditional, Taiwan); Chinese (Simplified, China); Serbian (Latin); Brazilian Portuguese; english",
+            "zh-Hant: 象牙海岸; 波士尼亞與赫塞哥維納",
+            "zh-Hant-HK: 科特迪瓦; 波斯尼亞和黑塞哥維那",
+            "zh-Hans-CN: 科特迪瓦; 波斯尼亚和黑塞哥维那",
+            "sr-Latn: Obala Slonovače (Kot d’Ivoar); Bosna i Hercegovina",
+            "sr: Обала Слоноваче (Кот д’Ивоар); Босна и Херцеговина",
+            "en: XX; Germany; RangeError; RangeError; RangeError",
+            "en: ; United States",
+            "en: xx; xx (France); English (XX); British English; RangeError; RangeError; RangeError",
+            "en: ; ; ; English (France)",
+            "vi: Đồng Việt Nam; Đô la Mỹ; XYZ; RangeError",
+            "en: Latin; Cyrillic; Simplified; Xxxx; RangeError",
+            "de: Gregorianischer Kalender; Buddhistischer Kalender",
+            "vi: Ngày; Tháng; RangeError",
+            "en: mo.; min.",
+            "{\"locale\":\"de-AT\",\"style\":\"long\",\"type\":\"language\",\"fallback\":\"code\",\"languageDisplay\":\"dialect\"}",
+            "{\"locale\":\"vi\",\"style\":\"short\",\"type\":\"region\",\"fallback\":\"none\"}",
+            "TypeError",
+            "TypeError",
+            "RangeError",
+            "RangeError",
+            "true | true | true | true | true | true | true | buddhist,chinese,coptic,dangi,ethioaa,ethiopic,gregory,hebrew,indian,islamic,islamic-civil,islamic-rgsa,islamic-tbla,islamic-umalqura,iso8601,japanese,persian,roc",
+            "RangeError",
+        ]
+    );
+}
+
+#[test]
+fn names_are_found_by_codes_in_small_letters() {
+    // Unlike here, Node only gives the code back.
+    let out = shown(
+        "const name = (type, code) => new Intl.DisplayNames('de', { type }).of(code);
+        show(name('region', 'us'), name('script', 'latn'), name('currency', 'eur'), name('language', 'EN'), name('region', 'xx'));",
+    );
+    assert_eq!(
+        out,
+        ["Vereinigte Staaten | Lateinisch | Euro | Englisch | XX"]
+    );
 }

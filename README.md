@@ -511,9 +511,9 @@ Ocelot, which follows the same rules between sites as other browsers do. A scrip
 10 seconds without a break, and a page can use up to 1 GB of memory for its scripts.
 
 Scripts can write dates for any time zone. They can also write dates, numbers, prices and plurals like
-people do in about 80 languages and in the countries where those are spoken. Without a wish from the
-page, all of these look American. Sorting always follows English, and instead of the names of countries
-and languages, scripts only get their codes.
+people do in about 80 languages and in the countries where those are spoken, sort texts like in these
+languages, and look up what countries, languages and currencies are called in them. Without a wish from the
+page, all of this is American English.
 
 Scripts can read an answer while it is still arriving, which chats with an AI use to show text word by
 word. If they do not keep up, the server has to wait. They can also pack and unpack data (gzip, deflate and

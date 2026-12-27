@@ -29,6 +29,8 @@ getrandom = "0.4"
 html5ever = "0.40"
 http-body = "1"
 httpdate = "1"
+icu_collator = { version = "2.4.1", default-features = false, features = ["compiled_data"] }
+icu_locale_core = { version = "2", default-features = false }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # Blitz decodes images with this crate too, but leaves every format turned off.
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }

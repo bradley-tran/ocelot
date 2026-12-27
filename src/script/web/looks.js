@@ -1,6 +1,6 @@
 // === How languages write dates and numbers ===
 // All of this is in `languages.json`, which `languages.mjs` has made. It also explains the patterns.
-const looks = new Map(), OLD_NAMES = { no: "nb", iw: "he", in: "id", tl: "fil", mo: "ro", sh: "sr-Latn" };
+const looks = new Map(), OLD_NAMES = { no: "nb", iw: "he", in: "id", ji: "yi", jw: "jv", tl: "fil", mo: "ro", sh: "sr-Latn", bh: "bho", tw: "ak" };
 /** Tables are only complete together with those of the parent. */
 const TABLES = ["dates", "times", "symbols", "signs", "shortSigns", "units", "moneyNames", "relative", "lists"];
 /** What there is to know about a language, or about one in a country, if that has something of its own. */
@@ -55,10 +55,11 @@ class Locale {
 }
 
 /** What is known about a language, the closest match first. */
-const knownLook = ({ language, script, region }) => {
+const closest = ({ language, script, region }, find) => {
   const name = OLD_NAMES[language] ?? language;
-  return (script && region && lookOf(`${name}-${script}-${region}`)) || (script && lookOf(`${name}-${script}`)) || (region && lookOf(`${name}-${region}`)) || lookOf(name);
+  return (script && region && find(`${name}-${script}-${region}`)) || (script && find(`${name}-${script}`)) || (region && find(`${name}-${region}`)) || find(name);
 };
+const knownLook = (locale) => closest(locale, lookOf);
 const found = new Map();
 /** The first of these languages that is known, or else American English. */
 const findLook = (locales) => {

@@ -14,6 +14,7 @@ mod packing;
 mod programs;
 mod scroll;
 mod shapes;
+mod sorting;
 mod stage;
 mod stream;
 #[cfg(test)]

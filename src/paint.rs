@@ -53,8 +53,9 @@ const NUDGE: f64 = 0.01;
 const LARGEST_LABEL: (f64, f64) = (30.0, 3.0);
 /// How far a label can move to get out of the way of other text, in cells.
 const LABEL_REACH: (i64, i64) = (10, 2);
-/// Stops a broken layout from asking for an enormous grid.
-const MAX_ROWS: f64 = 50_000.0;
+/// Stops a broken layout from asking for an enormous grid. The longest pages of the web have about 200,000
+/// rows, and much further down, the numbers of the layout are not exact enough for places in a row.
+const MAX_ROWS: f64 = 500_000.0;
 /// Frames smaller than this, in pixels, are not there to be seen.
 const SMALLEST_FRAME: (f64, f64) = (4.0 * CELL_W, CELL_H);
 /// How many cells a frame can have in each direction. No window is larger.

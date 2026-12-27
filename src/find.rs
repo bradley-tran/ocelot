@@ -107,11 +107,12 @@ impl Letters {
 /// The text of each paragraph and the like, with one space between words.
 fn pieces(grid: &Grid) -> HashMap<Id, Vec<Letter>> {
     let mut pieces: HashMap<Id, Vec<Letter>> = HashMap::new();
-    for (row, col, piece, text) in grid.text_cells() {
+    for shown in grid.text_cells() {
+        let (row, piece) = (shown.row, shown.piece);
         let letters = pieces.entry(piece.id).or_default();
-        let cols = col..col + text.chars().next().map_or(0, char_width);
+        let cols = shown.col..shown.col + char_width(shown.letter);
         let is_new_line = letters.last().is_some_and(|last| last.row != row);
-        let is_space = text.trim().is_empty();
+        let is_space = shown.is_space();
         if is_space || (is_new_line && !piece.goes_on) {
             if letters.last().is_some_and(|last| last.c != ' ') {
                 let cols = cols.clone();
@@ -121,7 +122,7 @@ fn pieces(grid: &Grid) -> HashMap<Id, Vec<Letter>> {
                 continue;
             }
         }
-        letters.extend(simplify(text).map(|c| Letter {
+        letters.extend(simplify_letters(shown.text()).map(|c| Letter {
             c,
             row,
             cols: cols.clone(),
@@ -161,9 +162,13 @@ fn place(letters: &[Letter]) -> Found {
 /// Takes letters apart into a small letter and its marks. Characters that keyboards do not have
 /// become the ones that people type instead.
 pub fn simplify(text: &str) -> impl Iterator<Item = char> {
+    simplify_letters(text.chars())
+}
+
+fn simplify_letters(text: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
     /// Strokes are not marks in Unicode, but people leave them out in the same way.
     const STROKE: Option<char> = Some('\u{335}');
-    let small = text.chars().flat_map(char::to_lowercase);
+    let small = text.flat_map(char::to_lowercase);
     DecomposingNormalizerBorrowed::new_nfd()
         .normalize_iter(small)
         .flat_map(|c| {

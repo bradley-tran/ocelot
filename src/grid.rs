@@ -21,10 +21,9 @@ pub struct Style {
     pub strike: bool,
 }
 
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-struct Cell {
-    /// The character and any combining marks. Empty for the right half of a wide character.
-    text: String,
+/// Everything about a cell except for its text.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+struct Look {
     style: Style,
     action: Option<Id>,
     image: Option<Id>,
@@ -44,17 +43,266 @@ pub struct Piece {
 
 /// What [`Grid::mark`] puts in cells. No page can have this as text.
 const MARK: char = '\0';
+/// What the right half of a wide letter has as its letter. No page can have this as text either.
+const REST: char = '\u{1}';
+
+/// Cells next to each other that look the same.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Run {
+    /// The column after the last one. The first one is where the run before this one ends.
+    end: u32,
+    look: Look,
+}
+
+/// The cells of a row. Most of them look like those next to them, and most rows end with empty cells, so
+/// none of that is stored for each cell. A long page has millions of them.
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+struct Row {
+    /// The cells after these show a space.
+    #[serde(with = "text")]
+    letters: Vec<char>,
+    /// Accents and the like, with the column of the letter that they belong to, from left to right.
+    marks: Vec<(u32, char)>,
+    /// The cells after these look like the blank cells of the grid, which most functions want to know.
+    runs: Vec<Run>,
+}
+
+/// Sends letters as text, which takes the least space.
+mod text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(letters: &[char], to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&letters.iter().collect::<String>())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<char>, D::Error> {
+        Ok(String::deserialize(from)?.chars().collect())
+    }
+}
+
+impl Row {
+    fn letter(&self, col: usize) -> char {
+        self.letters.get(col).copied().unwrap_or(' ')
+    }
+
+    fn set_letter(&mut self, col: usize, letter: char) {
+        if col >= self.letters.len() {
+            if letter == ' ' {
+                return;
+            }
+            self.letters.resize(col + 1, ' ');
+        }
+        self.letters[col] = letter;
+    }
+
+    /// What belongs to the letter in a cell.
+    fn marks(&self, col: usize) -> &[(u32, char)] {
+        if self.marks.is_empty() {
+            return &[];
+        }
+        let end = self.marks.partition_point(|(at, _)| *at as usize <= col);
+        let start = self.marks[..end].partition_point(|(at, _)| (*at as usize) < col);
+        &self.marks[start..end]
+    }
+
+    fn add_mark(&mut self, col: usize, mark: char) {
+        let place = self.marks.partition_point(|(at, _)| *at as usize <= col);
+        self.marks.insert(place, (col as u32, mark));
+        if col >= self.letters.len() {
+            self.letters.resize(col + 1, ' ');
+        }
+    }
+
+    /// Empties some cells.
+    fn clear(&mut self, cols: Range<usize>) {
+        if !self.marks.is_empty() {
+            self.marks.retain(|(at, _)| !cols.contains(&(*at as usize)));
+        }
+        if cols.end >= self.letters.len() {
+            self.letters.truncate(cols.start);
+        } else {
+            self.letters[cols].fill(' ');
+        }
+    }
+
+    /// The letter in a cell with its marks. Empty for the right half of a wide letter.
+    fn text(&self, col: usize) -> String {
+        let mut text = String::new();
+        self.write(&mut text, col..col + 1);
+        text
+    }
+
+    fn set_text(&mut self, col: usize, text: &str) {
+        self.clear(col..col + 1);
+        let mut text = text.chars();
+        self.set_letter(col, text.next().unwrap_or(REST));
+        text.for_each(|mark| self.add_mark(col, mark));
+    }
+
+    fn write(&self, out: &mut String, cols: Range<usize>) {
+        let known = cols.start.min(self.letters.len())..cols.end.min(self.letters.len());
+        let spaces = cols.len() - known.len();
+        for col in known {
+            if self.letters[col] != REST {
+                out.push(self.letters[col]);
+            }
+            out.extend(self.marks(col).iter().map(|(_, mark)| mark));
+        }
+        out.extend(std::iter::repeat_n(' ', spaces));
+    }
+
+    fn is_text(&self, col: usize) -> bool {
+        // The blocks that pictures are made of are not text.
+        let is_blank = |c| matches!(c, ' ' | MARK | REST | '▌' | '\u{1FB00}'..='\u{1FB3B}');
+        !is_blank(self.letter(col)) || !self.marks(col).is_empty()
+    }
+
+    /// Whether some cells have nothing to see except for their background.
+    fn is_blank(&self, cols: Range<usize>) -> bool {
+        let end = cols.end.min(self.letters.len());
+        let mut letters = self.letters[cols.start.min(end)..end].iter();
+        let mut marks = self.marks.iter();
+        let mut runs = self.runs(cols.clone());
+        letters.all(|letter| *letter == REST || letter.is_whitespace())
+            && !marks.any(|(at, _)| cols.contains(&(*at as usize)))
+            && runs.all(|(_, look)| look.image.is_none())
+    }
+
+    fn look(&self, col: usize) -> Option<&Look> {
+        let index = self.runs.partition_point(|run| run.end as usize <= col);
+        self.runs.get(index).map(|run| &run.look)
+    }
+
+    /// The runs in some columns, and where each of them starts and ends there.
+    fn runs(&self, cols: Range<usize>) -> impl Iterator<Item = (Range<usize>, &Look)> {
+        let first = (self.runs).partition_point(|run| run.end as usize <= cols.start);
+        let mut start = cols.start;
+        let runs = self.runs[first..].iter().map(move |run| {
+            let end = (run.end as usize).min(cols.end);
+            (std::mem::replace(&mut start, end)..end, &run.look)
+        });
+        runs.take_while(|(cols, _)| !cols.is_empty())
+    }
+
+    /// Makes a run start at a column, and gives its position.
+    fn split(&mut self, col: usize, blank: Look) -> usize {
+        let end = col as u32;
+        let index = self.runs.partition_point(|run| run.end <= end);
+        let start = match index.checked_sub(1) {
+            Some(last) => self.runs[last].end,
+            None => 0,
+        };
+        if start == end {
+            return index;
+        }
+        let look = self.runs.get(index).map_or(blank, |run| run.look);
+        self.runs.insert(index, Run { end, look });
+        index + 1
+    }
+
+    /// Changes what some cells look like.
+    fn change(&mut self, cols: Range<usize>, blank: Look, change: impl Fn(&mut Look)) {
+        if cols.is_empty() {
+            return;
+        }
+        let first = self.split(cols.start, blank);
+        let end = self.split(cols.end, blank);
+        for run in &mut self.runs[first..end] {
+            change(&mut run.look);
+        }
+        // Some of them can be like their neighbors now.
+        let mut last = first.saturating_sub(1);
+        let end = self.runs.len().min(end + 1);
+        for index in last + 1..end {
+            if self.runs[index].look == self.runs[last].look {
+                self.runs[last].end = self.runs[index].end;
+            } else {
+                last += 1;
+                self.runs[last] = self.runs[index];
+            }
+        }
+        self.runs.drain(last + 1..end);
+        self.runs.pop_if(|run| run.look == blank);
+    }
+
+    /// Removes the wide letters that are only partly in the given columns, which are about to get something
+    /// else.
+    fn cut(&mut self, cols: Range<usize>) {
+        if cols.is_empty() {
+            return;
+        }
+        if cols.start > 0 && self.letter(cols.start) == REST {
+            self.clear(cols.start - 1..cols.start);
+        }
+        if self.letter(cols.end) == REST {
+            self.letters[cols.end] = ' ';
+        }
+    }
+
+    /// Whether these can be the cells of a row in a grid with this many columns.
+    fn is_valid(&self, cols: usize) -> bool {
+        let is_text = |c: char| !c.is_control() && !is_layout_control(c);
+        let mut needs_rest = false;
+        let mut letters = self.letters.iter();
+        let has_letters = letters.all(|letter| {
+            let is_rest = *letter == REST;
+            let is_right = is_rest == needs_rest;
+            let width = char_width(*letter);
+            needs_rest = !is_rest && width == 2;
+            is_right && (is_rest || (is_text(*letter) && (1..=2).contains(&width)))
+        });
+        let has_marks = self.marks.is_sorted_by_key(|(at, _)| at)
+            && self.marks.iter().all(|(at, mark)| {
+                let letter = self.letters.get(*at as usize);
+                letter.is_some_and(|letter| *letter != REST)
+                    && is_text(*mark)
+                    && !is_private_use(*mark)
+                    && char_width(*mark) == 0
+            });
+        let mut end = 0;
+        let mut runs = self.runs.iter();
+        let has_runs = runs.all(|run| std::mem::replace(&mut end, run.end) < run.end);
+        self.letters.len() <= cols
+            && has_letters
+            && !needs_rest
+            && has_marks
+            && has_runs
+            && end as usize <= cols
+    }
+}
+
+/// A cell on its own, which is easier to move around than a part of a [`Row`].
+#[derive(Clone)]
+struct Cell {
+    /// The letter and its marks. Empty for the right half of a wide letter.
+    text: String,
+    look: Look,
+}
 
 impl Cell {
     fn is_wide(&self) -> bool {
         // Most cells have a simple letter or a space.
         self.text.len() > 1 && width(&self.text) > 1
     }
+}
 
-    fn is_text(&self) -> bool {
-        // The blocks that pictures are made of are not text.
-        let is_blank = |c| matches!(c, ' ' | MARK | '▌' | '\u{1FB00}'..='\u{1FB3B}');
-        !self.text.chars().all(is_blank)
+/// A cell with text.
+pub struct Shown<'a> {
+    pub row: usize,
+    pub col: usize,
+    pub piece: Piece,
+    pub letter: char,
+    marks: &'a [(u32, char)],
+}
+
+impl Shown<'_> {
+    /// The letter and what belongs to it.
+    pub fn text(&self) -> impl Iterator<Item = char> {
+        std::iter::once(self.letter).chain(self.marks.iter().map(|(_, mark)| *mark))
+    }
+
+    pub fn is_space(&self) -> bool {
+        self.letter.is_whitespace() && self.marks.is_empty()
     }
 }
 
@@ -72,8 +320,9 @@ pub struct Shift {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Grid {
     pub cols: usize,
-    blank: Cell,
-    rows: Vec<Vec<Cell>>,
+    /// What cells look like where nothing has been drawn.
+    blank: Look,
+    rows: Vec<Row>,
     /// Characters drawn over other characters, which means the page's layout did not fit the grid.
     pub collisions: usize,
 }
@@ -88,8 +337,7 @@ impl Grid {
             underline: false,
             strike: false,
         };
-        let blank = Cell {
-            text: " ".into(),
+        let blank = Look {
             style,
             action: None,
             image: None,
@@ -98,7 +346,7 @@ impl Grid {
         };
         Self {
             cols,
-            rows: vec![vec![blank.clone(); cols]; rows],
+            rows: vec![Row::default(); rows],
             blank,
             collisions: 0,
         }
@@ -107,24 +355,15 @@ impl Grid {
     /// Whether a grid from the process of a page can be shown. That process runs the page's scripts,
     /// so it could be made to send terminal commands as text, or rows that do not fit.
     pub fn is_valid(&self) -> bool {
-        let fits = |cell: &Cell| {
-            let is_text = |c: char| !c.is_control() && !is_layout_control(c);
-            width(&cell.text) <= 2 && cell.text.chars().all(is_text)
-        };
-        let is_row = |row: &Vec<Cell>| {
-            row.len() == self.cols
-                && row.iter().all(fits)
-                && row.iter().map(|cell| width(&cell.text)).sum::<usize>() == self.cols
-        };
         // No terminal is wider than this, and rows below the page are filled with this many cells.
         let is_real = self.cols <= usize::from(u16::MAX);
-        is_real && fits(&self.blank) && self.rows.iter().all(is_row)
+        is_real && self.rows.iter().all(|row| row.is_valid(self.cols))
     }
 
     /// Puts any text in a cell, as only the process of a page that has been taken over would.
     #[cfg(test)]
     pub fn smuggle(&mut self, text: &str) {
-        self.rows[0][0].text = text.into();
+        self.rows[0].set_text(0, text);
     }
 
     pub fn height(&self) -> usize {
@@ -133,63 +372,61 @@ impl Grid {
 
     pub fn background(&self, col: i64, row: i64) -> Rgb {
         self.index(col, row)
-            .map_or(self.blank.style.bg, |(c, r)| self.rows[r][c].style.bg)
+            .and_then(|(col, row)| self.rows[row].look(col))
+            .unwrap_or(&self.blank)
+            .style
+            .bg
+    }
+
+    /// The columns and rows of an area that are in the grid.
+    fn inside(&self, cols: Range<i64>, rows: Range<i64>) -> (Range<usize>, Range<usize>) {
+        let clamp = |range: Range<i64>, end: usize| {
+            let [start, end] = [range.start, range.end].map(|it| it.clamp(0, end as i64) as usize);
+            start..end.max(start)
+        };
+        (clamp(cols, self.cols), clamp(rows, self.rows.len()))
     }
 
     /// Paints a background over an area, hiding whatever was drawn there.
     pub fn fill(&mut self, cols: Range<i64>, rows: Range<i64>, color: [f32; 4]) {
-        self.color(cols.clone(), rows.clone(), color);
-        if color[3] > 0.5 {
-            for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
-                self.cut(cols.clone(), row as usize);
-                for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
-                    let cell = &mut self.rows[row as usize][col as usize];
-                    cell.text = " ".into();
-                    cell.action = None;
-                    cell.image = None;
-                    cell.frame = None;
-                    cell.piece = None;
-                    cell.style.underline = false;
-                    cell.style.strike = false;
-                }
-            }
+        if color[3] <= 0.5 {
+            return self.color(cols, rows, color);
         }
-    }
-
-    /// Removes the wide characters of a row that are only partly in the given columns, which are about
-    /// to get something else.
-    fn cut(&mut self, cols: Range<i64>, row: usize) {
-        let cells = &mut self.rows[row];
-        let end = cols.end.clamp(0, cells.len() as i64) as usize;
-        let start = cols.start.max(0) as usize;
-        if start >= end {
-            return;
-        }
-        if start > 0 && cells[start].text.is_empty() {
-            cells[start - 1].text = " ".into();
-        }
-        if let Some(rest) = cells.get_mut(end).filter(|cell| cell.text.is_empty()) {
-            rest.text = " ".into();
+        let blank = self.blank;
+        let (cols, rows) = self.inside(cols, rows);
+        for row in &mut self.rows[rows] {
+            row.cut(cols.clone());
+            row.clear(cols.clone());
+            row.change(cols.clone(), blank, |look| {
+                look.style.bg = blend(color, look.style.bg);
+                look.style.underline = false;
+                look.style.strike = false;
+                look.action = None;
+                look.image = None;
+                look.frame = None;
+                look.piece = None;
+            });
         }
     }
 
     /// Paints a background behind what is in an area.
     pub fn color(&mut self, cols: Range<i64>, rows: Range<i64>, color: [f32; 4]) {
-        for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
-            for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
-                let cell = &mut self.rows[row as usize][col as usize];
-                cell.style.bg = blend(color, cell.style.bg);
-            }
+        self.change(cols, rows, |look| {
+            look.style.bg = blend(color, look.style.bg)
+        });
+    }
+
+    fn change(&mut self, cols: Range<i64>, rows: Range<i64>, change: impl Fn(&mut Look)) {
+        let blank = self.blank;
+        let (cols, rows) = self.inside(cols, rows);
+        for row in &mut self.rows[rows] {
+            row.change(cols.clone(), blank, &change);
         }
     }
 
     /// Makes an area do something when it is picked.
     pub fn set_action(&mut self, cols: Range<i64>, rows: Range<i64>, action: Id) {
-        for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
-            for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
-                self.rows[row as usize][col as usize].action = Some(action);
-            }
-        }
+        self.change(cols, rows, |look| look.action = Some(action));
     }
 
     /// Marks cells that should get something later if nothing covers them until then. Gives back their
@@ -197,10 +434,9 @@ impl Grid {
     pub fn mark(&mut self, cols: Range<i64>, row: i64) -> Vec<String> {
         let mark = |col| {
             let (col, row) = self.index(col, row)?;
-            Some(std::mem::replace(
-                &mut self.rows[row][col].text,
-                MARK.into(),
-            ))
+            let text = self.rows[row].text(col);
+            self.rows[row].set_text(col, MARK.encode_utf8(&mut [0; 4]));
+            Some(text)
         };
         cols.map(mark).map(Option::unwrap_or_default).collect()
     }
@@ -209,10 +445,11 @@ impl Grid {
     pub fn unmark(&mut self, cols: Range<i64>, row: i64, texts: Vec<String>) -> bool {
         let mut is_free = true;
         for (col, text) in cols.zip(texts) {
-            let cell = self.index(col, row).map(|(c, r)| &mut self.rows[r][c]);
-            match cell.filter(|cell| cell.text.contains(MARK)) {
-                Some(cell) => cell.text = text,
-                None => is_free = false,
+            match self.index(col, row) {
+                Some((col, row)) if self.rows[row].letter(col) == MARK => {
+                    self.rows[row].set_text(col, &text);
+                }
+                _ => is_free = false,
             }
         }
         is_free
@@ -220,56 +457,92 @@ impl Grid {
 
     pub fn has_text(&self, col: i64, row: i64) -> bool {
         self.index(col, row)
-            .is_some_and(|(col, row)| self.rows[row][col].is_text())
+            .is_some_and(|(col, row)| self.rows[row].is_text(col))
     }
 
     /// Whether an area has nothing to see except its background.
     pub fn is_blank(&self, cols: Range<usize>, rows: Range<usize>) -> bool {
-        self.rows[rows]
-            .iter()
-            .flat_map(|row| &row[cols.clone()])
-            .all(|cell| cell.image.is_none() && cell.text.trim().is_empty())
+        let mut rows = self.rows[rows].iter();
+        rows.all(|row| row.is_blank(cols.clone()))
     }
 
     /// Whether a cell shows only the given background, and does nothing when it is picked.
     pub fn is_free(&self, col: usize, row: usize, background: Rgb) -> bool {
-        let cell = self.rows.get(row).and_then(|cells| cells.get(col));
-        cell.is_some_and(|cell| cell.action.is_none() && cell.style.bg == background)
-            && self.is_blank(col..col + 1, row..row + 1)
+        let row = self.rows.get(row).filter(|_| col < self.cols);
+        row.is_some_and(|row| {
+            let look = row.look(col).unwrap_or(&self.blank);
+            look.action.is_none() && look.style.bg == background && row.is_blank(col..col + 1)
+        })
     }
 
     /// Marks an area as showing an image.
     pub fn set_image(&mut self, cols: Range<i64>, rows: Range<i64>, image: Id) {
-        for row in rows.start.max(0)..rows.end.min(self.rows.len() as i64) {
-            for col in cols.start.max(0)..cols.end.min(self.cols as i64) {
-                self.rows[row as usize][col as usize].image = Some(image);
-            }
-        }
+        self.change(cols, rows, |look| look.image = Some(image));
     }
 
     /// Leaves room for a frame.
     pub fn set_frame(&mut self, cols: Range<usize>, rows: Range<usize>, frame: Id) {
-        for row in rows {
-            self.cut(cols.start as i64..cols.end as i64, row);
-            for cell in &mut self.rows[row][cols.clone()] {
-                *cell = Cell {
+        let blank = self.blank;
+        for row in &mut self.rows[rows] {
+            row.cut(cols.clone());
+            row.clear(cols.clone());
+            row.change(cols.clone(), blank, |look| {
+                *look = Look {
                     frame: Some(frame),
-                    ..self.blank.clone()
+                    ..blank
                 };
-            }
+            });
         }
     }
 
     /// Removes what a frame has shown.
     pub fn empty_frame(&mut self, frame: Id, (cols, rows): (&Range<usize>, &Range<usize>)) {
-        let rows = self.rows.iter_mut().take(rows.end).skip(rows.start);
-        let cells = rows.flat_map(|row| row.iter_mut().take(cols.end).skip(cols.start));
-        for cell in cells.filter(|cell| cell.frame == Some(frame)) {
-            *cell = Cell {
+        let blank = Cell {
+            text: " ".into(),
+            look: Look {
                 frame: Some(frame),
-                ..self.blank.clone()
-            };
+                ..self.blank
+            },
+        };
+        for row in rows.start..rows.end.min(self.rows.len()) {
+            self.edit(row, |cells| {
+                let cells = cells.iter_mut().take(cols.end).skip(cols.start);
+                for cell in cells.filter(|cell| cell.look.frame == Some(frame)) {
+                    *cell = blank.clone();
+                }
+            });
         }
+    }
+
+    /// Changes the cells of a row one by one.
+    fn edit(&mut self, row: usize, edit: impl FnOnce(&mut [Cell])) {
+        let mut cells = self.cells(row);
+        edit(&mut cells);
+        let mut changed = Row::default();
+        for (col, Cell { text, look }) in cells.into_iter().enumerate() {
+            changed.set_text(col, &text);
+            match changed.runs.last_mut().filter(|run| run.look == look) {
+                Some(run) => run.end += 1,
+                None => changed.runs.push(Run {
+                    end: col as u32 + 1,
+                    look,
+                }),
+            }
+        }
+        changed.runs.pop_if(|run| run.look == self.blank);
+        self.rows[row] = changed;
+    }
+
+    /// All cells of a row, or none if there is no such row.
+    fn cells(&self, row: usize) -> Vec<Cell> {
+        let Some(row) = self.rows.get(row) else {
+            return Vec::new();
+        };
+        let cell = |col| Cell {
+            text: row.text(col),
+            look: *row.look(col).unwrap_or(&self.blank),
+        };
+        (0..self.cols).map(cell).collect()
     }
 
     /// Draws what a frame shows where the page has left room for it. The frame starts at the given
@@ -282,69 +555,82 @@ impl Grid {
         content: &Self,
         shift: Shift,
     ) {
-        for row in rows.clone() {
+        let blank = Cell {
+            text: " ".into(),
+            look: content.blank,
+        };
+        for row in rows.start..rows.end.min(self.rows.len()) {
             let from = usize::try_from(row as i64 - top).ok();
-            let from = from.and_then(|row| content.rows.get(row));
-            let Some(cells) = self.rows.get_mut(row) else {
-                break;
-            };
-            let end = cols.end.min(cells.len());
-            for (col, place) in cells.iter_mut().enumerate().take(end).skip(cols.start) {
-                if place.frame != Some(frame) {
-                    continue;
+            let from = from.map(|row| content.cells(row)).unwrap_or_default();
+            self.edit(row, |cells| {
+                let is_ours = |cell: &Cell| cell.look.frame == Some(frame);
+                let end = cols.end.min(cells.len());
+                for (col, place) in cells.iter_mut().enumerate().take(end).skip(cols.start) {
+                    if !is_ours(place) {
+                        continue;
+                    }
+                    let cell = usize::try_from(col as i64 - left).ok();
+                    let cell = cell.and_then(|col| from.get(col));
+                    let Cell { text, mut look } = cell.unwrap_or(&blank).clone();
+                    look.action = look.action.map(|id| id + shift.action);
+                    look.image = look.image.map(|id| id + shift.image);
+                    if let Some(piece) = &mut look.piece {
+                        piece.id += shift.piece;
+                    }
+                    look.frame = Some(frame);
+                    *place = Cell { text, look };
                 }
-                let cell = usize::try_from(col as i64 - left).ok();
-                let cell = cell.and_then(|col| from?.get(col));
-                let mut cell = cell.unwrap_or(&content.blank).clone();
-                cell.action = cell.action.map(|id| id + shift.action);
-                cell.image = cell.image.map(|id| id + shift.image);
-                if let Some(piece) = &mut cell.piece {
-                    piece.id += shift.piece;
+                // Something can cover a half of a wide letter.
+                for col in cols.start..end {
+                    let next = cells.get(col + 1).filter(|cell| is_ours(cell));
+                    let has_rest = next.is_some_and(|cell| cell.text.is_empty());
+                    let before = col.checked_sub(1).map(|before| &cells[before]);
+                    let is_rest = before.is_some_and(|cell| is_ours(cell) && cell.is_wide());
+                    let cell = &cells[col];
+                    let is_half =
+                        (cell.is_wide() && !has_rest) || (cell.text.is_empty() && !is_rest);
+                    if is_ours(cell) && is_half {
+                        cells[col].text = " ".into();
+                    }
                 }
-                cell.frame = Some(frame);
-                *place = cell;
-            }
-            // Something can cover a half of a wide character.
-            for col in cols.start..end {
-                let is_ours = |cell: &Cell| cell.frame == Some(frame);
-                let next = cells.get(col + 1).filter(|cell| is_ours(cell));
-                let has_rest = next.is_some_and(|cell| cell.text.is_empty());
-                let before = col.checked_sub(1).map(|before| &cells[before]);
-                let is_rest = before.is_some_and(|cell| is_ours(cell) && cell.is_wide());
-                let cell = &cells[col];
-                let is_half = (cell.is_wide() && !has_rest) || (cell.text.is_empty() && !is_rest);
-                if is_ours(cell) && is_half {
-                    cells[col].text = " ".into();
-                }
-            }
+            });
         }
+    }
+
+    /// What the cells of the page look like that something has been drawn in.
+    fn looks(&self) -> impl Iterator<Item = &Look> {
+        let runs = self.rows.iter().flat_map(|row| &row.runs);
+        runs.map(|run| &run.look)
     }
 
     /// The largest number that a piece of text has.
     pub fn last_piece(&self) -> Id {
-        let pieces = self.rows.iter().flatten().filter_map(|cell| cell.piece);
+        let pieces = self.looks().filter_map(|look| look.piece);
         pieces.map(|piece| piece.id).max().unwrap_or(0)
     }
 
     /// Whether cells only refer to this many frames.
     pub fn has_frames(&self, count: usize) -> bool {
-        let mut frames = self.rows.iter().flatten().filter_map(|cell| cell.frame);
+        let mut frames = self.looks().filter_map(|look| look.frame);
         frames.all(|frame| (frame as usize) < count)
     }
 
     /// Draws one cell of a picture.
     pub fn put_picture(&mut self, col: i64, row: i64, c: char, fg: Rgb, bg: Rgb) {
         if let Some((col, row)) = self.index(col, row) {
-            self.cut(col as i64..col as i64 + 1, row);
-            let cell = &mut self.rows[row][col];
-            cell.text = c.into();
-            cell.frame = None;
-            cell.piece = None;
-            cell.style = Style {
-                fg,
-                bg,
-                ..self.blank.style
-            };
+            let blank = self.blank;
+            let row = &mut self.rows[row];
+            row.cut(col..col + 1);
+            row.set_text(col, c.encode_utf8(&mut [0; 4]));
+            row.change(col..col + 1, blank, |look| {
+                look.frame = None;
+                look.piece = None;
+                look.style = Style {
+                    fg,
+                    bg,
+                    ..blank.style
+                };
+            });
         }
     }
 
@@ -366,12 +652,9 @@ impl Grid {
                 && !is_layout_control(c)
                 && let Some((col, row)) = self.index(col - 1, row)
             {
-                let start = if self.rows[row][col].text.is_empty() {
-                    col.saturating_sub(1)
-                } else {
-                    col
-                };
-                self.rows[row][start].text.push(c);
+                let row = &mut self.rows[row];
+                let is_rest = row.letter(col) == REST;
+                row.add_mark(col - usize::from(is_rest && col > 0), c);
             }
             return;
         }
@@ -381,24 +664,28 @@ impl Grid {
         if col + width > self.cols {
             return;
         }
-        self.cut(col as i64..(col + width) as i64, row);
-        let cells = &mut self.rows[row][col..col + width];
-        if !c.is_whitespace() && cells.iter().any(Cell::is_text) {
+        let blank = self.blank;
+        let row = &mut self.rows[row];
+        let cols = col..col + width;
+        row.cut(cols.clone());
+        if !c.is_whitespace() && cols.clone().any(|col| row.is_text(col)) {
             self.collisions += 1;
         }
-        style.bg = cells[0].style.bg;
-        for cell in cells.iter_mut() {
-            *cell = Cell {
-                text: String::new(),
-                style,
-                action,
-                image: None,
-                frame: None,
-                piece: Some(piece),
-            };
-        }
+        style.bg = row.look(col).unwrap_or(&blank).style.bg;
+        row.clear(cols.clone());
         // Non-breaking spaces only matter to layout, and would be a nuisance in copied text.
-        cells[0].text.push(if c == '\u{a0}' { ' ' } else { c });
+        row.set_letter(col, if c == '\u{a0}' { ' ' } else { c });
+        if width > 1 {
+            row.set_letter(col + 1, REST);
+        }
+        let look = Look {
+            style,
+            action,
+            image: None,
+            frame: None,
+            piece: Some(piece),
+        };
+        row.change(cols, blank, |it| *it = look);
     }
 
     fn index(&self, col: i64, row: i64) -> Option<(usize, usize)> {
@@ -406,29 +693,39 @@ impl Grid {
         (col < self.cols && row < self.rows.len()).then_some((col, row))
     }
 
-    /// The row, column and text of each cell that has text, in reading order, with the piece that it
-    /// belongs to.
-    pub fn text_cells(&self) -> impl Iterator<Item = (usize, usize, Piece, &str)> {
-        self.rows.iter().enumerate().flat_map(|(row, cells)| {
-            let cells = cells.iter().enumerate();
-            cells
-                .filter(|(_, cell)| !cell.text.is_empty())
-                .filter_map(move |(col, cell)| Some((row, col, cell.piece?, cell.text.as_str())))
+    /// The cells that have text, in reading order.
+    pub fn text_cells(&self) -> impl Iterator<Item = Shown<'_>> {
+        self.rows.iter().enumerate().flat_map(move |(row, cells)| {
+            let runs = cells.runs(0..self.cols);
+            let texts = runs.filter_map(|(cols, look)| Some((cols, look.piece?)));
+            let shown = move |(cols, piece): (Range<usize>, Piece)| {
+                cols.map(move |col| Shown {
+                    row,
+                    col,
+                    piece,
+                    letter: cells.letter(col),
+                    marks: cells.marks(col),
+                })
+            };
+            texts.flat_map(shown).filter(|shown| shown.letter != REST)
         })
     }
 
     /// What some cells of a row show.
     pub fn text_in(&self, row: usize, cols: Range<usize>) -> String {
-        let cells = self.rows.get(row).and_then(|cells| cells.get(cols));
-        let cells = cells.unwrap_or_default().iter();
-        cells.map(|cell| cell.text.as_str()).collect()
+        let mut text = String::new();
+        if let Some(row) = self.rows.get(row).filter(|_| cols.end <= self.cols) {
+            row.write(&mut text, cols);
+        }
+        text
     }
 
     pub fn to_text(&self) -> String {
         let mut out = String::new();
         for row in &self.rows {
-            let line: String = row.iter().map(|cell| cell.text.as_str()).collect();
-            out.push_str(line.trim_end());
+            let start = out.len();
+            row.write(&mut out, 0..row.letters.len());
+            out.truncate(start + out[start..].trim_end().len());
             out.push('\n');
         }
         out
@@ -470,45 +767,52 @@ impl Grid {
 
     /// Writes one row with its colors. Rows below the end of the page are empty.
     pub fn write_row(&self, out: &mut String, row: usize) {
-        let Some(cells) = self.rows.get(row) else {
+        let Some(row) = self.rows.get(row) else {
             write_style(out, &self.blank.style);
             out.extend(std::iter::repeat_n(' ', self.cols));
             out.push_str("\x1b[0m");
             return;
         };
         let mut current = None;
-        for cell in cells {
-            if current != Some(cell.style) {
-                write_style(out, &cell.style);
-                current = Some(cell.style);
+        let mut end = 0;
+        let mut write = |cols: Range<usize>, look: &Look| {
+            if !cols.is_empty() && current != Some(look.style) {
+                write_style(out, &look.style);
+                current = Some(look.style);
             }
-            out.push_str(&cell.text);
+            row.write(out, cols);
+        };
+        for (cols, look) in row.runs(0..self.cols) {
+            end = cols.end;
+            write(cols, look);
         }
+        write(end..self.cols, &self.blank);
         out.push_str("\x1b[0m");
     }
 
     /// What can be picked at a place.
     pub fn action_at(&self, row: usize, col: usize) -> Option<Id> {
-        self.rows.get(row)?.get(col)?.action
+        self.rows.get(row)?.look(col)?.action
     }
 
     /// The first cell of each action in the given rows, in reading order.
     pub fn actions_in(&self, rows: Range<usize>) -> Vec<Spot> {
-        self.spots(rows, |cell| cell.action)
+        self.spots(rows, |look| look.action)
     }
 
     /// The first cell of each image in the given rows, in reading order.
     pub fn images_in(&self, rows: Range<usize>) -> Vec<Spot> {
-        self.spots(rows, |cell| cell.image)
+        self.spots(rows, |look| look.image)
     }
 
-    fn spots(&self, rows: Range<usize>, id: impl Fn(&Cell) -> Option<Id>) -> Vec<Spot> {
+    fn spots(&self, rows: Range<usize>, id: impl Fn(&Look) -> Option<Id>) -> Vec<Spot> {
         let mut found = Vec::new();
         let mut seen = HashSet::new();
         let visible = self.rows.iter().enumerate().take(rows.end).skip(rows.start);
         for (row, cells) in visible {
-            for (col, cell) in cells.iter().enumerate() {
-                if let Some(id) = id(cell).filter(|id| seen.insert(*id)) {
+            for (cols, look) in cells.runs(0..self.cols) {
+                if let Some(id) = id(look).filter(|id| seen.insert(*id)) {
+                    let col = cols.start;
                     found.push(Spot { id, col, row });
                 }
             }
@@ -549,3 +853,6 @@ pub fn blend([r, g, b, alpha]: [f32; 4], under: Rgb) -> Rgb {
     };
     [mix(r, under[0]), mix(g, under[1]), mix(b, under[2])]
 }
+
+#[cfg(test)]
+mod tests;

@@ -72,6 +72,9 @@ pub struct DocumentConfig {
     /// Says how much larger vector pictures are than they say, see `SvgImageData::zoom`.
     #[cfg(feature = "svg")]
     pub svg_zoom: Option<fn(&crate::node::SvgImageData) -> f32>,
+    /// The least pixels that a picture should have for one of the page, if there are several versions of
+    /// it. Defaults to the scale of the viewport.
+    pub image_density: Option<f32>,
     /// The time the document was created, on the embedder's clock. Animation times are
     /// measured from it. Defaults to [`Timestamp::ZERO`].
     pub time_origin: Timestamp,
@@ -98,6 +101,7 @@ impl Default for DocumentConfig {
             subdocument_depth: 0,
             #[cfg(feature = "svg")]
             svg_zoom: None,
+            image_density: None,
             time_origin: Timestamp::ZERO,
             #[cfg(feature = "devtools")]
             devtools_provider: None,

@@ -11,6 +11,7 @@ use crate::node::scrollbar::ScrollbarFade;
 use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
 use crate::scrolling::{ScrollAnimationState, ScrollTarget};
 use crate::selection::TextSelection;
+use crate::slots::Slots;
 use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
 use crate::stylo::{DeviceChanges, make_device, make_media_data};
 use crate::stylo_to_cursor_icon::stylo_to_cursor_icon;
@@ -18,7 +19,7 @@ use crate::traversal::TreeTraverser;
 use crate::url::DocumentUrl;
 use crate::util::ImageType;
 use crate::{
-    DocumentConfig, DocumentMutator, DummyHtmlParserProvider, ElementData, EventDriver,
+    ChosenImage, DocumentConfig, DocumentMutator, DummyHtmlParserProvider, ElementData, EventDriver,
     HtmlParserProvider, Node, NodeData, NoopEventHandler, StyleThreading, TextNodeData, nsname,
 };
 use bitflags::bitflags;
@@ -431,6 +432,12 @@ pub struct BaseDocument {
     /// How much larger vector pictures are than they say
     #[cfg(feature = "svg")]
     pub(crate) svg_zoom: Option<fn(&crate::node::SvgImageData) -> f32>,
+    /// The least pixels that a picture should have for one of the page
+    pub(crate) image_density: Option<f32>,
+    /// What components with a shadow tree show
+    pub(crate) slots: Slots,
+    /// The versions that `<img>` elements with more than a `src` use
+    pub(crate) chosen_images: HashMap<NodeId, ChosenImage>,
 
     /// Tracks in-flight image requests. When an image is being fetched, additional
     /// requests for the same URL are queued here instead of starting new fetches.
@@ -624,6 +631,9 @@ impl BaseDocument {
             image_cache: HashMap::new(),
             #[cfg(feature = "svg")]
             svg_zoom: config.svg_zoom,
+            image_density: config.image_density,
+            slots: Slots::default(),
+            chosen_images: HashMap::new(),
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
@@ -822,7 +832,9 @@ impl BaseDocument {
         let mut request = self.build_request(url.clone());
         request.headers.insert(
             http::header::ACCEPT,
-            http::HeaderValue::from_static("image/*, */*;q=0.8"),
+            http::HeaderValue::from_static(
+                "image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+            ),
         );
         let handler = ResourceHandler::new(
             self.tx.clone(),
@@ -871,8 +883,7 @@ impl BaseDocument {
     fn node_matches_image_url(&self, node_id: NodeId, request_url: &str) -> bool {
         self.get_node(node_id)
             .filter(|node| node.flags.is_in_document())
-            .and_then(|node| node.element_data())
-            .and_then(|el| el.image_source_attr())
+            .and_then(|_| self.image_source(node_id))
             .filter(|src| !src.is_empty())
             .and_then(|src| self.resolve_url(src))
             .is_some_and(|resolved| resolved.as_str() == request_url)
@@ -1379,6 +1390,7 @@ impl BaseDocument {
     /// it so that stale NodeIds are never dereferenced after the slot is freed.
     pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
         self.clear_interaction_state_for_removed_node(node_id);
+        self.chosen_images.remove(&node_id);
         self.nodes.remove(node_id)
     }
 

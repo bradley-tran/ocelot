@@ -579,12 +579,28 @@ const showElement = (el, place = "start") => {
 
 // === What only pages ask the browser ===
 const none = async () => { throw new DOMException("This is not allowed", "NotAllowedError"); };
-const NOTHING = Object.freeze({ length: 0, item: () => null, namedItem: () => null, refresh() {}, [Symbol.iterator]: () => [][Symbol.iterator]() });
+/** Lists that are always empty. Scripts go through what these have themselves. */
+class PluginArray { constructor() { illegal(); } }
+class MimeTypeArray { constructor() { illegal(); } }
+for (const { prototype } of [PluginArray, MimeTypeArray]) hide(prototype, { get length() { return 0; }, item: () => null, namedItem: () => null, refresh() {}, [Symbol.iterator]: () => [][Symbol.iterator]() });
+const plugins = Object.create(PluginArray.prototype), mimeTypes = Object.create(MimeTypeArray.prototype);
+/** Pages cannot leave anything behind that works on without them, as in the private windows of other browsers. */
+class ServiceWorkerContainer extends EventTarget {
+  constructor() { illegal(); }
+  get controller() { return null; }
+  get ready() { return neverReady; }
+  async register() { throw new DOMException("Service workers are not allowed here", "SecurityError"); }
+  async getRegistration() {}
+  async getRegistrations() { return []; }
+  startMessages() {}
+}
+handlers(ServiceWorkerContainer.prototype, ["controllerchange", "message", "messageerror"]);
+const neverReady = new Promise(() => {}), serviceWorker = Object.create(ServiceWorkerContainer.prototype);
 class Navigator { constructor() { illegal(); } }
 hide(Navigator.prototype, browser);
 hide(Navigator.prototype, {
   get productSub() { return "20100101"; }, get vendor() { return ""; }, get vendorSub() { return ""; }, get oscpu() { return "Linux x86_64"; }, get cookieEnabled() { return true; }, get doNotTrack() { return "unspecified"; },
-  get maxTouchPoints() { return 0; }, get webdriver() { return false; }, get pdfViewerEnabled() { return false; }, get plugins() { return NOTHING; }, get mimeTypes() { return NOTHING; },
+  get maxTouchPoints() { return 0; }, get webdriver() { return false; }, get pdfViewerEnabled() { return false; }, get plugins() { return plugins; }, get mimeTypes() { return mimeTypes; }, get serviceWorker() { return serviceWorker; },
   javaEnabled() { return false; }, vibrate() { return false; }, registerProtocolHandler() {},
   sendBeacon(url, body = null) {
     const full = host.parse_url(String(url), baseUrl())?.[0];
@@ -608,7 +624,7 @@ class MediaMetadata {
 class MediaSession { constructor() { illegal(); } setActionHandler() {} setPositionState() {} }
 const mediaSession = Object.assign(Object.create(MediaSession.prototype), { metadata: null, playbackState: "none" });
 class Notification extends EventTarget { static get permission() { return "denied"; } static async requestPermission() { return "denied"; } close() {} }
-expose({ MediaMetadata, MediaSession, Notification, Navigator, navigator, clientInformation: navigator });
+expose({ MediaMetadata, MediaSession, MimeTypeArray, Notification, PluginArray, ServiceWorkerContainer, Navigator, navigator, clientInformation: navigator });
 
 // === The window ===
 class Window extends EventTarget { constructor() { illegal(); } }

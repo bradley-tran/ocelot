@@ -74,6 +74,9 @@ pub struct ElementData {
     /// attributes when style matching first asks for them. Cleared when an attribute changes.
     pub(crate) presentational_hints: OnceLock<PresentationalHints>,
 
+    /// The `width` and `height` of the `<source>` that an `<img>` uses. They count instead of its own.
+    pub(crate) offered_size: Option<Box<[Attribute]>>,
+
     /// Heterogeneous data that depends on the element's type.
     /// For example:
     ///   - The image data for \<img\> elements.
@@ -333,6 +336,7 @@ impl Clone for ElementData {
 
             // Runtime state: reset to defaults.
             presentational_hints: OnceLock::new(),
+            offered_size: self.offered_size.clone(),
             stylo_element_data: Default::default(),
             selector_flags: AtomicSelectorFlags::default(),
             guard: self.guard.clone(),
@@ -444,6 +448,7 @@ impl ElementData {
             is_focussable: false,
             style_attribute: Default::default(),
             presentational_hints: OnceLock::new(),
+            offered_size: None,
             inline_layout_data: None,
             list_item_data: None,
             special_data: SpecialElementData::None,
@@ -583,6 +588,23 @@ impl ElementData {
             local_name!("details") | local_name!("dialog")
         ) && self.has_attr(local_name!("open"));
         self.element_state.set(ElementState::OPEN, is_open);
+    }
+
+    /// The attributes that say how the element looks.
+    pub(crate) fn effective_attrs(&self) -> impl Iterator<Item = &Attribute> {
+        let is_size =
+            |attr: &&Attribute| matches!(attr.name.local, local_name!("width") | local_name!("height"));
+        let offered = self.offered_size.as_deref();
+        let own = self.attrs.iter();
+        own.filter(move |attr| offered.is_none() || !is_size(attr))
+            .chain(offered.into_iter().flatten())
+    }
+
+    /// The `width` or `height` that counts for an element.
+    pub fn size_attr(&self, name: LocalName) -> Option<&str> {
+        self.effective_attrs()
+            .find(|attr| attr.name.local == name)
+            .map(|attr| &*attr.value)
     }
 
     pub fn is_html_img(&self) -> bool {

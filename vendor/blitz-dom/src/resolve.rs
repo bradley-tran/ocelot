@@ -117,6 +117,8 @@ impl BaseDocument {
             timer.record_time("mark_all");
         }
 
+        self.fill_slots();
+
         // Propagate damage flags (from mutation and restyles) up and down the tree
         self.propagate_damage_flags(root_node_id);
         timer.record_time("damage");
@@ -160,6 +162,7 @@ impl BaseDocument {
         // marked as (potentially) containing damage.
         let doc_node_id = self.root_node().id;
         self.clear_damage_and_dirty_flags(doc_node_id);
+        self.empty_slots();
         timer.record_time("c_damage");
 
         // Re-resolve the hover node from the pointer position against the fresh

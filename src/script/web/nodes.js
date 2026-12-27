@@ -239,6 +239,7 @@ const takeOut = (node) => {
   host.remove(node[ID]);
   version++;
   if (detail) record("childList", parent, detail);
+  if (parent[SHADOW]) lookAtSlots(parent[SHADOW]);
   if (isShown) left(node);
 };
 const put = (parent, added, before) => {
@@ -256,6 +257,7 @@ const put = (parent, added, before) => {
   if (watchers.size) {
     record("childList", parent, { addedNodes: fixedList(NodeList.prototype, added), previousSibling: added[0].previousSibling, nextSibling: added.at(-1).nextSibling });
   }
+  slotsMayChange(parent);
   if (host.is_shown(parent[ID])) for (const node of added) arrived(node);
 };
 /** The nodes that arguments stand for. The content of fragments takes their place. */
@@ -282,6 +284,7 @@ const refill = (node, fill) => {
   if (watchers.size) {
     record("childList", node, { addedNodes: fixedList(NodeList.prototype, wrapAll(host.children(node[ID]))), removedNodes: fixedList(NodeList.prototype, old) });
   }
+  slotsMayChange(node);
 };
 const setHtml = (node, html) => {
   refill(node, () => host.set_html(node[ID], String(html)));
@@ -479,7 +482,7 @@ hide(CharacterData.prototype, beside);
 class Text extends CharacterData {
   constructor(data = "") { return document.createTextNode(String(data)); }
   get wholeText() { return this.data; }
-  get assignedSlot() { return null; }
+  get assignedSlot() { const root = this.parentNode?.shadowRoot; return root ? wrap(host.place(root[ID], this[ID])) : null; }
   splitText(at) {
     const rest = document.createTextNode(this.data.slice(at));
     this.data = this.data.slice(0, at);
@@ -520,6 +523,42 @@ class ShadowRoot extends DocumentFragment {
 expose({ Node, CharacterData, Text, CDATASection, Comment, ProcessingInstruction, DocumentFragment, ShadowRoot });
 
 // === Attributes ===
+// === Slots ===
+const slotsIn = (root) => wrapAll(host.slots(root[ID]));
+const nodesFor = (slot) => wrapAll(host.content(slot[ID]));
+/** The same without the slots of components around this one, which stand for what is in them. */
+const allNodesFor = (slot) => {
+  if (!host.tree(slot[ID])) return [];
+  const own = nodesFor(slot);
+  const all = own.length ? own : wrapAll(host.children(slot[ID])).filter(({ [KIND]: kind }) => kind === 1 || kind === 3);
+  return all.flatMap((node) => (node[NAME] === "slot" && host.tree(node[ID]) ? allNodesFor(node) : [node]));
+};
+const SLOTTED = Symbol("slotted");
+let hasTrees = false;
+const changedTrees = new Set();
+/** Tells the slots of a shadow tree soon if there is something else in them. */
+const lookAtSlots = (root) => {
+  hasTrees = true;
+  if (!changedTrees.size) queueMicrotask(tellSlots);
+  changedTrees.add(root);
+};
+const tellSlots = () => {
+  const roots = [...changedTrees];
+  changedTrees.clear();
+  for (const slot of roots.flatMap(slotsIn)) {
+    const old = slot[SLOTTED] ?? [], all = nodesFor(slot);
+    if (all.length === old.length && all.every((node, index) => node === old[index])) continue;
+    hide(slot, { [SLOTTED]: all });
+    dispatch(slot, new Event("slotchange", { bubbles: true }));
+  }
+};
+const slotsMayChange = (node) => {
+  if (!hasTrees) return;
+  if (node[SHADOW]) lookAtSlots(node[SHADOW]);
+  const tree = nodes.get(host.tree(node[ID]));
+  if (tree) lookAtSlots(tree);
+};
+
 /** Counts changes to attributes. */
 let attrVersion = 0;
 const ATTR_PREFIX = /^(xlink|xml|xmlns):/;
@@ -639,6 +678,7 @@ const setAttr = (el, name, value) => {
   if (name === "id" || name === "name" || name === "class") version++;
   if (name === "id") nameGlobally(value);
   if (NOTICED.has(name)) attrChanged(el, name, value);
+  if (hasTrees && (name === "slot" || name === "name")) slotsMayChange(name === "slot" ? el.parentNode ?? el : el);
 };
 const removeAttr = (el, name) => {
   const oldValue = host.attr(el[ID], name) ?? null;
@@ -650,6 +690,7 @@ const removeAttr = (el, name) => {
   if (el[DEFINITION]?.observed.has(name)) react(el, "attributeChangedCallback", name, oldValue, null, null);
   if (name === "id" || name === "name" || name === "class") version++;
   if (NOTICED.has(name)) attrChanged(el, name, null);
+  if (hasTrees && (name === "slot" || name === "name")) slotsMayChange(name === "slot" ? el.parentNode ?? el : el);
 };
 /** Names of attributes only depend on case outside of HTML. */
 const attrName = (el, name) => (el[SPACE] === HTML ? String(name).toLowerCase() : String(name));
@@ -754,10 +795,11 @@ class Element extends Node {
     hide(root, { [SHADOW_HOST]: this, [STATE]: { mode: options.mode ?? "open", delegatesFocus: !!options.delegatesFocus, sheets: [] } });
     nodes.set(id, root);
     hide(this, { [SHADOW]: root });
+    lookAtSlots(root);
     return root;
   }
   get shadowRoot() { return this[SHADOW]?.mode === "open" ? this[SHADOW] : null; }
-  get assignedSlot() { return null; }
+  get assignedSlot() { const root = this.parentNode?.shadowRoot; return root ? wrap(host.place(root[ID], this[ID])) : null; }
 
   getBoundingClientRect() { return rectOf(host.rect(this[ID])); }
   getClientRects() {

@@ -72,24 +72,38 @@ What is different from the original:
     if it had been a part of a line.
 - A floating box in a word is placed once if the word moves to the next line, and percentages of a height that
   depends on the content count as `auto`. Both are in `src/layout/inline/layout.rs`.
+- An `<img>` uses the version of its picture that fits best, out of `srcset`, `sizes` and the `<source>` elements
+  of a `<picture>`. `src/source_set.rs` picks it, for as many pixels as `image_density` in `DocumentConfig` asks
+  for, and `update_image` in `src/mutator.rs` does so again when something changes. The picture gets the size that
+  goes with its version, also from the `<source>` (`offered_size` in `src/node/element.rs`). The original only
+  knows `src`. The `Accept` header for pictures in `src/document.rs` names the formats that can be shown.
+- All text can be shown in one font while styles keep the fonts of the page. In fonts that draw a symbol for its
+  name, another text can take the place of the name. `set_up_text` in `src/text/setup.rs` sets both up.
+- What is in a component appears in the slots of its shadow tree. `set_shadow_trees` in `src/slots.rs` says what
+  belongs where, and `fill_slots` and `empty_slots` swap the children only while boxes are made. Styles and
+  scripts see the page as it was written.
+- A new `order` counts for the box around, also if there are elements with `display: contents` in between. See
+  `propagate_damage_flags` in `src/layout/damage.rs`.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
 
-Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a
-new copy with the same changes, unless it does this itself. These tests fail without them:
-`tables_have_captions`, `captions_leave_the_columns_of_a_table_alone`,
-`everything_in_a_table_is_shown`, `pictures_in_frames_are_shown`, `boxes_that_float_can_have_labels`,
-`scripts_can_change_tables`, `photos_are_shown_upright`,
-`what_boxes_cut_off_does_not_make_pages_longer`,
+Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a new
+copy with the same changes, unless it does this itself. These tests fail without them: `tables_have_captions`,
+`captions_leave_the_columns_of_a_table_alone`, `everything_in_a_table_is_shown`,
+`pictures_in_frames_are_shown`, `boxes_that_float_can_have_labels`, `scripts_can_change_tables`,
+`photos_are_shown_upright`, `what_boxes_cut_off_does_not_make_pages_longer`,
 `the_height_of_a_page_follows_what_boxes_cut_off`, `rows_do_not_need_a_table`,
 `scripts_can_change_rows_without_a_table`, `wide_tables_are_split_like_on_paper`,
 `split_tables_keep_cells_that_span_others`, `scripts_can_change_tables_that_are_too_wide`,
 `areas_stay_open_while_scripts_add_styles`, `pages_can_say_what_their_links_are_relative_to`,
 `pages_load_their_files_from_where_they_say`, `forms_go_where_the_page_says`,
 `scripts_follow_the_base_of_the_page`, `the_styles_of_a_page_change_its_pictures`,
-`texts_are_as_large_as_pictures_say`, `changes_of_styles_show_in_pictures`,
-`html_in_pictures_can_be_read`, `pictures_fit_the_place_that_they_have`, `badges_can_be_read`,
-`shapes_have_sizes`, `texts_in_pictures_have_sizes`, `scripts_find_their_way_in_pictures`,
-`videos_show_their_preview_pictures`, `scripts_can_change_the_preview_picture`,
-`formulas_are_readable_until_scripts_draw_them`, `styles_only_count_as_part_of_the_page` and
+`texts_are_as_large_as_pictures_say`, `changes_of_styles_show_in_pictures`, `html_in_pictures_can_be_read`,
+`pictures_fit_the_place_that_they_have`, `badges_can_be_read`, `shapes_have_sizes`,
+`texts_in_pictures_have_sizes`, `scripts_find_their_way_in_pictures`, `videos_show_their_preview_pictures`,
+`scripts_can_change_the_preview_picture`, `formulas_are_readable_until_scripts_draw_them`,
+`styles_only_count_as_part_of_the_page`, `pictures_are_only_as_detailed_as_cells_need`,
+`pictures_come_in_a_kind_and_shape_that_suits`, `versions_of_pictures_have_their_own_size`,
+`scripts_know_which_version_of_a_picture_is_shown`, `icon_fonts_do_not_show_the_names_of_icons`,
+`content_appears_where_its_slot_is`, `content_moves_between_slots`, `articles_can_be_made_of_components` and
 `updated_layouts_look_like_new_ones`. The last one has a page for each of the changes that it is about, and
 also makes random ones. Without `build_on_threads`, everything works, but long pages take longer.

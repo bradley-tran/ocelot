@@ -24,7 +24,9 @@ impl Excerpt {
     /// Takes where everything starts in the drawing.
     pub fn new(doc: &BaseDocument, article: NodeId, starts: &[Start]) -> Self {
         // Only boxes have a place on the page, and what is around the article is not at its place.
-        let around: HashSet<_> = dom::around(doc, article).map(|node| node.id).collect();
+        let around: HashSet<_> = dom::shown_around(doc, article)
+            .map(|node| node.id)
+            .collect();
         let is_part = |start: &&Start| {
             let node = doc.get_node(start.node);
             node.is_some_and(|node| node.unrounded_layout().size.height > 0.0)

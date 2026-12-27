@@ -1321,7 +1321,8 @@ impl<'a> Painter<'a> {
         if content.is_zero_area() || natural.is_zero_area() {
             return;
         }
-        let view = fit_object(computed.clone_object_fit(), content, natural);
+        let size = natural / f64::from(self.doc.image_density(node.id));
+        let view = fit_object(computed.clone_object_fit(), content, size);
         let svg = match data {
             Some(ImageData::Svg(svg)) => Some(self.vector(node, svg, view)),
             _ => None,
@@ -1373,7 +1374,7 @@ impl<'a> Painter<'a> {
                     alt_style,
                 );
             }
-            if let Some(source) = largest_source(node) {
+            if let Some(source) = largest_source(self.doc, node) {
                 let id = self.images.len() as Id;
                 self.images.push(source);
                 self.grid
@@ -1908,24 +1909,16 @@ fn cells_of(texts: &[Placed<'_>]) -> FxHashSet<(i64, i64)> {
 }
 
 /// The address of the largest version of an image that the page offers.
-fn largest_source(node: &Node) -> Option<String> {
-    if tag(node) == "video" {
-        return attr(node, "poster").map(str::to_owned);
+fn largest_source(doc: &BaseDocument, node: &Node) -> Option<String> {
+    if let Some(chosen) = doc.chosen_image(node.id) {
+        return Some(chosen.largest.clone());
     }
-    let mut best = (1.0, attr(node, "src").map(str::to_owned));
-    // Each version is an address and then a width such as `500w` or a density such as `2x`.
-    let mut words = attr(node, "srcset").unwrap_or_default().split_whitespace();
-    while let Some(source) = words.next() {
-        if source.ends_with(',') {
-            continue; // No size means the normal one.
-        }
-        let size = words.next().unwrap_or_default().trim_end_matches(',');
-        let size = size.trim_end_matches(['w', 'x']).parse().unwrap_or(1.0);
-        if size > best.0 || best.1.is_none() {
-            best = (size, Some(source.to_owned()));
-        }
-    }
-    best.1
+    let name = if tag(node) == "video" {
+        "poster"
+    } else {
+        "src"
+    };
+    attr(node, name).map(str::to_owned)
 }
 
 /// The text and width of a character as the user sees it, which can consist of several.

@@ -59,6 +59,8 @@ mod resolved_style;
 /// Scrolling of nodes and the viewport, and scroll animations.
 mod scrolling;
 mod selection;
+mod slots;
+mod source_set;
 /// Implementations that interact with servo's style engine
 mod stylo;
 mod stylo_to_cursor_icon;
@@ -105,6 +107,8 @@ pub use mutator::DocumentMutator;
 pub use node::{Attribute, DocumentData, ElementData, Node, NodeData, TextNodeData};
 pub use parley::FontContext;
 pub use scrolling::{ScrollBehavior, ScrollLogicalPosition};
+pub use slots::ShadowTree;
+pub use source_set::{ChosenImage, ImageSource};
 pub use stylo::UserAgentStylesheet;
 pub use tree::NodeTree;
 

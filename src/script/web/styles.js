@@ -132,12 +132,19 @@ const ruleAt = (sheet, index) => {
 const sheetOf = (el) => hide(Object.create(CSSStyleSheet.prototype), { [STATE]: { owner: el, rules: [], users: new Map(), media: "" } });
 expose({ StyleSheet, CSSStyleSheet, CSSRule, CSSGroupingRule, CSSRuleList, ...ruleClasses, StyleSheetList: emptyClass("StyleSheetList"), MediaList: emptyClass("MediaList") });
 
+const SLOTTED_STYLE = /(^|[{},;])\s*([^{},;]*?)::slotted\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/g;
 /** Makes styles only apply inside one kind of shadow tree, which they are not aware of. */
 const scoped = (text, name) => {
   text = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/@(import|charset)[^;]*;/g, "");
   // The end is always true. It is there because a selector without `&` would only be about what is inside.
   const owner = `[ocelot-host~="${name}"]:where(&, *)`;
   text = text.replace(/:host-context\(([^()]*)\)/g, `:is($1) ${owner}`).replace(/:host\(((?:[^()]|\([^()]*\))*)\)/g, `:is($1)${owner}`).replace(/:host\b/g, owner);
+  // This is about what is in the component, which is not in its shadow tree here.
+  text = text.replace(SLOTTED_STYLE, (all, start, slot, what) => {
+    const place = /\[\s*name\s*=\s*["']?([^"'\]]+)["']?\s*\]/.exec(slot)?.[1];
+    const isPart = place ? `[slot="${place}"]` : /^slot:not\(\[name\]\)$/.test(slot) ? ":not([slot])" : "";
+    return `${start}${owner} > :is(${what})${isPart}:not(ocelot-shadow)`;
+  });
   return `[ocelot-shadow~="${name}"] {\n${text}\n}`;
 };
 const shadowStyles = new Map();

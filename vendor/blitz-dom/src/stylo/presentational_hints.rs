@@ -329,7 +329,7 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
     #[cfg(feature = "svg")]
     let mut svg_hint = style::properties::SourcePropertyDeclaration::default();
 
-    for attr in elem.attrs() {
+    for attr in elem.effective_attrs() {
         let name = &attr.name.local;
         let value = attr.value.as_str();
 

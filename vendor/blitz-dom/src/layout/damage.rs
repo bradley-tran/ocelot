@@ -97,9 +97,11 @@ impl BaseDocument {
         // own box is unchanged, so ancestors need only `RELAYOUT` (always set
         // alongside `REORDER_CHILDREN`) plus `CONSTRUCT_DESCENDENT` so that a
         // traversal gated on it still reaches this container.
-        let reorder = damage_from_children.contains(REORDER_CHILDREN)
+        let inside = self.nodes[node_id].display_constructed_as().inside();
+        let has_reordered = damage_from_children.contains(REORDER_CHILDREN);
+        let reorder = has_reordered
             && matches!(
-                self.nodes[node_id].display_constructed_as().inside(),
+                inside,
                 DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
             );
         damage_from_children.remove(REORDER_CHILDREN);
@@ -118,6 +120,10 @@ impl BaseDocument {
         if reorder {
             damage.insert(CONSTRUCT_BOX);
             damage_for_parent.insert(CONSTRUCT_DESCENDENT);
+        }
+        // These have no box, so the children belong to the box around them.
+        if has_reordered && inside == DisplayInside::Contents {
+            damage_for_parent.insert(REORDER_CHILDREN);
         }
 
         // An inline `<svg>` is rendered from a snapshot of its subtree (with

@@ -42,6 +42,14 @@ pub fn around(doc: &BaseDocument, node: NodeId) -> impl Iterator<Item = &Node> {
         .filter_map(|id| doc.get_node(id))
 }
 
+/// The same as people see them. What is in a component is in its shadow tree then.
+pub fn shown_around(doc: &BaseDocument, node: NodeId) -> impl Iterator<Item = &Node> {
+    let parent = |node: &Node| doc.shown_parent(node).and_then(|id| doc.get_node(id));
+    std::iter::successors(doc.get_node(node).and_then(parent), move |node| {
+        parent(node)
+    })
+}
+
 /// The element's text, with each run of whitespace as one space.
 pub fn plain_text(node: &Node) -> String {
     let text = node.text_content();

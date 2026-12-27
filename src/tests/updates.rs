@@ -7,6 +7,7 @@ use blitz_dom::{BaseDocument, Node, NodeId, QualName, local_name, ns};
 use super::*;
 use crate::page::viewport;
 use crate::paint;
+use crate::slots::{SHADOW, Slots};
 
 const TAGS: [&str; 14] = [
     "div", "div", "div", "section", "p", "span", "b", "ul", "table", "table", "button", "input",
@@ -128,7 +129,18 @@ const WORDS: [&str; 8] = [
     "wildcats",
 ];
 
-use Change::{Class, Insert, Move, Remove, Style, Text, Width};
+/// What the shadow trees of components have in them. The names of the elements get the number of the component.
+const SHADOWS: [&str; 7] = [
+    "<slot id=eN0></slot>",
+    "<b id=eN1>only this</b>",
+    "one <slot id=eN0 name=s>two <i>three</i></slot><p id=eN1 class=a><slot id=eN2>four</slot></p>",
+    "<div id=eN1 style='display: flex'><slot id=eN0></slot><b class=c id=eN2><slot name=s></slot></b></div>",
+    "<table><tr><td id=eN1><slot id=eN0></slot><td id=eN2><slot name=s>five</slot></table>",
+    "<slot id=eN0 name=s></slot><div id=eN1 class=d><slot id=eN2></slot><u>six</u></div>",
+    "<div id=eN1><ocelot-shadow style='display: contents'>in <b id=eN2><slot></slot></b></ocelot-shadow><slot id=eN0></slot></div>",
+];
+
+use Change::{Class, Insert, Move, Place, Remove, Style, Text, Width};
 
 /// What happens to a page. Elements are known by their number.
 #[derive(Debug)]
@@ -141,6 +153,8 @@ enum Change {
     Move(usize, usize),
     Insert(usize, &'static str, usize, &'static str),
     Width(usize),
+    /// Gives an element a name for a slot, or a slot a name.
+    Place(usize, &'static str, &'static str),
 }
 
 struct Part {
@@ -150,6 +164,9 @@ struct Part {
     style: Vec<(&'static str, &'static str)>,
     /// The text before and after its children.
     texts: [&'static str; 2],
+    /// What is in its shadow tree.
+    shadow: Option<&'static str>,
+    slot: &'static str,
 }
 
 struct Case {
@@ -157,7 +174,7 @@ struct Case {
     changes: Vec<Change>,
 }
 
-fn random_case(seed: usize) -> Case {
+fn random_case(seed: usize, has_components: bool) -> Case {
     let mut seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(7);
     let mut random = |limit: usize| {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -184,6 +201,12 @@ fn random_case(seed: usize) -> Case {
                 })
                 .collect(),
             texts: [WORDS[random(WORDS.len())], WORDS[random(WORDS.len())]],
+            shadow: (has_components && random(3) == 0).then(|| SHADOWS[random(SHADOWS.len())]),
+            slot: if has_components && random(3) == 0 {
+                "s"
+            } else {
+                ""
+            },
         });
     }
     let count = parts.len();
@@ -205,7 +228,28 @@ fn random_case(seed: usize) -> Case {
             }
         })
         .collect();
-    Case { parts, changes }
+    let mut case = Case { parts, changes };
+    if has_components {
+        // Half of the changes are about the shadow trees and what is in them.
+        for change in &mut case.changes {
+            let inside = 1000 + random(count) * 10 + random(3);
+            match (random(4), &mut *change) {
+                (0, Style(index, ..) | Class(index, _) | Text(index, _) | Remove(index)) => {
+                    *index = inside;
+                }
+                (0, Move(_, to) | Insert(to, ..)) => *to = inside,
+                (1, _) => {
+                    let place = ["s", "s", "", "other"][random(4)];
+                    *change = match random(3) {
+                        0 => Place(inside, "name", place),
+                        _ => Place(random(count), "slot", place),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    case
 }
 
 impl Case {
@@ -225,6 +269,8 @@ impl Case {
             class,
             style,
             texts,
+            shadow,
+            slot,
             ..
         } = &self.parts[index];
         let style: String = style
@@ -233,10 +279,18 @@ impl Case {
             .collect();
         write!(
             html,
-            "<{tag} id=e{index} class='{class}' style='{style}'>{}",
-            texts[0]
+            "<{tag} id=e{index} class='{class}' style='{style}' slot='{slot}'>"
         )
         .unwrap();
+        if let Some(shadow) = shadow {
+            let shadow = shadow.replace("eN", &format!("e{}", 100 + index));
+            write!(
+                html,
+                "<{SHADOW} style='display:contents'>{shadow}</{SHADOW}>"
+            )
+            .unwrap();
+        }
+        html.push_str(texts[0]);
         for child in 0..self.parts.len() {
             if self.parts[child].parent == Some(index) {
                 self.write(child, html);
@@ -298,6 +352,12 @@ fn change(doc: &mut BaseDocument, change: &Change) {
             mutator.append_children(to, &[id]);
         }
         Width(cols) => doc.set_viewport(viewport(cols, 40)),
+        Place(index, attribute, name) => {
+            if let Some(id) = element(doc, index) {
+                let attribute = QualName::new(None, ns!(), attribute.into());
+                doc.mutate().set_attribute(id, attribute, name);
+            }
+        }
     }
 }
 
@@ -356,23 +416,34 @@ fn describe(doc: &mut BaseDocument) -> String {
     all + &painting.grid.to_text()
 }
 
-fn parse(html: &str) -> BaseDocument {
+fn parse(html: &str) -> (BaseDocument, Slots) {
     let mut doc = page::parse_still(&html.to_owned().into(), 40, 40, None, None, "");
+    let mut slots = Slots::default();
+    lay_out(&mut doc, &mut slots);
+    (doc, slots)
+}
+
+fn lay_out(doc: &mut BaseDocument, slots: &mut Slots) {
+    let mut roots = doc.query_selector_all(SHADOW).unwrap().into_vec();
+    // The parser moves some of them out of tables, but a component only has one.
+    let mut hosts = std::collections::HashSet::new();
+    roots.retain(|id| hosts.insert(doc.get_node(*id).unwrap().parent));
+    let shadows = doc.query_selector_all(SHADOW).unwrap();
+    slots.fill(doc, roots.into_iter(), |id| !shadows.contains(&id));
     doc.resolve_at_time_origin();
-    doc
 }
 
 /// What differs after the changes, if anything does.
 fn difference(html: &str, changes: &[Change]) -> Option<String> {
     let mut updated = parse(html);
     let mut renewed = parse(html);
-    renewed.set_incremental_layout(false);
+    renewed.0.set_incremental_layout(false);
     for (index, next) in changes.iter().enumerate() {
-        for doc in [&mut updated, &mut renewed] {
+        for (doc, slots) in [&mut updated, &mut renewed] {
             change(doc, next);
-            doc.resolve_at_time_origin();
+            lay_out(doc, slots);
         }
-        let (updated, renewed) = (describe(&mut updated), describe(&mut renewed));
+        let (updated, renewed) = (describe(&mut updated.0), describe(&mut renewed.0));
         if updated != renewed {
             return Some(format!("after change {index}:\n{updated}\nnew:\n{renewed}"));
         }
@@ -381,7 +452,7 @@ fn difference(html: &str, changes: &[Change]) -> Option<String> {
 }
 
 /// Pages that looked wrong after these changes once.
-const FOUND: [(&str, &[Change]); 18] = [
+const FOUND: [(&str, &[Change]); 19] = [
     // Lines that were beside a box have more room when it is gone.
     (
         "<ul id=e0></ul><section>two three</section>",
@@ -473,6 +544,11 @@ const FOUND: [(&str, &[Change]); 18] = [
         "<ul id=e0 class=c><li>one<li id=e1>two</ul>",
         &[Move(1, 0), Class(0, ""), Remove(1)],
     ),
+    // The order counts for the box around, and not everything in between has one.
+    (
+        "<div class=d><span style='display: contents'><b id=e0>one</b></span><i>two</i></div>",
+        &[Style(0, "order", "1")],
+    ),
 ];
 
 #[test]
@@ -483,11 +559,17 @@ fn updated_layouts_look_like_new_ones() {
             panic!("{html}\n{changes:?}\n{difference}");
         }
     }
-    for seed in 0..40 {
-        let case = random_case(seed);
+    for (seed, has_components) in (0..40)
+        .map(|seed| (seed, false))
+        .chain((0..40).map(|seed| (seed, true)))
+    {
+        let case = random_case(seed, has_components);
         let html = case.html();
         if let Some(difference) = difference(&html, &case.changes) {
-            panic!("{seed}: {html}\n{:?}\n{difference}", case.changes);
+            panic!(
+                "{seed} {has_components}: {html}\n{:?}\n{difference}",
+                case.changes
+            );
         }
     }
 }

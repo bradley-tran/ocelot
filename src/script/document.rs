@@ -34,6 +34,7 @@ use crate::formulas::{self, Drafts, TextWriter};
 use crate::page::{NO_TRANSITIONS, guarded, lay_out, viewport};
 use crate::paint::{self, Ground, Painting, Scripted};
 use crate::reading::Reading;
+use crate::slots::{self, SHADOW, Slots};
 use crate::unfold::{FrameRows, Unfolded, place};
 use crate::wire::{Extent, FileWish, Upload};
 
@@ -49,14 +50,10 @@ use super::stage::Stage;
 /// element can have a name like this.
 pub const FRAGMENT: &str = "#document-fragment";
 const DOCUMENT: &str = "#document";
-/// Holds what a component shows in place of its own content. Blitz has no such shadow trees.
-const SHADOW: &str = "ocelot-shadow";
 /// Attributes that start like this are Ocelot's own, so scripts do not see them.
 const OWN: &str = "ocelot-";
 /// Marks popovers that are open, which Blitz has no notion of. The styles in `page.rs` use it.
 const OPEN_POPOVER: &str = "ocelot-open";
-/// Marks a component that shows nothing of its own content.
-const REPLACED: &str = "ocelot-replaced";
 
 /// More than this at once can only be decoration.
 const MAX_MOTIONS: usize = 1000;
@@ -102,6 +99,8 @@ pub struct Document {
     writer: TextWriter,
     /// Nodes that scripts must not come across. See [`SHADOW`].
     hidden: HashSet<NodeId>,
+    /// What the components show.
+    slots: Slots,
     /// Boxes that were checked or cleared before they became part of the page.
     checks: HashMap<NodeId, bool>,
     /// Elements whose scripts wait for clicks.
@@ -164,6 +163,7 @@ impl Document {
             drafts,
             writer,
             hidden: HashSet::new(),
+            slots: Slots::default(),
             checks: HashMap::new(),
             listening: HashSet::new(),
             loose: HashSet::new(),
@@ -243,7 +243,7 @@ impl Document {
     /// Makes styles and positions match what scripts have changed.
     fn lay_out(&mut self) {
         if self.is_stale {
-            self.mark_replaced();
+            self.fill_slots();
             lay_out(&mut self.doc);
             // It does nothing while the page's own stylesheets are missing.
             self.is_stale = self.doc.is_render_blocked();
@@ -308,30 +308,23 @@ impl Document {
         }
     }
 
-    /// Finds the components that have no slot for their own content, which is only there for
-    /// browsers that do not know components.
-    fn mark_replaced(&mut self) {
-        let mut changes = Vec::new();
-        for shadow in self.hidden.iter().filter_map(|id| self.doc.get_node(*id)) {
-            let Some(host) = shadow.parent.and_then(|id| self.doc.get_node(id)) else {
-                continue;
-            };
-            let children = shadow.children.iter();
-            let mut children = children.filter_map(|id| self.doc.get_node(*id));
-            let is_replaced = tag(shadow) == SHADOW
-                && children.any(|node| !matches!(tag(node), "style" | "link"))
-                && !inside(&self.doc, shadow.id).any(|node| tag(node) == "slot");
-            if is_replaced != attr(host, REPLACED).is_some() {
-                changes.push((Id(host.id), is_replaced));
-            }
-        }
-        for (host, is_replaced) in changes {
-            if is_replaced {
-                self.set_attr(host, REPLACED, "");
-            } else {
-                self.remove_attr(host, REPLACED);
-            }
-        }
+    /// Finds out where the components show what is in them.
+    fn fill_slots(&mut self) {
+        let roots = self.hidden.iter().copied();
+        let is_root = |id: &NodeId| {
+            self.doc
+                .get_node(*id)
+                .is_some_and(|node| tag(node) == SHADOW)
+        };
+        let roots: Vec<_> = roots.filter(is_root).collect();
+        let (fixes, drafts, hidden) = (&self.fixes, &self.drafts, &self.hidden);
+        let is_seen = |id| !fixes.is_added(id) && !drafts.is_added(id) && !hidden.contains(&id);
+        self.slots.fill(&mut self.doc, roots.into_iter(), is_seen);
+    }
+
+    /// The elements and texts in the component around a shadow tree, each with the slot that it belongs in.
+    fn places(&self, tree: NodeId) -> Vec<(NodeId, Option<NodeId>)> {
+        slots::places(&self.doc, tree, |id| self.is_seen(id))
     }
 
     /// The title of the page for people. Scripts find the TeX of the formulas in it.
@@ -1446,6 +1439,24 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         };
         // The outermost node around this one.
         top = |it, id: Id| Id(around(&it.doc, id.0).last().map_or(id.0, |node| node.id));
+        // The shadow tree that a node is in, or is itself.
+        tree = |it, id: Id| {
+            let is_tree = it.node(id).is_some_and(|node| tag(node) == SHADOW);
+            Id::from(if is_tree { Some(id.0) } else { it.shadow_of(id.0) })
+        };
+        slots = |it, tree: Id| Ids(slots::slots(&it.doc, tree.0));
+        // What belongs in a slot.
+        content = |it, slot: Id| {
+            let places = it.shadow_of(slot.0).map(|tree| it.places(tree));
+            let places = places.into_iter().flatten();
+            let content = places.filter(|(_, place)| *place == Some(slot.0));
+            Ids(content.map(|(id, _)| id).collect())
+        };
+        // The slot of a shadow tree that a node belongs in.
+        place = |it, tree: Id, node: Id| {
+            let place = it.places(tree.0).into_iter().find(|(id, _)| *id == node.0);
+            Id::from(place.and_then(|(_, slot)| slot))
+        };
         contains = |it, id: Id, other: Id| {
             // What is around a shadow tree does not contain it, as far as scripts can see.
             let mut around = around(&it.doc, other.0);
@@ -1705,14 +1716,20 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             it.scroll = y;
         };
         image_size = |it, id: Id| {
-            match it.image(id)? {
-                ImageData::Raster(image) => Some(vec![f64::from(image.width), image.height.into()]),
-                ImageData::Svg(image) => {
-                    let (width, height) = image.intrinsic_size();
-                    Some(vec![width.into(), height.into()])
-                }
-                ImageData::None => None,
-            }
+            let (width, height) = match it.image(id)? {
+                ImageData::Raster(image) => (image.width as f32, image.height as f32),
+                ImageData::Svg(image) => image.intrinsic_size(),
+                ImageData::None => return None,
+            };
+            let density = it.doc.image_density(id.0);
+            Some([width, height].map(|size| f64::from((size / density).round())).to_vec())
+        };
+        // Pictures can offer several versions. This is the address of the one to use, and how many of its
+        // pixels there are for one of the page.
+        chosen_image = |it, id: Id| it.doc.choose_image(id.0).map(|image| image.source.url);
+        chosen_density = |it, id: Id| {
+            let chosen = it.doc.choose_image(id.0);
+            chosen.map_or(1.0, |image| f64::from(image.source.density))
         };
 
         find_scale = |it, id: Id| it.find_scale(id);

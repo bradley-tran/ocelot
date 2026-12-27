@@ -54,6 +54,8 @@ pub enum AppendTextErr {
 enum SpecialOp {
     UpdateBaseUrl,
     LoadImage(NodeId),
+    /// A `<source>` has something for the images after it.
+    UpdateImages(NodeId),
     LoadIframe(NodeId),
     LoadStylesheet(NodeId),
     UnloadStylesheet(NodeId),
@@ -486,6 +488,14 @@ impl DocumentMutator<'_> {
                 && *attr == local_name!("href"))
         {
             self.load_image(node_id);
+        } else if *tag == local_name!("img")
+            && matches!(*attr, local_name!("srcset") | local_name!("sizes"))
+        {
+            self.update_image(node_id);
+        } else if *tag == local_name!("source") {
+            for image in self.images_of_source(node_id) {
+                self.update_image(image);
+            }
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.load_custom_paint_src(node_id);
         } else if (tag, attr) == tag_and_attr!("link", "href")
@@ -516,6 +526,7 @@ impl DocumentMutator<'_> {
             }
         }
 
+        let has_versions = self.doc.chosen_image(node_id).is_some();
         let node = &mut self.doc.nodes[node_id];
 
         let Some(element) = node.element_data_mut() else {
@@ -622,6 +633,16 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("iframe", "srcdoc") && node_is_in_document {
             // Fall back to loading from the `src` attribute (if any)
             self.load_iframe(node_id);
+        } else if *tag == local_name!("img")
+            && node_is_in_document
+            && (matches!(*attr, local_name!("srcset") | local_name!("sizes"))
+                || (*attr == local_name!("src") && has_versions))
+        {
+            self.update_image(node_id);
+        } else if *tag == local_name!("source") && node_is_in_document {
+            for image in self.images_of_source(node_id) {
+                self.update_image(image);
+            }
         } else if ((tag, attr) == tag_and_attr!("img", "src")
             || (tag, attr) == tag_and_attr!("video", "poster"))
             && node_is_in_document
@@ -1258,6 +1279,11 @@ impl<'doc> DocumentMutator<'doc> {
             match op {
                 SpecialOp::UpdateBaseUrl => self.doc.update_base_url(),
                 SpecialOp::LoadImage(node_id) => self.load_image(node_id),
+                SpecialOp::UpdateImages(source_id) => {
+                    for image in self.images_of_source(source_id) {
+                        self.update_image(image);
+                    }
+                }
                 SpecialOp::LoadIframe(node_id) => self.load_iframe(node_id),
                 SpecialOp::LoadStylesheet(node_id) => self.load_linked_stylesheet(node_id),
                 SpecialOp::UnloadStylesheet(node_id) => self.unload_stylesheet(node_id),
@@ -1310,6 +1336,7 @@ impl<'doc> DocumentMutator<'doc> {
                 "image" | "feImage" if cfg!(feature = "svg") && element.name.ns == ns!(svg) => {
                     self.eager_op_queue.push(SpecialOp::LoadImage(node_id))
                 }
+                "source" => self.eager_op_queue.push(SpecialOp::UpdateImages(node_id)),
                 "iframe" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
                 "canvas" => self
                     .eager_op_queue
@@ -1516,6 +1543,32 @@ impl<'doc> DocumentMutator<'doc> {
         self.doc.stylesheet_generation += 1;
     }
 
+    /// Load another version of the image of an `<img>` if it should use another one now.
+    fn update_image(&mut self, node_id: NodeId) {
+        let chosen = self.doc.choose_image(node_id);
+        if self.doc.chosen_image(node_id) != chosen.as_ref() {
+            self.load_image(node_id);
+        }
+    }
+
+    /// The `<img>` elements that a `<source>` offers something to
+    fn images_of_source(&self, source_id: NodeId) -> Vec<NodeId> {
+        let parent = self.doc.nodes[source_id].parent;
+        let picture = parent.map(|parent| &self.doc.nodes[parent]);
+        let Some(picture) = picture
+            .filter(|node| node.data.is_element_with_tag_name(&local_name!("picture")))
+        else {
+            return Vec::new();
+        };
+        let children = picture.children.iter().copied();
+        let after = children.skip_while(|child| *child != source_id);
+        let is_img = |id: &NodeId| {
+            let element = self.doc.nodes[*id].element_data();
+            element.is_some_and(|element| element.is_html_img())
+        };
+        after.filter(is_img).collect()
+    }
+
     /// Load the image of an `<img>`, or the href of an SVG `<image>` or `<feImage>`,
     /// which usvg reads from the image cache when parsing the `<svg>`.
     fn load_image(&mut self, target_id: NodeId) {
@@ -1525,7 +1578,23 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         };
         let is_html_img = element.is_html_img();
-        let raw_src = element.image_source_attr();
+        if is_html_img {
+            let chosen = self.doc.choose_image(target_id);
+            let size = chosen.as_ref().and_then(|chosen| chosen.size.clone());
+            let node = &mut self.doc.nodes[target_id];
+            if let Some(element) = node.element_data_mut()
+                && element.offered_size != size
+            {
+                element.offered_size = size;
+                element.presentational_hints.take();
+                node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            }
+            match chosen {
+                Some(chosen) => self.doc.chosen_images.insert(target_id, chosen),
+                None => self.doc.chosen_images.remove(&target_id),
+            };
+        }
+        let raw_src = self.doc.image_source(target_id);
         let has_src = raw_src.is_some();
         let Some(src) = raw_src
             .filter(|src| !src.is_empty())

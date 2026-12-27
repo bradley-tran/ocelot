@@ -14,10 +14,11 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use url::Url;
 
 use super::names::{self, Source, Word};
-use crate::dom::{attr, is_frame, is_picture, plain_text, tag};
+use crate::dom::{attr, is_frame, is_picture, plain_text, shown_around, tag};
 use crate::forms::Control;
 use crate::paint::{Sight, look};
 use crate::screen::width;
+use crate::slots::SHADOW;
 
 /// Text with fewer cells than this can be anything, such as a caption or the name of a menu.
 const PARAGRAPH: usize = 60;
@@ -248,7 +249,7 @@ impl<'a> Finder<'a> {
 
     /// The elements in this one that can be seen.
     fn inside(&self, node: &'a Node) -> impl Iterator<Item = &'a Node> {
-        let children = node.children.iter();
+        let children = self.doc.shown_children(node).iter();
         let children = children.filter_map(|id| self.doc.get_node(*id));
         children.filter(|child| self.tallies.contains_key(&child.id))
     }
@@ -298,7 +299,11 @@ impl<'a> Finder<'a> {
         };
         let mut line = Tally::default();
         // What there is to choose from is not part of the text.
-        let children = node.children.iter().filter(|_| tag(node) != "select");
+        let children = self
+            .doc
+            .shown_children(node)
+            .iter()
+            .filter(|_| tag(node) != "select");
         for child in children.filter_map(|id| self.doc.get_node(*id)) {
             if let Some(text) = child.text_data() {
                 if is_out {
@@ -374,7 +379,10 @@ impl<'a> Finder<'a> {
         }
         // These only make sense in their table.
         while matches!(tag(found), "tr" | "tbody" | "thead" | "tfoot")
-            && let Some(around) = found.parent.and_then(|id| self.doc.get_node(id))
+            && let Some(around) = self
+                .doc
+                .shown_parent(found)
+                .and_then(|id| self.doc.get_node(id))
         {
             found = around;
         }
@@ -425,7 +433,7 @@ impl<'a> Finder<'a> {
             return None;
         }
         // Smaller ones can belong to anything else, unless they are close.
-        let mut around = crate::dom::around(self.doc, article.id);
+        let mut around = shown_around(self.doc, article.id);
         let near = around.find(|node| tag(node) == "article");
         let is_near =
             |node: &&&Node| near.is_some_and(|near| self.tally(near).has(&self.tally(node)));
@@ -442,7 +450,7 @@ impl<'a> Finder<'a> {
 
     /// Whether a heading is for a part of the page, and not for a menu or the site as a whole.
     fn is_heading(&self, node: &Node) -> bool {
-        let mut around = crate::dom::around(self.doc, node.id);
+        let mut around = shown_around(self.doc, node.id);
         !self.leads_home(node) && !around.any(|node| self.is_apart(node))
     }
 
@@ -453,7 +461,7 @@ impl<'a> Finder<'a> {
     /// Where a heading leads if it is a link.
     fn goal(&self, heading: &Node) -> Option<Url> {
         let inside = crate::dom::inside(self.doc, heading.id);
-        let around = crate::dom::around(self.doc, heading.id);
+        let around = shown_around(self.doc, heading.id);
         let mut links = inside.chain(around).filter(|node| tag(node) == "a");
         let link = links.find_map(|node| attr(node, "href"))?;
         self.doc.base_url().join(link).ok()
@@ -490,7 +498,7 @@ impl<'a> Finder<'a> {
     ) {
         let main = self.tally(article);
         let head = title.map(|title| self.tally(title));
-        let children = around.children.iter();
+        let children = self.doc.shown_children(around).iter();
         let children = children.filter_map(|id| self.doc.get_node(*id));
         for node in children.filter(|node| node.is_element()) {
             let Some(tally) = self.tallies.get(&node.id) else {
@@ -518,14 +526,15 @@ impl<'a> Finder<'a> {
     fn is_next(&self, node: &Node, article: &Node) -> bool {
         let is_after = self.tally(node).start >= self.tally(article).end;
         let is_same = tag(node) == tag(article) && attr(node, "class") == attr(article, "class");
-        let is_beside = node.parent == article.parent;
+        let is_beside = self.doc.shown_parent(node) == self.doc.shown_parent(article);
         is_after && is_beside && is_same && self.tally(node).prose > 0 && self.is_wanted(node)
     }
 
     /// Hides the extras in a part of the article.
     fn clean(&self, around: &'a Node, choice: &mut Choice) {
-        for node in around
-            .children
+        for node in self
+            .doc
+            .shown_children(around)
             .iter()
             .filter_map(|id| self.doc.get_node(*id))
         {
@@ -567,7 +576,12 @@ impl<'a> Finder<'a> {
         let mut next = self.doc.get_node(id);
         while let Some(node) = next.take() {
             starts.push(node.id);
-            for child in node.children.iter().filter_map(|id| self.doc.get_node(*id)) {
+            for child in self
+                .doc
+                .shown_children(node)
+                .iter()
+                .filter_map(|id| self.doc.get_node(*id))
+            {
                 let text = child.text_data();
                 if text.is_some_and(|text| !text.content.trim().is_empty()) {
                     break;
@@ -632,7 +646,9 @@ impl<'a> Finder<'a> {
             position == Position::Fixed
                 || (position == Position::Sticky && self.tally(node).prose == 0 && !is_text(node))
         });
-        let around = node.parent.and_then(|id| self.doc.get_node(id));
+        // Slots only stand for what is in them.
+        let mut around = shown_around(self.doc, node.id);
+        let around = around.find(|node| !matches!(tag(node), "slot" | SHADOW));
         let is_source = around.is_some_and(|it| matches!(tag(it), "blockquote" | "figure"));
         match tag(node) {
             "nav" | "dialog" => true,
@@ -695,8 +711,13 @@ impl<'a> Finder<'a> {
     /// Whether an element is one of several beside each other that have text and look the same.
     fn is_section(&self, node: &Node) -> bool {
         const LEAST_SECTIONS: usize = 3;
-        let around = node.parent.and_then(|id| self.doc.get_node(id));
-        let beside = around.iter().flat_map(|around| &around.children);
+        let around = self
+            .doc
+            .shown_parent(node)
+            .and_then(|id| self.doc.get_node(id));
+        let beside = around
+            .iter()
+            .flat_map(|around| self.doc.shown_children(around));
         let beside = beside.filter_map(|id| self.doc.get_node(*id));
         let is_like = |other: &&Node| {
             tag(other) == tag(node)

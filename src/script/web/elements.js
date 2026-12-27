@@ -405,7 +405,11 @@ reflect(elementKind("HTMLParamElement", "param"), "text", "name value");
 reflect(elementKind("HTMLMapElement", "map"), "text", "name");
 hide(classes.get("map").prototype, { get areas() { return keep(this, "areas", () => liveList(HTMLCollection.prototype, () => wrapAll(host.find_all(this[ID], "area") ?? []))); } });
 reflect(elementKind("HTMLSlotElement", "slot"), "text", "name");
-hide(classes.get("slot").prototype, { assignedNodes() { return []; }, assignedElements() { return []; }, assign() {} });
+hide(classes.get("slot").prototype, {
+  assignedNodes({ flatten = false } = {}) { return flatten ? allNodesFor(this) : nodesFor(this); },
+  assignedElements(options) { return this.assignedNodes(options).filter((node) => node[KIND] === 1); },
+  assign() {},
+});
 elementKind("HTMLPictureElement", "picture");
 reflect(elementKind("HTMLSourceElement", "source"), "text", "type srcset sizes media");
 reflect(classes.get("source"), "url", "src");
@@ -534,7 +538,7 @@ hide(HTMLImageElement.prototype, {
   get complete() { return this[HAS_LOADED] !== false; },
   get naturalWidth() { return naturalSize(this, 0); },
   get naturalHeight() { return naturalSize(this, 1); },
-  get currentSrc() { return this.src; },
+  get currentSrc() { const src = sourceOf(this); return src ? address(src) : ""; },
   get x() { return this.offsetLeft; }, get y() { return this.offsetTop; },
   decode() { return Promise.resolve(); },
 });
@@ -544,6 +548,8 @@ const PICTURE = Symbol("picture"), IS_BROKEN = Symbol("is broken");
  * they are not loaded until a script draws or measures one.
  */
 let usesPictures = false;
+/** The address of the version that an `<img>` uses, as the page has it. */
+const sourceOf = (el) => host.chosen_image(el[ID]) ?? host.attr(el[ID], "src") ?? null;
 const isAllowed = (el) => (host.attr(el[ID], "crossorigin") ?? null) !== null;
 /** How to ask for a picture outside of the page. With permission, scripts can also read its pixels. */
 const pictureRequest = (el, url) => ["GET", url, [], null, isAllowed(el) ? "data" : "image", /^use-credentials$/i.test(el.crossOrigin ?? "") ? "include" : "same-origin", "default"];
@@ -552,7 +558,7 @@ const readPicture = (el, bytes, from) => host.read_picture(bytes, isAllowed(el) 
 const localPicture = (url) => { const file = localFile(url); return file && (host.read_picture(file[BYTES], "") ?? null); };
 /** What an `<img>` shows as something to draw. Gets it now if nobody has until now. */
 const pictureOf = (el) => {
-  const src = host.attr(el[ID], "src") ?? null, url = src === null ? "" : address(src);
+  const src = sourceOf(el), url = src === null ? "" : address(src);
   const known = el[PICTURE];
   if (known?.url === url && known.sheet !== undefined) return known.sheet;
   if (el[HAS_LOADED] !== true) return null;
@@ -588,7 +594,7 @@ const naturalSize = (el, index) => {
   if (el[HAS_LOADED] !== true || el[IS_BROKEN]) return 0;
   if (host.is_shown(el[ID])) return 1;
   const sheet = pictureOf(el);
-  return sheet ? host.sheet_size(sheet)[index] : 0;
+  return sheet ? Math.round(host.sheet_size(sheet)[index] / host.chosen_density(el[ID])) : 0;
 };
 const HTMLIFrameElement = elementKind("HTMLIFrameElement", "iframe frame");
 reflect(HTMLIFrameElement, "url", "src");
@@ -621,9 +627,9 @@ const loadPart = (el) => {
     else if (/\bstylesheet\b/.test(rel)) url = address(href);
     else if (!/\bpreload\b/.test(rel)) return;
   } else if (name === "img") {
-    const src = host.attr(el[ID], "src") ?? null;
-    if (src === null && !el.hasAttribute("srcset")) return;
-    url = src === null ? null : address(src);
+    const src = sourceOf(el);
+    if (src === null) return;
+    url = address(src);
     if (!host.is_shown(el[ID])) {
       if (url !== null && (usesPictures || /^(blob|data):/.test(url))) { el[HAS_LOADED] = false; return loadPicture(el, url); }
       url = null;
@@ -659,6 +665,11 @@ const attrChanged = (el, name, value) => {
     el[HAS_LOADED] = undefined;
     // Pages often load pictures ahead of time, without showing them yet.
     if (el[NAME] === "img" || host.is_shown(el[ID])) loadPart(el);
+  } else if (el[NAME] === "source" && name === "srcset" && el.parentNode?.[NAME] === "picture") {
+    for (const image of OWN.querySelectorAll.call(el.parentNode, "img")) {
+      image[HAS_LOADED] = undefined;
+      loadPart(image);
+    }
   } else if (el[NAME] === "script" && value !== null && name === "src" && host.is_shown(el[ID])) runScript(el);
 };
 

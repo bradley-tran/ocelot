@@ -181,7 +181,7 @@ impl Unfit<'_> {
             .primary_styles()
             .map(|style| style.clone_display().inside());
         let has_columns = matches!(inside, Some(DisplayInside::Flex | DisplayInside::Grid));
-        for id in &around.children {
+        for id in self.doc.shown_children(around) {
             let Some(node) = self.doc.get_node(*id).filter(|node| node.is_element()) else {
                 continue;
             };

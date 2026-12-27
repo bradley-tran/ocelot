@@ -76,6 +76,40 @@ pub(crate) fn fallback_font_family(
     (!names_generic).then_some(parley::GenericFamily::Serif)
 }
 
+fn font_family(input: &stylo::FontFamilyList) -> parley::FontFamily<'static> {
+    let mut families: Vec<_> = input
+        .iter()
+        .map(|family| match family {
+            stylo::SingleFontFamily::FamilyName(name) => {
+                'ret: {
+                    let name = name.name.as_str();
+
+                    // Legacy web compatibility
+                    #[cfg(target_vendor = "apple")]
+                    if name == "-apple-system" {
+                        break 'ret parley::FontFamilyName::Generic(
+                            parley::GenericFamily::SystemUi,
+                        );
+                    }
+                    #[cfg(target_os = "macos")]
+                    if name == "BlinkMacSystemFont" {
+                        break 'ret parley::FontFamilyName::Generic(
+                            parley::GenericFamily::SystemUi,
+                        );
+                    }
+
+                    break 'ret parley::FontFamilyName::Named(Cow::Owned(name.to_string()));
+                }
+            }
+            stylo::SingleFontFamily::Generic(generic) => {
+                parley::FontFamilyName::Generic(self::generic_font_family(*generic))
+            }
+        })
+        .collect();
+    families.extend(self::fallback_font_family(input).map(parley::FontFamilyName::Generic));
+    parley::FontFamily::List(Cow::Owned(families))
+}
+
 pub(crate) fn query_font_family(input: &stylo::SingleFontFamily) -> parley::QueryFamily<'_> {
     match input {
         stylo::SingleFontFamily::FamilyName(name) => {
@@ -481,43 +515,10 @@ pub(crate) fn style(
     let font_variations = self::font_variations(font_styles, font_size);
     let font_features = self::font_features(font_styles);
 
-    // Convert font family
-    let mut families: Vec<_> = font_styles
-        .font_family
-        .families
-        .list
-        .iter()
-        .map(|family| match family {
-            stylo::SingleFontFamily::FamilyName(name) => {
-                'ret: {
-                    let name = name.name.as_str();
-
-                    // Legacy web compatibility
-                    #[cfg(target_vendor = "apple")]
-                    if name == "-apple-system" {
-                        break 'ret parley::FontFamilyName::Generic(
-                            parley::GenericFamily::SystemUi,
-                        );
-                    }
-                    #[cfg(target_os = "macos")]
-                    if name == "BlinkMacSystemFont" {
-                        break 'ret parley::FontFamilyName::Generic(
-                            parley::GenericFamily::SystemUi,
-                        );
-                    }
-
-                    break 'ret parley::FontFamilyName::Named(Cow::Owned(name.to_string()));
-                }
-            }
-            stylo::SingleFontFamily::Generic(generic) => {
-                parley::FontFamilyName::Generic(self::generic_font_family(*generic))
-            }
-        })
-        .collect();
-    families.extend(
-        self::fallback_font_family(&font_styles.font_family.families)
-            .map(parley::FontFamilyName::Generic),
-    );
+    let font_family = match crate::text::only_font() {
+        Some(font) => parley::FontFamily::from(parley::FontFamilyName::Named(Cow::Borrowed(font))),
+        None => self::font_family(&font_styles.font_family.families),
+    };
 
     // Wrapping and breaking
     let word_break = match itext_styles.word_break {
@@ -545,7 +546,7 @@ pub(crate) fn style(
 
     parley::TextStyle {
         // font_family: parley::FontFamily::Single(FontFamilyName::Generic(GenericFamily::SystemUi)),
-        font_family: parley::FontFamily::List(Cow::Owned(families)),
+        font_family,
         font_size,
         font_width,
         font_style,

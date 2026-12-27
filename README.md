@@ -440,7 +440,8 @@ What Ocelot can get again is in `~/.cache/ocelot`, or in `$XDG_CACHE_HOME/ocelot
 generated font whose characters are exactly one or two terminal cells wide, so the layout lines up
 with the terminal's grid.
 
-Icons that a page draws with CSS are replaced by their name, where there is room for it, or by `◆`.
+Icons that a page draws with CSS are replaced by their name, where there is room for it, or by `◆`. Icons from
+Google's icon fonts become a character that looks like them, such as `▾` or `★`, or nothing if there is none.
 
 Letters are wider here than in the small print that maps and drawings use for their labels. A label
 that would cover other text moves to the nearest free place.
@@ -505,6 +506,11 @@ What a page needs to work comes before its pictures: stylesheets and scripts are
 few pictures at a time. So you can read a page early on a slow connection too, and its pictures appear one
 after the other. A picture is only given up if its server sends nothing at all for 10 seconds.
 
+If a page offers a picture in several sizes, Ocelot loads the smallest one that has enough detail for your
+terminal. When you open the picture, you get the largest. Many pages have a script that loads their pictures when
+you come near them. Ocelot also finds most of these pictures if scripts are off. It cannot show pictures in the
+AVIF format yet.
+
 Images, stylesheets and scripts are kept for as long as their servers allow, so that pages load faster
 the next time. Each site has its own copies, because otherwise a page could find out where else you
 have been from how fast a file arrives. Pages themselves are always loaded again. Web fonts
@@ -517,6 +523,9 @@ offer to them, such as the document, events, timers and requests. Each page with
 process of its own, which cannot open files, connect to servers or start programs. It can only ask
 Ocelot, which follows the same rules between sites as other browsers do. A script is stopped after
 10 seconds without a break, and a page can use up to 1 GB of memory for its scripts.
+
+Many sites are built from their own components (custom elements with shadow trees and slots), which need scripts.
+Their content appears where the component has its place for it, and their styles only apply inside of them.
 
 Scripts can write dates for any time zone. They can also write dates, numbers, prices and plurals like
 people do in about 80 languages and in the countries where those are spoken, sort texts like in these
@@ -563,3 +572,6 @@ cannot flood you with ads.
 
 Scripts cannot play videos and sounds themselves. Ocelot tells them which formats `mpv` knows, so that their
 players choose a file that `v` can play.
+
+Pages cannot install programs that go on without them (service workers), as in the private windows of other
+browsers. Sites work without these, but not if you are offline.

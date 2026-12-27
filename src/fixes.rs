@@ -633,7 +633,8 @@ fn reserve_image_space(doc: &mut BaseDocument) {
     let mut shapes = Vec::new();
     for node in inside(doc, doc.root_node().id).filter(|node| tag(node) == "img") {
         let size = |name: &str| {
-            let value = attr(node, name)?.trim().parse::<f64>().ok();
+            let value = node.element_data()?.size_attr(name.into())?;
+            let value = value.trim().parse::<f64>().ok();
             value.filter(|size| *size > 0.0)
         };
         let has_ratio = node

@@ -14,6 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use blitz_dom::text::{TextSetup, set_up_text};
 use blitz_dom::{
     BaseDocument, DocumentConfig, FontContext, NodeId, StyleThreading, UserAgentStylesheet,
 };
@@ -44,6 +45,8 @@ use crate::files;
 use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::formulas;
+use crate::icons;
+use crate::late;
 use crate::live::{self, Live, Scripts};
 use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time};
 use crate::paint::{self, Field, Ground, Painting, Start};
@@ -87,8 +90,10 @@ pub const MAX_FORWARDS: usize = 10;
 /// Blitz loses text in columns beside a float.
 const CELL_CSS: &str = r#"
 @namespace svg url("http://www.w3.org/2000/svg");
-*, *::before, *::after, *::marker {
+svg|* {
     font-family: "Ocelot Cell" !important;
+}
+*, *::before, *::after, *::marker {
     line-height: 16px !important;
     letter-spacing: normal !important;
     word-spacing: normal !important;
@@ -172,11 +177,8 @@ audio[controls] {
 [popover][ocelot-open][ocelot-open][ocelot-open] {
     display: block;
 }
-/* What components show instead of their own content is in an element beside it. */
-:root [ocelot-replaced] {
-    font-size: 0 !important;
-}
-:root [ocelot-replaced] > :not(ocelot-shadow) {
+/* Components have no place for these. */
+:root [ocelot-unplaced][ocelot-unplaced] {
     display: none !important;
 }
 /* Names that stand sideways next to the rows of a table have their letters below each other. The
@@ -198,6 +200,11 @@ img[ocelot-said], math[ocelot-said] > *, mjx-container[ocelot-said] > *, mtd[oce
 span[ocelot-said] > *, [ocelot-covered],
 [ocelot-around] > :not([ocelot-around], [ocelot-rows]) {
     display: none !important;
+}
+/* These stay hidden until a script has loaded them. */
+img[ocelot-late] {
+    opacity: 1 !important;
+    visibility: visible !important;
 }
 math {
     white-space: pre-line !important;
@@ -2227,6 +2234,10 @@ const NO_PICTURES: &str = "
 static NO_NOSCRIPT: LazyLock<UserAgentStylesheet> =
     LazyLock::new(|| UserAgentStylesheet::parse("noscript { display: none !important }"));
 
+/// How many pixels of a picture there should be for one of the page. A cell shows few of them, and
+/// smaller pictures arrive sooner.
+const IMAGE_DENSITY: f32 = 0.5;
+
 /// Builds a document that still has to be laid out with one of its `resolve` methods. Takes a
 /// stylesheet that hides ads.
 fn parse(
@@ -2243,6 +2254,10 @@ fn parse(
     stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
     // Off as well. Charts say with these where their texts go, among other things.
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
+    set_up_text(TextSetup {
+        font: cell_font::FAMILY,
+        symbol: icons::symbol,
+    });
     let config = DocumentConfig {
         viewport: Some(viewport(cols, rows)),
         base_url,
@@ -2257,6 +2272,7 @@ fn parse(
         // What is in frames are pages of their own, see `page/frames.rs`.
         subdocument_depth: usize::MAX,
         svg_zoom: Some(vector::zoom),
+        image_density: Some(IMAGE_DENSITY),
         style_threading: StyleThreading::Parallel,
         ..Default::default()
     };
@@ -2295,6 +2311,7 @@ pub fn parse_still(
     let mut doc = parse(markup, read, cols, rows, base_url, net_provider, hiding);
     flatten(&mut doc);
     formulas::write_in_text(&mut doc);
+    late::show(&mut doc);
     doc
 }
 

@@ -273,6 +273,53 @@ fn ports_connect_threads() {
 }
 
 #[test]
+fn messages_wait_for_ports_that_are_on_their_way() {
+    let mut page = with_scripts(
+        "run(async () => {
+            const wait = () => { const end = performance.now() + 150; while (performance.now() < end); };
+            const talk = inline(`onmessage = ({ ports: [port] }) => {
+                const inner = new MessageChannel(); inner.port1.postMessage('inside');
+                port.postMessage('one'); port.postMessage('two', [inner.port2]); port.postMessage('three');
+                port.onmessage = (e) => port.postMessage(e.data);
+            }`);
+            const back = inline('onmessage = ({ ports }) => postMessage(0, ports)');
+            const { port1, port2 } = new MessageChannel();
+            talk.postMessage(0, [port1]); wait();
+            // The messages are here now, but the port goes away and comes back before anyone looks at them.
+            back.postMessage(0, [port2]); wait();
+            const returned = () => new Promise((resolve) => { back.onmessage = (e) => resolve(e.ports[0]); });
+            // The second time, they go along.
+            back.postMessage(0, [await returned()]);
+            const port = await returned();
+            port.postMessage('four'); wait();
+            const said = [];
+            await new Promise((resolve) => { port.onmessage = (e) => {
+                said.push(e.data);
+                for (const inner of e.ports) inner.onmessage = (e) => { said.push(e.data); if (said.length === 5) resolve(); };
+                if (said.length === 5) resolve();
+            }; });
+            // Those that take the way through the other worker can come later.
+            console.log(said.sort().join());
+
+            // What a port has not told anyone yet goes along, even when it is about to.
+            const here = new MessageChannel(), echo = inline('onmessage = ({ ports: [port] }) => { port.onmessage = (e) => postMessage(e.data); }');
+            here.port1.postMessage('first'); here.port1.postMessage('second');
+            here.port2.start(); here.port2.start(); here.port1.postMessage('third');
+            const heard = [], all = new Promise((resolve) => { echo.onmessage = (e) => { if (heard.push(e.data) === 3) resolve(); }; });
+            echo.postMessage(0, [here.port2]); await all;
+            console.log(heard.join());
+        })",
+        &[],
+    );
+    // On a busy computer, the workers can take longer than the page waits for them.
+    while page.log.len() < 2 {
+        page.next();
+    }
+    let wanted = ["log: four,inside,one,three,two", "log: first,second,third"];
+    assert_eq!(page.log, wanted);
+}
+
+#[test]
 fn workers_can_have_workers_and_channels() {
     let mut page = with_scripts(
         "const channel = new BroadcastChannel('all'); channel.onmessage = (e) => console.log('page', e.data, e.origin);

@@ -963,9 +963,7 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
             it.outbox.crew.say(worker, Word::Boss(parcel));
         };
         tell_port = |it, port: u32, parcel: Parcel| it.outbox.crew.say_to_port(port, parcel);
-        pass_port = |it, port: u32, parcel: Parcel| {
-            it.outbox.crew.pass_on(it.outbox.me, port, parcel);
-        };
+        has_port = |it, port: u32| it.outbox.crew.has_port(it.outbox.me, port);
         tell_channel = |it, name: Text, parcel: Parcel| {
             it.outbox.crew.say_to_channel(Some(it.outbox.me), &name.0, &parcel);
             if !parcel.is_too_long() {

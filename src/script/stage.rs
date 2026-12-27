@@ -187,16 +187,18 @@ pub fn define<'js>(
         // Sends a message to another page.
         post = |it, kind: Text, name: Text, site: Text, parcel: Parcel| {
             if parcel.is_too_long() {
+                it.shared.outbox.crew.close_ports(&parcel.ports);
                 return it.shared.report("The message for another page is too long".into());
             }
-            it.shared.outbox.crew.let_go(&parcel.ports);
-            it.shared.outbox.send(&FromPage::Post(Post {
+            let ports = parcel.ports.clone();
+            let message = FromPage::Post(Post {
                 to: window(&kind.0, name.0),
                 site: site.0,
                 text: parcel.text,
                 bytes: parcel.bytes,
                 ports: parcel.ports,
-            }));
+            });
+            it.shared.outbox.crew.send_away(&ports, &message);
         };
         fill_frame = |it, frame: Id, page: Option<Text>| {
             it.page.borrow_mut().fill_frame(frame, page.map(|page| page.0));

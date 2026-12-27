@@ -192,5 +192,54 @@ fn messages_never_go_in_circles() {
     page.log.clear();
     page.catch_up();
     assert_eq!(page.log, ["log: 0 close"]);
-    assert!(page.sent().is_empty());
+    assert_eq!(page.sent(), ["close s4"]);
+}
+
+#[test]
+fn messages_keep_their_order() {
+    let mut page = Running::start(
+        "<script>
+            const wait = () => { const end = performance.now() + 150; while (performance.now() < end); };
+            const kept = [];
+            onmessage = ({ data, ports }) => {
+                kept.push(...ports);
+                // By the time that this is over, there is another message.
+                if (data === 'listen') { kept[0].onmessage = (e) => console.log(e.data); wait(); }
+            };
+        </script>",
+    );
+    let port = SHARED_PORTS + 2;
+    page.post("\"take it\"", &[port]);
+    page.tell_port(port, "\"one\"", &[]);
+    page.tell_port(port, "\"two\"", &[]);
+    page.post("\"listen\"", &[]);
+    page.tell_port(port, "\"three\"", &[]);
+    page.catch_up();
+    assert_eq!(page.log, ["log: one", "log: two", "log: three"]);
+}
+
+#[test]
+fn ports_that_nobody_gets_are_closed() {
+    let mut page = Running::start(
+        "<iframe id=f srcdoc=x></iframe><script>
+            const wait = () => { const end = performance.now() + 150; while (performance.now() < end); };
+            const give = () => new Worker(URL.createObjectURL(new Blob(['onmessage = ({ data, ports }) => postMessage(data, ports)'])));
+            onmessage = ({ data, ports }) => {
+                console.log(data);
+                const worker = give();
+                if (data === 'ended') { worker.terminate(); worker.postMessage('', ports); }
+                // The worker sends it back, but has ended by the time that this could get here.
+                if (data === 'back') { worker.postMessage('', ports); wait(); worker.terminate(); }
+                if (data === 'long') f.contentWindow.postMessage(new Uint8Array(121 << 20), '*', ports);
+            };
+        </script>",
+    );
+    let ports = [2, 4, 6].map(|number| SHARED_PORTS + number);
+    for (what, port) in ["\"ended\"", "\"back\"", "\"long\""].iter().zip(ports) {
+        page.post(what, &[port]);
+        page.tell_port(port, "\"nobody\"", &[]);
+        page.catch_up();
+        let closed = format!("close {}", name(port));
+        assert!(page.sent() == [closed], "{what}");
+    }
 }

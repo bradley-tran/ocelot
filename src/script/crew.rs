@@ -310,29 +310,30 @@ impl Crew {
         match place {
             Some(Some(member)) => self.say(member, Word::Port(port, parcel)),
             Some(None) if !parcel.is_too_long() => {
-                self.let_go(&parcel.ports);
-                self.send(&FromPage::Port(PortMessage {
+                let ports = parcel.ports.clone();
+                let message = FromPage::Port(PortMessage {
                     port,
                     text: parcel.text,
                     bytes: parcel.bytes,
                     ports: parcel.ports,
-                }));
+                });
+                self.send_away(&ports, &message);
             }
-            _ => {}
+            _ => self.close_ports(&parcel.ports),
         }
     }
 
-    /// Passes on a message for a port that the thread `me` has sent away in the meantime.
-    pub fn pass_on(&self, me: u32, port: u32, parcel: Parcel) {
-        let is_mine = lock(&self.ports).get(&port) == Some(&Some(me));
-        if !is_mine {
-            self.say_to_port(port, parcel);
-        }
+    /// Whether the thread `me` has a port, or will get it soon.
+    pub fn has_port(&self, me: u32, port: u32) -> bool {
+        lock(&self.ports).get(&port) == Some(&Some(me))
     }
 
-    /// These ports go to another page.
-    pub fn let_go(&self, ports: &[u32]) {
-        lock(&self.ports).extend(ports.iter().map(|port| (*port, None)));
+    /// Sends these ports to another page with a message.
+    pub fn send_away(&self, ports: &[u32], message: &FromPage) {
+        let mut all = lock(&self.ports);
+        all.extend(ports.iter().map(|port| (*port, None)));
+        // Ocelot has to get this before anything that other threads say to the ports from now on.
+        self.send(message);
     }
 
     /// These ports come from another page.
@@ -373,6 +374,11 @@ impl Crew {
         let first = self.last_port.fetch_add(2, Ordering::Relaxed) + 2;
         lock(&self.ports).extend([(first, Some(owner)), (first + 1, Some(owner))]);
         first
+    }
+
+    /// Closes ports that nobody gets.
+    pub fn close_ports(&self, ports: &[u32]) {
+        ports.iter().for_each(|port| self.close_port(*port));
     }
 
     pub fn close_port(&self, port: u32) {
@@ -523,10 +529,82 @@ impl Drop for Place {
             .filter(|(_, owner)| **owner == Some(*number))
             .map(|(port, _)| *port)
             .collect();
-        ports.into_iter().for_each(|port| crew.close_port(port));
+        crew.close_ports(&ports);
         lock(&crew.files).retain(|_, file| file.owner != *number);
         crew.send(&FromPage::Gone(*number));
         *lock(&crew.threads) -= 1;
         crew.has_ended.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+    use crate::wire::{Post, Window};
+
+    /// Keeps what a page would send to Ocelot.
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            lock(&self.0).write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn nothing_overtakes_a_port_that_leaves_the_page() {
+        const ROUNDS: u32 = 3000;
+        let kept = Kept::default();
+        let facts = Facts {
+            user_agent: String::new(),
+            time_zone: String::new(),
+            shows_log: false,
+            secret: Secret::default(),
+        };
+        let (crew, _inbox) = Crew::new(Box::new(kept.clone()), facts);
+        // Another thread talks to each port all the time.
+        let talker = {
+            let crew = crew.clone();
+            thread::spawn(move || {
+                let port = || crew.last_port.load(Ordering::Relaxed);
+                while port() < 2 * ROUNDS {
+                    let text = String::new();
+                    let (bytes, ports) = (Vec::new(), Vec::new());
+                    crew.say_to_port(port(), Parcel { text, bytes, ports });
+                }
+            })
+        };
+        for _ in 0..ROUNDS {
+            let ports = vec![crew.new_ports(PAGE)];
+            let message = FromPage::Post(Post {
+                to: Window::Parent,
+                site: "*".into(),
+                text: String::new(),
+                bytes: Vec::new(),
+                ports: ports.clone(),
+            });
+            crew.send_away(&ports, &message);
+        }
+        talker.join().unwrap();
+        let sent = std::mem::take(&mut *lock(&kept.0));
+        let (mut sent, mut gone, mut count) = (sent.as_slice(), 0, 0);
+        while !sent.is_empty() {
+            match wire::read(&mut sent).unwrap() {
+                FromPage::Post(post) => gone = post.ports[0],
+                FromPage::Port(message) => {
+                    assert!(message.port <= gone, "{} after {gone}", message.port);
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(count > 0);
     }
 }

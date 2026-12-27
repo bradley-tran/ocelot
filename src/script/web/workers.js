@@ -29,13 +29,17 @@ const ship = (data, moved, send) => {
 };
 /** The content of a message from another thread. */
 const unship = (text, buffer, numbers) => {
-  const ports = numbers.map((number) => makePort({ number }));
-  for (const port of ports) numbered.set(port[STATE].number, port);
+  const ports = numbers.map((number) => makePort({ number, waiting: ahead.get(number) ?? [] }));
+  numbers.forEach((number, index) => { ahead.delete(number); numbered.set(number, ports[index]); });
   return { data: valueOfJson(text, new Uint8Array(buffer), ports), ports };
 };
 
 /** The ports that have a number, because the one at the other end is or was in another thread. */
 const numbered = new Map();
+/** Messages that have overtaken the port that they are for, by its number. */
+const ahead = new Map();
+/** Gives scripts the first message that waits for a port. */
+const deliver = (port) => { const event = port[STATE].waiting.shift(); if (event) dispatch(port, event); };
 class MessagePort extends EventTarget {
   constructor() { illegal(); }
   postMessage(data, options) {
@@ -44,12 +48,11 @@ class MessagePort extends EventTarget {
     // The numbers of the two ends only differ in the last bit.
     if (number !== null) ship(data, moved, (parcel) => host.tell_port(number ^ 1, parcel));
     else if (other) {
-      const event = new MessageEvent("message", { data: copyMessage(data, moved), ports: portsIn(moved) });
-      if (other[STATE].isStarted) later(() => dispatch(other, event));
-      else other[STATE].waiting.push(event);
+      other[STATE].waiting.push(new MessageEvent("message", { data: copyMessage(data, moved), ports: portsIn(moved) }));
+      if (other[STATE].isStarted) later(() => deliver(other));
     }
   }
-  start() { const state = this[STATE]; state.isStarted = true; for (const event of state.waiting.splice(0)) later(() => dispatch(this, event)); }
+  start() { const state = this[STATE]; state.isStarted = true; state.waiting.forEach(() => later(() => deliver(this))); }
   close() {
     const state = this[STATE];
     if (state.other) state.other[STATE].other = null;
@@ -74,6 +77,8 @@ const sendOff = (port) => {
   Object.assign(state, { other: null, number: null, hasLeft: true, waiting: [] });
   return number;
 };
+/** Closes ports that nobody gets, by their numbers. Otherwise, messages would wait for them. */
+const closeAll = (numbers) => { for (const number of numbers) host.close_port(number); };
 class MessageChannel {
   constructor() {
     const [port1, port2] = [makePort(), makePort()];
@@ -115,7 +120,10 @@ class Worker extends EventTarget {
     if (number !== null) workers.set(number, this);
     else later(() => workerFailed(this, file ? "there are too many workers" : "there is no such file"));
   }
-  postMessage(data, options) { ship(data, movedOf(options), (parcel) => { if (this[STATE].number !== null) host.tell_worker(this[STATE].number, parcel); }); }
+  postMessage(data, options) {
+    const { number } = this[STATE];
+    ship(data, movedOf(options), (parcel) => { if (number === null) closeAll(parcel[2]); else host.tell_worker(number, parcel); });
+  }
   terminate() { const state = this[STATE]; if (workers.delete(state.number)) host.dismiss(state.number); state.number = null; }
 }
 handlers(Worker.prototype, ["message", "messageerror", "error"]);
@@ -136,20 +144,22 @@ const heed = (kind, who, ...content) => {
   }
   if (kind === "port") {
     const port = numbered.get(who);
-    if (!port) {
+    if (!port && !host.has_port(who)) {
       // It has gone somewhere else before this was here.
       const [text, buffer, numbers] = content;
-      host.pass_port(who, [text, [new Uint8Array(buffer)], numbers]);
+      host.tell_port(who, [text, [new Uint8Array(buffer)], numbers]);
       return;
     }
-    const { data, ports } = unship(...content);
-    if (port[STATE].isStarted) tellMessage(port, { data, ports });
-    else port[STATE].waiting.push(new MessageEvent("message", { data, ports }));
+    const waiting = port ? port[STATE].waiting : ahead.get(who) ?? [];
+    waiting.push(new MessageEvent("message", unship(...content)));
+    if (!port) ahead.set(who, waiting);
+    // Those from before come first. The state changes when one of them makes the port go away.
+    else if (port[STATE].isStarted) while (port[STATE].waiting.length) deliver(port);
     return;
   }
   if (kind === "boss") { hearBoss(unship(...content)); return; }
   const worker = workers.get(who);
-  if (!worker) return;
+  if (!worker) { if (kind === "worker") closeAll(content[2]); return; }
   if (kind === "worker") tellMessage(worker, unship(...content));
   else if (kind === "failed") workerFailed(worker, content[0]);
   else if (kind === "problem") {

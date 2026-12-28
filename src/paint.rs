@@ -27,6 +27,7 @@ use style::values::specified::text::TextAlignKeyword;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
 use crate::colors::{is_readable, plain_on, readable};
+use crate::corners::Corners;
 use crate::dom::{attr, is_described, is_frame, is_picture, shown_around, tag};
 use crate::drawing::{self, Drawings, Placed, Spot, scale_in};
 use crate::forms::{self, Choice, Control, Entered};
@@ -36,12 +37,13 @@ use crate::overlays::Lifts;
 use crate::page::frames::FrameId;
 use crate::picture::{Look, Picture};
 use crate::prompt::{mask, wrap};
-use crate::screen::{fit, shorten_middle};
+use crate::screen::{fit, shorten_middle, width};
 use crate::toggles::{Toggle, Toggles};
 use crate::unfold::{Unfolded, place};
 use crate::vector;
 
 mod backdrops;
+mod borders;
 mod marks;
 mod masks;
 mod names;
@@ -960,6 +962,7 @@ impl<'a> Painter<'a> {
         };
         // Without its mask, an icon that is cut out of a solid color would show as a block.
         let is_block = is_masked && mask.is_none();
+        let mut corners = None;
         if visible && !is_block && !node.is_inline_with_only_block_children() {
             let is_whole = !matches!(Control::of(node), Some(Control::Summary) | None);
             let area = if is_whole {
@@ -984,7 +987,14 @@ impl<'a> Painter<'a> {
             };
             self.start_group(opacity, mask);
             let edges = Edges::new(area, layout);
+            corners = self.corners(&style, area, area);
+            let groups = self.groups.len();
+            if color_behind(&style)[3] > 0.0 || has_picture(&style) {
+                self.start_corners(corners.clone());
+            }
             self.backdrop(node, &style, edges, clip, cover);
+            self.end_groups(groups);
+            self.border_image(node, &style, area, clip);
             self.keep_ink(node, &style, edges);
         } else {
             if is_in_line {
@@ -998,7 +1008,15 @@ impl<'a> Painter<'a> {
                 .see(doc, node, entered, &style, border_box, clip);
         }
 
+        // These have nothing else in them, and lose the corners of the area that they are shown in.
+        let is_shown_alone = matches!(tag(node), "canvas" | "img")
+            || is_picture(node)
+            || is_frame(node)
+            || is_media(node);
         let clip = clip_inside(self.doc, node, &style, border_box, clip);
+        if !is_shown_alone && cuts_overflow(&style) && !is_page(self.doc, node) {
+            self.start_corners(corners);
+        }
         let scrolled = origin_inside(node, border_box);
         let content = scrolled
             + Vec2::new(
@@ -1022,6 +1040,10 @@ impl<'a> Painter<'a> {
                 border_box.x1 - f64::from(inset.right),
                 border_box.y1 - f64::from(inset.bottom),
             );
+            let groups = self.groups.len();
+            if is_shown_alone {
+                self.start_corners(self.corners(&style, border_box, content_box));
+            }
             if tag(node) == "canvas" {
                 self.drawing(node, content_box, clip, &style);
             } else if is_frame(node) {
@@ -1031,6 +1053,7 @@ impl<'a> Painter<'a> {
             } else {
                 self.image(node, content_box, clip, &style);
             }
+            self.end_groups(groups);
             self.control(node, border_box, content_box, clip, &style);
         }
         if matches!(
@@ -1139,8 +1162,11 @@ impl<'a> Painter<'a> {
         );
         if is_field {
             let [r, g, b, _] = srgb(&computed.clone_color());
-            let area = whole_rows(border_box).intersect(clip);
-            self.fill(area, [r, g, b, FIELD_SHADE]);
+            let area = whole_rows(border_box);
+            let groups = self.groups.len();
+            self.start_corners(self.corners(computed, area, area));
+            self.fill(area.intersect(clip), [r, g, b, FIELD_SHADE]);
+            self.end_groups(groups);
         }
 
         let mut rows = middle..middle + 1;
@@ -1171,13 +1197,15 @@ impl<'a> Painter<'a> {
             let lines = self.field_text(node, control, &area, &mut style);
             for (row, line) in area.rows.clone().zip(lines) {
                 let line = fit(&line, area.cols.len());
-                self.label(
-                    &line,
-                    area.cols.start as i64,
-                    row as i64,
-                    place_of(&area),
-                    style,
-                );
+                let (place, row) = (place_of(&area), row as i64);
+                let text = line.trim_end();
+                self.label(text, area.cols.start as i64, row, place, style);
+                // Only what something else has left there has to go. The rest can have round corners.
+                for col in area.cols.start + width(text)..area.cols.end {
+                    if self.grid.has_text(col as i64, row) {
+                        self.label(" ", col as i64, row, place, style);
+                    }
+                }
             }
             self.fields.extend(self.field(node, control, area));
         }
@@ -1353,6 +1381,27 @@ impl<'a> Painter<'a> {
             self.groups.push(Group {
                 opacity,
                 mask,
+                emblems: self.emblems.len(),
+            });
+        }
+    }
+
+    /// The round corners of a box, or of something inside of it.
+    fn corners(&self, style: &ComputedValues, border_box: Rect, area: Rect) -> Option<Corners> {
+        // Without colors, nobody could make out what they are.
+        let has_colors = self.ground.has_backdrops;
+        has_colors
+            .then(|| Corners::within(style, border_box, area, cells))
+            .flatten()
+    }
+
+    /// Starts to draw something that loses its corners, if there are any to lose.
+    fn start_corners(&mut self, corners: Option<Corners>) {
+        if let Some(corners) = corners {
+            self.grid.start_corners(corners);
+            self.groups.push(Group {
+                opacity: 1.0,
+                mask: None,
                 emblems: self.emblems.len(),
             });
         }
@@ -2383,6 +2432,12 @@ pub fn background_color(style: &ComputedValues) -> [f32; 4] {
             .background_color
             .resolve_to_absolute(&style.clone_color()),
     )
+}
+
+/// Whether nothing in an element can be seen outside of its box.
+fn cuts_overflow(style: &ComputedValues) -> bool {
+    let style = style.get_box();
+    ![style.overflow_x, style.overflow_y].contains(&Overflow::Visible)
 }
 
 fn clip_overflow(style: &ComputedValues, border_box: Rect, clip: Rect) -> Rect {

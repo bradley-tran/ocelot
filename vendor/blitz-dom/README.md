@@ -151,6 +151,8 @@ What is different from the original:
   number, or the `content` of its `::marker`. `start`, `reversed`, `value` and `type` are hints in
   `src/stylo/presentational_hints.rs`. The original leaves counters and marks out, starts each list on its own, and
   only writes decimals and letters.
+- The picture of `border-image` is loaded in the same way as those of `background-image` and `mask-image`, see
+  `border_images` in `src/node/element.rs`. The original does not load it.
 - With one font for everything, `vertical-align` does not move text, see `style` in
   `src/text/parley/stylo_to_parley.rs`. A raised text would get a row of its own.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
@@ -181,6 +183,7 @@ copy with the same changes, unless it does this itself. These tests fail without
 `texts_of_styles_can_be_anywhere_in_a_line`, `texts_can_stand_for_a_picture`,
 `boxes_without_a_text_are_level_with_the_text_beside_them`, `pictures_are_level_with_other_boxes`,
 `pictures_are_level_with_the_text_around_those_without_a_size`,
+`pictures_are_cut_into_borders`, `scripts_can_change_the_picture_of_a_border`,
 `pages_can_offer_several_versions_of_a_picture`, `scripts_can_insert_pictures_with_styles`, most of those in
 `src/tests/inserted.rs` and `src/tests/counters.rs`,
 `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,

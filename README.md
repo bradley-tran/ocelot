@@ -523,8 +523,16 @@ anyway, such as the title of an article, and if it blocks the picture as an ad. 
 open such a picture, for example if its server works again later.
 
 The color gradients that pages have behind their headers, buttons and cards are drawn, each cell with the mean of the
-colors in it. Titles whose letters are colored by a gradient have a color for each letter. Lines and borders made of a
-gradient are left out, like all others, and fine patterns become a single color.
+colors in it. Titles whose letters are colored by a gradient have a color for each letter. Lines made of a gradient are left out,
+like all others, and fine patterns become a single color.
+
+Boxes, buttons, fields and pictures have round corners if the page asks for them, so photos of people are circles and
+labels look like pills. A radius of up to about 5 pixels makes no difference, because a block is almost as large as
+that. A text in a corner is always shown completely. Shapes that pages cut out with `clip-path` are not drawn yet.
+
+Borders are left out, except for those that consist of a picture or a gradient (`border-image`), if they are at least
+half a cell thick on all sides that they have. Pages also use these to give a text a color that goes from one side of
+the window to the other. `--dump` only shows round corners and such borders with `--color`.
 
 The pictures that pages have behind their text are drawn as well. A text keeps its color, and the picture gets a little
 darker or lighter behind it, so that you can read it. If the picture is missing, Ocelot makes the text black or white

@@ -17,9 +17,11 @@ use crate::storage::Sites;
 use crate::unfold::{FrameRows, Unfolded};
 
 mod backdrops;
+mod borders;
 mod colors;
 mod components;
 mod containers;
+mod corners;
 mod counters;
 mod frames;
 mod gradients;
@@ -1076,9 +1078,15 @@ fn pages_load_their_files_from_where_they_say() {
         .map(|request| request.split(' ').nth(1).unwrap().to_owned())
         .collect();
     paths.sort();
-    let expected = ["/app/a.png", "/app/after.css", "/app/back.png", "/b.png"];
-    assert_eq!(paths[..4], expected);
-    assert_eq!(paths[4..], ["/deep/before.css", "/deep/page"]);
+    let expected = [
+        "/app/a.png",
+        "/app/after.css",
+        "/app/back.png",
+        "/app/border.png",
+        "/b.png",
+    ];
+    assert_eq!(paths[..5], expected);
+    assert_eq!(paths[5..], ["/deep/before.css", "/deep/page"]);
 }
 
 #[test]

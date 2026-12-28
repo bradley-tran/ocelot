@@ -12,6 +12,7 @@ use style::values::computed::background::BackgroundSize;
 use style::values::computed::image::Gradient;
 use style::values::computed::{Length, LengthPercentage, NonNegativeLengthPercentageOrAuto};
 use style::values::specified::background::BackgroundRepeatKeyword;
+use style::values::specified::border::BorderImageRepeatKeyword;
 
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::gradient::Shades;
@@ -25,18 +26,24 @@ const MOST_TILES: f64 = 64.0;
 /// Patterns that are repeated after fewer pixels than this have the same color everywhere. Their parts would
 /// be in different places of each cell.
 pub const FINE: Size = Size::new(4.0 * CELL_W, 4.0 * CELL_H);
+/// The same for the borders, which are drawn in blocks.
+const FINE_BORDER: f64 = 2.0 * CELL_W;
 /// Areas are never seen as smaller than this, in pixels.
 pub const TINY: f64 = 0.01;
 
 /// A gradient or picture at its place on the page.
 pub struct Layer<'a> {
     paint: Paint<'a>,
+    /// How large the whole gradient or picture is, and which part of it is shown.
+    whole: Size,
+    part: Rect,
     across: Tiles,
     down: Tiles,
 }
 
-enum Paint<'a> {
-    Shades(Shades),
+#[derive(Clone)]
+pub enum Paint<'a> {
+    Shades(Rc<Shades>),
     Picture(Rc<Picture<'a>>),
 }
 
@@ -66,7 +73,7 @@ impl Natural {
     }
 
     /// The size where the page asks for none.
-    fn size_in(&self, room: Size) -> Size {
+    pub fn size_in(&self, room: Size) -> Size {
         match (self.width, self.height) {
             (Some(width), Some(height)) => Size::new(width, height),
             (Some(width), None) => Size::new(width, self.height_for(width, room)),
@@ -170,7 +177,9 @@ impl<'a> Layer<'a> {
         let (across, down) = Tiles::both(area, size, placing)?;
         let shades = Shades::new(gradient, size, current)?;
         Some(Self {
-            paint: Paint::Shades(shades),
+            paint: Paint::Shades(Rc::new(shades)),
+            whole: size,
+            part: size.to_rect(),
             across,
             down,
         })
@@ -193,23 +202,51 @@ impl<'a> Layer<'a> {
         }
         Some(Self {
             paint: Paint::Picture(picture),
+            whole: size,
+            part: size.to_rect(),
             across,
             down,
+        })
+    }
+
+    /// A part of something that is `whole` pixels large, for an area of a border. `tile` is how large it is
+    /// there before it is repeated.
+    pub fn of_border(
+        paint: Paint<'a>,
+        (whole, part): (Size, Rect),
+        area: Rect,
+        tile: Size,
+        repeat: (BorderImageRepeatKeyword, BorderImageRepeatKeyword),
+    ) -> Option<Self> {
+        Some(Self {
+            paint,
+            whole,
+            part,
+            across: Tiles::of_border((area.x0, area.x1), tile.width, repeat.0)?,
+            down: Tiles::of_border((area.y0, area.y1), tile.height, repeat.1)?,
         })
     }
 
     /// The mean color in an area of the page, with alpha as the last value.
     pub fn mean(&self, area: Rect) -> [f32; 4] {
         let (width, height) = (area.width().max(TINY), area.height().max(TINY));
+        let (wider, higher) = (
+            self.part.width() / self.across.size,
+            self.part.height() / self.down.size,
+        );
+        let start = self.part.origin();
         let mut sum = [0.0; 4];
         for (y0, y1, down) in self.down.parts(area.y0, area.y0 + height) {
             for (x0, x1, across) in self.across.parts(area.x0, area.x0 + width) {
-                let part = Rect::new(x0, y0, x1, y1);
+                let part = Rect::new(
+                    start.x + x0 * wider,
+                    start.y + y0 * higher,
+                    start.x + x1 * wider,
+                    start.y + y1 * higher,
+                );
                 let color = match &self.paint {
                     Paint::Shades(shades) => shades.mean(part),
-                    Paint::Picture(picture) => {
-                        picture.mean(part, Size::new(self.across.size, self.down.size))
-                    }
+                    Paint::Picture(picture) => picture.mean(part, self.whole),
                 };
                 add(&mut sum, color, across * down);
             }
@@ -331,6 +368,43 @@ impl Tiles {
             step,
             is_repeated,
             is_fine: is_repeated && step.is_some_and(|step| step < fine),
+        })
+    }
+
+    /// The same for a part of a border. Nothing if there is no room for a whole one that has to be whole.
+    fn of_border(
+        (start, end): (f64, f64),
+        size: f64,
+        repeat: BorderImageRepeatKeyword,
+    ) -> Option<Self> {
+        let room = end - start;
+        let count = room / size;
+        if !count.is_finite() || room <= 0.0 || size < TINY {
+            return None;
+        }
+        let (start, size, step) = match repeat {
+            BorderImageRepeatKeyword::Stretch => (start, room, None),
+            BorderImageRepeatKeyword::Repeat => (start + (room - size) / 2.0, size, Some(size)),
+            BorderImageRepeatKeyword::Round => {
+                let size = room / count.round().max(1.0);
+                (start, size, Some(size))
+            }
+            BorderImageRepeatKeyword::Space => {
+                let count = (count + TINY).floor();
+                if count < 1.0 {
+                    return None;
+                }
+                let gap = (room - size * count) / (count + 1.0);
+                (start + gap, size, Some(size + gap))
+            }
+        };
+        let is_repeated = step.is_some_and(|step| step < room);
+        Some(Self {
+            start,
+            size,
+            step,
+            is_repeated,
+            is_fine: is_repeated && step.is_some_and(|step| step < FINE_BORDER),
         })
     }
 

@@ -22,7 +22,7 @@ const MAX_SAMPLES: usize = 8;
 /// Largest width or height at which a vector image is drawn before it is reduced to blocks.
 const MAX_SVG_SIZE: f64 = 2048.0;
 /// Parts of a picture that are less opaque than this cannot be seen.
-const LEAST_ALPHA: f32 = 0.02;
+pub const LEAST_ALPHA: f32 = 0.02;
 /// Into how many parts a picture is divided in each direction to find out whether it has the same color
 /// everywhere, and how much they can differ from the mean, out of 255.
 const PARTS: usize = 32;
@@ -317,10 +317,7 @@ impl<'a> Picture<'a> {
                 }
                 let under = grid.blocks(col, row);
                 let under = under.unwrap_or([grid.background(col, row).map(f32::from); BLOCKS]);
-                let blocks = std::array::from_fn(|block| {
-                    let ([colors @ .., alpha], under) = (blocks[block], under[block]);
-                    std::array::from_fn(|part| colors[part] + under[part] * (1.0 - alpha))
-                });
+                let blocks = over(&blocks, &under);
                 let (c, fg, bg) = match look {
                     Look::Behind => {
                         let color = main_color(&blocks);
@@ -377,6 +374,9 @@ fn distance(a: [f32; 4], b: [f32; 4]) -> f32 {
 
 /// Positions of the pixels to read between two coordinates. There is always at least one.
 fn samples(start: f64, end: f64, limit: usize) -> impl Iterator<Item = usize> {
+    /// Keeps tiny errors in calculations from adding the pixel beside the area.
+    const NUDGE: f64 = 1e-6;
+    let (start, end) = (start + NUDGE, end - NUDGE);
     let last = limit.saturating_sub(1);
     let first = (start.max(0.0) as usize).min(last);
     let count = ((end.ceil() as usize).min(limit))
@@ -386,8 +386,16 @@ fn samples(start: f64, end: f64, limit: usize) -> impl Iterator<Item = usize> {
     (first..first + count).step_by(step)
 }
 
+/// Some blocks in front of others that nothing can be seen through.
+pub fn over(blocks: &[[f32; 4]; BLOCKS], under: &[[f32; 3]; BLOCKS]) -> [[f32; 3]; BLOCKS] {
+    std::array::from_fn(|block| {
+        let ([colors @ .., alpha], under) = (blocks[block], under[block]);
+        std::array::from_fn(|part| colors[part] + under[part] * (1.0 - alpha))
+    })
+}
+
 /// The mean color of some blocks, without its alpha in the other values.
-fn mean_color(blocks: &[[f32; 4]; BLOCKS]) -> [f32; 4] {
+pub fn mean_color(blocks: &[[f32; 4]; BLOCKS]) -> [f32; 4] {
     let sum = |part: usize| blocks.iter().map(|block| block[part]).sum::<f32>();
     let alpha = sum(3);
     let color = |part| (sum(part) / alpha / 255.0).clamp(0.0, 1.0);
@@ -454,34 +462,78 @@ pub fn two_colors(blocks: &[[f32; 3]; BLOCKS]) -> (char, Rgb, Rgb) {
     )
 }
 
-/// The pattern that Unicode has in another place than the others.
+/// The patterns that Unicode has in another place than the others.
 const LEFT_HALF: u32 = 0b010101;
+const RIGHT_HALF: u32 = 0b101010;
+/// The pattern that fills all blocks. Swapping the colors of an empty cell does the same.
+const ALL: u32 = (1 << BLOCKS) - 1;
 
 /// The colors of the blocks that a character of a picture consists of. Nothing if it is another one.
 pub fn blocks_of(c: char, [fg, bg]: [Rgb; 2]) -> Option<[[f32; 3]; BLOCKS]> {
-    let pattern = match c {
-        ' ' => 0,
-        '▌' => LEFT_HALF,
-        '\u{1FB00}'..='\u{1FB3B}' => {
-            let pattern = u32::from(c) - 0x1FB00 + 1;
-            pattern + u32::from(pattern >= LEFT_HALF)
-        }
-        _ => return None,
-    };
+    let pattern = pattern_of(c)?;
     Some(std::array::from_fn(|block| {
         let is_front = pattern >> block & 1 == 1;
         (if is_front { fg } else { bg }).map(f32::from)
     }))
 }
 
-/// The character that fills the blocks in a pattern. Blocks are numbered by row, from the top left.
+fn pattern_of(c: char) -> Option<u32> {
+    Some(match c {
+        ' ' => 0,
+        '▌' => LEFT_HALF,
+        '▐' => RIGHT_HALF,
+        '\u{1FB00}'..='\u{1FB3B}' => {
+            let pattern = u32::from(c) - 0x1FB00 + 1;
+            let pattern = pattern + u32::from(pattern >= LEFT_HALF);
+            pattern + u32::from(pattern >= RIGHT_HALF)
+        }
+        _ => return None,
+    })
+}
+
+/// The character that fills the blocks in a pattern, unless that is all of them. Blocks are numbered by row,
+/// from the top left.
 fn block_character(pattern: u32) -> char {
     match pattern {
         0 => ' ',
-        // The characters after it move up by one.
+        // The characters after each of these move up by one.
         LEFT_HALF => '▌',
-        _ => char::from_u32(0x1FB00 + pattern - 1 - u32::from(pattern > LEFT_HALF)).unwrap_or(' '),
+        RIGHT_HALF => '▐',
+        _ => {
+            let missing = u32::from(pattern > LEFT_HALF) + u32::from(pattern > RIGHT_HALF);
+            char::from_u32(0x1FB00 + pattern - 1 - missing).unwrap_or(' ')
+        }
     }
+}
+
+/// The character with the two colors that come closest to six blocks of color. The background is the one that
+/// belongs to the blocks with the higher weights, so that a text in this cell looks as if it were on them. If
+/// these are high enough, it is exactly the color `own`.
+pub fn two_colors_for(
+    blocks: &[[f32; 3]; BLOCKS],
+    weights: &[f32; BLOCKS],
+    own: Option<Rgb>,
+) -> (char, Rgb, Rgb) {
+    const MOST: f32 = 0.7;
+    let (mut letter, mut fg, mut bg) = two_colors(blocks);
+    let pattern = pattern_of(letter).unwrap_or(0);
+    if pattern == 0 {
+        return (letter, fg, bg);
+    }
+    let mean = |is_front: bool| {
+        let weights = weights.iter().enumerate();
+        let own = weights.filter(|(block, _)| (pattern >> block & 1 == 1) == is_front);
+        let (sum, count) = own.fold((0.0, 0.0), |(sum, count), (_, weight)| {
+            (sum + weight, count + 1.0)
+        });
+        sum / count
+    };
+    let (front, back) = (mean(true), mean(false));
+    if front > back {
+        (letter, fg, bg) = (block_character(pattern ^ ALL), bg, fg);
+    }
+    let own = own.filter(|_| front.max(back) >= MOST);
+    (letter, fg, own.unwrap_or(bg))
 }
 
 #[cfg(test)]
@@ -527,12 +579,27 @@ mod tests {
 
     #[test]
     fn characters_can_be_split_into_their_blocks() {
-        for pattern in 0..1 << (BLOCKS - 1) {
+        for pattern in 0..ALL {
             let blocks = blocks_of(block_character(pattern), [[255, 0, 0], [0, 0, 255]]).unwrap();
             let expected = |block| [BLUE, RED][(pattern >> block & 1) as usize];
             assert_eq!(blocks, std::array::from_fn(expected), "{pattern}");
         }
         assert_eq!(blocks_of('a', [[0; 3]; 2]), None);
+    }
+
+    #[test]
+    fn texts_are_on_the_part_that_counts() {
+        let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+        let blocks = [RED, BLUE, RED, BLUE, RED, BLUE];
+        let of = |weights: [f32; 2], own| {
+            let weights = std::array::from_fn(|block| weights[block % 2]);
+            two_colors_for(&blocks, &weights, own)
+        };
+        assert_eq!(of([0.0, 1.0], None), ('▌', red, blue));
+        assert_eq!(of([1.0, 0.0], None), ('▐', blue, red));
+        let own = Some([0, 200, 0]);
+        assert_eq!(of([0.9, 0.0], own), ('▐', blue, [0, 200, 0]));
+        assert_eq!(of([0.5, 0.0], own), ('▐', blue, red));
     }
 
     #[test]
@@ -619,6 +686,10 @@ mod tests {
     #[test]
     fn samples_stay_inside_the_picture() {
         assert_eq!(samples(0.0, 2.0, 10).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(
+            samples(1.999_999_99, 4.000_000_01, 10).collect::<Vec<_>>(),
+            [2, 3]
+        );
         assert_eq!(samples(9.7, 10.4, 10).collect::<Vec<_>>(), [9]);
         assert_eq!(samples(40.0, 50.0, 10).collect::<Vec<_>>(), [9]);
         assert!(samples(0.0, 9000.0, 9000).count() <= MAX_SAMPLES);

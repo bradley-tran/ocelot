@@ -10,7 +10,8 @@ use rustc_hash::FxHashMap;
 use super::{Grid, Look, MARK, REST, Rgb, Row, Run, blend};
 use crate::cell_font::char_width;
 use crate::colors::{Behind, stay_apart};
-use crate::picture::{BLOCKS, blocks_of, two_colors};
+use crate::corners::Corners;
+use crate::picture::{BLOCKS, blocks_of, two_colors, two_colors_for};
 
 /// From here on, a color leaves nothing of a picture behind it that one could recognize.
 const MOST_OF_PICTURES: f32 = 0.8;
@@ -20,8 +21,21 @@ const LEAST_THAT_HIDES: f32 = 0.5;
 /// Something that is less opaque than this cannot be seen.
 const LEAST_TO_SEE: f32 = 0.02;
 
-/// The rows that something in a group has changed, as they were before that.
-pub(super) type Before = FxHashMap<usize, Row>;
+/// Something that is drawn as a whole.
+#[derive(Clone, Default)]
+pub(super) struct Group {
+    /// The rows that it has changed, as they were before that.
+    before: FxHashMap<usize, Row>,
+    /// The corners that it loses. Only the rows that they are in matter then.
+    corners: Option<Corners>,
+}
+
+impl Group {
+    fn needs(&self, row: usize) -> bool {
+        let corners = self.corners.as_ref();
+        corners.is_none_or(|corners| corners.cuts_in(row as i64))
+    }
+}
 
 /// How opaque the blocks of a cell are.
 pub type Share = [f32; BLOCKS];
@@ -91,6 +105,7 @@ impl Mask {
 pub(super) struct Sight<'a> {
     opacity: f32,
     mask: Option<(&'a Mask, usize)>,
+    corners: Option<(&'a Corners, usize)>,
 }
 
 impl Sight<'_> {
@@ -98,11 +113,16 @@ impl Sight<'_> {
         Self {
             opacity,
             mask: None,
+            corners: None,
         }
     }
 
     /// What can be seen of a cell, and in which column this can change.
     fn at(&self, col: usize) -> (Share, usize) {
+        if let Some((corners, row)) = self.corners {
+            let (share, end) = corners.share(col as i64, row as i64);
+            return (share, usize::try_from(end).unwrap_or(usize::MAX));
+        }
         match self.mask {
             Some((mask, row)) => {
                 let (share, end) = mask.share(col, row);
@@ -123,17 +143,30 @@ fn mean_of(share: Share) -> f32 {
 impl Grid {
     /// Makes everything that is drawn until [`Self::end_group`] belong together.
     pub fn start_group(&mut self) {
-        self.groups.push(Before::default());
+        self.groups.push(Group::default());
+    }
+
+    /// The same for something that has round corners. The texts in it stay whole.
+    pub fn start_corners(&mut self, corners: Corners) {
+        self.groups.push(Group {
+            corners: Some(corners),
+            ..Group::default()
+        });
     }
 
     /// Mixes what has been drawn since the start of the group with what was there before. `opacity` is how much
     /// can be seen of those parts of the group that the mask does not hide.
     pub fn end_group(&mut self, opacity: f32, mask: Option<&Mask>) {
-        for (index, before) in self.groups.pop().unwrap_or_default() {
-            let mask = mask.map(|mask| (mask, index));
-            self.rows[index].let_through(&before, Sight { opacity, mask }, self.blank);
-            if let Some(outer) = self.groups.last_mut() {
-                outer.entry(index).or_insert(before);
+        let Group { before, corners } = self.groups.pop().unwrap_or_default();
+        for (index, before) in before {
+            let sight = Sight {
+                opacity,
+                mask: mask.map(|mask| (mask, index)),
+                corners: corners.as_ref().map(|corners| (corners, index)),
+            };
+            self.rows[index].let_through(&before, sight, self.blank);
+            if let Some(outer) = self.groups.iter_mut().rfind(|group| group.needs(index)) {
+                outer.before.entry(index).or_insert(before);
             }
         }
     }
@@ -150,7 +183,7 @@ impl Grid {
 
     /// The background that a cell had before the group.
     pub fn background_before(&self, col: usize, row: usize) -> Rgb {
-        let before = self.groups.last().and_then(|group| group.get(&row));
+        let before = self.groups.last().and_then(|group| group.before.get(&row));
         let look = before.unwrap_or(&self.rows[row]).look(col);
         look.unwrap_or(&self.blank).style.bg
     }
@@ -158,8 +191,8 @@ impl Grid {
     /// A row that is about to be changed.
     pub(super) fn row_mut(&mut self, index: usize) -> &mut Row {
         let row = &mut self.rows[index];
-        if let Some(group) = self.groups.last_mut() {
-            group.entry(index).or_insert_with(|| row.clone());
+        if let Some(group) = self.groups.iter_mut().rfind(|group| group.needs(index)) {
+            group.before.entry(index).or_insert_with(|| row.clone());
         }
         row
     }
@@ -271,16 +304,35 @@ impl<'a> Seen<'a> {
 
     /// Gives a cell the two colors that come closest to those of its blocks, and tells the pattern for it.
     fn mix_blocks(&self, under: &Self, share: Share, look: &mut Look) -> char {
+        let pattern;
+        (pattern, look.style.fg, look.style.bg) = two_colors(&self.blocks_over(under, share));
+        pattern
+    }
+
+    fn blocks_over(&self, under: &Self, share: Share) -> [[f32; 3]; BLOCKS] {
         let (over, below) = (self.blocks(), under.blocks());
-        let blocks = std::array::from_fn(|block| {
+        std::array::from_fn(|block| {
             let share = share[block];
             std::array::from_fn(|part| {
                 over[block][part] * share + below[block][part] * (1.0 - share)
             })
-        });
-        let pattern;
-        (pattern, look.style.fg, look.style.bg) = two_colors(&blocks);
-        pattern
+        })
+    }
+
+    /// What a cell shows that is cut by a round corner. The background is still that of the box, for the texts
+    /// that can follow.
+    fn cut(&self, under: &Self, share: Share) -> (char, Look) {
+        if mean_of(share) < LEAST_TO_SEE {
+            return (under.pattern, *under.look);
+        }
+        let mut look = *self.look;
+        let own = (self.pattern == ' ').then_some(look.style.bg);
+        let (pattern, fg, bg) = two_colors_for(&self.blocks_over(under, share), &share, own);
+        look.style.bg = bg;
+        if pattern != ' ' {
+            look.style.fg = fg;
+        }
+        (pattern, look)
     }
 
     /// What is under this, which does not hide it.
@@ -311,8 +363,12 @@ impl Row {
             has_words |= is_new && letters.any(|letter| *letter != REST && *letter != ' ');
         });
         let purpose = sight.mask.map(|(mask, _)| mask.purpose);
+        let has_corners = sight.corners.is_some();
         let shows_text = |share| {
             let opacity = mean_of(share);
+            if has_corners {
+                return opacity < LEAST_TO_SEE;
+            }
             let is_clear = opacity <= LEAST_THAT_HIDES || purpose == Some(Purpose::Hint);
             opacity < LEAST_TO_SEE || (is_clear && !has_words)
         };
@@ -343,6 +399,12 @@ impl Row {
                     cols.end.min(end)
                 };
                 let (letter, letter_below) = (self.letter(col), before.letter(col));
+                let is_text = look.piece.is_some() || letter == MARK || look.frame.is_some();
+                if has_corners && (is_text || share == [1.0; BLOCKS]) {
+                    self.add_run(col..next, blank, *look);
+                    col = next;
+                    continue;
+                }
                 let seen = Seen::of(letter, look);
                 let under = Seen::of(letter_below, below);
                 let is_whole = match letter_below {
@@ -374,6 +436,7 @@ impl Row {
                 let both = ([seen, under], share);
                 let (pattern, mut mixed) = match last {
                     Some((same, mixed)) if same == both => mixed,
+                    _ if has_corners => last.insert((both, seen.cut(&under, share))).1,
                     _ => last.insert((both, seen.over(&under, share))).1,
                 };
                 if let Some(Purpose::Shape(shape)) = purpose

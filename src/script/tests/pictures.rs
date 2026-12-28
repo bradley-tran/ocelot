@@ -190,3 +190,27 @@ fn scripts_can_change_the_picture_behind_a_text() {
         assert_eq!(colors(&page), expected, "{button}");
     }
 }
+
+#[test]
+fn scripts_can_change_the_picture_of_a_border() {
+    let mut page = Running::with_files(
+        "<style>* { margin: 0 } #d { width: 32px; height: 32px; border: 16px solid }</style>
+        <div id=d></div>
+        <p><button onclick=\"d.style.borderImage = 'url(red.svg) 30%'\">Picture</button>
+        <button onclick=\"d.style.borderImage = 'linear-gradient(#00f, #00f) 1'\">Gradient</button>
+        <button onclick=\"d.style.borderImage = ''\">Nothing</button></p>",
+        &[("https://a.test/dir/red.svg", "image/svg+xml", RED_SVG)],
+    );
+    let color = |page: &Running| page.view().painting.grid.background(3, 0);
+    let (red, blue, white) = ([255, 0, 0], [0, 0, 255], [255; 3]);
+    assert_eq!(color(&page), white);
+    for (button, expected) in [
+        ("Picture", red),
+        ("Gradient", blue),
+        ("Picture", red),
+        ("Nothing", white),
+    ] {
+        page.click(button);
+        assert_eq!(color(&page), expected, "{button}");
+    }
+}

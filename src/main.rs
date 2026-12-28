@@ -6,6 +6,7 @@ mod cache;
 mod cell_font;
 mod charset;
 mod colors;
+mod corners;
 mod crypto;
 mod databases;
 mod dom;

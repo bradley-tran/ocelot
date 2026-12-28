@@ -1989,7 +1989,7 @@ impl BaseDocument {
                     }
                 }
                 ImageType::Content => self.content_picture_arrived(node_id, request_url, &image),
-                ImageType::Background(idx) | ImageType::Mask(idx) => {
+                ImageType::Background(idx) | ImageType::Mask(idx) | ImageType::Border(idx) => {
                     let Some(node) = self.get_node_mut(node_id) else {
                         continue;
                     };
@@ -1997,6 +1997,7 @@ impl BaseDocument {
                         let images = match image_type {
                             ImageType::Background(_) => &mut el.background_images,
                             ImageType::Mask(_) => &mut el.mask_images,
+                            ImageType::Border(_) => &mut el.border_images,
                             ImageType::Image | ImageType::Content => unreachable!(),
                         };
                         images.get_mut(idx)

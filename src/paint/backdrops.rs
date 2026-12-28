@@ -36,7 +36,7 @@ pub(super) const SMALLEST_ICON: Size = Size::new(5.0 * CELL_W, 3.0 * CELL_H);
 /// In one that is less high, nobody can read the words of a logo.
 pub(super) const LARGEST_EMBLEM: f64 = 4.0 * CELL_H;
 /// Borders thinner than this do not count, because they are not drawn. The same goes for lines.
-const THIN: Size = Size::new(CELL_W / 2.0, CELL_H / 2.0);
+pub(super) const THIN: Size = Size::new(CELL_W / 2.0, CELL_H / 2.0);
 
 /// Whether something can cover what has been drawn before.
 #[derive(Clone, Copy, PartialEq)]
@@ -211,7 +211,7 @@ pub(super) struct Drawn<'a> {
 }
 
 impl<'a> Drawn<'a> {
-    fn get(&mut self, svg: &SvgImageData, size: Size) -> Option<Rc<Picture<'a>>> {
+    pub fn get(&mut self, svg: &SvgImageData, size: Size) -> Option<Rc<Picture<'a>>> {
         let side = |side: f64| (side as f32).to_bits();
         let key = (
             Arc::as_ptr(&svg.tree) as usize,
@@ -434,7 +434,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Draws a gradient or the colors of a picture. Each cell gets the mean color of its area.
-    fn shade(&mut self, layer: &Layer, area: Rect, cover: Cover) {
+    pub(super) fn shade(&mut self, layer: &Layer, area: Rect, cover: Cover) {
         let Some((cols, rows)) = filled_cells(area, [0.0, 0.0, 0.0, 1.0]) else {
             return;
         };
@@ -586,7 +586,7 @@ pub(super) fn chosen(image: &Image) -> (&Image, f64) {
     (image, 1.0)
 }
 
-fn natural_of(svg: &SvgImageData, density: f64) -> Natural {
+pub(super) fn natural_of(svg: &SvgImageData, density: f64) -> Natural {
     let (width, height) = (svg.intrinsic_width(), svg.intrinsic_height());
     let ratio = match (width, height) {
         (Some(width), Some(height)) => Some(width / height),

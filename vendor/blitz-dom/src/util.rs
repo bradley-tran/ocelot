@@ -55,12 +55,14 @@ pub(crate) fn address_of(image: &Image) -> Option<&ServoArc<Url>> {
     }
 }
 
-/// Which kind of CSS image layer list (`background-image` or `mask-image`) to
+/// Which kind of CSS image layer list (`background-image`, `mask-image` or `border-image-source`) to
 /// flush from style to dedicated storage on the node.
 #[derive(Clone, Copy, Debug)]
 pub enum ImageLayerKind {
     Background,
     Mask,
+    /// Ocelot: there is only one
+    Border,
 }
 
 impl ImageLayerKind {
@@ -68,6 +70,7 @@ impl ImageLayerKind {
         match self {
             Self::Background => ImageType::Background(idx),
             Self::Mask => ImageType::Mask(idx),
+            Self::Border => ImageType::Border(idx),
         }
     }
 }
@@ -77,6 +80,8 @@ pub enum ImageType {
     Image,
     Background(usize),
     Mask(usize),
+    /// Ocelot: from `border-image`
+    Border(usize),
     /// Ocelot: from `content`
     Content,
 }

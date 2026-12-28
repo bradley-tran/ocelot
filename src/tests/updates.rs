@@ -28,7 +28,7 @@ fn tag_inside(parent: &str, number: usize) -> &'static str {
 }
 
 /// Everything that has a meaning for boxes and texts, except what the stylesheet of all pages fixes.
-const STYLES: [(&str, &[&str]); 55] = [
+const STYLES: [(&str, &[&str]); 57] = [
     (
         "display",
         &[
@@ -77,6 +77,11 @@ const STYLES: [(&str, &[&str]); 55] = [
     ),
     ("padding", &["0", "8px", "16px 0"]),
     ("border", &["none", "8px solid"]),
+    ("border-radius", &["0", "16px", "50%"]),
+    (
+        "border-image",
+        &["none", "linear-gradient(red, blue) 8 fill / 8px / 8px"],
+    ),
     ("white-space", &["normal", "nowrap", "pre", "pre-wrap"]),
     ("text-align", &["left", "center", "right"]),
     (

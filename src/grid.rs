@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::cell_font::{char_width, is_layout_control, is_private_use};
 use crate::colors::{Behind, is_readable};
 use crate::screen::width;
-use groups::{Before, Sight, shines_through};
+use groups::{Group, Sight, shines_through};
 
 pub use groups::{Mask, Purpose, Share, mix};
 
@@ -189,7 +189,7 @@ impl Row {
 
     fn is_text(&self, col: usize) -> bool {
         // The blocks that pictures are made of are not text.
-        let is_blank = |c| matches!(c, ' ' | MARK | REST | '▌' | '\u{1FB00}'..='\u{1FB3B}');
+        let is_blank = |c| matches!(c, ' ' | MARK | REST | '▌' | '▐' | '\u{1FB00}'..='\u{1FB3B}');
         !is_blank(self.letter(col)) || !self.marks(col).is_empty()
     }
 
@@ -419,7 +419,7 @@ pub struct Grid {
     pub collisions: usize,
     /// Those that are being drawn, from the outermost one.
     #[serde(skip)]
-    groups: Vec<Before>,
+    groups: Vec<Group>,
 }
 
 impl Grid {
@@ -612,12 +612,16 @@ impl Grid {
     }
 
     /// Whether an area has nothing to see except its background, or small pictures that have a name. A picture
-    /// that shines through a color belongs to the background.
+    /// that shines through a color belongs to the background, and so do its edges.
     pub fn is_blank(&self, cols: Range<usize>, rows: Range<usize>) -> bool {
         let mut rows = self.rows[rows].iter();
         rows.all(|row| {
             let is_open = |col: usize| {
-                let is_open = |look: &Look| matches!(look.behind, Behind::Emblem | Behind::Veil);
+                let is_open = |look: &Look| match look.behind {
+                    Behind::Emblem | Behind::Veil => true,
+                    Behind::Picture => false,
+                    Behind::Color | Behind::Shades | Behind::Missing => look.image.is_none(),
+                };
                 row.look(col).is_some_and(is_open) && !row.is_text(col)
             };
             row.is_blank(cols.clone())

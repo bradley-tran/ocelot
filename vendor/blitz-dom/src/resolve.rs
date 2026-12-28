@@ -122,6 +122,7 @@ impl BaseDocument {
 
             self.fill_slots();
 
+            self.flush_content_pictures();
             // Propagate damage flags (from mutation and restyles) up and down the tree
             self.propagate_damage_flags(root_node_id);
             timer.record_time("damage");

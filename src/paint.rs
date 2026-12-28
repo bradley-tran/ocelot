@@ -1667,7 +1667,7 @@ impl<'a> Painter<'a> {
         let Some(element) = node.element_data() else {
             return;
         };
-        let data = element.image_data();
+        let data = element.shown_image();
         if tag(node) == "img"
             && data.is_none()
             && let Some(actor) = self.actor(node)
@@ -1709,7 +1709,9 @@ impl<'a> Painter<'a> {
             return;
         }
 
-        let alt = attr(node, "alt").unwrap_or_default();
+        let described = element.shown_content().map(|it| it.description.as_deref());
+        let alt = described.unwrap_or_else(|| attr(node, "alt"));
+        let alt = alt.unwrap_or_default();
         let alt_style = self.text_style(computed);
         let scale = Vec2::new(
             natural.width / whole.width(),
@@ -2234,6 +2236,9 @@ fn natural_size(svg: &SvgImageData) -> Size {
 
 /// The address of the largest version of an image that the page offers.
 fn largest_source(doc: &BaseDocument, node: &Node) -> Option<String> {
+    if let Some(content) = node.element_data()?.shown_content() {
+        return Some(content.source.url.to_string());
+    }
     if let Some(chosen) = doc.chosen_image(node.id) {
         return Some(chosen.largest.clone());
     }

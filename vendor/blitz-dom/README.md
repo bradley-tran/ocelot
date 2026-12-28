@@ -142,6 +142,9 @@ What is different from the original:
 - The pictures that boxes have behind their content can come in several versions, with `image-set()`. `address_of` in
   `src/util.rs` gives the address of the one that Stylo has chosen. The original only loads those that have a single
   version.
+- `content: url()` shows pictures, see `src/layout/content.rs`. In `::before` and `::after`, they are boxes between the
+  texts, and `clear_damage_and_dirty_flags` in `src/layout/damage.rs` also looks at them there. In other elements, a
+  picture replaces everything inside once it has arrived, and `shown_image` gives it. The original leaves them out.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a new
@@ -170,7 +173,8 @@ copy with the same changes, unless it does this itself. These tests fail without
 `texts_of_styles_can_be_anywhere_in_a_line`, `texts_can_stand_for_a_picture`,
 `boxes_without_a_text_are_level_with_the_text_beside_them`, `pictures_are_level_with_other_boxes`,
 `pictures_are_level_with_the_text_around_those_without_a_size`,
-`pages_can_offer_several_versions_of_a_picture`,
+`pages_can_offer_several_versions_of_a_picture`, `scripts_can_insert_pictures_with_styles`, most of those in
+`src/tests/inserted.rs`,
 `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
 `changed_containers_have_the_styles_of_new_ones`, the tests in `src/tests/containers.rs` and
 `src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, `src/script/tests/rules.rs`,

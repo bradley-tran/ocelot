@@ -1984,6 +1984,7 @@ impl BaseDocument {
                         self.queue_ua_event(node_id, DomEventData::Load, timestamp);
                     }
                 }
+                ImageType::Content => self.content_picture_arrived(node_id, request_url, &image),
                 ImageType::Background(idx) | ImageType::Mask(idx) => {
                     let Some(node) = self.get_node_mut(node_id) else {
                         continue;
@@ -1992,7 +1993,7 @@ impl BaseDocument {
                         let images = match image_type {
                             ImageType::Background(_) => &mut el.background_images,
                             ImageType::Mask(_) => &mut el.mask_images,
-                            ImageType::Image => unreachable!(),
+                            ImageType::Image | ImageType::Content => unreachable!(),
                         };
                         images.get_mut(idx)
                     });

@@ -28,6 +28,8 @@ What is different from the original:
 - `stylesheets/rule_parser.rs` also reads `@page`, `@counter-style` and `@position-try`. They have no effect.
 - `mask-composite` also has the names that only `-webkit-mask-composite` has in other browsers, such as `xor`. They are
   in `values/specified/svg.rs`.
+- `content` can also have a text that says what it means, such as `'•' / 'point'`. The original drops the whole rule.
+  This is in `values/specified/counters.rs`.
 - `set_scope_root` in `stylesheets/stylesheet.rs` says which element a stylesheet is in. A `@scope` without a
   selector is about that element. In the original, it is about the whole page.
 - An important `font-size` in a stylesheet of the browser says how large texts are shown, whatever a page says and also
@@ -41,4 +43,4 @@ Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. It is no 
 these for Servo too. Another version of Blitz can need another version of Stylo, and then a new copy with the same
 changes. Without it, most of the tests in `src/tests/containers.rs`, `src/script/tests/containers.rs`,
 `src/tests/selectors.rs`, `src/script/tests/selectors.rs`, `src/tests/sizes.rs` and `src/script/tests/sizes.rs` fail,
-and also `texts_have_a_language` and `languages_can_change`.
+and also `styles_can_say_what_their_texts_mean`, `texts_have_a_language` and `languages_can_change`.

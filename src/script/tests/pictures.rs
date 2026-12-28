@@ -39,6 +39,80 @@ fn missing_pictures_have_a_description_that_scripts_do_not_see() {
 }
 
 #[test]
+fn scripts_can_insert_pictures_with_styles() {
+    let mut page = Running::with_files(
+        "<style>* { margin: 0 } .on, .in::before { content: url(red.svg) }
+        .large::before, .on.large { content: image-set(url(red.svg) 0.5x) } .hidden::before { visibility: hidden }
+        .blue { content: url(blue.svg) }</style>
+        <p id=p>words</p><img id=i src='data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"16\"/>'>
+        <p><button onclick=\"p.className = 'on'\">Replace</button>
+        <button onclick=\"p.className = 'in'\">Insert</button>
+        <button onclick=\"p.className = ''\">Remove</button>
+        <button onclick=\"p.className = 'in large'\">Enlarge</button>
+        <button onclick=\"p.className = 'in hidden'\">Hide</button>
+        <button onclick=\"p.className = 'on large'\">Stretch</button>
+        <button onclick=\"p.className = 'on blue'\">Change</button>
+        <button onclick=\"i.className = 'on'\">Cover</button>
+        <button onclick='console.log([p.offsetHeight, p.textContent, i.offsetWidth, i.naturalWidth, i.src.length, getComputedStyle(p).content].join())'>Tell</button></p>",
+        &[
+            ("https://a.test/dir/red.svg", "image/svg+xml", RED_SVG),
+            ("https://a.test/dir/blue.svg", "image/svg+xml", &RED_SVG.replace("red", "blue")),
+        ],
+    );
+    let red = |page: &mut Running| {
+        let grid = &page.view().painting.grid;
+        (0..4)
+            .map(|col| grid.background(col, 1) == [255, 0, 0])
+            .collect::<Vec<_>>()
+    };
+    let has_words = |page: &Running| page.text().contains("words");
+    assert!(has_words(&page) && red(&mut page) == [false; 4]);
+    for _ in 0..2 {
+        page.click("Replace");
+        assert!(!has_words(&page) && red(&mut page) == [true; 4]);
+        page.click("Insert");
+        assert!(has_words(&page) && red(&mut page) == [true; 4]);
+        let height = page.view().painting.grid.height();
+        page.click("Enlarge");
+        assert!(red(&mut page) == [true; 4]);
+        assert_eq!(page.view().painting.grid.height(), height + 2);
+        page.click("Hide");
+        assert!(has_words(&page) && red(&mut page) == [false; 4]);
+        assert_eq!(page.view().painting.grid.height(), height);
+        page.click("Insert");
+        assert!(red(&mut page) == [true; 4]);
+        page.click("Replace");
+        page.click("Stretch");
+        assert_eq!(page.view().painting.grid.height(), height + 2);
+        page.click("Replace");
+        assert_eq!(page.view().painting.grid.height(), height);
+        page.click("Change");
+        assert!(!has_words(&page) && red(&mut page) == [false; 4]);
+        assert_eq!(page.view().painting.grid.background(1, 1), [0, 0, 255]);
+        page.click("Remove");
+        assert!(has_words(&page) && red(&mut page) == [false; 4]);
+    }
+    page.click("Tell");
+    // The image still has its own picture for scripts, but it takes the place of the other one.
+    page.click("Cover");
+    page.click("Replace");
+    page.click("Tell");
+    let told = page
+        .log
+        .iter()
+        .map(|line| line.split(',').take(4).collect::<Vec<_>>().join(","));
+    assert_eq!(
+        told.collect::<Vec<_>>(),
+        ["log: 16,words,8,8", "log: 32,words,32,8"]
+    );
+    assert!(
+        page.log[1].ends_with("url(\"https://a.test/dir/red.svg\")"),
+        "{}",
+        page.log[1]
+    );
+}
+
+#[test]
 fn descriptions_come_and_go_in_every_kind_of_box() {
     let kinds = [
         "",

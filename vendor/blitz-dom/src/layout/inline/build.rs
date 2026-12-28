@@ -240,7 +240,9 @@ pub(crate) fn build_inline_layout_into(
                                 vertical_align: style
                                     .map(|s| {
                                         let middle = middle_of_text_around(nodes, node);
-                                        stylo_to_parley::vertical_align_of_box(s, middle)
+                                        // Pages do not say how those from `content` are aligned.
+                                        let is_picture = element_data.shown_content().is_some();
+                                        stylo_to_parley::vertical_align_of_box(s, middle, is_picture)
                                     })
                                     .unwrap_or_default(),
                             };

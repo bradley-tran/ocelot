@@ -81,6 +81,10 @@ impl BaseDocument {
 
     /// How many pixels of its picture an element has for one of the page.
     pub fn image_density(&self, id: NodeId) -> f32 {
+        let element = self.get_node(id).and_then(|node| node.element_data());
+        if let Some(picture) = element.and_then(|element| element.shown_content()) {
+            return picture.density;
+        }
         self.chosen_image(id)
             .map_or(1.0, |image| image.source.density)
     }

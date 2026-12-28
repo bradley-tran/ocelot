@@ -35,7 +35,7 @@ pub fn is_shown(node: &Node) -> bool {
 /// Whether an element shows a picture.
 pub fn is_picture(node: &Node) -> bool {
     let element = node.element_data();
-    element.is_some_and(|element| element.image_data().is_some()) || attr(node, DRAWN).is_some()
+    element.is_some_and(|element| element.shown_image().is_some()) || attr(node, DRAWN).is_some()
 }
 
 /// Whether an element shows the description of a picture that cannot be loaded.

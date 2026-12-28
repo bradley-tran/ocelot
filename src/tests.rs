@@ -22,6 +22,7 @@ mod components;
 mod containers;
 mod frames;
 mod gradients;
+mod inserted;
 mod levels;
 mod masks;
 mod media;

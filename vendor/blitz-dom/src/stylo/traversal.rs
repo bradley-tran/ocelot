@@ -258,6 +258,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             }
             sync_pseudo_element_styles(
                 el.0,
+                self.context.stylist,
                 &data,
                 &self.nodes_needing_style_image_flush,
                 &self.newly_hidden_nodes,
@@ -337,6 +338,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
 #[allow(unsafe_code)]
 fn sync_pseudo_element_styles(
     el: &Node,
+    stylist: &style::stylist::Stylist,
     data: &style::data::ElementData,
     nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
     newly_hidden_nodes: &Mutex<Vec<NodeId>>,
@@ -391,6 +393,14 @@ fn sync_pseudo_element_styles(
                     .push(pe_node_id);
             }
         }
+        // Ocelot: the pictures in it have a style of their own.
+        for picture in pe_node.children.iter().map(|id| pe_node.with(*id)) {
+            let picture_data = picture.try_stylo_element_data();
+            if let Some(mut data) = picture_data.and_then(|data| unsafe { data.unsafe_stylo_only_mut() }) {
+                data.styles.primary = Some(crate::layout::content::picture_style(stylist, &pe_style));
+                data.set_restyled();
+            }
+        }
         pe_node.record_out_of_flow(&pe_style);
         pe_data.styles.primary = Some(pe_style);
         pe_data.set_restyled();
@@ -426,5 +436,6 @@ fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
             &style.get_background().background_image.0,
             &el.background_images,
         ) || out_of_sync(&style.get_svg().mask_image.0, &el.mask_images)
+            || crate::layout::content::is_outdated(node, style)
     })
 }

@@ -30,6 +30,7 @@ use taffy::{
 };
 
 pub(crate) mod construct;
+pub(crate) mod content;
 pub(crate) mod damage;
 pub(crate) mod inline;
 pub(crate) mod list;
@@ -314,6 +315,7 @@ impl LayoutPassState<'_> {
         let inputs = self.contain_width(node_id, inputs);
         let orthogonal_percent_basis = self.orthogonal_percent_basis_of(dom_node_id(node_id));
         let image_density = self.image_density(dom_node_id(node_id));
+        let window_width = self.viewport.window_size.0 as f32 / self.viewport.scale();
         let node = &mut self.nodes[dom_node_id(node_id)];
 
         let font_styles = node.primary_styles().map(|style| {
@@ -484,8 +486,10 @@ impl LayoutPassState<'_> {
                     };
 
                     // Get the element's intrinsic dimensions and default object size
+                    // Ocelot: `content` can give an element another picture.
+                    let picture = element_data.shown_image();
                     let (intrinsic_sizes, default_object_size) = match &element_data.special_data {
-                        SpecialElementData::Image(image_data) => match &**image_data {
+                        _ if let Some(image_data) = picture => match image_data {
                             ImageData::Raster(image) => {
                                 let (width, height) = (
                                     image.width as f32 / image_density,
@@ -566,6 +570,20 @@ impl LayoutPassState<'_> {
                             )
                         }
                         _ => unreachable!(),
+                    };
+
+                    // Ocelot: pages cannot say how large a picture in `::before` or `::after` is, so
+                    // that some would be cut off. Other pictures get smaller with a style.
+                    let intrinsic_sizes = match intrinsic_sizes.width {
+                        Some(width) if node.is_anonymous() && width > window_width => {
+                            let scale = window_width / width;
+                            IntrinsicSizes {
+                                width: Some(window_width),
+                                height: intrinsic_sizes.height.map(|height| height * scale),
+                                ..intrinsic_sizes
+                            }
+                        }
+                        _ => intrinsic_sizes,
                     };
 
                     #[cfg(feature = "writing-mode")]

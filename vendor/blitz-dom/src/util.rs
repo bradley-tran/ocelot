@@ -77,6 +77,8 @@ pub enum ImageType {
     Image,
     Background(usize),
     Mask(usize),
+    /// Ocelot: from `content`
+    Content,
 }
 
 /// A point

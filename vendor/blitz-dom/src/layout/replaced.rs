@@ -8,10 +8,12 @@ use taffy::{
 /// Whether an element is a replaced element laid out as a leaf box with an
 /// intrinsic size. Note: `<object>` is deliberately excluded as its fallback
 /// children should render when no resource is loaded.
-/// Ocelot: an `<img>` can have a description instead of its picture.
+/// Ocelot: an `<img>` can have a description instead of its picture, and `content` can put one in the place of
+/// every other element.
 pub(crate) fn is_replaced_element(element: &ElementData) -> bool {
     let tag_name = &element.name.local;
-    (*tag_name == local_name!("img") && !element.is_described())
+    element.shown_content().is_some()
+        || (*tag_name == local_name!("img") && !element.is_described())
         || *tag_name == local_name!("svg")
         || *tag_name == local_name!("canvas")
         || *tag_name == local_name!("video")

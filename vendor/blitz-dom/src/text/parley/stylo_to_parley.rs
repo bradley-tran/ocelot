@@ -485,13 +485,15 @@ pub(crate) fn vertical_align(style: &stylo::ComputedValues) -> parley::VerticalA
 /// box that could be level with the text beside it. Its middle is then level with the middle of that.
 ///
 /// The middle of text is measured from the element that the box is in. If the text in that has no size either,
-/// `middle` says how far the middle of the text around it is above the baseline.
+/// `middle` says how far the middle of the text around it is above the baseline. Pictures are always level with
+/// that, like every `<img>` in Ocelot.
 pub(crate) fn vertical_align_of_box(
     style: &stylo::ComputedValues,
     middle: f32,
+    is_picture: bool,
 ) -> parley::VerticalAlign {
     let mut align = vertical_align(style);
-    if text_size(style) == 0.0 && align == parley::VerticalAlign::default() {
+    if is_picture || (text_size(style) == 0.0 && align == parley::VerticalAlign::default()) {
         align = parley::VerticalAlign::MIDDLE;
     }
     if let (parley::AlignmentBaseline::Middle, parley::BaselineShift::Length(shift)) =

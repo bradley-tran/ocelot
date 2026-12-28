@@ -323,8 +323,10 @@ impl BaseDocument {
         for anon_id in anonymous_blocks.iter() {
             self.clear_damage_and_dirty_flags(*anon_id);
         }
-        if !is_anonymous {
-            for child in children.iter() {
+        for child in children.iter() {
+            // Ocelot: the pictures in `::before` and `::after` are only there. Everything else in an
+            // anonymous box is also in an element.
+            if !is_anonymous || self.nodes.get(*child).is_some_and(|child| child.is_anonymous()) {
                 self.clear_damage_and_dirty_flags(*child);
             }
         }

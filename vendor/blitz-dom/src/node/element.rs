@@ -91,6 +91,8 @@ pub struct ElementData {
     pub background_images: ThinVec<Option<ImageResourceData>>,
 
     pub mask_images: ThinVec<Option<ImageResourceData>>,
+    /// Ocelot: the picture that `content` puts in the place of what is in the element
+    pub content_picture: Option<Box<ContentPicture>>,
 
     /// Parley text layout (elements with inline inner display mode only)
     pub inline_layout_data: Option<Box<TextLayout>>,
@@ -336,6 +338,7 @@ impl Clone for ElementData {
             special_data: self.special_data.clone(),
             background_images: self.background_images.clone(),
             mask_images: self.mask_images.clone(),
+            content_picture: self.content_picture.clone(),
             inline_layout_data: self.inline_layout_data.clone(),
             list_item_data: self.list_item_data.clone(),
             template_contents: self.template_contents,
@@ -467,6 +470,7 @@ impl ElementData {
             template_contents: None,
             background_images: ThinVec::new(),
             mask_images: ThinVec::new(),
+            content_picture: None,
 
             stylo_element_data: Default::default(),
             selector_flags: AtomicSelectorFlags::default(),
@@ -630,7 +634,7 @@ impl ElementData {
 
     pub fn is_described(&self) -> bool {
         let is_mark = |attr: &Attribute| &*attr.name.local == Self::DESCRIBED;
-        self.is_html_img() && self.image_data().is_none() && self.attrs.iter().any(is_mark)
+        self.is_html_img() && self.shown_image().is_none() && self.attrs.iter().any(is_mark)
     }
 
     pub(crate) fn image_source_attr(&self) -> Option<&str> {
@@ -1008,6 +1012,16 @@ pub enum Status {
     Ok,
     Error,
     Loading,
+}
+
+/// Ocelot: a picture that comes from the `content` of an element.
+#[derive(Debug, Clone)]
+pub struct ContentPicture {
+    pub source: ImageResourceData,
+    /// How many of its pixels are one of the page
+    pub density: f32,
+    /// What it shows, if the page says so
+    pub description: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone)]

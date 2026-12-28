@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use blitz_dom::{BaseDocument, Node, NodeId, QualName, local_name, ns};
+use blitz_traits::net::{NetHandler, NetProvider};
 
 use super::*;
 use crate::page::viewport;
@@ -117,9 +118,16 @@ const RULES: &str = "body { margin: 0 }
     .e { width: 50% } .e:empty { height: 32px } .e::before { content: 'x'; position: absolute; right: 0 }
     @media (max-width: 300px) { .e { width: auto; float: right } }
     @container (width > 160px) { .a { padding-left: 10cqw } .b { display: block } }
-    @container (width < 100px) { .d { flex-wrap: wrap } .c { width: 24px } }";
+    @container (width < 100px) { .d { flex-wrap: wrap } .c { width: 24px } }
+    .f { content: url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='40' height='48'/>\") }
+    .g::before { content: 'g' url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='32'/>\") }
+    .a.g::before { content: url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='32'/>\") }
+    .c.g::before { visibility: hidden }
+    .f > .g::after { content: url(gone.svg) / 'gone'; float: right }";
 
-const CLASSES: [&str; 10] = ["a", "b", "c", "d", "e", "a b", "b d", "a e", "c d", ""];
+const CLASSES: [&str; 14] = [
+    "a", "b", "c", "d", "e", "a b", "b d", "a e", "c d", "f", "g", "a g", "c g", "",
+];
 
 const WORDS: [&str; 8] = [
     "one",
@@ -422,6 +430,7 @@ fn describe(doc: &mut BaseDocument) -> String {
 
 fn parse(html: &str) -> (BaseDocument, Slots) {
     let mut doc = page::parse_still(&html.to_owned().into(), 40, 40, None, None, "");
+    doc.set_net_provider(std::sync::Arc::new(Pictures));
     let mut slots = Slots::default();
     lay_out(&mut doc, &mut slots);
     (doc, slots)
@@ -434,6 +443,22 @@ fn lay_out(doc: &mut BaseDocument, slots: &mut Slots) {
     roots.retain(|id| hosts.insert(doc.get_node(*id).unwrap().parent));
     slots.fill(doc, roots.into_iter(), |_| true);
     doc.resolve_at_time_origin();
+    // The pictures are there now.
+    doc.handle_messages();
+    doc.resolve_at_time_origin();
+}
+
+/// Has the pictures that are in their own address.
+struct Pictures;
+
+impl NetProvider for Pictures {
+    fn fetch(&self, _: usize, request: blitz_traits::net::Request, handler: Box<dyn NetHandler>) {
+        let address = request.url.to_string();
+        match crate::net::decode_data(&request.url) {
+            Ok((_, body)) => handler.bytes(address, body.into()),
+            Err(error) => handler.error(address, error),
+        }
+    }
 }
 
 /// What differs after the changes, if anything does.

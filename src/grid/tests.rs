@@ -331,7 +331,7 @@ fn groups_let_through_what_was_there_before_them() {
             (0..count).for_each(|_| draw(grid, &mut dice));
         }
         let opacity = [1.0, 0.8, 0.6, 0.3, 0.1][turn % 5];
-        grid.end_group(opacity);
+        grid.end_group(opacity, None);
         assert!(grid.is_valid() && grid.groups.is_empty());
         for row in 0..3 {
             let runs = &grid.rows[row].runs;
@@ -361,6 +361,112 @@ fn groups_let_through_what_was_there_before_them() {
             }
         }
     }
+}
+
+#[test]
+fn masks_leave_parts_of_groups() {
+    let mut dice = Dice(0x3a5c_0911);
+    let purposes = [
+        Purpose::Fade,
+        Purpose::Hint,
+        Purpose::Shape(Behind::Emblem),
+        Purpose::Shape(Behind::Picture),
+    ];
+    for turn in 0..2000 {
+        let mut before = Grid::new(12, 3, WHITE);
+        for _ in 0..dice.roll(12) {
+            draw(&mut before, &mut dice);
+        }
+        let mut full = before.clone();
+        let mut grid = before.clone();
+        grid.start_group();
+        let seed = dice.roll(1 << 40) as u64 + 1;
+        let count = dice.roll(8);
+        for grid in [&mut full, &mut grid] {
+            let mut dice = Dice(seed);
+            (0..count).for_each(|_| draw(grid, &mut dice));
+        }
+        // One for each cell, or for each row.
+        let count = if turn % 3 == 0 { 3 } else { 36 };
+        let shares = (0..count).map(|_| match dice.roll(5) {
+            0 | 1 => [0.0; 6],
+            2 | 3 => [1.0; 6],
+            _ => std::array::from_fn(|_| dice.roll(5) as f32 / 4.0),
+        });
+        let shares: Vec<Share> = shares.collect();
+        let purpose = purposes[turn % 4];
+        let Some(mask) = Mask::new(0..12, 0..3, shares.clone(), purpose) else {
+            assert!(shares.iter().all(|share| *share == [0.0; 6]));
+            continue;
+        };
+        grid.end_group(1.0, Some(&mask));
+        assert!(grid.is_valid() && grid.groups.is_empty());
+        for row in 0..3 {
+            let runs = &grid.rows[row].runs;
+            assert!(runs.windows(2).all(|two| two[0].look != two[1].look));
+            assert!(runs.last().is_none_or(|run| run.look != grid.blank));
+            let [before, full, cells] = [&before, &full, &grid].map(|grid| grid.cells(row));
+            let has_words = (before.iter().zip(&full)).any(|(before, full)| {
+                let piece = full.look.piece;
+                piece.is_some() && piece != before.look.piece && !matches!(&*full.text, " " | "")
+            });
+            for (col, cell) in cells.iter().enumerate() {
+                let (before, full) = (&before[col], &full[col]);
+                let share = shares[if count == 3 { row } else { row * 12 + col }];
+                let is_narrow = before
+                    .text
+                    .chars()
+                    .next()
+                    .is_some_and(|c| char_width(c) == 1);
+                let is_behind = purpose == Purpose::Hint && !has_words;
+                if share == [1.0; 6] && !(is_behind && before.look.piece.is_some()) {
+                    assert_eq!((&cell.text, cell.look.style), (&full.text, full.look.style));
+                    let is_shape = |look: Look| purpose == Purpose::Shape(look.behind);
+                    let is_plain = matches!(full.look.behind, Behind::Color | Behind::Shades);
+                    let is_same = (&before.text, before.look) == (&full.text, full.look);
+                    if matches!(purpose, Purpose::Shape(_)) && is_plain && !is_same {
+                        assert!(is_shape(cell.look), "{:?}", cell.look);
+                    } else if !is_same {
+                        assert_eq!(cell.look.behind, full.look.behind);
+                    }
+                }
+                // Texts are never hidden.
+                let is_text = full.look.piece.is_some() && full.look.piece != before.look.piece;
+                if share == [0.0; 6] && !is_text && is_narrow {
+                    let style = |look: Look| (look.style, look.piece, look.behind);
+                    assert_eq!(
+                        (&cell.text, style(cell.look)),
+                        (&before.text, style(before.look))
+                    );
+                }
+                if is_text {
+                    assert_eq!((&cell.text, cell.look.piece), (&full.text, full.look.piece));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_beside_a_mask_is_like_its_edge() {
+    let shares = vec![[0.5; 6], [1.0; 6], [0.25; 6], [0.75; 6]];
+    let mask = Mask::new(1..3, 1..3, shares, Purpose::Fade).unwrap();
+    let opacity = |row| [0, 1, 2, 3].map(|col| mask.opacity(col, row));
+    assert_eq!([0, 1].map(opacity), [[0.5, 0.5, 1.0, 1.0]; 2]);
+    assert_eq!([2, 3].map(opacity), [[0.25, 0.25, 0.75, 0.75]; 2]);
+    let mut grid = Grid::new(4, 4, WHITE);
+    grid.start_group();
+    grid.fill(0..4, 0..4, [0.0, 0.0, 0.0, 1.0]);
+    grid.end_group(0.5, Some(&mask));
+    let shades = |row| [0, 1, 2, 3].map(|col| grid.background(col, row)[0]);
+    assert_eq!(
+        [0, 3].map(shades),
+        [[191, 191, 128, 128], [223, 223, 159, 159]]
+    );
+    assert!(mask.emblem().is_none());
+    let shape = |behind| Mask::new(1..3, 0..1, vec![[1.0; 6]], Purpose::Shape(behind)).unwrap();
+    assert_eq!(shape(Behind::Emblem).emblem(), Some((1..3, 0..1)));
+    assert!(shape(Behind::Picture).emblem().is_none());
 }
 
 #[test]
@@ -394,7 +500,7 @@ fn frames_in_groups_keep_their_room() {
         write(&mut grid, 0, 0, "text");
         grid.start_group();
         grid.set_frame(1..3, 0..2, 5);
-        grid.end_group(opacity);
+        grid.end_group(opacity, None);
         for row in &grid.rows {
             let frame = |col| row.look(col).and_then(|look| look.frame);
             assert_eq!([0, 1, 2, 3].map(frame), [None, Some(5), Some(5), None]);
@@ -409,7 +515,7 @@ fn texts_have_the_same_look_as_the_spaces_in_them() {
     write(&mut grid, 0, 0, "a  b");
     grid.start_group();
     grid.color(0..4, 0..1, [0.1, 0.1, 0.1, 0.95]);
-    grid.end_group(0.3);
+    grid.end_group(0.3, None);
     assert_eq!(grid.rows[0].runs.len(), 1);
     assert_eq!(texts(&grid), ["a  b"]);
 }
@@ -435,10 +541,10 @@ fn groups_can_be_in_each_other() {
     grid.start_group();
     grid.fill(0..4, 0..1, [0.0, 0.0, 0.0, 1.0]);
     assert_eq!(grid.background_before(0, 0), WHITE);
-    grid.end_group(0.5);
+    grid.end_group(0.5, None);
     assert_eq!(grid.background(0, 0), [128; 3]);
     grid.fill(2..6, 0..2, [0.0, 0.0, 0.0, 1.0]);
-    grid.end_group(0.5);
+    grid.end_group(0.5, None);
     let shades = |row| [0, 2, 5, 7].map(|col| grid.background(col, row)[0]);
     assert_eq!(shades(0), [192, 128, 128, 255]);
     assert_eq!(shades(1), [255, 128, 128, 255]);

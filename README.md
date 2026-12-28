@@ -540,6 +540,11 @@ most half opaque, the text behind it stays readable, except in the rows in which
 fainter too, but only so far that you can still read them. One that cannot be seen at all is left out, also if it is
 only a part of a line. Pictures stay recognizable behind a see-through color.
 
+Pages can also show only a part of an element with a mask. Ocelot draws the icons and logos that are cut out of a color
+like this under the same conditions as the pictures behind texts, and gives photos their shape. Ends that fade do so
+here too, but their texts stay readable. The same goes for a text behind an empty layer that fades, because you see the
+whole list that goes on there. Until its picture has arrived, a mask only hides the color of its element.
+
 If a page has more than 200,000 cells with gradients and such pictures, the later ones only change from row to row.
 
 If a page offers a picture in several sizes, Ocelot loads the smallest one that has enough detail for your

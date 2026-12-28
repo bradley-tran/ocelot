@@ -26,6 +26,8 @@ What is different from the original:
 - `get_lang` in `invalidation/element/element_wrapper.rs` finds the language that the elements around had before a
   script changed it. The original looks at the wrong element, so that styles do not change.
 - `stylesheets/rule_parser.rs` also reads `@page`, `@counter-style` and `@position-try`. They have no effect.
+- `mask-composite` also has the names that only `-webkit-mask-composite` has in other browsers, such as `xor`. They are
+  in `values/specified/svg.rs`.
 - `set_scope_root` in `stylesheets/stylesheet.rs` says which element a stylesheet is in. A `@scope` without a
   selector is about that element. In the original, it is about the whole page.
 - An important `font-size` in a stylesheet of the browser says how large texts are shown, whatever a page says and also

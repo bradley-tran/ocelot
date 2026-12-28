@@ -30,11 +30,11 @@ use crate::colors::{is_readable, plain_on, readable};
 use crate::dom::{attr, is_described, is_frame, is_picture, shown_around, tag};
 use crate::drawing::{self, Drawings, Placed, Spot, scale_in};
 use crate::forms::{self, Choice, Control, Entered};
-use crate::grid::{Grid, Id, Piece, Rgb, Shift, Style, blend};
+use crate::grid::{Grid, Id, Mask, Piece, Rgb, Shift, Style, blend};
 use crate::media::{self, Media, is_media};
 use crate::overlays::Lifts;
 use crate::page::frames::FrameId;
-use crate::picture::{Look, Picture, Placement};
+use crate::picture::{Look, Picture};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle};
 use crate::toggles::{Toggle, Toggles};
@@ -43,6 +43,7 @@ use crate::vector;
 
 mod backdrops;
 mod marks;
+mod masks;
 mod names;
 
 use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, color_behind, letter_color};
@@ -898,6 +899,8 @@ struct Painter<'a> {
 /// Something that is drawn as a whole before it lets through what is behind it.
 struct Group {
     opacity: f32,
+    /// Which parts of it can be seen, if that is not all of it.
+    mask: Option<Mask>,
     /// How many small pictures there were before it.
     emblems: usize,
 }
@@ -950,8 +953,14 @@ impl<'a> Painter<'a> {
         }
         let opacity = style.get_effects().opacity;
         let is_in_line = is_in_line(self.doc, node);
-        // A masked background is an icon cut out of a solid color, which would show as a block.
-        if visible && !has_mask(&style) && !node.is_inline_with_only_block_children() {
+        let is_masked = visible && has_mask(&style);
+        let mask = match is_masked {
+            true => self.mask(node, &style, Edges::new(border_box, layout), clip),
+            false => None,
+        };
+        // Without its mask, an icon that is cut out of a solid color would show as a block.
+        let is_block = is_masked && mask.is_none();
+        if visible && !is_block && !node.is_inline_with_only_block_children() {
             let is_whole = !matches!(Control::of(node), Some(Control::Summary) | None);
             let area = if is_whole {
                 whole_rows(border_box)
@@ -973,7 +982,7 @@ impl<'a> Painter<'a> {
             } else {
                 Cover::All
             };
-            self.start_group(opacity);
+            self.start_group(opacity, mask);
             let edges = Edges::new(area, layout);
             self.backdrop(node, &style, edges, clip, cover);
             self.keep_ink(node, &style, edges);
@@ -981,7 +990,7 @@ impl<'a> Painter<'a> {
             if is_in_line {
                 self.line_around(node, Rect::ZERO, clip);
             }
-            self.start_group(opacity);
+            self.start_group(opacity, None);
         }
         if visible {
             let (doc, entered) = (self.doc, self.entered);
@@ -1329,7 +1338,7 @@ impl<'a> Painter<'a> {
         self.is_label = self.is_label(node);
         self.is_lifted |= self.unfolded.lifts.of(node.id).is_some();
         if !is_in_line(self.doc, node) {
-            self.start_group(opacity);
+            self.start_group(opacity, None);
         }
         self.element(node, origin, clip);
         self.end_groups(groups);
@@ -1337,12 +1346,13 @@ impl<'a> Painter<'a> {
     }
 
     /// Starts to draw something of which only a part can be seen.
-    fn start_group(&mut self, opacity: f32) {
-        if opacity < 1.0 {
+    fn start_group(&mut self, opacity: f32, mask: Option<Mask>) {
+        if opacity < 1.0 || mask.is_some() {
             self.grid.start_group();
             self.opacity *= opacity;
             self.groups.push(Group {
                 opacity,
+                mask,
                 emblems: self.emblems.len(),
             });
         }
@@ -1351,10 +1361,16 @@ impl<'a> Painter<'a> {
     /// Ends all groups except for the first ones.
     fn end_groups(&mut self, first: usize) {
         for group in self.groups.split_off(first).into_iter().rev() {
+            let mask = group.mask.as_ref();
+            let in_mask = |col, row| mask.map_or(1.0, |mask| mask.opacity(col, row));
             for emblem in &mut self.emblems[group.emblems..] {
-                emblem.fade(&self.grid, group.opacity);
+                emblem.fade(&self.grid, |col, row| group.opacity * in_mask(col, row));
             }
-            self.grid.end_group(group.opacity);
+            if let Some((cols, rows)) = mask.and_then(Mask::emblem) {
+                let area = Area { cols, rows };
+                self.emblems.push(Emblem::of_mask(&area, &self.grid));
+            }
+            self.grid.end_group(group.opacity, mask);
         }
         self.opacity = self.groups.iter().map(|group| group.opacity).product();
     }
@@ -1537,7 +1553,7 @@ impl<'a> Painter<'a> {
         if is_part {
             let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
             self.line_around(node, area, clip);
-            self.start_group(opacity);
+            self.start_group(opacity, None);
             self.backdrop(node, &computed, Edges::plain(area), clip, Cover::All);
         }
 
@@ -1892,16 +1908,7 @@ impl<'a> Painter<'a> {
         shown: Rect,
         look: impl Fn((i64, i64)) -> Look,
     ) {
-        let scale_x = picture.width as f64 / whole.width();
-        let scale_y = picture.height as f64 / whole.height();
-        let source = Rect::new(
-            (shown.x0 - whole.x0) * scale_x,
-            (shown.y0 - whole.y0) * scale_y,
-            (shown.x1 - whole.x0) * scale_x,
-            (shown.y1 - whole.y0) * scale_y,
-        );
-        let (cols, rows) = cells(shown);
-        let place = Placement { cols, rows, source };
+        let place = picture.placement(whole, shown, cells);
         picture.draw(&mut self.grid, &place, |col, row| look((col, row)));
     }
 
@@ -2146,7 +2153,7 @@ impl<'a> Painter<'a> {
             }
         }
         for (node, style) in around.into_iter().rev() {
-            self.start_group(style.get_effects().opacity);
+            self.start_group(style.get_effects().opacity, None);
             self.backdrop(node, &style, Edges::plain(area), clip, Cover::Nothing);
         }
     }

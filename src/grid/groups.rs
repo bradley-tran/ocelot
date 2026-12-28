@@ -10,15 +10,115 @@ use rustc_hash::FxHashMap;
 use super::{Grid, Look, MARK, REST, Rgb, Row, Run, blend};
 use crate::cell_font::char_width;
 use crate::colors::{Behind, stay_apart};
-use crate::picture::{blocks_of, two_colors};
+use crate::picture::{BLOCKS, blocks_of, two_colors};
 
 /// From here on, a color leaves nothing of a picture behind it that one could recognize.
 const MOST_OF_PICTURES: f32 = 0.8;
 /// Something that is less opaque than this does not hide the texts behind it.
 const LEAST_THAT_HIDES: f32 = 0.5;
 
+/// Something that is less opaque than this cannot be seen.
+const LEAST_TO_SEE: f32 = 0.02;
+
 /// The rows that something in a group has changed, as they were before that.
 pub(super) type Before = FxHashMap<usize, Row>;
+
+/// How opaque the blocks of a cell are.
+pub type Share = [f32; BLOCKS];
+
+/// Which parts of a group can be seen.
+pub struct Mask {
+    cols: Range<usize>,
+    rows: Range<usize>,
+    /// The cells row by row, or only one for each row in which they are all the same.
+    shares: Vec<Share>,
+    purpose: Purpose,
+}
+
+/// What a mask is there for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Purpose {
+    /// It cuts out the shape of a picture. Texts in front of it are to know this.
+    Shape(Behind),
+    /// It lets something fade.
+    Fade,
+    /// The same for a color with nothing in it. Pages show like this that a list goes on.
+    Hint,
+}
+
+impl Mask {
+    /// Nothing if all of it is hidden.
+    pub fn new(
+        cols: Range<usize>,
+        rows: Range<usize>,
+        shares: Vec<Share>,
+        purpose: Purpose,
+    ) -> Option<Self> {
+        let is_seen = |share: &Share| mean_of(*share) >= LEAST_TO_SEE;
+        shares.iter().any(is_seen).then_some(Self {
+            cols,
+            rows,
+            shares,
+            purpose,
+        })
+    }
+
+    /// Where it leaves a small picture.
+    pub fn emblem(&self) -> Option<(Range<usize>, Range<usize>)> {
+        let is_emblem = self.purpose == Purpose::Shape(Behind::Emblem);
+        is_emblem.then(|| (self.cols.clone(), self.rows.clone()))
+    }
+
+    /// How opaque a cell is. What is beside the mask is like the nearest cell in it.
+    pub fn opacity(&self, col: usize, row: usize) -> f32 {
+        mean_of(self.share(col, row).0)
+    }
+
+    /// The same for its blocks, and in which column this can change.
+    fn share(&self, col: usize, row: usize) -> (Share, usize) {
+        let row = row.clamp(self.rows.start, self.rows.end - 1) - self.rows.start;
+        if self.shares.len() == self.rows.len() {
+            return (self.shares[row], usize::MAX);
+        }
+        let col = col.max(self.cols.start);
+        let place = col.min(self.cols.end - 1) - self.cols.start;
+        (self.shares[row * self.cols.len() + place], col + 1)
+    }
+}
+
+/// How much can be seen of a row that has been drawn.
+#[derive(Clone, Copy)]
+pub(super) struct Sight<'a> {
+    opacity: f32,
+    mask: Option<(&'a Mask, usize)>,
+}
+
+impl Sight<'_> {
+    pub fn even(opacity: f32) -> Self {
+        Self {
+            opacity,
+            mask: None,
+        }
+    }
+
+    /// What can be seen of a cell, and in which column this can change.
+    fn at(&self, col: usize) -> (Share, usize) {
+        match self.mask {
+            Some((mask, row)) => {
+                let (share, end) = mask.share(col, row);
+                (share.map(|share| share * self.opacity), end)
+            }
+            None => ([self.opacity; BLOCKS], usize::MAX),
+        }
+    }
+}
+
+fn mean_of(share: Share) -> f32 {
+    if share.iter().all(|other| *other == share[0]) {
+        return share[0];
+    }
+    share.iter().sum::<f32>() / share.len() as f32
+}
 
 impl Grid {
     /// Makes everything that is drawn until [`Self::end_group`] belong together.
@@ -27,10 +127,11 @@ impl Grid {
     }
 
     /// Mixes what has been drawn since the start of the group with what was there before. `opacity` is how much
-    /// can be seen of the group.
-    pub fn end_group(&mut self, opacity: f32) {
+    /// can be seen of those parts of the group that the mask does not hide.
+    pub fn end_group(&mut self, opacity: f32, mask: Option<&Mask>) {
         for (index, before) in self.groups.pop().unwrap_or_default() {
-            self.rows[index].let_through(&before, opacity, self.blank);
+            let mask = mask.map(|mask| (mask, index));
+            self.rows[index].let_through(&before, Sight { opacity, mask }, self.blank);
             if let Some(outer) = self.groups.last_mut() {
                 outer.entry(index).or_insert(before);
             }
@@ -38,7 +139,7 @@ impl Grid {
     }
 
     /// The colors of the blocks that a cell without text consists of.
-    pub fn blocks(&self, col: i64, row: i64) -> Option<[[f32; 3]; 6]> {
+    pub fn blocks(&self, col: i64, row: i64) -> Option<[[f32; 3]; BLOCKS]> {
         let (col, row) = self.index(col, row)?;
         let row = &self.rows[row];
         let style = row.look(col).unwrap_or(&self.blank);
@@ -86,9 +187,9 @@ impl<'a> Seen<'a> {
         }
     }
 
-    fn blocks(&self) -> [[f32; 3]; 6] {
+    fn blocks(&self) -> [[f32; 3]; BLOCKS] {
         let colors = [self.look.style.fg, self.look.style.bg];
-        blocks_of(self.pattern, colors).unwrap_or([colors[1].map(f32::from); 6])
+        blocks_of(self.pattern, colors).unwrap_or([colors[1].map(f32::from); BLOCKS])
     }
 
     /// The color of the cell without its text.
@@ -103,10 +204,11 @@ impl<'a> Seen<'a> {
         })
     }
 
-    /// What the cell shows if this is as opaque as `opacity` says, and what is under it.
-    fn over(&self, under: &Self, opacity: f32) -> (char, Look) {
+    /// What the cell shows if this is as opaque as `share` says, and what is under it.
+    fn over(&self, under: &Self, share: Share) -> (char, Look) {
+        let opacity = mean_of(share);
         let mut look = *self.look;
-        if look.frame.is_some() {
+        if look.frame.is_some() || opacity >= 1.0 {
             return (self.pattern, look);
         }
         let mix = |color, under| mix(color, under, opacity);
@@ -131,6 +233,19 @@ impl<'a> Seen<'a> {
             }
             return (' ', look);
         }
+        if opacity < LEAST_TO_SEE && below.piece.is_none() {
+            return (under.pattern, self.tint(under, 0.0));
+        }
+        let is_even = share
+            .iter()
+            .all(|share| (share - opacity).abs() < LEAST_TO_SEE);
+        if !is_even {
+            if opacity <= LEAST_THAT_HIDES {
+                look.action = look.action.or(below.action);
+                look.image = look.image.or(below.image);
+            }
+            return (self.mix_blocks(under, share, &mut look), look);
+        }
         match (self.pattern, under.pattern) {
             (' ', pattern) if below.piece.is_none() && opacity <= LEAST_THAT_HIDES => {
                 (pattern, self.tint(under, opacity))
@@ -150,18 +265,22 @@ impl<'a> Seen<'a> {
                 style.bg = mix(style.bg, under.mean());
                 (' ', look)
             }
-            _ => {
-                let (over, below) = (self.blocks(), under.blocks());
-                let blocks = std::array::from_fn(|block| {
-                    std::array::from_fn(|part| {
-                        over[block][part] * opacity + below[block][part] * (1.0 - opacity)
-                    })
-                });
-                let pattern;
-                (pattern, style.fg, style.bg) = two_colors(&blocks);
-                (pattern, look)
-            }
+            _ => (self.mix_blocks(under, share, &mut look), look),
         }
+    }
+
+    /// Gives a cell the two colors that come closest to those of its blocks, and tells the pattern for it.
+    fn mix_blocks(&self, under: &Self, share: Share, look: &mut Look) -> char {
+        let (over, below) = (self.blocks(), under.blocks());
+        let blocks = std::array::from_fn(|block| {
+            let share = share[block];
+            std::array::from_fn(|part| {
+                over[block][part] * share + below[block][part] * (1.0 - share)
+            })
+        });
+        let pattern;
+        (pattern, look.style.fg, look.style.bg) = two_colors(&blocks);
+        pattern
     }
 
     /// What is under this, which does not hide it.
@@ -171,7 +290,7 @@ impl<'a> Seen<'a> {
         look.tint([r, g, b, opacity]);
         look.action = self.look.action.or(look.action);
         look.image = self.look.image.or(look.image);
-        if look.behind == Behind::Color {
+        if look.behind == Behind::Color && opacity >= LEAST_TO_SEE {
             look.behind = self.look.behind;
         }
         look
@@ -179,19 +298,24 @@ impl<'a> Seen<'a> {
 }
 
 impl Row {
-    /// Lets through what was in the row before something was drawn there that is only as opaque as `opacity`
-    /// says.
-    pub(super) fn let_through(&mut self, before: &Self, opacity: f32, blank: Look) {
+    /// Lets through what was in the row before something was drawn there of which only a part can be seen.
+    pub(super) fn let_through(&mut self, before: &Self, sight: Sight, blank: Look) {
         let runs = std::mem::take(&mut self.runs);
         let end = self.end(&runs).max(before.end(&before.runs));
         // If there were words both behind it and in front of that, nobody could read any of them.
-        let mut shows_texts = opacity <= LEAST_THAT_HIDES;
+        let mut has_words = false;
         both(&runs, &before.runs, end, &blank, |cols, look, below| {
             let is_new = look.piece.is_some() && look.piece != below.piece;
             let letters = &self.letters[cols.start.min(self.letters.len())..];
             let mut letters = letters.iter().take(cols.len());
-            shows_texts &= !is_new || letters.all(|letter| *letter == REST || *letter == ' ');
+            has_words |= is_new && letters.any(|letter| *letter != REST && *letter != ' ');
         });
+        let purpose = sight.mask.map(|(mask, _)| mask.purpose);
+        let shows_text = |share| {
+            let opacity = mean_of(share);
+            let is_clear = opacity <= LEAST_THAT_HIDES || purpose == Some(Purpose::Hint);
+            opacity < LEAST_TO_SEE || (is_clear && !has_words)
+        };
         // The right half of a wide letter only comes with the left one.
         let mut rest = None;
         both(&runs, &before.runs, end, &blank, |cols, look, below| {
@@ -202,15 +326,22 @@ impl Row {
                 return self.add_run(cols, blank, *look);
             }
             // A wide letter is gone as a whole when something covers one half of it.
-            let is_open = |look: &Look, letter: char| {
+            let is_open = |look: &Look, letter: char, share: Share| {
                 let is_gone = letter == ' ' && look.piece == below.piece;
-                (look.piece.is_none() || is_gone) && look.frame.is_none() && letter != MARK
+                let is_open = (look.piece.is_none() || is_gone) && look.frame.is_none();
+                is_open && letter != MARK && shows_text(share)
             };
-            let mut last: Option<([Seen<'_>; 2], (char, Look))> = None;
+            // Neighbors often look the same.
+            let mut last: Option<(_, (char, Look))> = None;
             let mut col = cols.start;
             while col < cols.end {
                 // There are only spaces after the letters.
-                let next = if col < known { col + 1 } else { cols.end };
+                let (share, end) = sight.at(col);
+                let next = if col < known {
+                    col + 1
+                } else {
+                    cols.end.min(end)
+                };
                 let (letter, letter_below) = (self.letter(col), before.letter(col));
                 let seen = Seen::of(letter, look);
                 let under = Seen::of(letter_below, below);
@@ -219,27 +350,38 @@ impl Row {
                     letter if char_width(letter) > 1 => {
                         let next = runs.partition_point(|run| run.end as usize <= col + 1);
                         let next = runs.get(next).map_or(&blank, |run| &run.look);
-                        is_open(next, self.letter(col + 1))
+                        is_open(next, self.letter(col + 1), sight.at(col + 1).0)
                     }
                     _ => true,
                 };
                 let is_new = look.piece.is_none() || letter != letter_below;
-                let is_open = is_open(look, letter) && is_new;
-                if shows_texts && is_open && below.piece.is_some() && is_whole {
+                let is_open = is_open(look, letter, share) && is_new;
+                if is_open && below.piece.is_some() && is_whole {
                     self.set_letter(col, letter_below);
                     for (_, mark) in before.marks(col) {
                         self.add_mark(col, *mark);
                     }
                     rest = Some(col + 1);
-                    self.add_run(col..next, blank, seen.tint(&under, opacity));
+                    let mut mixed = seen.tint(&under, mean_of(share));
+                    if purpose == Some(Purpose::Hint) {
+                        let full = [below.style.fg, below.style.bg];
+                        mixed.style.fg = stay_apart(full, [mixed.style.fg, mixed.style.bg]);
+                    }
+                    self.add_run(col..next, blank, mixed);
                     col = next;
                     continue;
                 }
-                let both = [seen, under];
-                let (pattern, mixed) = match last {
+                let both = ([seen, under], share);
+                let (pattern, mut mixed) = match last {
                     Some((same, mixed)) if same == both => mixed,
-                    _ => last.insert((both, seen.over(&under, opacity))).1,
+                    _ => last.insert((both, seen.over(&under, share))).1,
                 };
+                if let Some(Purpose::Shape(shape)) = purpose
+                    && mean_of(share) >= LEAST_TO_SEE
+                    && matches!(mixed.behind, Behind::Color | Behind::Shades)
+                {
+                    mixed.behind = shape;
+                }
                 if look.piece.is_none() && letter != MARK {
                     self.set_letter(col, pattern);
                 }

@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use blitz_dom::node::{ImageData, SvgImageData};
+use blitz_dom::node::{ImageData, ImageResourceData, SvgImageData};
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node};
 use kurbo::{Point, Rect, Size, Vec2};
 use rustc_hash::FxHashMap;
@@ -15,7 +15,9 @@ use style::values::computed::{BackgroundClip, Image};
 use style::values::specified::background::BackgroundOrigin;
 use taffy::Layout;
 
-use super::{Area, Painter, background_color, border_box, cells, filled_cells, is_page, srgb};
+use super::{
+    Area, Painter, background_color, border_box, cells, filled_cells, is_page, place_of, srgb,
+};
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::colors::stand_out;
 use crate::dom::{shown_around, tag};
@@ -25,14 +27,14 @@ use crate::picture::{Look, Picture};
 
 /// How many cells of a page can have colors of their own from gradients and pictures. In what is drawn after
 /// that, all cells of a row have the same, which takes much less memory.
-const MOST_SHADES: usize = 200_000;
+pub(super) const MOST_SHADES: usize = 200_000;
 /// How much memory drawn vector pictures can take before they are drawn again when they are needed, in bytes.
 const MOST_DRAWN: usize = 64 << 20;
 /// Pictures smaller than this would only be a smudge.
 const SMALLEST_PHOTO: Size = Size::new(3.0 * CELL_W, 2.0 * CELL_H);
-const SMALLEST_ICON: Size = Size::new(5.0 * CELL_W, 3.0 * CELL_H);
+pub(super) const SMALLEST_ICON: Size = Size::new(5.0 * CELL_W, 3.0 * CELL_H);
 /// In one that is less high, nobody can read the words of a logo.
-const LARGEST_EMBLEM: f64 = 4.0 * CELL_H;
+pub(super) const LARGEST_EMBLEM: f64 = 4.0 * CELL_H;
 /// Borders thinner than this do not count, because they are not drawn. The same goes for lines.
 const THIN: Size = Size::new(CELL_W / 2.0, CELL_H / 2.0);
 
@@ -47,7 +49,7 @@ pub(super) enum Cover {
 /// The edges of a box that a background can end at.
 #[derive(Clone, Copy)]
 pub(super) struct Edges {
-    border: Rect,
+    pub border: Rect,
     padding: Rect,
     content: Rect,
 }
@@ -70,6 +72,24 @@ impl Edges {
             border,
             padding,
             content: within(padding, layout.padding),
+        }
+    }
+
+    /// Where something ends.
+    pub fn clip(&self, clip: BackgroundClip) -> Rect {
+        match clip {
+            BackgroundClip::PaddingBox => self.padding,
+            BackgroundClip::ContentBox => self.content,
+            _ => self.border,
+        }
+    }
+
+    /// What the size and place of something depend on.
+    pub fn origin(&self, origin: BackgroundOrigin) -> Rect {
+        match origin {
+            BackgroundOrigin::BorderBox => self.border,
+            BackgroundOrigin::PaddingBox => self.padding,
+            BackgroundOrigin::ContentBox => self.content,
         }
     }
 
@@ -104,24 +124,24 @@ impl Shell {
     }
 }
 
-/// A gradient or picture that an element has behind it.
-struct Part<'a, 's> {
-    image: &'s Image,
+/// A gradient or picture that an element has behind it, or that is a part of its mask.
+pub(super) struct Part<'a, 's> {
+    pub image: &'s Image,
     /// How many of its pixels are beside each other in one of the page.
-    density: f64,
+    pub density: f64,
     /// Nothing until it has arrived.
-    picture: Option<&'a ImageData>,
-    placing: Placing<'s>,
+    pub picture: Option<&'a ImageData>,
+    pub placing: Placing<'s>,
     /// What its size and place depend on.
-    area: Rect,
+    pub area: Rect,
     /// Where it can be seen.
-    shown: Rect,
+    pub shown: Rect,
     /// Whether it stays where it is in the window.
-    is_fixed: bool,
+    pub is_fixed: bool,
 }
 
 impl Part<'_, '_> {
-    fn is_gradient(&self) -> bool {
+    pub fn is_gradient(&self) -> bool {
         matches!(self.image, Image::Gradient(_))
     }
 }
@@ -157,10 +177,27 @@ pub(super) struct Emblem {
 }
 
 impl Emblem {
+    /// The shape that a mask cuts out of the group that is about to end.
+    pub fn of_mask(area: &Area, grid: &Grid) -> Self {
+        let places = area
+            .rows
+            .clone()
+            .flat_map(|row| area.cols.clone().map(move |col| (col, row)));
+        let cells = places.map(|(col, row)| ((col, row), grid.background_before(col, row)));
+        Self {
+            place: place_of(area),
+            cells: cells.collect(),
+        }
+    }
+
     /// Mixes these colors with what is behind the group that they are in, which is about to end.
-    pub fn fade(&mut self, grid: &Grid, opacity: f32) {
+    pub fn fade(&mut self, grid: &Grid, opacity: impl Fn(usize, usize) -> f32) {
         for ((col, row), color) in &mut self.cells {
-            *color = mix(*color, grid.background_before(*col, *row), opacity);
+            *color = mix(
+                *color,
+                grid.background_before(*col, *row),
+                opacity(*col, *row),
+            );
         }
     }
 }
@@ -268,7 +305,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Makes a part ready to be drawn in an area. Nothing if there is nothing to see, or not yet.
-    fn layer(
+    pub(super) fn layer(
         &mut self,
         part: &Part<'a, '_>,
         area: Rect,
@@ -497,30 +534,14 @@ fn parts<'a, 's>(
     let background = style.get_background();
     let images = background.background_image.0.iter().enumerate().rev();
     images.filter_map(move |(index, image)| {
-        /// Shorter lists are repeated.
-        fn of<T>(list: &[T], index: usize) -> &T {
-            &list[index % list.len()]
-        }
         let clip = of(&background.background_clip.0, index);
         if *image == Image::None || (*clip == BackgroundClip::Text) != is_in_text {
             return None;
         }
         let (image, density) = chosen(image);
-        let loaded = node.element_data()?.background_images.get(index);
-        let loaded = loaded.and_then(|loaded| Some(&loaded.as_ref()?.image));
         let picture = match image {
             Image::Gradient(_) => Some(&ImageData::None),
-            _ => loaded.filter(|image| !matches!(image, ImageData::None)),
-        };
-        let shown = match clip {
-            BackgroundClip::PaddingBox => edges.padding,
-            BackgroundClip::ContentBox => edges.content,
-            _ => edges.border,
-        };
-        let area = match of(&background.background_origin.0, index) {
-            BackgroundOrigin::BorderBox => edges.border,
-            BackgroundOrigin::PaddingBox => edges.padding,
-            BackgroundOrigin::ContentBox => edges.content,
+            _ => arrived(&node.element_data()?.background_images, index),
         };
         let repeat = of(&background.background_repeat.0, index);
         let placing = Placing {
@@ -537,15 +558,26 @@ fn parts<'a, 's>(
             density,
             picture,
             placing,
-            area,
-            shown,
+            area: edges.origin(*of(&background.background_origin.0, index)),
+            shown: edges.clip(*clip),
             is_fixed: *attachment == ImageLayerAttachment::Fixed,
         })
     })
 }
 
+/// What a list in a style has for a layer. Shorter lists are repeated.
+pub(super) fn of<T>(list: &[T], index: usize) -> &T {
+    &list[index % list.len()]
+}
+
+/// The picture of a layer, if there already is one.
+pub(super) fn arrived(loaded: &[Option<ImageResourceData>], index: usize) -> Option<&ImageData> {
+    let image = &loaded.get(index)?.as_ref()?.image;
+    (!matches!(image, ImageData::None)).then_some(image)
+}
+
 /// The image to show, and how dense its pixels are. Pages can offer several versions of one.
-fn chosen(image: &Image) -> (&Image, f64) {
+pub(super) fn chosen(image: &Image) -> (&Image, f64) {
     if let Image::ImageSet(set) = image
         && let Some(item) = set.items.get(set.selected_index)
     {
@@ -642,7 +674,7 @@ pub(super) fn letter_color(style: &ComputedValues) -> [f32; 4] {
 }
 
 /// The part of the page that is behind a cell.
-fn cell_at(col: i64, row: i64) -> Rect {
+pub(super) fn cell_at(col: i64, row: i64) -> Rect {
     let (x, y) = (col as f64 * CELL_W, row as f64 * CELL_H);
     Rect::new(x, y, x + CELL_W, y + CELL_H)
 }

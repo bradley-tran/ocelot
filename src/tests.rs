@@ -23,6 +23,7 @@ mod containers;
 mod frames;
 mod gradients;
 mod levels;
+mod masks;
 mod media;
 mod opacity;
 mod order;
@@ -1186,6 +1187,10 @@ fn manner(cols: usize) -> page::Manner {
 }
 
 fn load(html: &str, cols: usize) -> Page {
+    load_as(html, manner(cols))
+}
+
+fn load_as(html: &str, manner: page::Manner) -> Page {
     let name = format!(
         "ocelot-test-{}-{:?}.html",
         std::process::id(),
@@ -1199,7 +1204,7 @@ fn load(html: &str, cols: usize) -> Page {
     .unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let url = Url::from_file_path(&path).unwrap();
-    let page = runtime.block_on(page::Loader::forgetful().load(Request::get(url), manner(cols)));
+    let page = runtime.block_on(page::Loader::forgetful().load(Request::get(url), manner));
     std::fs::remove_file(path).unwrap();
     page.unwrap()
 }

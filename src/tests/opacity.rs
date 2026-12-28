@@ -533,4 +533,14 @@ fn videos_in_faint_elements_say_what_they_are() {
     let html = "<div style='opacity: .6'><video width=160 height=80 src=a.mp4></video></div>";
     let text = page(html).to_text();
     assert!(text.contains("Video"), "{text}");
+    // Nothing that is behind them gets in the way.
+    let behind =
+        "<div style='position: absolute; top: 0'>".to_owned() + &"what is below<br>".repeat(5);
+    let html = html.replace(".6", ".4; position: relative");
+    let grid = page(&format!("{behind}</div>{html}"));
+    assert!(
+        grid.to_text().contains("\u{25b6} Video"),
+        "{}",
+        grid.to_text()
+    );
 }

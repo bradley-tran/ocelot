@@ -14,9 +14,9 @@ use crate::colors::Behind;
 use crate::grid::{Grid, Rgb};
 use crate::layer::Color4;
 
-const BLOCK_COLS: usize = 2;
-const BLOCK_ROWS: usize = 3;
-const BLOCKS: usize = BLOCK_COLS * BLOCK_ROWS;
+pub const BLOCK_COLS: usize = 2;
+pub const BLOCK_ROWS: usize = 3;
+pub const BLOCKS: usize = BLOCK_COLS * BLOCK_ROWS;
 /// Pixels read per block in each direction. More would be slow for large photos and look the same.
 const MAX_SAMPLES: usize = 8;
 /// Largest width or height at which a vector image is drawn before it is reduced to blocks.
@@ -119,6 +119,29 @@ impl<'a> Picture<'a> {
             is_multiplied: true,
             has_lines: true,
         })
+    }
+
+    /// Where it goes if it fills the area `whole`, but only a part of that is shown. `cells` tells which columns
+    /// and rows are in an area.
+    pub fn placement(
+        &self,
+        whole: Rect,
+        shown: Rect,
+        cells: impl Fn(Rect) -> (Range<i64>, Range<i64>),
+    ) -> Placement {
+        let across = self.width as f64 / whole.width();
+        let down = self.height as f64 / whole.height();
+        let (cols, rows) = cells(shown);
+        Placement {
+            cols,
+            rows,
+            source: Rect::new(
+                (shown.x0 - whole.x0) * across,
+                (shown.y0 - whole.y0) * down,
+                (shown.x1 - whole.x0) * across,
+                (shown.y1 - whole.y0) * down,
+            ),
+        }
     }
 
     /// How much memory it needs of its own, in bytes.
@@ -238,30 +261,44 @@ impl<'a> Picture<'a> {
         places.map(|(x, y)| line(x, y)).collect()
     }
 
-    /// Draws the picture over what is in the grid. `look` tells what each cell is for.
-    pub fn draw(&self, grid: &mut Grid, place: &Placement, look: impl Fn(i64, i64) -> Look) {
+    /// The colors of the blocks in a cell of its place, if that is in one of the given rows. Red, green and
+    /// blue are already multiplied by alpha.
+    pub fn blocks_in(
+        &self,
+        place: &Placement,
+        rows: Range<i64>,
+    ) -> impl Fn(i64, i64) -> [[f32; 4]; BLOCKS] {
         let all = Blocks::of(place);
-        // Rows outside the grid cost nothing, however tall the picture is.
-        let rows = place.rows.start.max(0)..place.rows.end.min(grid.height() as i64);
+        let (first_col, first_row) = (place.cols.start, place.rows.start);
         let known = (self.has_lines && !rows.is_empty()).then(|| {
             let [start, end] =
-                [rows.start, rows.end].map(|row| (row - place.rows.start) as usize * BLOCK_ROWS);
+                [rows.start, rows.end].map(|row| (row - first_row) as usize * BLOCK_ROWS);
             (start, self.with_lines(&all, start..end))
         });
+        move |col, row| {
+            std::array::from_fn(|block| {
+                let x = (col - first_col) as usize * BLOCK_COLS + block % BLOCK_COLS;
+                let y = (row - first_row) as usize * BLOCK_ROWS + block / BLOCK_COLS;
+                match &known {
+                    Some((first, colors)) => colors[(y - first) * all.cols + x],
+                    None => self.average(all.area(x, y)),
+                }
+            })
+        }
+    }
+
+    /// Draws the picture over what is in the grid. `look` tells what each cell is for.
+    pub fn draw(&self, grid: &mut Grid, place: &Placement, look: impl Fn(i64, i64) -> Look) {
+        // Rows outside the grid cost nothing, however tall the picture is.
+        let rows = place.rows.start.max(0)..place.rows.end.min(grid.height() as i64);
+        let blocks_at = self.blocks_in(place, rows.clone());
         for row in rows {
             for col in place.cols.start.max(0)..place.cols.end.min(grid.cols as i64) {
                 let look = look(col, row);
                 if look == Look::Hidden {
                     continue;
                 }
-                let blocks: [[f32; 4]; BLOCKS] = std::array::from_fn(|block| {
-                    let x = (col - place.cols.start) as usize * BLOCK_COLS + block % BLOCK_COLS;
-                    let y = (row - place.rows.start) as usize * BLOCK_ROWS + block / BLOCK_COLS;
-                    match &known {
-                        Some((first, colors)) => colors[(y - first) * all.cols + x],
-                        None => self.average(all.area(x, y)),
-                    }
-                });
+                let blocks = blocks_at(col, row);
                 // Pages put clear pictures over text to make a link of it.
                 if blocks.iter().all(|[.., alpha]| *alpha < LEAST_ALPHA) {
                     continue;

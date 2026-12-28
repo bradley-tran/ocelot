@@ -617,9 +617,13 @@ pub enum MaskMode {
 )]
 #[repr(u8)]
 pub enum MaskComposite {
+    #[parse(aliases = "source-over")]
     Add,
+    #[parse(aliases = "source-out")]
     Subtract,
+    #[parse(aliases = "source-in")]
     Intersect,
+    #[parse(aliases = "xor")]
     Exclude,
 }
 

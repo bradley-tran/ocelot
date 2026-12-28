@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::cell_font::{char_width, is_layout_control, is_private_use};
 use crate::colors::{Behind, is_readable};
 use crate::screen::width;
-use groups::{Before, shines_through};
+use groups::{Before, Sight, shines_through};
 
-pub use groups::mix;
+pub use groups::{Mask, Purpose, Share, mix};
 
 pub type Rgb = [u8; 3];
 
@@ -498,7 +498,7 @@ impl Grid {
             row.clear(cols.clone());
             row.change(cols.clone(), blank, |look| look.cover(color));
             if let Some(before) = before {
-                row.let_through(&before, alpha, blank);
+                row.let_through(&before, Sight::even(alpha), blank);
             }
         }
     }

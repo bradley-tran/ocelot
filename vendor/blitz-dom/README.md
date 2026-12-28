@@ -23,6 +23,8 @@ What is different from the original:
 - A box that is placed in the window, or in another box further out, belongs to the layers (`z-index`) that it is in
   on the page, see `layers_past_parent` in `src/layout/paint_tree.rs`. The original only looks at its own `z-index`,
   and hid many dialogs behind the shade that they are in.
+- `sort_by_tree` in the same file draws such a box in the order of the page. The original draws it over everything with
+  the same `z-index` in the same part of the page, so the background of a search form hid the buttons beside it.
 - `ImageHandler::parse` in `src/net.rs` turns photos the way that the camera has noted. The original
   showed many photos from phones sideways.
 - `overflow_to_pass_on` in `src/resolve.rs` leaves out what a box cuts off when it works out how large the
@@ -161,6 +163,7 @@ copy with the same changes, unless it does this itself. These tests fail without
 `missing_pictures_have_their_description`, `descriptions_come_and_go_in_every_kind_of_box`,
 `content_appears_where_its_slot_is`, `content_moves_between_slots`, `articles_can_be_made_of_components`,
 `boxes_with_a_layer_are_above_others`, `boxes_are_in_front_of_what_they_are_in`,
+`placed_boxes_are_in_the_order_of_the_page`,
 `texts_of_styles_can_be_anywhere_in_a_line`, `texts_can_stand_for_a_picture`,
 `boxes_without_a_text_are_level_with_the_text_beside_them`, `pictures_are_level_with_other_boxes`,
 `pictures_are_level_with_the_text_around_those_without_a_size`,

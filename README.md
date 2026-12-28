@@ -522,8 +522,13 @@ the link that the picture belongs to. Ocelot leaves the description out if the s
 anyway, such as the title of an article, and if it blocks the picture as an ad. With `i` you can still try to
 open such a picture, for example if its server works again later.
 
-The pictures and color gradients that pages have behind their text are not shown. The colors of a text are chosen for
-what is behind it though, so Ocelot makes a text black or white where it could not be read otherwise. If a text is
+The color gradients that pages have behind their headers, buttons and cards are drawn, each cell with the mean of the
+colors in it. Titles whose letters are colored by a gradient have a color for each letter. Lines and borders made of a
+gradient are left out, like all others, and fine patterns become a single color. If a page has more than 200,000 cells
+with gradients, the later ones only change from row to row.
+
+The pictures that pages have behind their text are not shown. The colors of a text are chosen for what is behind it
+though, so Ocelot makes a text black or white where it could not be read otherwise. If a text is
 on a picture that is shown, the picture gets a little darker or lighter behind it. What a page hides on purpose, such as
 white text in a white box, stays hidden.
 

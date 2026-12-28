@@ -19,6 +19,7 @@ mod fit;
 mod fixes;
 mod forms;
 mod formulas;
+mod gradient;
 mod grid;
 mod hiding;
 mod html;

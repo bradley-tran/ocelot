@@ -274,12 +274,16 @@ impl Painter<'_> {
         // A box with only two cells has an empty one behind the mark.
         let gap = if area.cols.len() == 2 { 0 } else { 1 };
         let background = |col: usize| self.grid.background(col as i64, row as i64);
-        let is_free = |col: usize, beside| self.grid.is_free(col, row, background(beside));
+        let is_free = |col, beside| self.grid.is_free(col, row, beside);
         // One cell stays free between the name and what is behind it.
-        let right = (after..end).take_while(|col| is_free(*col, after)).count();
+        let right = (after..end)
+            .take_while(|col| is_free(*col, after.max(col - 1)))
+            .count();
         let right = right - usize::from(after + right < end && right > 0);
         let left = (0..start).rev();
-        let left = left.take_while(|col| is_free(*col, start - 1)).count();
+        let left = left
+            .take_while(|col| is_free(*col, (start - 1).min(col + 1)))
+            .count();
         let left = left - usize::from(left < start && left > 0);
         let fits = |room: usize| room >= width(name).min(SHORTEST_NAME);
         let (from, room) = match (right.saturating_sub(gap), left.saturating_sub(1)) {

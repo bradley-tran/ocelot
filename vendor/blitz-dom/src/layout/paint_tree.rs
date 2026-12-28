@@ -10,7 +10,7 @@
 
 use blitz_traits::node_id::NodeId;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::range::Range;
 use stylo_taffy::CopyStyleGetters;
 use thin_vec::ThinVec;
@@ -334,6 +334,8 @@ impl BaseDocument {
             let keyed_base = self.scratch.keyed_children.len();
 
             for (index, &child_id) in children.iter().enumerate() {
+                let starts = (self.scratch.keyed_children.len(), entries.len());
+                let first_hoisted = next_hoisted;
                 if owned_here(self, child_id) {
                     let is_sc_root = self.nodes[child_id].is_stacking_context_root(is_flex_or_grid);
                     let first_entry = entries.len();
@@ -393,6 +395,12 @@ impl BaseDocument {
                         &mut entries,
                     );
                     next_hoisted += 1;
+                }
+                // Changed for Ocelot: they are not always behind the other boxes in the same child.
+                let hoisted = &hoisted_past_parent[first_hoisted..next_hoisted];
+                if !hoisted.is_empty() {
+                    let hoisted = hoisted.iter().map(|(_, _, id)| *id).collect();
+                    self.sort_by_tree(child_id, node_id, &hoisted, starts, &mut entries);
                 }
             }
             for (_, layers, hoisted_id) in &hoisted_past_parent[next_hoisted..] {
@@ -476,6 +484,62 @@ impl BaseDocument {
         }
     }
 
+    /// Added for Ocelot: brings the boxes that have been listed for a layout child, from the given positions on,
+    /// in the order of the page. Boxes hoisted to `containing_block` are where the outermost layer is that they
+    /// are in.
+    fn sort_by_tree(
+        &mut self,
+        child: NodeId,
+        containing_block: NodeId,
+        hoisted: &HashSet<NodeId>,
+        (keyed, entry): (usize, usize),
+        entries: &mut [HoistedPaintChild],
+    ) {
+        let mut places = HashMap::new();
+        let mut key = |id: NodeId| {
+            let is_hoisted = hoisted.contains(&id);
+            let node = &self.nodes[id];
+            let is_on_top = is_hoisted && node.element_state().intersects(ON_TOP);
+            let layer = match is_hoisted {
+                true => self.boxes_past_parent(containing_block, id).pop(),
+                false => None,
+            };
+            let place = self.place_in(child, layer.unwrap_or(id), &mut places);
+            (is_on_top, place)
+        };
+        let mut listed = self.scratch.keyed_children[keyed..].to_vec();
+        listed.sort_by_cached_key(|(_, id)| key(*id));
+        entries[entry..].sort_by_cached_key(|entry| key(entry.node_id));
+        self.scratch.keyed_children[keyed..].copy_from_slice(&listed);
+    }
+
+    /// Added for Ocelot: where a box is in another one, as the position in each box around it. `places` has the
+    /// positions that are known already.
+    fn place_in(
+        &self,
+        outer: NodeId,
+        id: NodeId,
+        places: &mut HashMap<NodeId, usize>,
+    ) -> Vec<usize> {
+        let mut place = Vec::new();
+        let mut current = id;
+        while current != outer
+            && let Some(parent) = self.nodes.get(current).and_then(|it| it.layout_parent.get())
+        {
+            if !places.contains_key(&current)
+                && let Some(parent) = self.nodes.get(parent)
+            {
+                let children = parent.layout_children.borrow();
+                let children = children.iter().flatten().enumerate();
+                places.extend(children.map(|(index, id)| (*id, index)));
+            }
+            place.push(places.get(&current).copied().unwrap_or(usize::MAX));
+            current = parent;
+        }
+        place.reverse();
+        place
+    }
+
     /// Added for Ocelot: the layers that a box is in, starting with the outermost one. Those between it and
     /// its containing block belong to other boxes, such as the shade that a dialog is in. The box is in front
     /// of these, and only as far in front of the rest of the page as they are.
@@ -485,7 +549,21 @@ impl BaseDocument {
         id: NodeId,
         contexts: &mut HashMap<NodeId, usize>,
     ) -> Vec<Layer> {
-        let mut layers = Vec::new();
+        let boxes = self.boxes_past_parent(containing_block, id);
+        let layers = boxes.into_iter().map(|id| {
+            // The first box that is in it says where it is on the page.
+            let next = contexts.len();
+            let place = *contexts.entry(id).or_insert(next);
+            (self.nodes[id].z_index(), place)
+        });
+        let mut layers: Vec<_> = layers.collect();
+        layers.reverse();
+        layers
+    }
+
+    /// Added for Ocelot: the box itself and those around it that these layers belong to.
+    fn boxes_past_parent(&self, containing_block: NodeId, id: NodeId) -> Vec<NodeId> {
+        let mut boxes = Vec::new();
         let mut current = Some(id);
         while let Some(node) = current
             .filter(|id| *id != containing_block)
@@ -502,17 +580,13 @@ impl BaseDocument {
                 )
             });
             if node.id == id || node.is_stacking_context_root(is_item) {
-                // The first box that is in it says where it is on the page.
-                let next = contexts.len();
-                let place = *contexts.entry(node.id).or_insert(next);
-                layers.push((node.z_index(), place));
+                boxes.push(node.id);
             }
             if is_on_top {
                 break;
             }
         }
-        layers.reverse();
-        layers
+        boxes
     }
 }
 

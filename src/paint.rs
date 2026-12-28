@@ -20,8 +20,7 @@ use style::computed_values::{
 };
 use style::properties::ComputedValues;
 use style::values::computed::{
-    BackgroundClip, ClipRectOrAuto, Image, LengthOrAuto, Overflow, TextDecorationLine,
-    font::FontStyle,
+    ClipRectOrAuto, LengthOrAuto, Overflow, TextDecorationLine, font::FontStyle,
 };
 use style::values::specified::box_::{AlignmentBaseline, DisplayOutside};
 use style::values::specified::text::TextAlignKeyword;
@@ -42,8 +41,12 @@ use crate::toggles::{Toggle, Toggles};
 use crate::unfold::{Unfolded, place};
 use crate::vector;
 
+mod backdrops;
 mod marks;
 mod names;
+
+use backdrops::{Cover, Edges, Ink, Shell, color_behind, letter_color, misses_picture};
+pub use backdrops::{has_mask, has_picture};
 
 pub const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
@@ -454,6 +457,9 @@ pub fn paint(
         scripted,
         unfolded,
         grid: Grid::new(ground.cols, 0, ground.color),
+        canvas: None,
+        shades: 0,
+        inks: FxHashMap::default(),
         openings: Vec::new(),
         markers: Vec::new(),
         actions: Vec::new(),
@@ -471,6 +477,8 @@ pub fn paint(
         rows: Vec::new(),
         is_label: false,
         is_lifted: false,
+        opacity: 1.0,
+        shell: None,
         piece: Piece::default(),
         pieces: 0,
     };
@@ -478,9 +486,7 @@ pub fn paint(
         let rows = (drawn_height(doc, &unfolded.lifts) / CELL_H)
             .ceil()
             .clamp(0.0, MAX_ROWS) as usize;
-        let color =
-            canvas_color(doc, root).map_or(ground.color, |color| blend(color, ground.color));
-        painter.grid = Grid::new(ground.cols, rows, color);
+        painter.canvas(root, ground.cols, rows, ground.color);
         painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, f64::MAX));
         painter.name_media();
         painter.mark_toggles();
@@ -614,10 +620,12 @@ fn look_at(
         }
     }
     let origin = origin_inside(node, place);
-    each_child(doc, lifts, node, |child| {
-        let origin = origin_of_child(doc, lifts, child, node, origin);
-        look_at(doc, lifts, child, origin, inside, see);
-    });
+    for level in [Level::Behind, Level::InFront] {
+        each_child(doc, lifts, node, level, |child| {
+            let origin = origin_of_child(doc, lifts, child, node, origin);
+            look_at(doc, lifts, child, origin, inside, see);
+        });
+    }
 }
 
 /// Where the lines of an element's own text are, measured from the corner of its box.
@@ -677,6 +685,32 @@ fn clip_inside(
     }
 }
 
+/// How far in front something is: its `z-index`, and where it is in the page.
+type Height = (i32, Vec<usize>);
+
+/// How far in front an element is among those that another one contains, if the page has placed it or something
+/// around it. The others are behind those.
+fn height_in(doc: &BaseDocument, node: &Node, outer: &Node) -> Option<Height> {
+    let (mut z_index, mut place) = (None, Vec::new());
+    let mut current = node;
+    while current.id != outer.id {
+        let style = current.primary_styles();
+        if let Some(style) = style.filter(|it| it.get_box().position != Position::Static) {
+            z_index = Some(style.clone_z_index().integer_or(z_index.unwrap_or(0)));
+        }
+        let parent = doc.get_node(current.parent?)?;
+        place.push(if parent.before() == Some(current.id) {
+            0
+        } else {
+            let index = parent.children.iter().position(|id| *id == current.id);
+            index.map_or(usize::MAX, |index| index + 1)
+        });
+        current = parent;
+    }
+    place.reverse();
+    Some((z_index?, place))
+}
+
 /// Whether this is the root element or the body.
 fn is_page(doc: &BaseDocument, node: &Node) -> bool {
     let root = doc.try_root_element().map(|root| root.id);
@@ -689,11 +723,20 @@ fn origin_inside(node: &Node, border_box: Rect) -> Point {
     border_box.origin() - Vec2::new(scroll.x, scroll.y)
 }
 
-/// Goes through what belongs to the drawing of an element, from back to front.
+/// Where something is that belongs to the drawing of an element.
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    /// Between the background of the element and its own text.
+    Behind,
+    InFront,
+}
+
+/// Goes through what belongs to the drawing of an element on one of the levels, from back to front.
 fn each_child<'a>(
     doc: &'a BaseDocument,
     lifts: &Lifts,
     node: &Node,
+    level: Level,
     mut work: impl FnMut(&'a Node),
 ) {
     let is_drawn = |child: &&Node| !lifts.hides(child.id) && !is_faded(doc, child, node);
@@ -703,21 +746,16 @@ fn each_child<'a>(
         }
     };
     let stacking = node.stacking_context.as_deref();
-    let below = stacking
-        .into_iter()
-        .flat_map(|s| s.neg_z_hoisted_children());
-    let above = stacking
-        .into_iter()
-        .flat_map(|s| s.pos_z_hoisted_children());
-    for child in below {
-        work(child.node_id);
+    if level == Level::Behind {
+        let below = stacking.map(|it| it.neg_z_hoisted_children());
+        below.into_iter().flatten().for_each(|it| work(it.node_id));
+        return;
     }
     for id in node.paint_children.borrow().iter().flatten() {
         work(*id);
     }
-    for child in above {
-        work(child.node_id);
-    }
+    let above = stacking.map(|it| it.pos_z_hoisted_children());
+    above.into_iter().flatten().for_each(|it| work(it.node_id));
 }
 
 /// Whether something between an element and the one that draws it is see-through. What the page has placed
@@ -756,26 +794,18 @@ fn origin_of_child(
     origin + Vec2::new(0.0, lifts.of(node.id).unwrap_or(0.0))
 }
 
-/// The page background comes from the root element, or from the body if the root has none.
-fn canvas_color(doc: &BaseDocument, root: &Node) -> Option<[f32; 4]> {
-    let body = root
-        .children
-        .iter()
-        .filter_map(|id| doc.get_node(*id))
-        .find(|node| tag(node) == "body");
-    [Some(root), body]
-        .into_iter()
-        .flatten()
-        .filter_map(|node| Some(background_color(&**node.primary_styles()?)))
-        .find(|color| color[3] > 0.0)
-}
-
 struct Painter<'a> {
     doc: &'a BaseDocument,
     entered: &'a Entered,
     scripted: Option<Scripted<'a>>,
     unfolded: &'a Unfolded,
     grid: Grid,
+    /// The element whose background is behind the whole page.
+    canvas: Option<NodeId>,
+    /// How many cells have a color of their own from a gradient.
+    shades: usize,
+    /// The backgrounds that are only shown in the letters in front of them.
+    inks: FxHashMap<NodeId, Ink>,
     openings: Vec<Opening>,
     /// List markers waiting for the first line of text in their item, which sets their row.
     markers: Vec<ListMarker>,
@@ -804,6 +834,10 @@ struct Painter<'a> {
     is_label: bool,
     /// Whether it is in a box that is drawn where the user is.
     is_lifted: bool,
+    /// How much can be seen of what is around the element that is being drawn.
+    opacity: f32,
+    /// The control or the box with a gradient that is around it.
+    shell: Option<Shell>,
     /// What the text that is being drawn belongs to.
     piece: Piece,
     /// How many pieces of text there are.
@@ -858,23 +892,32 @@ impl<'a> Painter<'a> {
         }
         // A masked background is an icon cut out of a solid color, which would show as a block.
         if visible && !has_mask(&style) && !node.is_inline_with_only_block_children() {
-            let area = match Control::of(node) {
-                Some(Control::Summary) | None => border_box,
-                Some(_) => whole_rows(border_box),
+            let is_whole = !matches!(Control::of(node), Some(Control::Summary) | None);
+            let area = if is_whole {
+                whole_rows(border_box)
+            } else {
+                self.shell
+                    .as_ref()
+                    .and_then(|shell| shell.filled_by(border_box))
+                    .unwrap_or(border_box)
             };
-            let (area, color) = (area.intersect(clip), color_behind(&style));
+            if is_whole || has_picture(&style) {
+                self.shell = Some(Shell {
+                    place: border_box,
+                    area,
+                });
+            }
             let is_in_line = style.clone_display().outside() == DisplayOutside::Inline
                 && style.get_box().position == Position::Static;
-            if is_in_line {
-                self.line_around(node, area);
-                // It can reach a bit into the next line, but is never meant to cover that.
-                self.color(area, color);
+            let cover = if is_in_line {
+                self.line_around(node, area, clip);
+                Cover::Nothing
             } else {
-                self.fill(area, color);
-            }
-            if has_picture(&style) && !is_page(self.doc, node) {
-                self.miss_picture(area);
-            }
+                Cover::All
+            };
+            let edges = Edges::new(area, layout);
+            self.backdrop(node, &style, edges, clip, cover);
+            self.keep_ink(node, &style, edges);
         }
         if visible {
             let (doc, entered) = (self.doc, self.entered);
@@ -889,6 +932,7 @@ impl<'a> Painter<'a> {
                 (layout.border.left + layout.padding.left).into(),
                 (layout.border.top + layout.padding.top).into(),
             );
+        self.children(node, Level::Behind, scrolled, clip);
 
         if visible {
             let seen = border_box.intersect(clip);
@@ -945,16 +989,19 @@ impl<'a> Painter<'a> {
             });
         }
 
-        if node.flags.is_inline_root()
-            && let Some(text) = &element.inline_layout_data
-        {
+        let inside = element.inline_layout_data.as_deref();
+        let text = inside.filter(|_| node.flags.is_inline_root()).map(|text| {
             let mut start = content + Vec2::new(0.0, text.block_offset.into());
             if self.is_label {
                 start += self.shift_of_label(&text.layout, &text.text, start, clip);
             }
             self.text(&text.layout, &text.text, start, node.id, clip);
+            (text, start)
+        });
+        self.children(node, Level::InFront, scrolled, clip);
+        if let Some((text, start)) = text {
+            self.raise_text(&text.layout, &text.text, start, node, (scrolled, clip));
         }
-        self.children(node, scrolled, clip);
         // An item without text still shows its marker.
         self.draw_markers(waiting, cell_row(content.y));
     }
@@ -1188,21 +1235,24 @@ impl<'a> Painter<'a> {
         })
     }
 
-    /// Draws what belongs to the drawing of an element.
-    fn children(&mut self, node: &Node, origin: Point, clip: Rect) {
+    /// Draws what belongs to the drawing of an element on one of the levels.
+    fn children(&mut self, node: &Node, level: Level, origin: Point, clip: Rect) {
         let lifts = &self.unfolded.lifts;
-        each_child(self.doc, lifts, node, |child| {
+        each_child(self.doc, lifts, node, level, |child| {
             let origin = origin_of_child(self.doc, lifts, child, node, origin);
             self.child(child, origin, clip);
         });
     }
 
     fn child(&mut self, node: &Node, origin: Point, clip: Rect) {
-        let around = (self.is_label, self.is_lifted);
+        let around = (self.is_label, self.is_lifted, self.opacity, self.shell);
         self.is_label = self.is_label(node);
         self.is_lifted |= self.unfolded.lifts.of(node.id).is_some();
+        if let Some(style) = node.primary_styles() {
+            self.opacity *= style.get_effects().opacity;
+        }
         self.element(node, origin, clip);
-        (self.is_label, self.is_lifted) = around;
+        (self.is_label, self.is_lifted, self.opacity, self.shell) = around;
     }
 
     /// Whether an element is a short text that the page has placed freely, or part of one.
@@ -1298,6 +1348,52 @@ impl<'a> Painter<'a> {
         });
     }
 
+    /// Draws the texts of an element again that it has placed in front of the boxes in it, where one of those
+    /// has covered them. They have been drawn with the other texts.
+    fn raise_text(
+        &mut self,
+        layout: &Layout<TextBrush>,
+        text: &str,
+        origin: Point,
+        inline_root: &Node,
+        (box_origin, clip): (Point, Rect),
+    ) {
+        let doc = self.doc;
+        let mut boxes = Vec::new();
+        let lifts = &self.unfolded.lifts;
+        each_child(doc, lifts, inline_root, Level::InFront, |child| {
+            if let Some(height) = height_in(doc, child, inline_root) {
+                let origin = origin_of_child(doc, lifts, child, inline_root, box_origin);
+                boxes.push((height, border_box(child, origin)));
+            }
+        });
+        if boxes.is_empty() {
+            return;
+        }
+        self.start_piece();
+        each_run(layout, text, |goes_on, run, clusters| {
+            let node = doc.get_node(run.style().brush.id);
+            let Some(height) = node.and_then(|node| height_in(doc, node, inline_root)) else {
+                return;
+            };
+            let (left, top) = start_of(run, origin);
+            let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
+            let is_below = |(other, place): &(Height, Rect)| {
+                *other > height && !place.intersect(area).is_zero_area()
+            };
+            let mut cells = columns(clusters, left, top, clip);
+            let row = cell_row(top);
+            let shows = clusters.iter().any(|(text, _)| !text.trim().is_empty());
+            if shows
+                && !boxes.iter().any(is_below)
+                && !cells.any(|(col, _)| self.grid.has_text(col, row))
+            {
+                self.piece.goes_on = goes_on;
+                self.run(run, clusters, origin, inline_root.id, clip);
+            }
+        });
+    }
+
     fn run(
         &mut self,
         run: &GlyphRun<'_, TextBrush>,
@@ -1325,8 +1421,8 @@ impl<'a> Painter<'a> {
 
         if node_id != inline_root {
             let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
-            self.line_around(node, area.intersect(clip));
-            self.fill(area.intersect(clip), color_behind(&computed));
+            self.line_around(node, area, clip);
+            self.backdrop(node, &computed, Edges::plain(area), clip, Cover::All);
         }
 
         self.anchor(node, row);
@@ -1337,7 +1433,20 @@ impl<'a> Painter<'a> {
         style.underline = decoration.contains(TextDecorationLine::UNDERLINE);
         style.strike = decoration.contains(TextDecorationLine::LINE_THROUGH);
 
-        let color = self.text_color(node, &computed);
+        let mut color = letter_color(&computed);
+        // Nothing for an element that has no box of its own, such as one in a line.
+        let mut own_ink = None;
+        let source = self.source_of_ink(node, color).map(|source| source.id);
+        if let Some(source) = source.filter(|id| !self.inks.contains_key(id)) {
+            let style = self.doc.get_node(source).and_then(Node::primary_styles);
+            let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
+            own_ink = style.and_then(|style| Ink::new(&style, Edges::plain(area)));
+        }
+        let has_ink = own_ink.is_some() || source.is_some_and(|id| self.inks.contains_key(&id));
+        if color[3] == 0.0 && !has_ink {
+            // It can be see-through only in browsers that would show a background in it.
+            color = srgb(&computed.clone_color());
+        }
         let is_description = is_described(node);
         // Such as a second copy of a label.
         let is_over_text = color[3] == 0.0
@@ -1346,7 +1455,12 @@ impl<'a> Painter<'a> {
         for (col, mut c) in columns(clusters, left, top, clip) {
             shows |= !c.is_whitespace() && char_width(c) > 0;
             let (behind, under) = self.grid.behind(col, row);
-            if below.replace((behind, under)) != Some((behind, under)) {
+            let ink = source
+                .and_then(|id| self.inks.get(&id))
+                .or(own_ink.as_ref());
+            if let Some(ink) = ink {
+                style.fg = ink.at(col, row, under);
+            } else if below.replace((behind, under)) != Some((behind, under)) {
                 style.fg = blend(color, under);
                 if behind != Behind::Picture
                     && !is_readable(style.fg, under)
@@ -1355,7 +1469,7 @@ impl<'a> Painter<'a> {
                     style.fg = plain_on(under);
                 }
             }
-            if color[3] == 0.0 {
+            if color[3] == 0.0 && !has_ink {
                 // The picture shows what a hidden text is about.
                 if behind == Behind::Picture && char_width(c) == 1 {
                     c = ' ';
@@ -1871,7 +1985,10 @@ impl<'a> Painter<'a> {
 
     fn text_style(&self, computed: &ComputedValues) -> Style {
         let font = computed.get_font();
-        let color = srgb(&computed.clone_color());
+        let color = match letter_color(computed) {
+            [.., 0.0] => srgb(&computed.clone_color()),
+            color => color,
+        };
         Style {
             fg: blend(color, WHITE),
             bg: WHITE,
@@ -1883,18 +2000,16 @@ impl<'a> Painter<'a> {
     }
 
     /// Draws the backgrounds of the inline elements around another one, where that is in their line.
-    fn line_around(&mut self, node: &Node, area: Rect) {
-        let mut colors = Vec::new();
+    fn line_around(&mut self, node: &Node, area: Rect, clip: Rect) {
+        let mut around = Vec::new();
         for node in shown_around(self.doc, node.id) {
             match node.primary_styles() {
-                Some(style) if style.clone_display().is_inline_flow() => {
-                    colors.push(color_behind(&style));
-                }
+                Some(style) if style.clone_display().is_inline_flow() => around.push((node, style)),
                 _ => break,
             }
         }
-        for color in colors.into_iter().rev() {
-            self.color(area, color);
+        for (node, style) in around.into_iter().rev() {
+            self.backdrop(node, &style, Edges::plain(area), clip, Cover::Nothing);
         }
     }
 
@@ -1905,7 +2020,8 @@ impl<'a> Painter<'a> {
         let is_seen = around.find_map(|node| {
             let style = node.primary_styles()?;
             // A see-through text can stand for a picture, but not for the one behind the whole page.
-            if has_picture(&style) && (color[3] > 0.0 || !is_page(self.doc, node)) {
+            let is_missing = misses_picture(&style) && !is_page(self.doc, node);
+            if is_missing || (color[3] > 0.0 && has_picture(&style)) {
                 return Some(true);
             }
             let [r, g, b, alpha] = color_behind(&style);
@@ -1913,22 +2029,6 @@ impl<'a> Painter<'a> {
             (alpha > 0.5).then(|| is_readable(blend(color, background), background))
         });
         is_seen.unwrap_or(false)
-    }
-
-    /// The color of an element's text. Pages can also make it see-through, and show the background of
-    /// an element only where the text in it is.
-    fn text_color(&self, node: &Node, computed: &ComputedValues) -> [f32; 4] {
-        let color = srgb(&computed.clone_color());
-        if color[3] > 0.0 {
-            return color;
-        }
-        let mut around = std::iter::once(node).chain(shown_around(self.doc, node.id));
-        around
-            .find_map(|node| {
-                let style = node.primary_styles()?;
-                is_seen_in_text(&style).then(|| background_color(&style))
-            })
-            .unwrap_or(color)
     }
 
     /// Decorations are not inherited, but an element's decoration also covers the text inside its
@@ -2139,35 +2239,6 @@ pub fn background_color(style: &ComputedValues) -> [f32; 4] {
             .background_color
             .resolve_to_absolute(&style.clone_color()),
     )
-}
-
-/// The color that fills the box of an element.
-fn color_behind(style: &ComputedValues) -> [f32; 4] {
-    if is_seen_in_text(style) {
-        [0.0; 4]
-    } else {
-        background_color(style)
-    }
-}
-
-/// Whether the background of an element is only shown where there are letters in front of it.
-fn is_seen_in_text(style: &ComputedValues) -> bool {
-    let mut parts = style.get_background().background_clip.0.iter();
-    parts.any(|part| *part == BackgroundClip::Text)
-}
-
-/// Whether an element has a picture or a color gradient behind it. Those are not shown.
-pub fn has_picture(style: &ComputedValues) -> bool {
-    is_any(&style.get_background().background_image.0)
-}
-
-/// Whether only parts of an element are shown, in the shape of a picture.
-pub fn has_mask(style: &ComputedValues) -> bool {
-    is_any(&style.get_svg().mask_image.0)
-}
-
-fn is_any(images: &[Image]) -> bool {
-    images.iter().any(|image| !matches!(image, Image::None))
 }
 
 fn clip_overflow(style: &ComputedValues, border_box: Rect, clip: Rect) -> Rect {

@@ -7,7 +7,8 @@ use kurbo::Rect;
 use rustc_hash::FxHashSet;
 use style::properties::ComputedValues;
 
-use super::{Area, Painter, SHORTEST_NAME, cell_col, cell_row, has_mask, has_picture, srgb};
+use super::backdrops::{has_mask, has_picture};
+use super::{Area, Painter, SHORTEST_NAME, cell_col, cell_row, srgb};
 use crate::cell_font::{CELL_H, char_width};
 use crate::colors::readable;
 use crate::dom::{attr, shown_around, shown_inside};
@@ -51,10 +52,9 @@ impl<'a> Painter<'a> {
             } = icon;
             let row = *row;
             let mut cols = icon.area.cols.clone();
-            let background = self.grid.background(cols.start as i64, row as i64);
-            let is_free = |col: usize| {
+            let is_free = |col: usize, beside: usize| {
                 let mut others = icons.iter().enumerate();
-                self.grid.is_free(col, row, background)
+                self.grid.is_free(col, row, beside)
                     && !others.any(|(other, icon)| {
                         other != index && icon.row == row && icon.area.cols.contains(&col)
                     })
@@ -62,8 +62,8 @@ impl<'a> Painter<'a> {
             // Each step checks one more cell, so that a space stays between the name and the rest.
             let widen = |cols: &mut Range<usize>| {
                 while cols.len() < width(name)
-                    && is_free(cols.end)
-                    && (cols.end + 1 == self.grid.cols || is_free(cols.end + 1))
+                    && is_free(cols.end, cols.end - 1)
+                    && (cols.end + 1 == self.grid.cols || is_free(cols.end + 1, cols.end))
                 {
                     cols.end += 1;
                 }
@@ -79,8 +79,8 @@ impl<'a> Painter<'a> {
             }
             while cols.len() < width(name)
                 && cols.start > 0
-                && is_free(cols.start - 1)
-                && (cols.start == 1 || is_free(cols.start - 2))
+                && is_free(cols.start - 1, cols.start)
+                && (cols.start == 1 || is_free(cols.start - 2, cols.start - 1))
             {
                 cols.start -= 1;
             }

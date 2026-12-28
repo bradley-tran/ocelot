@@ -356,7 +356,8 @@ fn dialogs_and_popovers_are_in_front_of_everything() {
     let html = "<header style='position: fixed; inset: 0; z-index: 2147483647; background: #fff'>head</header>
         <section style='position: relative; z-index: 1'><dialog id=it style='z-index: 1'>the dialog</dialog></section>
         <section style='position: relative; z-index: 1'><div popover id=pop style='z-index: 1'>the popover</div>
-        <dialog popover id=both style='background: #fff'>another one</dialog></section>";
+        <dialog popover id=both style='background: #fff'>another one</dialog></section>
+        <footer style='position: relative; z-index: 2147483647; height: 640px; background: #fff'>foot</footer>";
     let ways = [
         ("it.showModal()", "the dialog"),
         ("pop.showPopover()", "the popover"),

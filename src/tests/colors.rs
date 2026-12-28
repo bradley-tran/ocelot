@@ -2,7 +2,6 @@
 
 use super::*;
 
-const GRADIENT: &str = "linear-gradient(red, blue)";
 const CLIP: &str = "-webkit-background-clip: text; color: transparent";
 
 fn short([r, g, b]: [u8; 3]) -> String {
@@ -34,7 +33,8 @@ fn color(html: &str, word: &str) -> String {
 
 #[test]
 fn texts_on_missing_pictures_can_be_read() {
-    for picture in ["url(x.png)", GRADIENT, "none, url(x.png)"] {
+    let clear = "linear-gradient(transparent, transparent), url(x.png)";
+    for picture in ["url(x.png)", "none, url(x.png)", clear] {
         let style = format!("background-image: {picture}; color: #fff");
         for html in [
             format!("<div style='{style}'>word</div>"),
@@ -65,6 +65,30 @@ fn texts_on_missing_pictures_can_be_read() {
         assert_eq!(color(&html("#eee", "#fff"), "word"), "000000 on eeeeee");
         assert_eq!(color(&html("#fff", "#c00"), "word"), "cc0000 on ffffff");
     }
+}
+
+#[test]
+fn gradients_can_be_all_that_is_shown_of_a_picture() {
+    // They make a picture darker for the text on it.
+    let html = |alpha: &str, text: &str| {
+        format!(
+            "<p style='background: linear-gradient(rgb(0 0 0 / {alpha}), rgb(0 0 0 / {alpha})), \
+            url(x.png); color: {text}'>word</p>"
+        )
+    };
+    assert_eq!(color(&html(".5", "#fff"), "word"), "ffffff on 808080");
+    assert_eq!(color(&html(".1", "#fff"), "word"), "000000 on e6e6e6");
+    assert_eq!(color(&html(".8", "#000"), "word"), "ffffff on 333333");
+    // Nothing is missing behind a solid one.
+    let solid = |text: &str| {
+        format!(
+            "<p style='background: linear-gradient(#e00, #e00), url(x.png); color: {text}'>word</p>"
+        )
+    };
+    assert_eq!(color(&solid("#c99"), "word"), "cc9999 on ee0000");
+    assert_eq!(color(&solid("#e00"), "word"), "000000 on ee0000");
+    let hidden = "<p style='background: linear-gradient(red, red); color: transparent'>word</p>";
+    assert_eq!(color(hidden, "word"), "ff0000 on ff0000");
 }
 
 #[test]
@@ -131,6 +155,9 @@ fn pictures_stay_behind_their_texts() {
     // A hidden text says what the picture shows.
     let grid = over("color: transparent");
     assert!(!grid.to_text().contains("word"), "{}", grid.to_text());
+    // But not if its letters have the colors of a gradient.
+    let letters = "background: linear-gradient(red, red) text; color: transparent";
+    assert!(over(letters).to_text().contains("word"));
 }
 
 #[test]
@@ -143,6 +170,7 @@ fn pages_can_hide_texts_by_their_color() {
         "<body style='background: #fff url(x.png)'><p style='background: #fff; color: #fff'>word</p>",
         "<body style='background: url(x.png)'><p style='color: transparent'>word</p>",
         "<html style='background: url(x.png)'><p style='color: transparent'>word</p>",
+        "<html style='background: #fff'><body style='background: url(x.png)'><p style='color: transparent'>word</p>",
     ] {
         assert_eq!(color(html, "word"), "ffffff on ffffff", "{html}");
     }
@@ -163,9 +191,9 @@ fn backgrounds_can_have_the_shape_of_texts() {
         color(&html("background-color: #c00"), "word"),
         "cc0000 on ffffff"
     );
-    let gradient = format!("background-image: {GRADIENT}");
-    assert_eq!(color(&html(&gradient), "word"), "000000 on ffffff");
-    let on_card = format!("<div style='background: #123'>{}</div>", html(&gradient));
+    let picture = "background-image: url(x.png)";
+    assert_eq!(color(&html(picture), "word"), "000000 on ffffff");
+    let on_card = format!("<div style='background: #123'>{}</div>", html(picture));
     assert_eq!(color(&on_card, "word"), "ffffff on 112233");
     let in_line = format!("<p>a <b style='background-color: #c00; {CLIP}'>one <i>word</i></b>");
     assert_eq!(color(&in_line, "word"), "cc0000 on ffffff");
@@ -175,16 +203,16 @@ fn backgrounds_can_have_the_shape_of_texts() {
     // It can be in front of another text.
     let above = format!(
         "<b>10000</b>{}",
-        html(&format!("{gradient}; margin: -16px 0 0"))
+        html(&format!("{picture}; margin: -16px 0 0"))
     );
     assert_eq!(color(&above, "own"), "000000 on ffffff");
     // Browsers without this show the color.
-    let filled = format!("{gradient}; -webkit-text-fill-color: transparent; color: #c00");
+    let filled = format!("{picture}; -webkit-text-fill-color: transparent; color: #c00");
     assert_eq!(color(&html(&filled), "word"), "cc0000 on ffffff");
-    let white = format!("{gradient}; -webkit-text-fill-color: transparent; color: #fff");
+    let white = format!("{picture}; -webkit-text-fill-color: transparent; color: #fff");
     assert_eq!(color(&html(&white), "word"), "000000 on ffffff");
     // Such a text can also be wider than its box.
-    let narrow = format!("{gradient}; width: 24px; white-space: nowrap");
+    let narrow = format!("{picture}; width: 24px; white-space: nowrap");
     assert_eq!(color(&html(&narrow), "word"), "000000 on ffffff");
 }
 

@@ -7,7 +7,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::cell_font::{char_width, is_layout_control, is_private_use};
-use crate::colors::Behind;
+use crate::colors::{Behind, is_readable};
 use crate::screen::width;
 
 pub type Rgb = [u8; 3];
@@ -37,6 +37,30 @@ struct Look {
     behind: Behind,
 }
 
+impl Look {
+    /// Hides everything behind a color.
+    fn cover(&mut self, color: [f32; 4]) {
+        self.style.bg = blend(color, self.style.bg);
+        self.style.underline = false;
+        self.style.strike = false;
+        self.action = None;
+        self.image = None;
+        self.frame = None;
+        self.piece = None;
+        self.behind = Behind::Color;
+    }
+
+    /// Changes the background. Texts keep their color as long as they can be read.
+    fn tint(&mut self, color: [f32; 4]) {
+        let style = &mut self.style;
+        style.bg = blend(color, style.bg);
+        // Pictures consist of both colors of their cells.
+        if self.piece.is_none() || !is_readable(style.fg, style.bg) {
+            style.fg = blend(color, style.fg);
+        }
+    }
+}
+
 /// Text that belongs together, such as a paragraph.
 #[derive(Clone, Copy, PartialEq, Default, Debug, Serialize, Deserialize)]
 pub struct Piece {
@@ -49,6 +73,9 @@ pub struct Piece {
 const MARK: char = '\0';
 /// What the right half of a wide letter has as its letter. No page can have this as text either.
 const REST: char = '\u{1}';
+
+/// How much the colors of a gradient can change from one cell to the next, out of 255.
+const SHADE: u8 = 16;
 
 /// Cells next to each other that look the same.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -226,6 +253,35 @@ impl Row {
             }
         }
         self.runs.drain(last + 1..end);
+        self.runs.pop_if(|run| run.look == blank);
+    }
+
+    /// Changes what some cells look like, each in its own way.
+    fn change_each(
+        &mut self,
+        cols: Range<usize>,
+        blank: Look,
+        mut change: impl FnMut(usize, &mut Look),
+    ) {
+        if cols.is_empty() {
+            return;
+        }
+        let first = self.split(cols.start, blank);
+        let end = self.split(cols.end, blank);
+        let after = self.runs.split_off(end);
+        let mut start = cols.start;
+        for run in self.runs.split_off(first) {
+            for col in start..run.end as usize {
+                let mut look = run.look;
+                change(col, &mut look);
+                self.add_run(col..col + 1, blank, look);
+            }
+            start = run.end as usize;
+        }
+        for run in after {
+            self.add_run(start..run.end as usize, blank, run.look);
+            start = run.end as usize;
+        }
         self.runs.pop_if(|run| run.look == blank);
     }
 
@@ -425,23 +481,37 @@ impl Grid {
         for row in &mut self.rows[rows] {
             row.cut(cols.clone());
             row.clear(cols.clone());
-            row.change(cols.clone(), blank, |look| {
-                look.style.bg = blend(color, look.style.bg);
-                look.style.underline = false;
-                look.style.strike = false;
-                look.action = None;
-                look.image = None;
-                look.frame = None;
-                look.piece = None;
-                look.behind = Behind::Color;
-            });
+            row.change(cols.clone(), blank, |look| look.cover(color));
         }
     }
 
     /// Paints a background behind what is in an area.
     pub fn color(&mut self, cols: Range<i64>, rows: Range<i64>, color: [f32; 4]) {
-        self.change(cols, rows, |look| {
-            look.style.bg = blend(color, look.style.bg)
+        self.change(cols, rows, |look| look.tint(color));
+    }
+
+    /// Paints a background with a color for each column in a part of a row. It hides whatever was drawn there,
+    /// or is only in front of it.
+    pub fn shade(
+        &mut self,
+        cols: Range<usize>,
+        row: usize,
+        hides: bool,
+        color: impl Fn(usize) -> [f32; 4],
+    ) {
+        let (blank, row) = (self.blank, &mut self.rows[row]);
+        if hides {
+            row.cut(cols.clone());
+            row.clear(cols.clone());
+        }
+        row.change_each(cols, blank, |col, look| {
+            match hides {
+                true => look.cover(color(col)),
+                false => look.tint(color(col)),
+            }
+            if look.behind == Behind::Color {
+                look.behind = Behind::Shades;
+            }
         });
     }
 
@@ -519,12 +589,18 @@ impl Grid {
         rows.all(|row| row.is_blank(cols.clone()))
     }
 
-    /// Whether a cell shows only the given background, and does nothing when it is picked.
-    pub fn is_free(&self, col: usize, row: usize, background: Rgb) -> bool {
+    /// Whether a cell shows only the background that the one beside it has, and does nothing when it is picked.
+    pub fn is_free(&self, col: usize, row: usize, beside: usize) -> bool {
         let row = self.rows.get(row).filter(|_| col < self.cols);
         row.is_some_and(|row| {
-            let look = row.look(col).unwrap_or(&self.blank);
-            look.action.is_none() && look.style.bg == background && row.is_blank(col..col + 1)
+            let look = |col| row.look(col).unwrap_or(&self.blank);
+            let (look, beside) = (look(col), look(beside));
+            let is_shaded = [look, beside].map(|look| look.behind == Behind::Shades);
+            let most = if is_shaded == [true; 2] { SHADE } else { 0 };
+            let mut colors = look.style.bg.into_iter().zip(beside.style.bg);
+            look.action.is_none()
+                && colors.all(|(color, beside)| color.abs_diff(beside) <= most)
+                && row.is_blank(col..col + 1)
         })
     }
 

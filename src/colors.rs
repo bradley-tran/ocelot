@@ -1,7 +1,7 @@
 //! Keeps text readable whose color is made for something that looks different here.
 //!
-//! Pages choose the color of a text for what they have behind it. The pictures and color gradients in their
-//! styles are not shown here, so white text can end up on a white page.
+//! Pages choose the color of a text for what they have behind it. The pictures in their styles are not shown
+//! here, so white text can end up on a white page.
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,8 @@ const WHITE: Rgb = [255; 3];
 pub enum Behind {
     #[default]
     Color,
+    /// A color gradient.
+    Shades,
     /// A picture that is not shown.
     Missing,
     Picture,
@@ -33,11 +35,11 @@ impl Behind {
     /// The colors of a text and of what is behind it, so that the text can be read.
     pub fn set_apart(self, text: Rgb, under: Rgb) -> (Rgb, Rgb) {
         match self {
-            Self::Color => (text, under),
+            Self::Color | Self::Shades => (text, under),
             Self::Missing if contrast(text, under) >= LEAST_WITHOUT_PICTURE => (text, under),
             Self::Missing => (plain_on(under), under),
             // Lines of the same text would have different colors if the text changed here.
-            Self::Picture => (text, make_room(under, text)),
+            Self::Picture => (text, move_away(under, text, LEAST_ON_PICTURE)),
         }
     }
 }
@@ -66,25 +68,31 @@ pub fn plain_on(under: Rgb) -> Rgb {
     }
 }
 
-/// A darker or lighter color, if a text could not be read on the given one.
-fn make_room(under: Rgb, text: Rgb) -> Rgb {
-    let is_enough = |color: &Rgb| contrast(*color, text) >= LEAST_ON_PICTURE;
-    if is_enough(&under) {
-        return under;
+/// A darker or lighter color for a text, if it could not be read otherwise. Unlike [`readable`], this is also
+/// for texts whose letters have different colors.
+pub fn stand_out(text: Rgb, under: Rgb) -> Rgb {
+    move_away(text, under, LEAST_WITHOUT_PICTURE)
+}
+
+/// A darker or lighter color, if the given one is too much like another one.
+fn move_away(color: Rgb, from: Rgb, least: f32) -> Rgb {
+    let is_enough = |color: &Rgb| contrast(*color, from) >= least;
+    if is_enough(&color) {
+        return color;
     }
-    let (near, far) = if brightness(text) > brightness(under) {
+    let (near, far) = if brightness(from) > brightness(color) {
         (BLACK, WHITE)
     } else {
         (WHITE, BLACK)
     };
-    let end = if contrast(near, text) >= LEAST_WITHOUT_PICTURE {
+    let end = if contrast(near, from) >= LEAST_WITHOUT_PICTURE {
         near
     } else {
         far
     };
     let [r, g, b] = end.map(|value| f32::from(value) / 255.0);
     let mut steps =
-        (1..STEPS).map(|step| blend([r, g, b, f32::from(step) / f32::from(STEPS)], under));
+        (1..STEPS).map(|step| blend([r, g, b, f32::from(step) / f32::from(STEPS)], color));
     steps.find(is_enough).unwrap_or(end)
 }
 

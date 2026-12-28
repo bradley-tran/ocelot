@@ -20,6 +20,8 @@ mod colors;
 mod components;
 mod containers;
 mod frames;
+mod gradients;
+mod levels;
 mod media;
 mod order;
 mod overlays;

@@ -168,7 +168,7 @@ fn storing_little_changes_nothing_about_the_cells() {
             let (cols, rows) = (dice.range(COLS), dice.range(ROWS));
             let (col, row) = (dice.roll(COLS + 2) - 1, dice.roll(ROWS));
             let id = dice.roll(3) as Id;
-            match dice.roll(13) {
+            match dice.roll(14) {
                 0 => {
                     let (color, bg) = [(RED, [255, 0, 0]), ([1.0; 4], WHITE)][id as usize % 2];
                     grid.fill(cols.clone(), rows.clone(), color);
@@ -185,9 +185,8 @@ fn storing_little_changes_nothing_about_the_cells() {
                 }
                 1 => {
                     grid.color(cols.clone(), rows.clone(), SEE_THROUGH);
-                    for cell in plain.area(&cols, &rows, false) {
-                        cell.look.style.bg = blend(SEE_THROUGH, cell.look.style.bg);
-                    }
+                    let cells = plain.area(&cols, &rows, false);
+                    cells.for_each(|cell| cell.look.tint(SEE_THROUGH));
                 }
                 2 => {
                     grid.set_action(cols.clone(), rows.clone(), id);
@@ -236,6 +235,29 @@ fn storing_little_changes_nothing_about_the_cells() {
                     for cell in plain.area(&cols, &rows, false) {
                         if cell.look.behind == Behind::Color {
                             cell.look.behind = Behind::Missing;
+                        }
+                    }
+                }
+                7 => {
+                    let hides = id == 0;
+                    let color = |col: usize| match (hides, col / 2 % 2) {
+                        (true, 0) => RED,
+                        (true, _) => [1.0; 4],
+                        (_, 0) => SEE_THROUGH,
+                        _ => [0.0; 4],
+                    };
+                    let (inside, _) = grid.inside(cols.clone(), rows.clone());
+                    grid.shade(inside.clone(), row as usize, hides, color);
+                    let rows = row..row + 1;
+                    for (col, cell) in inside.zip(plain.area(&cols, &rows, hides)) {
+                        if hides {
+                            cell.text = " ".into();
+                            cell.look.cover(color(col));
+                        } else {
+                            cell.look.tint(color(col));
+                        }
+                        if cell.look.behind == Behind::Color {
+                            cell.look.behind = Behind::Shades;
                         }
                     }
                 }

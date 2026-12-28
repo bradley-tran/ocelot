@@ -8,7 +8,8 @@ layout. It can be used under the terms of [LICENSE-MIT](LICENSE-MIT) or
 What is different from the original:
 
 - `src/rows.rs` is new. It rounds vertical margins, padding, borders, gaps and heights to whole rows
-  of a terminal, and lets the cells of tables grow with their text.
+  of a terminal, and lets the cells of tables grow with their text. `border_height` is for the lines between the
+  rows of a table, which `blitz-dom` puts there.
 - `src/wrapper.rs` and `src/convert.rs` use it wherever they give such a length to the layout.
 - `convert::dimension` rounds too, because Blitz reads the heights of table rows with it.
   `convert::exact_dimension` is what it was before.
@@ -21,6 +22,6 @@ What is different from the original:
   `position: fixed` in such a box still belongs to the window. CSS once said otherwise.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs
-a new copy with the same changes. The tests with `even_gaps` in their name,
+a new copy with the same changes. The tests with `even_gaps` in their name, `tables_have_lines`,
 `boxes_made_for_a_word_do_not_break_it`, `pages_are_as_wide_as_the_window` and
 `containers_keep_floats_and_margins_inside` fail without them.

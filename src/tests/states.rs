@@ -70,7 +70,7 @@ fn groups_and_options_can_be_disabled() {
     ];
     assert_eq!(matching(":disabled", &elements), "ac");
     assert_eq!(matching(":enabled", &elements), "bd");
-    let html = "<style>u, input { display: none } :disabled + u { display: inline }</style><fieldset disabled>
+    let html = "<style>fieldset { border: 0 } u, input { display: none } :disabled + u { display: inline }</style><fieldset disabled>
         <legend><input><u>1</u></legend><input><u>2</u><div><fieldset><input><u>3</u></fieldset></div></fieldset><input><u>4</u>";
     let shown = lines(html, 80).concat();
     assert_eq!(shown.replace(' ', ""), "23");
@@ -260,7 +260,7 @@ fn radio_buttons_are_checked_together() {
 
 #[test]
 fn forms_and_groups_are_as_good_as_their_fields() {
-    let html = "<style>u { display: none } input { display: none } SELECTOR > u { display: inline }</style>
+    let html = "<style>fieldset { border: 0 } u { display: none } input { display: none } SELECTOR > u { display: inline }</style>
         <form><u>1</u><fieldset><u>2</u><input></fieldset><fieldset><u>3</u><fieldset><u>4</u><input required></fieldset></fieldset></form>
         <form id=f><u>5</u></form><input form=f required><form><u>6</u><input required value=x></form><div><u>7</u><input required></div>";
     let shown = |selector: &str| {

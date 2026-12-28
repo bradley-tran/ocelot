@@ -27,6 +27,7 @@ mod frames;
 mod gradients;
 mod inserted;
 mod levels;
+mod lines;
 mod masks;
 mod media;
 mod opacity;

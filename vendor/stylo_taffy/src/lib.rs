@@ -16,6 +16,7 @@ pub use convert::to_taffy_style;
 pub use convert::to_taffy_style_in;
 
 mod rows;
+pub use rows::border_height;
 
 pub mod writing_mode;
 pub use style::logical_geometry::WritingMode;

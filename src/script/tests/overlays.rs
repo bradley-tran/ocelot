@@ -370,7 +370,8 @@ fn dialogs_and_popovers_are_in_front_of_everything() {
         let line = all.lines().find(|line| line.contains(text));
         let line = line.unwrap_or_else(|| panic!("{script} {all}"));
         // In the middle, as long as the page does not want something else.
-        let middle = line.find(text).unwrap() + text.len() / 2;
+        let (before, _) = line.split_once(text).unwrap();
+        let middle = before.chars().count() + text.len() / 2;
         let cols = page.view().painting.grid.cols;
         assert!(middle.abs_diff(cols / 2) <= 1, "{script} {all}");
     }

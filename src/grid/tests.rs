@@ -677,3 +677,29 @@ fn rows_that_do_not_fit_are_not_valid() {
         assert!(!grid.is_valid(), "{what}");
     }
 }
+
+#[test]
+fn lines_are_nothing_to_read() {
+    let line = Line {
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 1.0,
+        stroke: Stroke::Solid,
+    };
+    let mut grid = Grid::new(6, 3, WHITE);
+    let frame = Frame {
+        cols: 0..6,
+        rows: 0..3,
+        sides: [Some(line); 4],
+        is_round: false,
+        middle: None,
+    };
+    grid.add_frame(frame, 0..6, 0..3);
+    grid.draw_lines();
+    assert_eq!(grid.to_text().lines().next(), Some("┌────┐"));
+    assert!(grid.is_blank(0..6, 0..3));
+    assert_eq!(grid.text_cells().count(), 0);
+    // A page can have the same letters as a text.
+    let piece = Piece::default();
+    grid.put(2, 1, '─', grid.blank.style, None, piece);
+    assert!(!grid.is_blank(0..6, 0..3));
+}

@@ -465,7 +465,7 @@ pub(crate) fn build_table_context(
                 );
                 taffy::Size {
                     width: style_helpers::length(x),
-                    height: style_helpers::length(y),
+                    height: style_helpers::length(stylo_taffy::border_height(y)),
                 }
             })
             .unwrap_or(taffy::Size::ZERO.map(style_helpers::length)),

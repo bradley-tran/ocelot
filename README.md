@@ -524,15 +524,21 @@ open such a picture, for example if its server works again later.
 
 The color gradients that pages have behind their headers, buttons and cards are drawn, each cell with the mean of the
 colors in it. Titles whose letters are colored by a gradient have a color for each letter. Lines made of a gradient are left out,
-like all others, and fine patterns become a single color.
+and fine patterns become a single color.
 
 Boxes, buttons, fields and pictures have round corners if the page asks for them, so photos of people are circles and
 labels look like pills. A radius of up to about 5 pixels makes no difference, because a block is almost as large as
 that. A text in a corner is always shown completely. Shapes that pages cut out with `clip-path` are not drawn yet.
 
-Borders are left out, except for those that consist of a picture or a gradient (`border-image`), if they are at least
-half a cell thick on all sides that they have. Pages also use these to give a text a color that goes from one side of
-the window to the other. `--dump` only shows round corners and such borders with `--color`.
+Borders and lines are drawn where there is an empty cell for them: the frame around a box or a button, the bar beside
+a quote, the lines in a table, below a heading or between two parts of a page. They take no room of their own, so a page
+does not get longer. Where texts are so close to each other that nothing is free, such as between the rows of a dense
+table, a line is left out. A link that has a line below it as its border is underlined. Fields have a shade instead of
+a border.
+
+A border can also consist of a picture or a gradient (`border-image`). It is drawn if it is at least half a cell thick
+on all sides that it has. Pages also use these to give a text a color that goes from one side of the window to the
+other. `--dump` only shows borders, lines and round corners with `--color`.
 
 The pictures that pages have behind their text are drawn as well. A text keeps its color, and the picture gets a little
 darker or lighter behind it, so that you can read it. If the picture is missing, Ocelot makes the text black or white

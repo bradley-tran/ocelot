@@ -366,7 +366,7 @@ fn lines_are_not_drawn_as_gradients() {
     }
     // A box that is as thin as this has the same place as one with a color.
     let thin = |background: &str| {
-        let html = "<body style='margin: 0'><div style='margin-left: 3px; width: 3px; height: 64px";
+        let html = "<body style='margin: 0'><div style='margin-left: 3px; width: 5px; height: 64px";
         render(&format!("{html}; background: {background}'></div>"), 40).colors(0, 1)
     };
     assert_eq!(thin("linear-gradient(red, red) no-repeat"), thin("red"));

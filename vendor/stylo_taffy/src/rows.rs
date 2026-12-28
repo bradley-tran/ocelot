@@ -106,11 +106,16 @@ fn both(
     }
 }
 
+/// The height of a border.
+pub fn border_height(px: f32) -> f32 {
+    spacing(px)
+}
+
 pub(crate) fn borders(style: &ComputedValues) -> (LengthPercentage, LengthPercentage) {
     let border = style.get_border();
     let side = |width, style| {
         let width = convert::border(width, style);
-        length(width.into_raw()).map_or(width, |px| LengthPercentage::length(spacing(px)))
+        length(width.into_raw()).map_or(width, |px| LengthPercentage::length(border_height(px)))
     };
     (
         side(&border.border_top_width, border.border_top_style),

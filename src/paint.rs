@@ -44,12 +44,14 @@ use crate::vector;
 
 mod backdrops;
 mod borders;
+mod lines;
 mod marks;
 mod masks;
 mod names;
 
 use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, color_behind, letter_color};
 pub use backdrops::{has_mask, has_picture};
+use lines::is_underlined;
 
 pub const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
@@ -505,6 +507,7 @@ pub fn paint(
         painter.name_media();
         painter.mark_toggles();
         painter.name_icons();
+        painter.grid.draw_lines();
     }
     Painting {
         grid: painter.grid,
@@ -992,9 +995,12 @@ impl<'a> Painter<'a> {
             if color_behind(&style)[3] > 0.0 || has_picture(&style) {
                 self.start_corners(corners.clone());
             }
-            self.backdrop(node, &style, edges, clip, cover);
+            if !self.thin_box(&style, border_box, clip) {
+                self.backdrop(node, &style, edges, clip, cover);
+            }
             self.end_groups(groups);
             self.border_image(node, &style, area, clip);
+            self.borders(node, &style, layout, area, clip);
             self.keep_ink(node, &style, edges);
         } else {
             if is_in_line {
@@ -2235,6 +2241,9 @@ impl<'a> Painter<'a> {
         while let Some(node) = current.and_then(|id| self.doc.get_node(id)) {
             if let Some(style) = node.primary_styles() {
                 lines |= style.get_text().text_decoration_line;
+                if node.id != inline_root && is_underlined(&style) {
+                    lines |= TextDecorationLine::UNDERLINE;
+                }
             }
             let parent = self.doc.shown_parent(node);
             current = parent.filter(|_| node.id != inline_root);

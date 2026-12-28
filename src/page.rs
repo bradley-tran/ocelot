@@ -138,7 +138,7 @@ img, svg, video, canvas, object, embed, iframe,
 i:empty, span:empty {
     vertical-align: middle !important;
 }
-/* Borders are not drawn, and space between rows has to be a whole row. */
+/* Space between rows has to be a whole row. */
 table {
     border-spacing: 2px 0;
 }
@@ -154,10 +154,6 @@ frame {
     width: 100%;
     height: 100vh;
 }
-td, th {
-    border-top-width: 0 !important;
-    border-bottom-width: 0 !important;
-}
 input, select, textarea {
     color: black;
     background-color: white;
@@ -165,7 +161,7 @@ input, select, textarea {
 select {
     display: inline-block;
 }
-/* Borders are not drawn. Without them and with this padding, controls fill whole cells. */
+/* Without borders and with this padding, controls fill whole cells. */
 input, select, textarea, button,
 input[type="submit"], input[type="reset"], input[type="button"], input[type="file"] {
     border-width: 0;

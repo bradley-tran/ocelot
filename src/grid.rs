@@ -1,6 +1,7 @@
 //! A page drawn as terminal cells.
 
 mod groups;
+mod lines;
 
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -12,8 +13,10 @@ use crate::cell_font::{char_width, is_layout_control, is_private_use};
 use crate::colors::{Behind, is_readable};
 use crate::screen::width;
 use groups::{Group, Sight, shines_through};
+use lines::{Lines, is_line};
 
 pub use groups::{Mask, Purpose, Share, mix};
+pub use lines::{Frame, Line, Stroke};
 
 pub type Rgb = [u8; 3];
 
@@ -196,11 +199,14 @@ impl Row {
     /// Whether some cells have nothing to see except for their background.
     fn is_blank(&self, cols: Range<usize>) -> bool {
         let end = cols.end.min(self.letters.len());
-        let mut letters = self.letters[cols.start.min(end)..end].iter();
+        let mut letters = self.letters.iter().enumerate().take(end).skip(cols.start);
+        // A page can also have such letters as text.
+        let is_drawn = |col| self.look(col).is_none_or(|look| look.piece.is_none());
         let mut marks = self.marks.iter();
         let mut runs = self.runs(cols.clone());
-        letters.all(|letter| *letter == REST || letter.is_whitespace())
-            && !marks.any(|(at, _)| cols.contains(&(*at as usize)))
+        letters.all(|(col, letter)| {
+            *letter == REST || letter.is_whitespace() || (is_line(*letter) && is_drawn(col))
+        }) && !marks.any(|(at, _)| cols.contains(&(*at as usize)))
             && runs.all(|(_, look)| look.image.is_none())
     }
 
@@ -420,6 +426,8 @@ pub struct Grid {
     /// Those that are being drawn, from the outermost one.
     #[serde(skip)]
     groups: Vec<Group>,
+    #[serde(skip)]
+    lines: Lines,
 }
 
 impl Grid {
@@ -446,6 +454,7 @@ impl Grid {
             blank,
             collisions: 0,
             groups: Vec::new(),
+            lines: Lines::default(),
         }
     }
 
@@ -487,6 +496,7 @@ impl Grid {
         }
         let blank = self.blank;
         let (cols, rows) = self.inside(cols, rows);
+        self.lines.cover(&cols, &rows);
         let [r, g, b, alpha] = color;
         for row in rows {
             let row = self.row_mut(row);
@@ -531,6 +541,11 @@ impl Grid {
                 look.behind = Behind::Shades;
             }
         });
+    }
+
+    /// Notes that something covers an area, one row or cell at a time. The lines between these are hidden too.
+    pub fn hide_lines(&mut self, cols: &Range<usize>, rows: &Range<usize>) {
+        self.lines.cover(cols, rows);
     }
 
     /// Notes that the page has a picture in an area that is not shown.
@@ -673,6 +688,7 @@ impl Grid {
     /// Leaves room for a frame.
     pub fn set_frame(&mut self, cols: Range<usize>, rows: Range<usize>, frame: Id) {
         let blank = self.blank;
+        self.lines.cover(&cols, &rows);
         for row in rows {
             let row = self.row_mut(row);
             row.cut(cols.clone());

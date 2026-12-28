@@ -451,6 +451,9 @@ impl<'a> Painter<'a> {
         if !is_even {
             self.shades += count;
         }
+        if hides {
+            self.grid.hide_lines(&cols, &rows);
+        }
         for row in rows {
             let of_row = |cols: &Range<usize>| Rect {
                 x1: cols.end as f64 * CELL_W,

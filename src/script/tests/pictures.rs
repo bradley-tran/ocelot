@@ -202,13 +202,13 @@ fn scripts_can_change_the_picture_of_a_border() {
         &[("https://a.test/dir/red.svg", "image/svg+xml", RED_SVG)],
     );
     let color = |page: &Running| page.view().painting.grid.background(3, 0);
-    let (red, blue, white) = ([255, 0, 0], [0, 0, 255], [255; 3]);
-    assert_eq!(color(&page), white);
+    let (red, blue, black) = ([255, 0, 0], [0, 0, 255], [0; 3]);
+    assert_eq!(color(&page), black);
     for (button, expected) in [
         ("Picture", red),
         ("Gradient", blue),
         ("Picture", red),
-        ("Nothing", white),
+        ("Nothing", black),
     ] {
         page.click(button);
         assert_eq!(color(&page), expected, "{button}");

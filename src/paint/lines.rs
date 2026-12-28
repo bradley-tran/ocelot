@@ -9,6 +9,7 @@ use style::values::specified::border::BorderStyle;
 use style::values::specified::box_::DisplayInside;
 use taffy::Layout;
 
+use super::shadows::sides_of_shadows;
 use super::turned::is_tilted;
 use super::{Painter, background_color, cell_col, cell_row, cells, srgb};
 use crate::cell_font::{CELL_H, CELL_W};
@@ -71,7 +72,9 @@ impl Painter<'_> {
             area.x0 -= half(sides[LEFT]);
             area.x1 += half(sides[RIGHT]);
         }
-        if (self.turn.is_none() && is_tilted(node)) || sides.iter().all(Option::is_none) {
+        let shadows = sides_of_shadows(style);
+        let has_none = sides.iter().chain(&shadows).all(Option::is_none);
+        if (self.turn.is_none() && is_tilted(node)) || has_none {
             return;
         }
         let is_slanted = |line: Line| line.width >= LEAST_SLANT && line.color[3] == 0.0;
@@ -92,13 +95,13 @@ impl Painter<'_> {
             self.slanted_border(flat, widths, colors, clip);
             return;
         }
+        let is_frame = |sides: &[Option<Line>; 4]| sides.iter().flatten().count() > 1;
         let is_small = cols.end - cols.start < LEAST_COLS;
-        if is_small && sides.iter().flatten().count() > 1 {
+        if is_small && (is_frame(&sides) || is_frame(&shadows)) {
             return;
         }
-
-        for side in &mut sides {
-            *side = side.filter(|line| line.color[3] > 0.0);
+        for (side, shadow) in sides.iter_mut().zip(shadows) {
+            *side = side.filter(|line| line.color[3] > 0.0).or(shadow);
         }
         let is_thick = |side: usize, line: &Line| {
             let thick = if side % 2 == 0 { CELL_H } else { CELL_W };
@@ -215,6 +218,7 @@ impl Painter<'_> {
             color,
             width,
             stroke: Stroke::Solid,
+            is_outside: false,
         };
         let (cols, rows) = cells(place);
         let frame = match is_across {
@@ -266,6 +270,7 @@ fn sides_of(style: &ComputedValues) -> [Option<Line>; 4] {
                     BorderStyle::Double => Stroke::Double,
                     _ => Stroke::Solid,
                 },
+                is_outside: false,
             })
         };
     [
@@ -292,15 +297,17 @@ fn sides_of(style: &ComputedValues) -> [Option<Line>; 4] {
     ]
 }
 
-/// Whether an element in a line has a border only below its text, which looks like it is underlined.
+/// Whether an element in a line has a border or a shadow only below its text, which looks like it is underlined.
 pub(super) fn is_underlined(style: &ComputedValues) -> bool {
     // The blocks around a line also give their decoration to it, but not their border.
     if !style.clone_display().is_inline_flow() {
         return false;
     }
-    let [top, right, bottom, left] = sides_of(style);
     let is_seen = |line: Line| line.color[3] > 0.0;
-    bottom.is_some_and(is_seen) && [top, right, left].iter().all(Option::is_none)
+    let has_only_bottom = |[top, right, bottom, left]: [Option<Line>; 4]| {
+        bottom.is_some_and(is_seen) && [top, right, left].iter().all(Option::is_none)
+    };
+    has_only_bottom(sides_of(style)) || has_only_bottom(sides_of_shadows(style))
 }
 
 /// The row that something is in the middle of, rather than at its top or bottom.

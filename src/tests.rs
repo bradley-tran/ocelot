@@ -36,6 +36,7 @@ mod overlays;
 mod pictures;
 mod scopes;
 mod selectors;
+mod shadows;
 mod shapes;
 mod sizes;
 mod states;

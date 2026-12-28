@@ -546,6 +546,10 @@ does not get longer. Where texts are so close to each other that nothing is free
 table, a line is left out. A link that has a line below it as its border is underlined. Fields have a shade instead of
 a border.
 
+Pages also make frames, lines and bands with `box-shadow`, and these are drawn the same way. What fills whole cells
+beyond a box, or at its edges, is filled with its color. A soft shadow is a faint line around its box, as a terminal
+has no smooth shades. A wide glow inside of a box is left out.
+
 A border can also consist of a picture or a gradient (`border-image`). It is drawn if it is at least half a cell thick
 on all sides that it has. Pages also use these to give a text a color that goes from one side of the window to the
 other. `--dump` only shows borders, lines and round corners with `--color`.

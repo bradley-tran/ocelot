@@ -49,6 +49,7 @@ mod lines;
 mod marks;
 mod masks;
 mod names;
+mod shadows;
 mod turned;
 
 use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, color_behind, letter_color};
@@ -1011,6 +1012,7 @@ impl<'a> Painter<'a> {
                 room = shape.area();
             }
             let edges = Edges::new(area, layout);
+            self.shadows_around(node, &style, area, clip);
             let groups = self.groups.len();
             if color_behind(&style)[3] > 0.0 || has_picture(&style) {
                 self.start_cut(corners.clone());
@@ -1019,6 +1021,7 @@ impl<'a> Painter<'a> {
                 self.backdrop(node, &style, edges, clip.intersect(room), cover);
             }
             self.end_groups(groups);
+            self.shadows_inside(&style, area, clip);
             self.border_image(node, &style, area, clip);
             self.borders(node, &style, layout, (flat, area), clip);
             self.keep_ink(node, &style, edges);

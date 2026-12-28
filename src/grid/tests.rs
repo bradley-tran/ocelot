@@ -684,6 +684,7 @@ fn lines_are_nothing_to_read() {
         color: [0.0, 0.0, 0.0, 1.0],
         width: 1.0,
         stroke: Stroke::Solid,
+        is_outside: false,
     };
     let mut grid = Grid::new(6, 3, WHITE);
     let frame = Frame {

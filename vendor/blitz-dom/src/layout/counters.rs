@@ -99,8 +99,9 @@ pub(crate) fn first_number(list: &ElementData) -> Option<(i32, bool)> {
     }
 }
 
-fn is_svg(node: &Node) -> bool {
-    node.data.is_element_with_tag_name(&local_name!("svg"))
+/// Whether something else is shown than what is inside of an element: a drawing or a picture from its style.
+fn hides_inside(node: &Node) -> bool {
+    node.data.is_element_with_tag_name(&local_name!("svg")) || node.is_picture_from_style()
 }
 
 impl Count<'_> {
@@ -267,7 +268,7 @@ impl Count<'_> {
                     if let Some(style) = style.filter(|style| !style.get_box().display.is_none())
                         && !self.add(&style, Some(child))
                         && !self.is_done
-                        && !is_svg(child)
+                        && !hides_inside(child)
                     {
                         self.add_inside(doc, child);
                     }
@@ -435,8 +436,7 @@ impl Count<'_> {
                 .markers
                 .extend(marker.map(|marker| (node.id, marker)));
         }
-        // Drawings are made elsewhere.
-        if !is_svg(node) {
+        if !hides_inside(node) {
             self.visit_pseudo(node, BEFORE, depth + 1);
             for child in node
                 .children

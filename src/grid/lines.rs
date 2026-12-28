@@ -32,6 +32,8 @@ pub struct Line {
     /// In pixels of the page.
     pub width: f64,
     pub stroke: Stroke,
+    /// Whether it is a shadow of the box, which must not be drawn on the box itself.
+    pub is_outside: bool,
 }
 
 /// A box with lines around it, or on some of its sides.
@@ -48,9 +50,10 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Whether a line is on all of its sides.
+    /// Whether a border is on all of its sides. Shadows do not need each other.
     fn is_closed(&self) -> bool {
-        self.sides.iter().all(Option::is_some)
+        let is_border = |line: Line| !line.is_outside;
+        self.sides.iter().all(|line| line.is_some_and(is_border))
     }
 }
 
@@ -181,19 +184,23 @@ impl Grid {
         lines.frames.push(frame);
         lines.shared.push(false);
         // A box that begins where the last row ends is not seen, and neither is its line.
-        let is_in = |at: i64, seen: &Range<i64>, is_start: bool| match is_start {
-            true => seen.contains(&at),
-            false => seen.start < at && at <= seen.end,
+        // The other way round for a shadow, which is beyond the box.
+        let is_in = |at: i64, seen: &Range<i64>, side: usize, is_start: bool| {
+            let is_outside = sides[side].is_some_and(|line| line.is_outside);
+            match is_start != is_outside {
+                true => seen.contains(&at),
+                false => seen.start < at && at <= seen.end,
+            }
         };
         for (side, row) in [(TOP, rows_of.start), (BOTTOM, rows_of.end)] {
-            let is_seen = is_in(row, &seen_rows, side == TOP)
-                || (rows_of.is_empty() && is_in(row, &seen_rows, side != TOP));
+            let is_seen = is_in(row, &seen_rows, side, side == TOP)
+                || (rows_of.is_empty() && is_in(row, &seen_rows, side, side != TOP));
             if sides[side].is_some() && is_seen && (0..=height).contains(&row) && !cols.is_empty() {
                 lines.add(side, row as usize, cols.clone());
             }
         }
         for (side, col) in [(LEFT, cols_of.start), (RIGHT, cols_of.end)] {
-            let is_seen = is_in(col, &seen_cols, side == LEFT);
+            let is_seen = is_in(col, &seen_cols, side, side == LEFT);
             let is_there = (0..=self.cols as i64).contains(&col) && !rows.is_empty();
             if sides[side].is_some() && is_seen && is_there {
                 lines.add(side, col as usize, rows.clone());
@@ -340,6 +347,8 @@ impl Grid {
         let has_sides = frame.sides[LEFT].is_some() || frame.sides[RIGHT].is_some();
         let is_above_first = is_flat || (run.side == TOP) == has_sides;
         let places = match is_above_first {
+            _ if run.line.is_outside && run.side == TOP => [above, None],
+            _ if run.line.is_outside => [below, None],
             true => [above, below],
             false => [below, above],
         };
@@ -393,6 +402,8 @@ impl Grid {
             let before = run.at.checked_sub(1).map(|col| (col, Edge::Right));
             let after = Some((run.at, Edge::Left)).filter(|(col, _)| *col < self.cols);
             let places = match run.side {
+                RIGHT if run.line.is_outside => [after, None],
+                _ if run.line.is_outside => [before, None],
                 RIGHT => [before, after],
                 _ => [after, before],
             };

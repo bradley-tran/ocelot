@@ -2,6 +2,7 @@
 
 use blitz_dom::{BaseDocument, QualName, ns};
 
+use super::backdrops::{SQUARES, picture};
 use super::*;
 
 /// The rows of a page without the space around them.
@@ -52,6 +53,15 @@ fn counters_nest_like_their_elements() {
     let style = "i { counter-increment: n; display: block } i::before { content: counter(n) ' ' }";
     let html = "<div><i>a</i><i>b</i></div><div><i>c</i></div>";
     check(style, html, &["1 a", "2 b", "1 c"]);
+
+    // What is behind a picture does not count.
+    let squares = picture("width='64' height='64'", SQUARES);
+    let html = format!(
+        "<style>div {{ counter-reset: n }} b {{ content: url(\"{squares}\") }} i {{ counter-increment: n; display: block }}
+        i::before {{ content: counter(n) ' ' }}</style><div><i>a</i><b><i>x</i></b><i>c</i></div>"
+    );
+    let text = load(&html, 60).painting.grid.to_text();
+    assert!(text.contains("1 a") && text.contains("2 c"), "{text}");
 
     // What a pseudo-element changes stays so for the ones after it.
     let style = "body { counter-reset: n } p { margin: 0 } p::after { counter-increment: n; content: counter(n) }

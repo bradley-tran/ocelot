@@ -10,14 +10,17 @@ use crate::stylo::BlitzNode;
 use crate::text::parley::stylo_to_parley::vertical_align;
 use crate::tree::NodeTree;
 use crate::{
-    BaseDocument, net::ImageHandler, node::ImageResourceData, node::Status, util::ImageLayerKind,
+    BaseDocument,
+    net::ImageHandler,
+    node::ImageResourceData,
+    node::Status,
+    util::{ImageLayerKind, address_of},
 };
 use style::matching::StyleChange;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::selector_parser::{PseudoElement, RestyleDamage};
 use style::shared_lock::StylesheetGuards;
-use style::url::ComputedUrl;
 use style::values::generics::image::Image as StyloImage;
 use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::DisplayInside;
@@ -609,8 +612,8 @@ impl BaseDocument {
 
         for idx in 0..len {
             let style_image = &style_images[idx];
-            let new_image = match style_image {
-                StyloImage::Url(ComputedUrl::Valid(new_url)) => {
+            let new_image = match address_of(style_image) {
+                Some(new_url) => {
                     let old_image = elem_images[idx].as_ref();
                     let old_image_url = old_image.map(|data| &data.url);
                     if old_image_url.is_some_and(|old_url| **new_url == **old_url) {

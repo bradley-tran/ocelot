@@ -115,6 +115,7 @@ pub fn run(
     let ground = Ground {
         cols: start.cols,
         color: start.background,
+        has_backdrops: start.has_backdrops,
     };
     let is_framed = start.framing.is_some();
     let stage = Rc::new(Stage::new(

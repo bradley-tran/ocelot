@@ -139,6 +139,9 @@ What is different from the original:
 - A box in a line whose own text has no size, or that is in an element whose text has none, is level with the middle of
   the text around it. See `vertical_align_of_box` in `src/text/parley/stylo_to_parley.rs` and `middle_of_text_around`
   in `src/layout/inline/build.rs`. In the original, such boxes are too high or too low.
+- The pictures that boxes have behind their content can come in several versions, with `image-set()`. `address_of` in
+  `src/util.rs` gives the address of the one that Stylo has chosen. The original only loads those that have a single
+  version.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a new
@@ -167,6 +170,7 @@ copy with the same changes, unless it does this itself. These tests fail without
 `texts_of_styles_can_be_anywhere_in_a_line`, `texts_can_stand_for_a_picture`,
 `boxes_without_a_text_are_level_with_the_text_beside_them`, `pictures_are_level_with_other_boxes`,
 `pictures_are_level_with_the_text_around_those_without_a_size`,
+`pages_can_offer_several_versions_of_a_picture`,
 `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
 `changed_containers_have_the_styles_of_new_ones`, the tests in `src/tests/containers.rs` and
 `src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, `src/script/tests/rules.rs`,

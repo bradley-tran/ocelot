@@ -444,7 +444,7 @@ All text has the size of a cell, whatever size a page gives it. Text that a page
 stays hidden.
 
 Icons that a page draws with CSS are replaced by their name, where there is room for it, or by `◆`. A name can have up
-to three rows if the icon is that high. If a page hides a text behind a picture that way, such as the stars of a
+to three rows if the icon is that high. If a page hides a text behind a small picture, such as the stars of a
 rating, Ocelot shows the text, such as “4 of 5”. Icons from Google's icon fonts become a character that looks like
 them, such as `▾` or `★`, or nothing if there is none.
 
@@ -524,13 +524,17 @@ open such a picture, for example if its server works again later.
 
 The color gradients that pages have behind their headers, buttons and cards are drawn, each cell with the mean of the
 colors in it. Titles whose letters are colored by a gradient have a color for each letter. Lines and borders made of a
-gradient are left out, like all others, and fine patterns become a single color. If a page has more than 200,000 cells
-with gradients, the later ones only change from row to row.
+gradient are left out, like all others, and fine patterns become a single color.
 
-The pictures that pages have behind their text are not shown. The colors of a text are chosen for what is behind it
-though, so Ocelot makes a text black or white where it could not be read otherwise. If a text is
-on a picture that is shown, the picture gets a little darker or lighter behind it. What a page hides on purpose, such as
-white text in a white box, stays hidden.
+The pictures that pages have behind their text are drawn as well. A text keeps its color, and the picture gets a little
+darker or lighter behind it, so that you can read it. If the picture is missing, Ocelot makes the text black or white
+where it could not be read otherwise. What a page hides on purpose, such as white text in a white box, stays hidden.
+In other browsers, some of them stay in place while the page moves. Here, they are repeated on each screen instead.
+A small one that says less than words, such as a logo in a link, is replaced by the name of the link, and even smaller
+ones are left out. Without colors, these pictures would only be in the way, so `--dump` leaves them out unless you add
+`--color`. You cannot open them with `i`.
+
+If a page has more than 200,000 cells with gradients and such pictures, the later ones only change from row to row.
 
 If a page offers a picture in several sizes, Ocelot loads the smallest one that has enough detail for your
 terminal. When you open the picture, you get the largest. Many pages have a script that loads their pictures when

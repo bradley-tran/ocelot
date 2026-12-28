@@ -26,7 +26,7 @@ use style::values::specified::box_::{AlignmentBaseline, DisplayOutside};
 use style::values::specified::text::TextAlignKeyword;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
-use crate::colors::{Behind, is_readable, plain_on, readable};
+use crate::colors::{is_readable, plain_on, readable};
 use crate::dom::{attr, is_described, is_frame, is_picture, shown_around, tag};
 use crate::drawing::{self, Drawings, Placed, Spot, scale_in};
 use crate::forms::{self, Choice, Control, Entered};
@@ -45,7 +45,7 @@ mod backdrops;
 mod marks;
 mod names;
 
-use backdrops::{Cover, Edges, Ink, Shell, color_behind, letter_color, misses_picture};
+use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, color_behind, letter_color};
 pub use backdrops::{has_mask, has_picture};
 
 pub const WHITE: Rgb = [255; 3];
@@ -366,11 +366,17 @@ pub struct Ground {
     pub cols: usize,
     /// What can be seen where the page itself has no color.
     pub color: Rgb,
+    /// Whether to show the pictures that the page has behind its texts.
+    pub has_backdrops: bool,
 }
 
 impl Ground {
-    pub fn white(cols: usize) -> Self {
-        Self { cols, color: WHITE }
+    pub fn white(cols: usize, has_backdrops: bool) -> Self {
+        Self {
+            cols,
+            color: WHITE,
+            has_backdrops,
+        }
     }
 }
 
@@ -456,9 +462,13 @@ pub fn paint(
         entered,
         scripted,
         unfolded,
+        ground,
         grid: Grid::new(ground.cols, 0, ground.color),
         canvas: None,
         shades: 0,
+        backed: FxHashSet::default(),
+        drawn: Drawn::default(),
+        emblems: Vec::new(),
         inks: FxHashMap::default(),
         openings: Vec::new(),
         markers: Vec::new(),
@@ -799,13 +809,18 @@ struct Painter<'a> {
     entered: &'a Entered,
     scripted: Option<Scripted<'a>>,
     unfolded: &'a Unfolded,
+    ground: Ground,
     grid: Grid,
     /// The element whose background is behind the whole page.
     canvas: Option<NodeId>,
-    /// How many cells have a color of their own from a gradient.
+    /// How many cells have colors of their own from gradients and pictures behind the texts.
     shades: usize,
+    /// The elements whose gradients and pictures are shown.
+    backed: FxHashSet<NodeId>,
+    drawn: Drawn<'a>,
+    emblems: Vec<Emblem>,
     /// The backgrounds that are only shown in the letters in front of them.
-    inks: FxHashMap<NodeId, Ink>,
+    inks: FxHashMap<NodeId, Ink<'a>>,
     openings: Vec<Opening>,
     /// List markers waiting for the first line of text in their item, which sets their row.
     markers: Vec<ListMarker>,
@@ -1437,10 +1452,12 @@ impl<'a> Painter<'a> {
         // Nothing for an element that has no box of its own, such as one in a line.
         let mut own_ink = None;
         let source = self.source_of_ink(node, color).map(|source| source.id);
-        if let Some(source) = source.filter(|id| !self.inks.contains_key(id)) {
-            let style = self.doc.get_node(source).and_then(Node::primary_styles);
+        if let Some(source) = source.filter(|id| !self.inks.contains_key(id))
+            && let Some(source) = self.doc.get_node(source)
+            && let Some(style) = source.primary_styles()
+        {
             let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
-            own_ink = style.and_then(|style| Ink::new(&style, Edges::plain(area)));
+            own_ink = self.ink(source, &style, Edges::plain(area));
         }
         let has_ink = own_ink.is_some() || source.is_some_and(|id| self.inks.contains_key(&id));
         if color[3] == 0.0 && !has_ink {
@@ -1451,9 +1468,13 @@ impl<'a> Painter<'a> {
         // Such as a second copy of a label.
         let is_over_text = color[3] == 0.0
             && columns(clusters, left, top, clip).any(|(col, _)| self.grid.has_text(col, row));
+        // The picture shows what a hidden text is about, even if only a part of the text is on it.
+        let is_on_picture = color[3] == 0.0
+            && !has_ink
+            && columns(clusters, left, top, clip)
+                .any(|(col, _)| self.grid.behind(col, row).0.is_picture());
         let (mut shows, mut below) = (false, None);
         for (col, mut c) in columns(clusters, left, top, clip) {
-            shows |= !c.is_whitespace() && char_width(c) > 0;
             let (behind, under) = self.grid.behind(col, row);
             let ink = source
                 .and_then(|id| self.inks.get(&id))
@@ -1462,7 +1483,7 @@ impl<'a> Painter<'a> {
                 style.fg = ink.at(col, row, under);
             } else if below.replace((behind, under)) != Some((behind, under)) {
                 style.fg = blend(color, under);
-                if behind != Behind::Picture
+                if !behind.is_picture()
                     && !is_readable(style.fg, under)
                     && (is_description || self.is_meant_to_be_seen(node, color))
                 {
@@ -1470,13 +1491,13 @@ impl<'a> Painter<'a> {
                 }
             }
             if color[3] == 0.0 && !has_ink {
-                // The picture shows what a hidden text is about.
-                if behind == Behind::Picture && char_width(c) == 1 {
+                if is_on_picture && char_width(c) == 1 {
                     c = ' ';
                 } else if style.fg == under && is_over_text {
                     continue;
                 }
             }
+            shows |= !c.is_whitespace() && char_width(c) > 0;
             self.write(col, row, c, style, action);
         }
         if let Some(actor) = actor.filter(|_| shows) {
@@ -1594,7 +1615,7 @@ impl<'a> Painter<'a> {
                 _ => None,
             };
             if let Some(picture) = picture {
-                self.picture(&picture, whole, shown, clip, &cells_of(&texts));
+                self.image_with(&picture, &texts, whole, shown, clip);
                 self.texts(texts, shown.intersect(clip), computed);
             } else {
                 self.fill(shown.intersect(clip), IMAGE_COLOR);
@@ -1737,15 +1758,38 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Draws a picture that fills the area `whole`, as far as it is shown. Some of the cells are only
-    /// there to be behind something.
+    /// Draws a picture with room for the texts that belong to it. It fills the area `whole`, but only a part
+    /// of that is shown.
+    fn image_with(
+        &mut self,
+        picture: &Picture<'_>,
+        texts: &[Placed<'_>],
+        whole: Rect,
+        shown: Rect,
+        clip: Rect,
+    ) {
+        let spots = texts.iter().flat_map(|text| &text.cells);
+        let behind: FxHashSet<_> = spots.flat_map(Spot::cells).collect();
+        let (cols, rows) = cells(shown.intersect(clip));
+        self.picture(picture, whole, shown, 1.0, |(col, row)| {
+            if !cols.contains(&col) || !rows.contains(&row) {
+                Look::Hidden
+            } else if behind.contains(&(col, row)) {
+                Look::Behind
+            } else {
+                Look::Full
+            }
+        });
+    }
+
+    /// Draws the part of a picture that is shown. `look` tells what each cell is for.
     fn picture(
         &mut self,
         picture: &Picture<'_>,
         whole: Rect,
         shown: Rect,
-        clip: Rect,
-        behind: &FxHashSet<(i64, i64)>,
+        opacity: f32,
+        look: impl Fn((i64, i64)) -> Look,
     ) {
         let scale_x = picture.width as f64 / whole.width();
         let scale_y = picture.height as f64 / whole.height();
@@ -1756,17 +1800,8 @@ impl<'a> Painter<'a> {
             (shown.y1 - whole.y0) * scale_y,
         );
         let (cols, rows) = cells(shown);
-        let (visible_cols, visible_rows) = cells(shown.intersect(clip));
         let place = Placement { cols, rows, source };
-        picture.draw(&mut self.grid, &place, |col, row| {
-            if !visible_cols.contains(&col) || !visible_rows.contains(&row) {
-                Look::Hidden
-            } else if behind.contains(&(col, row)) {
-                Look::Behind
-            } else {
-                Look::Full
-            }
-        });
+        picture.draw(&mut self.grid, &place, opacity, |col, row| look((col, row)));
     }
 
     /// Shows what scripts have drawn on a canvas.
@@ -1795,7 +1830,7 @@ impl<'a> Painter<'a> {
         let texts = drawing::place(&drawing.labels, drawing.size(), whole, &cols, &rows);
         if let Some(picture) = drawing.picture() {
             let picture = Picture::from_drawing(picture);
-            self.picture(&picture, whole, shown, clip, &cells_of(&texts));
+            self.image_with(&picture, &texts, whole, shown, clip);
         }
         self.texts(texts, shown.intersect(clip), computed);
         if let Some(action) = self.action_of(node) {
@@ -2020,7 +2055,7 @@ impl<'a> Painter<'a> {
         let is_seen = around.find_map(|node| {
             let style = node.primary_styles()?;
             // A see-through text can stand for a picture, but not for the one behind the whole page.
-            let is_missing = misses_picture(&style) && !is_page(self.doc, node);
+            let is_missing = self.misses_picture(node, &style) && !is_page(self.doc, node);
             if is_missing || (color[3] > 0.0 && has_picture(&style)) {
                 return Some(true);
             }
@@ -2085,12 +2120,6 @@ fn fit_object(fit: ObjectFit, content: Rect, natural: Size) -> Rect {
 fn natural_size(svg: &SvgImageData) -> Size {
     let size = svg.tree.size();
     Size::new(size.width().into(), size.height().into())
-}
-
-/// The cells that texts go to.
-fn cells_of(texts: &[Placed<'_>]) -> FxHashSet<(i64, i64)> {
-    let spots = texts.iter().flat_map(|text| &text.cells);
-    spots.flat_map(Spot::cells).collect()
 }
 
 /// The address of the largest version of an image that the page offers.

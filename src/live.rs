@@ -196,6 +196,7 @@ impl Live {
             shows_log,
             secret: scripts.databases.secret(),
             background: ground.color,
+            has_backdrops: ground.has_backdrops,
             framing,
             opener,
         };

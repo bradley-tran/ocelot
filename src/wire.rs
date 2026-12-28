@@ -288,6 +288,8 @@ pub struct Start {
     pub secret: Secret,
     /// What can be seen where the page has no color.
     pub background: Rgb,
+    /// Whether to show the pictures that the page has behind its texts.
+    pub has_backdrops: bool,
     /// Nothing if the page has the whole window for itself.
     pub framing: Option<Framing>,
     /// Nothing if no script has opened the window.

@@ -1,24 +1,38 @@
-//! Draws the colors and color gradients that pages have behind their content.
+//! Draws the colors, color gradients and pictures that pages have behind their content.
 
 use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
 
+use blitz_dom::node::{ImageData, SvgImageData};
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node};
-use kurbo::{Rect, Size, Vec2};
+use kurbo::{Point, Rect, Size, Vec2};
+use rustc_hash::FxHashMap;
+use style::color::AbsoluteColor;
 use style::properties::ComputedValues;
+use style::values::computed::background::ImageLayerAttachment;
 use style::values::computed::{BackgroundClip, Image};
 use style::values::specified::background::BackgroundOrigin;
 use taffy::Layout;
 
-use super::{Area, Painter, background_color, filled_cells, is_page, srgb};
+use super::{Area, Painter, background_color, border_box, cells, filled_cells, is_page, srgb};
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::colors::stand_out;
 use crate::dom::{shown_around, tag};
-use crate::gradient::{Layer, Placing};
 use crate::grid::{Grid, Rgb, blend};
+use crate::layer::{Layer, Natural, Placing};
+use crate::picture::{Look, Picture};
 
-/// How many cells of a page can have a color of their own from a gradient. In what is drawn after that, all
-/// cells of a row have the same, which takes much less memory.
+/// How many cells of a page can have colors of their own from gradients and pictures. In what is drawn after
+/// that, all cells of a row have the same, which takes much less memory.
 const MOST_SHADES: usize = 200_000;
+/// How much memory drawn vector pictures can take before they are drawn again when they are needed, in bytes.
+const MOST_DRAWN: usize = 64 << 20;
+/// Pictures smaller than this would only be a smudge.
+const SMALLEST_PHOTO: Size = Size::new(3.0 * CELL_W, 2.0 * CELL_H);
+const SMALLEST_ICON: Size = Size::new(5.0 * CELL_W, 3.0 * CELL_H);
+/// In one that is less high, nobody can read the words of a logo.
+const LARGEST_EMBLEM: f64 = 4.0 * CELL_H;
 /// Borders thinner than this do not count, because they are not drawn. The same goes for lines.
 const THIN: Size = Size::new(CELL_W / 2.0, CELL_H / 2.0);
 
@@ -90,26 +104,35 @@ impl Shell {
     }
 }
 
-/// A gradient that an element has behind it, and where it can be seen. Nothing if it is a picture instead, which
-/// is not shown.
-type Part = Option<(Layer, Rect)>;
-
-/// What gives a text its colors, if that is the background of an element.
-pub(super) struct Ink {
-    color: [f32; 4],
-    layers: Vec<(Layer, Rect)>,
+/// A gradient or picture that an element has behind it.
+struct Part<'a, 's> {
+    image: &'s Image,
+    /// How many of its pixels are beside each other in one of the page.
+    density: f64,
+    /// Nothing until it has arrived.
+    picture: Option<&'a ImageData>,
+    placing: Placing<'s>,
+    /// What its size and place depend on.
+    area: Rect,
+    /// Where it can be seen.
+    shown: Rect,
+    /// Whether it stays where it is in the window.
+    is_fixed: bool,
 }
 
-impl Ink {
-    pub fn new(style: &ComputedValues, edges: Edges) -> Option<Self> {
-        let layers: Vec<_> = parts(style, edges, true).flatten().collect();
-        let color = match is_color_in_text(style) {
-            true => background_color(style),
-            false => [0.0; 4],
-        };
-        (color[3] > 0.0 || !layers.is_empty()).then_some(Self { color, layers })
+impl Part<'_, '_> {
+    fn is_gradient(&self) -> bool {
+        matches!(self.image, Image::Gradient(_))
     }
+}
 
+/// What gives a text its colors, if that is the background of an element.
+pub(super) struct Ink<'a> {
+    color: [f32; 4],
+    layers: Vec<(Layer<'a>, Rect)>,
+}
+
+impl Ink<'_> {
     /// The color of a letter in a cell, so that it can be read.
     pub fn at(&self, col: i64, row: i64, under: Rgb) -> Rgb {
         let cell = cell_at(col, row);
@@ -127,10 +150,45 @@ impl Ink {
     }
 }
 
-impl Painter<'_> {
+/// A small picture, and the colors that were there before it.
+pub(super) struct Emblem {
+    place: Rect,
+    cells: Vec<((usize, usize), Rgb)>,
+}
+
+/// The vector pictures that have been drawn for a place of some size. Some pages have one picture with all
+/// their icons, and show a part of it in many places.
+#[derive(Default)]
+pub(super) struct Drawn<'a> {
+    pictures: FxHashMap<(usize, u32, u32), Rc<Picture<'a>>>,
+    weight: usize,
+}
+
+impl<'a> Drawn<'a> {
+    fn get(&mut self, svg: &SvgImageData, size: Size) -> Option<Rc<Picture<'a>>> {
+        let side = |side: f64| (side as f32).to_bits();
+        let key = (
+            Arc::as_ptr(&svg.tree) as usize,
+            side(size.width),
+            side(size.height),
+        );
+        if let Some(picture) = self.pictures.get(&key) {
+            return Some(picture.clone());
+        }
+        let picture = Rc::new(Picture::from_svg_in(svg, size)?);
+        if self.weight > MOST_DRAWN {
+            *self = Self::default();
+        }
+        self.weight += picture.weight();
+        self.pictures.insert(key, picture.clone());
+        Some(picture)
+    }
+}
+
+impl<'a> Painter<'a> {
     /// Draws what the whole page has behind it, which comes from the root element, or from the body if the root
     /// has nothing.
-    pub(super) fn canvas(&mut self, root: &Node, cols: usize, rows: usize, ground: Rgb) {
+    pub(super) fn canvas(&mut self, root: &'a Node, cols: usize, rows: usize, ground: Rgb) {
         let color = canvas_color(self.doc, root).map_or(ground, |color| blend(color, ground));
         self.grid = Grid::new(cols, rows, color);
         let mut owners = [Some(root), body(self.doc, root)].into_iter().flatten();
@@ -144,21 +202,27 @@ impl Painter<'_> {
         self.canvas = Some(owner.id);
         let (width, height) = (cols as f64 * CELL_W, rows as f64 * CELL_H);
         let page = Rect::new(0.0, 0.0, width, height);
-        let layers = parts(&style, Edges::plain(page), false).flatten();
-        let layers: Vec<_> = layers.map(|(layer, _)| layer).collect();
-        if layers.is_empty() || rows == 0 {
+        let current = style.clone_color();
+        let mut parts: Vec<_> = parts(owner, &style, Edges::plain(page), false).collect();
+        if parts.is_empty() || rows == 0 {
             return;
         }
         // Where the page ends before the window does, its last color goes on.
         let last = Rect::new(0.0, height - CELL_H, width, height);
-        let end = layers
-            .iter()
-            .fold(color, |under, layer| blend(layer.mean(last), under));
+        let gradients = parts.iter().filter(|part| part.is_gradient());
+        let end = gradients.fold(color, |under, part| {
+            let layer = self.layer(part, part.area, &current);
+            layer.map_or(under, |layer| blend(layer.mean(last), under))
+        });
         self.grid = Grid::new(cols, rows, end);
         let [r, g, b] = color.map(|value| f32::from(value) / 255.0);
         self.fill(page, [r, g, b, 1.0]);
-        for layer in layers {
-            self.shade(&layer, page, Cover::All, 1.0);
+        for part in &mut parts {
+            // A gradient that starts again below the first screen would have an edge there.
+            if !part.is_gradient() {
+                part.area = border_box(root, Point::ZERO);
+            }
+            self.part(part, &current, page, Cover::All);
         }
     }
 
@@ -180,22 +244,152 @@ impl Painter<'_> {
             Cover::All => self.fill(area, color),
             Cover::Nothing => self.color(area, color),
         }
-        if !has_picture(style) {
+        let Some(node) = self.doc.get_node(node.id).filter(|_| has_picture(style)) else {
             return;
-        }
-        for part in parts(style, edges, false) {
-            match part {
-                Some((layer, place)) => {
-                    self.shade(&layer, place.intersect(clip), cover, self.opacity);
-                }
+        };
+        let current = style.clone_color();
+        for part in parts(node, style, edges, false) {
+            if self.part(&part, &current, clip, cover) {
+                self.backed.insert(node.id);
+            } else if part.picture.is_none() && !part.is_gradient() && !is_page(self.doc, node) {
                 // The page itself is not only behind its texts, but also around them.
-                None if is_page(self.doc, node) => {}
-                None => self.miss_picture(area),
+                self.miss_picture(area);
             }
         }
     }
 
-    /// Draws a gradient. Each cell gets the mean color of its area.
+    /// Makes a part ready to be drawn in an area. Nothing if there is nothing to see, or not yet.
+    fn layer(
+        &mut self,
+        part: &Part<'a, '_>,
+        area: Rect,
+        current: &AbsoluteColor,
+    ) -> Option<Layer<'a>> {
+        let layer = match (part.image, part.picture?) {
+            (Image::Gradient(gradient), _) => {
+                Layer::of_gradient(gradient, area, &part.placing, current)
+            }
+            (_, ImageData::Raster(image)) => {
+                let size = Size::new(image.width.into(), image.height.into()) / part.density;
+                let picture = || Some(Rc::new(Picture::from_raster(image)));
+                Layer::of_picture(Natural::of(size), area, &part.placing, |_| picture())
+            }
+            (_, ImageData::Svg(svg)) => {
+                let natural = natural_of(svg, part.density);
+                let drawn = &mut self.drawn;
+                Layer::of_picture(natural, area, &part.placing, |size| drawn.get(svg, size))
+            }
+            (_, ImageData::None) => None,
+        };
+        layer.filter(|layer| !layer.is_line(area, THIN))
+    }
+
+    /// Draws a gradient or picture as far as it can be seen, and tells whether there is anything of it.
+    fn part(
+        &mut self,
+        part: &Part<'a, '_>,
+        current: &AbsoluteColor,
+        clip: Rect,
+        cover: Cover,
+    ) -> bool {
+        let opacity = self.opacity;
+        if part.is_gradient() {
+            let layer = self.layer(part, part.area, current);
+            if let Some(layer) = &layer {
+                self.shade(layer, part.shown.intersect(clip), cover, opacity);
+            }
+            return layer.is_some();
+        }
+        if !self.ground.has_backdrops {
+            return false;
+        }
+        if !part.is_fixed {
+            return self.backed_by(part, part.area, part.shown.intersect(clip), current, cover);
+        }
+        let mut is_seen = false;
+        for screen in screens(self.doc, part.shown) {
+            let place = part.shown.intersect(clip).intersect(screen);
+            is_seen |= self.backed_by(part, screen, place, current, cover);
+        }
+        is_seen
+    }
+
+    /// Draws a picture that belongs to `area` in the part of the page that is its `place`.
+    fn backed_by(
+        &mut self,
+        part: &Part<'a, '_>,
+        area: Rect,
+        place: Rect,
+        current: &AbsoluteColor,
+        cover: Cover,
+    ) -> bool {
+        if place.is_zero_area() {
+            return false;
+        }
+        let Some(layer) = self.layer(part, area, current) else {
+            return false;
+        };
+        let seen = layer.reach(place);
+        let (cols, rows) = cells(seen);
+        let Some(Area { cols, rows }) = self.visible_cells(cols, rows, seen) else {
+            return false;
+        };
+        let opacity = self.opacity;
+        // Icons are mostly see-through, and need more room to be recognized than photos.
+        let is_opaque = layer.mean(seen)[3] > 0.5;
+        let least = if is_opaque {
+            SMALLEST_PHOTO
+        } else {
+            SMALLEST_ICON
+        };
+        if seen.width() < least.width || seen.height() < least.height {
+            // It can still be what a button or the title of a list looks like.
+            let is_area = is_opaque && seen.width() >= least.width;
+            if is_area {
+                self.shade(&layer, seen, cover, opacity);
+            }
+            return is_area;
+        }
+        let count = cols.len() * rows.len();
+        let picture = layer.picture().cloned();
+        let Some(picture) = picture.filter(|_| self.shades + count <= MOST_SHADES) else {
+            self.shade(&layer, place, cover, opacity);
+            return true;
+        };
+        self.shades += count;
+        let is_emblem = seen.height() < LARGEST_EMBLEM;
+        if is_emblem {
+            let places = rows.flat_map(|row| cols.clone().map(move |col| (col, row)));
+            let color = |(col, row)| self.grid.background(col as i64, row as i64);
+            let cells = places.map(|place| (place, color(place))).collect();
+            self.emblems.push(Emblem { place: seen, cells });
+        }
+        let look = Look::Backdrop {
+            hides: cover == Cover::All,
+            is_emblem,
+        };
+        // Boxes can be much larger than what the user sees of them.
+        let (width, height) = (self.grid.cols as f64, self.grid.height() as f64);
+        let place = place.intersect(Rect::new(0.0, 0.0, width * CELL_W, height * CELL_H));
+        for whole in layer.places(place) {
+            self.picture(&picture, whole, whole.intersect(place), opacity, |_| look);
+        }
+        true
+    }
+
+    /// Takes the small pictures in an area away again, to make room for something that says more.
+    pub(super) fn clear_emblems(&mut self, area: Rect) {
+        let area = area.inflate(CELL_W, CELL_H);
+        for Emblem { place, cells } in &self.emblems {
+            if area.union(*place) == area {
+                for ((col, row), color) in cells {
+                    self.grid.clear_emblem(*col, *row, *color);
+                }
+            }
+        }
+    }
+
+    /// Draws a gradient or the colors of a picture. Each cell gets the mean color of its area.
     fn shade(&mut self, layer: &Layer, area: Rect, cover: Cover, opacity: f32) {
         let Some((cols, rows)) = filled_cells(area, [0.0, 0.0, 0.0, opacity]) else {
             return;
@@ -234,10 +428,32 @@ impl Painter<'_> {
         }
     }
 
+    /// What gives the texts of an element their colors.
+    pub(super) fn ink(
+        &mut self,
+        node: &Node,
+        style: &ComputedValues,
+        edges: Edges,
+    ) -> Option<Ink<'a>> {
+        let node = self.doc.get_node(node.id)?;
+        let current = style.clone_color();
+        let mut layers = Vec::new();
+        for part in parts(node, style, edges, true) {
+            if let Some(layer) = self.layer(&part, part.area, &current) {
+                layers.push((layer, part.shown));
+            }
+        }
+        let color = match is_color_in_text(style) {
+            true => background_color(style),
+            false => [0.0; 4],
+        };
+        (color[3] > 0.0 || !layers.is_empty()).then_some(Ink { color, layers })
+    }
+
     /// Keeps the background of an element for the texts in it, if it is only shown there.
     pub(super) fn keep_ink(&mut self, node: &Node, style: &ComputedValues, edges: Edges) {
         if is_seen_in_text(style)
-            && let Some(ink) = Ink::new(style, edges)
+            && let Some(ink) = self.ink(node, style, edges)
         {
             self.inks.insert(node.id, ink);
         }
@@ -255,12 +471,23 @@ impl Painter<'_> {
             is_seen_in_text(&*node.primary_styles()?).then_some(node)
         })
     }
+
+    /// Whether an element has a picture behind it that is not shown.
+    pub(super) fn misses_picture(&self, node: &Node, style: &ComputedValues) -> bool {
+        let mut images = style.get_background().background_image.0.iter();
+        !self.backed.contains(&node.id)
+            && images.any(|image| !matches!(image, Image::None | Image::Gradient(_)))
+    }
 }
 
 /// The gradients and pictures of an element, from back to front. Some of them are only shown where the
 /// element has text.
-fn parts(style: &ComputedValues, edges: Edges, is_in_text: bool) -> impl Iterator<Item = Part> {
-    let current = style.clone_color();
+fn parts<'a, 's>(
+    node: &'a Node,
+    style: &'s ComputedValues,
+    edges: Edges,
+    is_in_text: bool,
+) -> impl Iterator<Item = Part<'a, 's>> {
     let background = style.get_background();
     let images = background.background_image.0.iter().enumerate().rev();
     images.filter_map(move |(index, image)| {
@@ -269,13 +496,15 @@ fn parts(style: &ComputedValues, edges: Edges, is_in_text: bool) -> impl Iterato
             &list[index % list.len()]
         }
         let clip = of(&background.background_clip.0, index);
-        if (*clip == BackgroundClip::Text) != is_in_text {
+        if *image == Image::None || (*clip == BackgroundClip::Text) != is_in_text {
             return None;
         }
-        let gradient = match image {
-            Image::None => return None,
-            Image::Gradient(gradient) => gradient,
-            _ => return Some(None),
+        let (image, density) = chosen(image);
+        let loaded = node.element_data()?.background_images.get(index);
+        let loaded = loaded.and_then(|loaded| Some(&loaded.as_ref()?.image));
+        let picture = match image {
+            Image::Gradient(_) => Some(&ImageData::None),
+            _ => loaded.filter(|image| !matches!(image, ImageData::None)),
         };
         let shown = match clip {
             BackgroundClip::PaddingBox => edges.padding,
@@ -296,8 +525,55 @@ fn parts(style: &ComputedValues, edges: Edges, is_in_text: bool) -> impl Iterato
             ),
             repeat: (repeat.0, repeat.1),
         };
-        let layer = Layer::new(gradient, area, &placing, &current)?;
-        (!layer.is_line(area, THIN)).then_some(Some((layer, shown)))
+        let attachment = of(&background.background_attachment.0, index);
+        Some(Part {
+            image,
+            density,
+            picture,
+            placing,
+            area,
+            shown,
+            is_fixed: *attachment == ImageLayerAttachment::Fixed,
+        })
+    })
+}
+
+/// The image to show, and how dense its pixels are. Pages can offer several versions of one.
+fn chosen(image: &Image) -> (&Image, f64) {
+    if let Image::ImageSet(set) = image
+        && let Some(item) = set.items.get(set.selected_index)
+    {
+        return (&item.image, item.resolution.dppx().into());
+    }
+    (image, 1.0)
+}
+
+fn natural_of(svg: &SvgImageData, density: f64) -> Natural {
+    let (width, height) = (svg.intrinsic_width(), svg.intrinsic_height());
+    let ratio = match (width, height) {
+        (Some(width), Some(height)) => Some(width / height),
+        _ => svg.viewbox_aspect_ratio(),
+    };
+    Natural {
+        width: width.map(|width| f64::from(width) / density),
+        height: height.map(|height| f64::from(height) / density),
+        ratio: ratio.map(f64::from),
+    }
+}
+
+/// The screens in which the user sees an area. What stays in the window while the page moves looks as if it
+/// were in each of them. A small area is in the middle of one.
+fn screens(doc: &BaseDocument, area: Rect) -> impl Iterator<Item = Rect> {
+    let (width, height) = doc.viewport().window_size;
+    let height = f64::from(height).max(CELL_H);
+    let count = (area.height() / height).ceil().max(1.0);
+    let top = match count {
+        1.0 => area.center().y - height / 2.0,
+        _ => area.y0,
+    };
+    (0..count as usize).map(move |index| {
+        let top = top + index as f64 * height;
+        Rect::new(0.0, top, width.into(), top + height)
     })
 }
 
@@ -341,12 +617,6 @@ fn is_seen_in_text(style: &ComputedValues) -> bool {
 /// Whether an element has a picture or a color gradient behind it.
 pub fn has_picture(style: &ComputedValues) -> bool {
     is_any(&style.get_background().background_image.0)
-}
-
-/// Whether an element has a picture behind it that is not shown.
-pub(super) fn misses_picture(style: &ComputedValues) -> bool {
-    let mut images = style.get_background().background_image.0.iter();
-    images.any(|image| !matches!(image, Image::None | Image::Gradient(_)))
 }
 
 /// Whether only parts of an element are shown, in the shape of a picture.

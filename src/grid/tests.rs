@@ -213,7 +213,7 @@ fn storing_little_changes_nothing_about_the_cells() {
                 }
                 5 => {
                     let (fg, bg) = ([id as u8; 3], [9; 3]);
-                    grid.put_picture((col, row), '▌', [fg, bg], false);
+                    grid.put_picture((col, row), '▌', [fg, bg], Behind::Picture, false);
                     for cell in plain.area(&(col..col + 1), &(row..row + 1), true) {
                         let style = Style {
                             fg,
@@ -283,6 +283,26 @@ fn storing_little_changes_nothing_about_the_cells() {
             plain.check(&grid);
         }
     }
+}
+
+#[test]
+fn small_pictures_can_be_taken_away_from_around_texts() {
+    let mut grid = Grid::new(4, 1, [255; 3]);
+    let (red, yellow) = ([255, 0, 0], [255, 255, 0]);
+    for (col, behind) in [
+        (0, Behind::Emblem),
+        (1, Behind::Emblem),
+        (2, Behind::Picture),
+    ] {
+        grid.put_picture((col, 0), '▌', [red, [0; 3]], behind, true);
+    }
+    write(&mut grid, 1, 0, "a");
+    for col in 0..4 {
+        grid.clear_emblem(col, 0, yellow);
+    }
+    assert_eq!(texts(&grid), [" a▌ "]);
+    let backgrounds = [0, 2, 3].map(|col| grid.background(col, 0));
+    assert_eq!(backgrounds, [yellow, [0; 3], [255; 3]]);
 }
 
 #[test]

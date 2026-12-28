@@ -74,7 +74,7 @@ const MARK: char = '\0';
 /// What the right half of a wide letter has as its letter. No page can have this as text either.
 const REST: char = '\u{1}';
 
-/// How much the colors of a gradient can change from one cell to the next, out of 255.
+/// How much the colors of a gradient or picture can change from one cell to the next, out of 255.
 const SHADE: u8 = 16;
 
 /// Cells next to each other that look the same.
@@ -583,10 +583,42 @@ impl Grid {
             .is_some_and(|(col, row)| self.rows[row].is_text(col))
     }
 
-    /// Whether an area has nothing to see except its background.
+    /// Whether a cell shows only a color.
+    pub fn is_empty(&self, col: i64, row: i64) -> bool {
+        self.index(col, row).is_none_or(|(col, row)| {
+            let row = &self.rows[row];
+            row.letter(col) == ' ' && row.marks(col).is_empty()
+        })
+    }
+
+    /// Whether an area has nothing to see except its background, or small pictures that have a name.
     pub fn is_blank(&self, cols: Range<usize>, rows: Range<usize>) -> bool {
         let mut rows = self.rows[rows].iter();
-        rows.all(|row| row.is_blank(cols.clone()))
+        rows.all(|row| {
+            let is_emblem = |col: usize| {
+                let look = row.look(col);
+                look.is_some_and(|look| look.behind == Behind::Emblem) && !row.is_text(col)
+            };
+            row.is_blank(cols.clone())
+                || (cols.clone()).all(|col| is_emblem(col) || row.is_blank(col..col + 1))
+        })
+    }
+
+    /// Puts a color in the place of a small picture, where nothing has covered that.
+    pub fn clear_emblem(&mut self, col: usize, row: usize, color: Rgb) {
+        let blank = self.blank;
+        let row = &mut self.rows[row];
+        if row.is_text(col) || row.look(col).is_none_or(|it| it.behind != Behind::Emblem) {
+            return;
+        }
+        row.clear(col..col + 1);
+        row.change(col..col + 1, blank, |look| {
+            look.style = Style {
+                bg: color,
+                ..blank.style
+            };
+            look.behind = Behind::Color;
+        });
     }
 
     /// Whether a cell shows only the background that the one beside it has, and does nothing when it is picked.
@@ -595,12 +627,16 @@ impl Grid {
         row.is_some_and(|row| {
             let look = |col| row.look(col).unwrap_or(&self.blank);
             let (look, beside) = (look(col), look(beside));
-            let is_shaded = [look, beside].map(|look| look.behind == Behind::Shades);
-            let most = if is_shaded == [true; 2] { SHADE } else { 0 };
+            let is_uneven = [look, beside].map(|look| look.behind.is_uneven());
+            let most = if is_uneven == [true; 2] { SHADE } else { 0 };
             let mut colors = look.style.bg.into_iter().zip(beside.style.bg);
+            let mut own = look.style.fg.into_iter().zip(look.style.bg);
+            let is_faint = look.behind.is_picture()
+                && !row.is_text(col)
+                && own.all(|(fg, bg)| fg.abs_diff(bg) <= SHADE);
             look.action.is_none()
                 && colors.all(|(color, beside)| color.abs_diff(beside) <= most)
-                && row.is_blank(col..col + 1)
+                && (is_faint || row.is_blank(col..col + 1))
         })
     }
 
@@ -744,13 +780,14 @@ impl Grid {
         frames.all(|frame| (frame as usize) < count)
     }
 
-    /// Draws one cell of a picture. Texts of the picture itself have the right color for it.
+    /// Draws one cell of a picture. If it hides what was there, that cannot be picked anymore.
     pub fn put_picture(
         &mut self,
         (col, row): (i64, i64),
         c: char,
         [fg, bg]: [Rgb; 2],
-        is_for_own_text: bool,
+        behind: Behind,
+        hides: bool,
     ) {
         if let Some((col, row)) = self.index(col, row) {
             let blank = self.blank;
@@ -760,11 +797,11 @@ impl Grid {
             row.change(col..col + 1, blank, |look| {
                 look.frame = None;
                 look.piece = None;
-                look.behind = if is_for_own_text {
-                    Behind::Color
-                } else {
-                    Behind::Picture
-                };
+                look.behind = behind;
+                if hides {
+                    look.action = None;
+                    look.image = None;
+                }
                 look.style = Style {
                     fg,
                     bg,

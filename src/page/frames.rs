@@ -434,6 +434,7 @@ impl Frame {
         let ground = Ground {
             cols,
             color: self.opening.background,
+            has_backdrops: manner.has_backdrops,
         };
         self.arrived = None;
         self.loading = Some(Box::pin(order.clone().load(manner, ground)));

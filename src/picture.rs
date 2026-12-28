@@ -10,7 +10,9 @@ use blitz_dom::node::{RasterImageData, SvgImageData};
 use kurbo::{Point, Rect, Size, Vec2};
 use resvg::tiny_skia::{Pixmap, Transform};
 
+use crate::colors::Behind;
 use crate::grid::{Grid, Rgb};
+use crate::layer::Color4;
 
 const BLOCK_COLS: usize = 2;
 const BLOCK_ROWS: usize = 3;
@@ -21,6 +23,10 @@ const MAX_SAMPLES: usize = 8;
 const MAX_SVG_SIZE: f64 = 2048.0;
 /// Parts of a picture that are less opaque than this cannot be seen.
 const LEAST_ALPHA: f32 = 0.02;
+/// Into how many parts a picture is divided in each direction to find out whether it has the same color
+/// everywhere, and how much they can differ from the mean, out of 255.
+const PARTS: usize = 32;
+const EVEN: f32 = 10.0;
 
 pub struct Picture<'a> {
     pub width: usize,
@@ -47,6 +53,11 @@ pub enum Look {
     /// One color for a text that goes over it.
     Behind,
     Full,
+    /// The page has it behind its texts. It only hides something if it is opaque enough, or never.
+    Backdrop {
+        hides: bool,
+        is_emblem: bool,
+    },
 }
 
 impl<'a> Picture<'a> {
@@ -92,6 +103,65 @@ impl<'a> Picture<'a> {
         })
     }
 
+    /// Draws a vector image for a place of exactly this size. Long ones only have fewer details along their
+    /// longer side.
+    pub fn from_svg_in(svg: &SvgImageData, size: Size) -> Option<Self> {
+        let [width, height] = [size.width, size.height].map(|side| side.ceil().min(MAX_SVG_SIZE));
+        let mut pixmap = Pixmap::new(width as u32, height as u32)?;
+        let transform = svg.viewport_transform(size.width as f32, size.height as f32);
+        let transform =
+            transform.post_scale((width / size.width) as f32, (height / size.height) as f32);
+        resvg::render(&svg.tree, transform, &mut pixmap.as_mut());
+        Some(Self {
+            width: pixmap.width() as usize,
+            height: pixmap.height() as usize,
+            rgba: Cow::Owned(pixmap.take()),
+            is_multiplied: true,
+            has_lines: true,
+        })
+    }
+
+    /// How much memory it needs of its own, in bytes.
+    pub fn weight(&self) -> usize {
+        match &self.rgba {
+            Cow::Owned(rgba) => rgba.len(),
+            Cow::Borrowed(_) => 0,
+        }
+    }
+
+    /// The mean color in a part of it, where all of it has the given size.
+    pub fn mean(&self, part: Rect, size: Size) -> Color4 {
+        let (across, down) = (
+            self.width as f64 / size.width,
+            self.height as f64 / size.height,
+        );
+        let [r, g, b, alpha] = self.average(Rect::new(
+            part.x0 * across,
+            part.y0 * down,
+            part.x1 * across,
+            part.y1 * down,
+        ));
+        [r / 255.0, g / 255.0, b / 255.0, alpha].map(f64::from)
+    }
+
+    /// Whether it has almost the same color everywhere, as the pictures of paper and cloth do.
+    pub fn is_even(&self) -> bool {
+        let whole = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
+        let mean = self.average(whole);
+        let (cols, rows) = (self.width.min(PARTS), self.height.min(PARTS));
+        let size = Size::new(whole.width() / cols as f64, whole.height() / rows as f64);
+        let mut places = (0..rows).flat_map(|row| (0..cols).map(move |col| (col, row)));
+        places.all(|(col, row)| {
+            let corner = Point::new(col as f64 * size.width, row as f64 * size.height);
+            let [r, g, b, alpha] = self.average(Rect::from_origin_size(corner, size));
+            let is_near = |a: f32, b: f32| (a - b).abs() <= EVEN;
+            is_near(r, mean[0])
+                && is_near(g, mean[1])
+                && is_near(b, mean[2])
+                && is_near(alpha * 255.0, mean[3] * 255.0)
+        })
+    }
+
     /// The colors in an area, with red, green and blue already multiplied by alpha.
     fn colors(&self, area: Rect) -> impl Iterator<Item = [f32; 4]> {
         let rows = samples(area.y0, area.y1, self.height);
@@ -107,16 +177,27 @@ impl<'a> Picture<'a> {
         })
     }
 
+    /// The mean of these colors. Drawing a picture mostly consists of this, so it uses whole numbers.
     fn average(&self, area: Rect) -> [f32; 4] {
-        let mut sum = [0.0; 4];
-        let mut count = 0.0;
-        for color in self.colors(area) {
-            for (sum, value) in sum.iter_mut().zip(color) {
-                *sum += value;
+        let mut sum = [0; 4];
+        let mut count = 0;
+        for y in samples(area.y0, area.y1, self.height) {
+            let start = y * self.width;
+            let row = self.rgba.get(start * 4..(start + self.width) * 4);
+            let row = row.unwrap_or_default().as_chunks::<4>().0;
+            for x in samples(area.x0, area.x1, self.width) {
+                let Some([r, g, b, a]) = row.get(x).map(|color| color.map(u32::from)) else {
+                    continue;
+                };
+                let factor = if self.is_multiplied { 255 } else { a };
+                for (sum, value) in sum.iter_mut().zip([r * factor, g * factor, b * factor, a]) {
+                    *sum += value;
+                }
+                count += 1;
             }
-            count += 1.0;
         }
-        sum.map(|value| if count > 0.0 { value / count } else { 0.0 })
+        let count = count.max(1) as f32 * 255.0;
+        sum.map(|sum| sum as f32 / count)
     }
 
     /// The colors of all blocks in the given rows, with stronger lines. A line that is thinner than a
@@ -157,8 +238,15 @@ impl<'a> Picture<'a> {
         places.map(|(x, y)| line(x, y)).collect()
     }
 
-    /// Draws the picture over the grid's background. `look` tells what each cell is for.
-    pub fn draw(&self, grid: &mut Grid, place: &Placement, look: impl Fn(i64, i64) -> Look) {
+    /// Draws the picture over the grid's background. `opacity` is how much of it can be seen, and `look` tells
+    /// what each cell is for.
+    pub fn draw(
+        &self,
+        grid: &mut Grid,
+        place: &Placement,
+        opacity: f32,
+        look: impl Fn(i64, i64) -> Look,
+    ) {
         let all = Blocks::of(place);
         // Rows outside the grid cost nothing, however tall the picture is.
         let rows = place.rows.start.max(0)..place.rows.end.min(grid.height() as i64);
@@ -173,17 +261,30 @@ impl<'a> Picture<'a> {
                 if look == Look::Hidden {
                     continue;
                 }
-                let blocks: [_; BLOCKS] = std::array::from_fn(|block| {
+                let blocks: [[f32; 4]; BLOCKS] = std::array::from_fn(|block| {
                     let x = (col - place.cols.start) as usize * BLOCK_COLS + block % BLOCK_COLS;
                     let y = (row - place.rows.start) as usize * BLOCK_ROWS + block / BLOCK_COLS;
-                    match &known {
+                    let color = match &known {
                         Some((first, colors)) => colors[(y - first) * all.cols + x],
                         None => self.average(all.area(x, y)),
-                    }
+                    };
+                    color.map(|value| value * opacity)
                 });
                 // Pages put clear pictures over text to make a link of it.
                 if blocks.iter().all(|[.., alpha]| *alpha < LEAST_ALPHA) {
                     continue;
+                }
+                let mut hides = false;
+                if let Look::Backdrop {
+                    hides: can_hide, ..
+                } = look
+                {
+                    let mean = mean_color(&blocks);
+                    hides = can_hide && mean[3] > 0.5;
+                    if !hides && !grid.is_empty(col, row) {
+                        grid.color(col..col + 1, row..row + 1, mean);
+                        continue;
+                    }
                 }
                 let background = grid.background(col, row).map(f32::from);
                 let blocks = blocks.map(|[r, g, b, alpha]| {
@@ -201,7 +302,15 @@ impl<'a> Picture<'a> {
                     }
                     _ => two_colors(&blocks),
                 };
-                grid.put_picture((col, row), c, [fg, bg], look == Look::Behind);
+                // Texts of the picture itself have the right color for it.
+                let behind = match look {
+                    Look::Behind => Behind::Color,
+                    Look::Backdrop {
+                        is_emblem: true, ..
+                    } => Behind::Emblem,
+                    _ => Behind::Picture,
+                };
+                grid.put_picture((col, row), c, [fg, bg], behind, hides);
             }
         }
     }
@@ -251,6 +360,14 @@ fn samples(start: f64, end: f64, limit: usize) -> impl Iterator<Item = usize> {
     (first..first + count).step_by(step)
 }
 
+/// The mean color of some blocks, without its alpha in the other values.
+fn mean_color(blocks: &[[f32; 4]; BLOCKS]) -> [f32; 4] {
+    let sum = |part: usize| blocks.iter().map(|block| block[part]).sum::<f32>();
+    let alpha = sum(3);
+    let color = |part| (sum(part) / alpha / 255.0).clamp(0.0, 1.0);
+    [color(0), color(1), color(2), alpha / BLOCKS as f32]
+}
+
 /// The color of the block that is most like the others.
 fn main_color(blocks: &[[f32; 3]; BLOCKS]) -> Rgb {
     let distance =
@@ -269,38 +386,46 @@ fn main_color(blocks: &[[f32; 3]; BLOCKS]) -> Rgb {
 
 /// The character and its two colors that come closest to six blocks of color.
 fn two_colors(blocks: &[[f32; 3]; BLOCKS]) -> (char, Rgb, Rgb) {
-    // The last block is always background, because swapping the colors gives the same picture.
-    let patterns = 0..1u32 << (BLOCKS - 1);
-    let best = patterns
-        .map(|pattern| split(blocks, pattern))
-        .min_by(|a, b| a.0.total_cmp(&b.0));
-    let (_, pattern, fg, bg) = best.unwrap_or_default();
-    let round = |color: [f32; 3]| color.map(|value| value.round() as u8);
-    (block_character(pattern), round(fg), round(bg))
-}
-
-/// Averages the blocks inside and outside a pattern, and measures how much that loses.
-fn split(blocks: &[[f32; 3]; BLOCKS], pattern: u32) -> (f32, u32, [f32; 3], [f32; 3]) {
-    // The eye is most sensitive to green and least to blue.
-    const WEIGHTS: [f32; 3] = [0.3, 0.6, 0.1];
-    let mut sums = [[0.0f32; 3]; 2];
-    let mut counts = [0.0f32; 2];
-    for (index, block) in blocks.iter().enumerate() {
-        let side = (pattern >> index & 1) as usize;
-        counts[side] += 1.0;
-        for (sum, value) in sums[side].iter_mut().zip(block) {
-            *sum += value;
+    /// The eye is most sensitive to green and least to blue. These are the roots of the weights.
+    const WEIGHTS: [f32; 3] = [0.547_722_6, 0.774_596_7, 0.316_227_77];
+    /// The last block is always background, because swapping the colors gives the same picture.
+    const PATTERNS: usize = 1 << (BLOCKS - 1);
+    /// Smaller gains cannot be seen. Something with a single color would look uneven because of them.
+    const LEAST_GAIN: f32 = 0.01;
+    let sum = |is_in: &dyn Fn(usize) -> bool| {
+        let blocks = blocks.iter().enumerate().filter(|(block, _)| is_in(*block));
+        blocks.fold([0.0; 3], |sum: [f32; 3], (_, color)| {
+            std::array::from_fn(|part| sum[part] + color[part])
+        })
+    };
+    let mean = sum(&|_| true).map(|sum| sum / BLOCKS as f32);
+    // What is lost is least where the means of both groups are furthest from the mean of all blocks. Those
+    // of the background are as far away as those in front of it, so the sums of one group are enough.
+    let mut sums = [[0.0f32; 3]; PATTERNS];
+    let (mut best, mut most) = (0, 0.0);
+    for pattern in 1..PATTERNS {
+        let block = pattern.trailing_zeros() as usize;
+        let rest = sums[pattern & (pattern - 1)];
+        sums[pattern] = std::array::from_fn(|part| {
+            rest[part] + (blocks[block][part] - mean[part]) * WEIGHTS[part]
+        });
+        let count = pattern.count_ones() as f32;
+        let square: f32 = sums[pattern].iter().map(|sum| sum * sum).sum();
+        let gain = square * (1.0 / count + 1.0 / (BLOCKS as f32 - count));
+        if gain > most + LEAST_GAIN {
+            (best, most) = (pattern, gain);
         }
     }
-    let mean = |side: usize| sums[side].map(|sum| sum / counts[side].max(1.0));
-    let means = [mean(0), mean(1)];
-    let error = blocks.iter().enumerate().map(|(index, block)| {
-        let mean = means[(pattern >> index & 1) as usize];
-        (0..3)
-            .map(|i| WEIGHTS[i] * (block[i] - mean[i]).powi(2))
-            .sum::<f32>()
-    });
-    (error.sum(), pattern, means[1], means[0])
+    let count = best.count_ones() as f32;
+    let color = |is_front: bool, count: f32| {
+        let sum = sum(&|block| (best >> block & 1 == 1) == is_front);
+        sum.map(|sum| (sum / count.max(1.0)).round() as u8)
+    };
+    (
+        block_character(best as u32),
+        color(true, count),
+        color(false, BLOCKS as f32 - count),
+    )
 }
 
 /// The character that fills the blocks in a pattern. Blocks are numbered by row, from the top left.
@@ -353,6 +478,63 @@ mod tests {
             ('🬝', red, blue)
         );
         assert_eq!(pattern([[RED, RED], [RED, RED], [RED, RED]]).2, red);
+    }
+
+    #[test]
+    fn differences_that_cannot_be_seen_are_left_out() {
+        let blocks = std::array::from_fn(|block| [100.0 + block as f32 * 0.01; 3]);
+        assert_eq!(two_colors(&blocks), (' ', [0; 3], [100; 3]));
+    }
+
+    #[test]
+    fn clear_pixels_do_not_change_the_color() {
+        let mut picture = Picture {
+            width: 2,
+            height: 1,
+            rgba: Cow::Borrowed(&[200, 100, 0, 255, 255, 255, 255, 0]),
+            is_multiplied: false,
+            has_lines: false,
+        };
+        let all = Rect::new(0.0, 0.0, 2.0, 1.0);
+        assert_eq!(picture.average(all), [100.0, 50.0, 0.0, 0.5]);
+        picture.rgba = Cow::Borrowed(&[100, 50, 0, 127, 0, 0, 0, 0]);
+        picture.is_multiplied = true;
+        assert_eq!(picture.average(all)[..3], [50.0, 25.0, 0.0]);
+    }
+
+    #[test]
+    fn no_other_character_is_closer_to_a_picture() {
+        let mut seed = 1_u32;
+        let mut random = |most: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((seed >> 16) % most) as f32
+        };
+        for (_, range) in (0..500).flat_map(|round| [3, 30, 256].map(|range| (round, range))) {
+            let blocks: [[f32; 3]; BLOCKS] =
+                std::array::from_fn(|_| std::array::from_fn(|_| random(range)));
+            let losses = (0..1_u32 << (BLOCKS - 1)).map(|pattern| {
+                let side = |block: usize| pattern >> block & 1;
+                let loss = |block: usize| {
+                    let beside = (0..BLOCKS).filter(|other| side(*other) == side(block));
+                    let beside: Vec<_> = beside.map(|other| blocks[other]).collect();
+                    let loss = [0.3, 0.6, 0.1].iter().enumerate().map(|(part, weight)| {
+                        let sum: f32 = beside.iter().map(|color| color[part]).sum();
+                        weight * (blocks[block][part] - sum / beside.len() as f32).powi(2)
+                    });
+                    loss.sum::<f32>()
+                };
+                let loss: f32 = (0..BLOCKS).map(loss).sum();
+                (block_character(pattern), loss)
+            });
+            let losses: Vec<_> = losses.collect();
+            let least = losses
+                .iter()
+                .map(|(_, loss)| *loss)
+                .fold(f32::MAX, f32::min);
+            let chosen = two_colors(&blocks).0;
+            let (_, loss) = losses.iter().find(|(c, _)| *c == chosen).unwrap();
+            assert!(loss - least < 0.05, "{blocks:?}: {loss}, not {least}");
+        }
     }
 
     #[test]

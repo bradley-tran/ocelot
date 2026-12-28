@@ -126,6 +126,7 @@ impl Running {
             shows_log: true,
             secret: running.databases.secret(),
             background: WHITE,
+            has_backdrops: true,
             framing: None,
             opener: None,
         })));

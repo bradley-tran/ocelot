@@ -101,7 +101,7 @@ fn space_between_boxes_can_be_removed() {
     assert_eq!(list("").len(), 2);
 }
 
-/// A box whose text has no size, with a picture that is not shown here.
+/// A box whose text has no size.
 fn instead(tag: &str, style: &str, text: &str) -> String {
     format!(
         "<{tag} style='display: inline-block; font-size: 0; width: 48px; height: 16px; {style}'>{text}</{tag}>"
@@ -143,12 +143,12 @@ fn texts_can_stand_for_a_picture() {
         rated(picture, " <b style='font-size: 9px'>five</b> out"),
         ["Rated five   by all"]
     );
+    // Pages can also begin such a text far away from its box.
+    let away = "font-size: 9px; text-indent: -99px; overflow: hidden";
+    assert_eq!(rated(away, "4 of 5"), ["Rated        by all"]);
     assert_eq!(
-        rated(
-            &format!("{picture}; font-size: 9px; text-indent: -99px; overflow: hidden"),
-            "5"
-        ),
-        ["Rated        by all"]
+        rated(&format!("{picture}; {away}"), "4 of 5"),
+        ["Rated 4 of 5 by all"]
     );
 }
 

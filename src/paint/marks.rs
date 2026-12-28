@@ -177,6 +177,7 @@ impl Painter<'_> {
         let name = self.name_of_toggle(found, node, shown);
         let row = area.rows.start as i64;
 
+        self.clear_emblems(place);
         self.clear_drawings(parts, place, row, action);
         // Around a box that is easy to touch, there is as much space on each side.
         let is_wide = place.width() > place.height() * 1.25;

@@ -16,6 +16,7 @@ use crate::paint::Action;
 use crate::storage::Sites;
 use crate::unfold::{FrameRows, Unfolded};
 
+mod backdrops;
 mod colors;
 mod components;
 mod containers;
@@ -1179,6 +1180,7 @@ fn manner(cols: usize) -> page::Manner {
         scripts: page::Allow::None,
         reuse: crate::wire::Reuse::Allowed,
         has_pictures: true,
+        has_backdrops: true,
     }
 }
 

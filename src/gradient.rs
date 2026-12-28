@@ -1,27 +1,17 @@
-//! Works out the colors of gradients, such as `linear-gradient(red, blue)`, that pages have behind their text.
-//!
-//! A cell only has one background, so what counts is the mean color of a gradient in the area of a cell. Thin
-//! lines and small patterns have little weight in it, wherever they are in the cell.
+//! Works out the colors of gradients, such as `linear-gradient(red, blue)`.
 
 use kurbo::{Point, Rect, Size, Vec2};
 use style::color::mix::{ColorInterpolationMethod, ColorMixItem, mix_many};
 use style::color::{AbsoluteColor, ColorSpace};
-use style::values::computed::background::BackgroundSize;
 use style::values::computed::image::{Gradient as Description, LineDirection};
-use style::values::computed::{
-    AngleOrPercentage, Color, Length, LengthPercentage, NonNegativeLengthPercentageOrAuto, Position,
-};
+use style::values::computed::{AngleOrPercentage, Color, LengthPercentage, Position};
 use style::values::generics::color::ColorMixKind;
 use style::values::generics::image::{
     Circle, Ellipse, EndingShape, GradientCompatMode, GradientFlags, GradientItem, ShapeExtent,
 };
-use style::values::specified::background::BackgroundRepeatKeyword;
 use style::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
 
-use crate::cell_font::{CELL_H, CELL_W};
-
-/// Red, green, blue and alpha. The others are already multiplied by alpha.
-type Color4 = [f64; 4];
+use crate::layer::{Color4, FINE, TINY, add, pixels};
 
 /// Into how many straight parts a change of color is divided that is not straight in itself.
 const PARTS: usize = 12;
@@ -29,189 +19,14 @@ const PARTS: usize = 12;
 /// are at most beside each other.
 const SPOT: f64 = 4.0;
 const MOST_SPOTS: f64 = 16.0;
-/// An area with more repetitions of a gradient than this has the mean color of all of it.
-const MOST_TILES: f64 = 64.0;
-/// Patterns that are repeated after fewer pixels than this have the same color everywhere. Their parts would
-/// be in different places of each cell.
-const FINE: Size = Size::new(4.0 * CELL_W, 4.0 * CELL_H);
-/// Areas are never seen as smaller than this, in pixels.
-const TINY: f64 = 0.01;
 
-/// A gradient at its place on the page.
-pub struct Layer {
-    shades: Shades,
-    across: Tiles,
-    down: Tiles,
-}
-
-/// How a page wants a gradient to be placed in an area.
-pub struct Placing<'a> {
-    pub size: &'a BackgroundSize,
-    pub position: (&'a LengthPercentage, &'a LengthPercentage),
-    pub repeat: (BackgroundRepeatKeyword, BackgroundRepeatKeyword),
-}
-
-impl Layer {
-    /// Nothing if there is nothing to see. `current` is what `currentcolor` stands for.
-    pub fn new(
-        gradient: &Description,
-        area: Rect,
-        placing: &Placing,
-        current: &AbsoluteColor,
-    ) -> Option<Self> {
-        let (width, height) = match placing.size {
-            BackgroundSize::ExplicitSize { width, height } => (Some(width), Some(height)),
-            // Gradients have no size of their own.
-            BackgroundSize::Cover | BackgroundSize::Contain => (None, None),
-        };
-        let (x, y) = placing.position;
-        let across = Tiles::new((area.x0, area.x1), width, x, placing.repeat.0, FINE.width)?;
-        let down = Tiles::new((area.y0, area.y1), height, y, placing.repeat.1, FINE.height)?;
-        let size = Size::new(across.size, down.size);
-        let shades = Shades::new(gradient, size, current)?;
-        Some(Self {
-            shades,
-            across,
-            down,
-        })
-    }
-
-    /// The mean color in an area of the page, with alpha as the last value.
-    pub fn mean(&self, area: Rect) -> [f32; 4] {
-        let (width, height) = (area.width().max(TINY), area.height().max(TINY));
-        let mut sum = [0.0; 4];
-        for (y0, y1, down) in self.down.parts(area.y0, area.y0 + height) {
-            for (x0, x1, across) in self.across.parts(area.x0, area.x0 + width) {
-                let color = self.shades.mean(Rect::new(x0, y0, x1, y1));
-                add(&mut sum, color, across * down);
-            }
-        }
-        let [r, g, b, alpha] = sum.map(|value| value as f32);
-        if alpha <= 0.0 {
-            return [0.0; 4];
-        }
-        let [r, g, b] = [r, g, b].map(|value| (value / alpha).clamp(0.0, 1.0));
-        [r, g, b, alpha.min(1.0)]
-    }
-
-    /// Whether nothing behind it can be seen in an area.
-    pub fn hides(&self, area: Rect) -> bool {
-        self.shades.ramp.is_solid()
-            && self.across.fills(area.x0, area.x1)
-            && self.down.fills(area.y0, area.y1)
-    }
-
-    /// Whether all colors beside each other in an area are the same.
-    pub fn is_even_across(&self, area: Rect) -> bool {
-        let is_level = match self.shades.shape {
-            Shape::Line { along, .. } => along.x.abs() * area.width() < 0.001,
-            _ => false,
-        };
-        let is_same = is_level || self.shades.ramp.is_fine;
-        self.across.is_fine || (is_same && self.across.fills(area.x0, area.x1))
-    }
-
-    /// Whether it is only a line in a larger area. Pages underline text like this.
-    pub fn is_line(&self, area: Rect, thin: Size) -> bool {
-        self.across.is_single_within(area.width(), thin.width)
-            || self.down.is_single_within(area.height(), thin.height)
-    }
-}
-
-/// Where the repetitions of a gradient are, in one direction.
-struct Tiles {
-    start: f64,
-    size: f64,
-    /// From the start of one to the start of the next, unless there is only one.
-    step: Option<f64>,
-    is_fine: bool,
-}
-
-impl Tiles {
-    fn new(
-        (start, end): (f64, f64),
-        size: Option<&NonNegativeLengthPercentageOrAuto>,
-        position: &LengthPercentage,
-        repeat: BackgroundRepeatKeyword,
-        fine: f64,
-    ) -> Option<Self> {
-        let room = end - start;
-        let mut size = match size {
-            Some(NonNegativeLengthPercentageOrAuto::LengthPercentage(size)) => {
-                pixels(&size.0, room)
-            }
-            _ => room,
-        };
-        let count = room / size;
-        if repeat == BackgroundRepeatKeyword::Round && count.is_finite() {
-            size = room / count.round().max(1.0);
-        }
-        // What is smaller than a pixel is not drawn by others either.
-        if size.is_nan() || size < 1.0 {
-            return None;
-        }
-        let place = start + pixels(position, room - size);
-        let (start, step) = match repeat {
-            BackgroundRepeatKeyword::NoRepeat => (place, None),
-            BackgroundRepeatKeyword::Repeat | BackgroundRepeatKeyword::Round => (place, Some(size)),
-            BackgroundRepeatKeyword::Space if count >= 2.0 => {
-                (start, Some((room - size) / (count.floor() - 1.0)))
-            }
-            BackgroundRepeatKeyword::Space => (place, None),
-        };
-        Some(Self {
-            start,
-            size,
-            step,
-            is_fine: step.is_some_and(|step| step < fine && step < room),
-        })
-    }
-
-    /// The parts between two places, measured from the start of the tile that each of them is in, and how much
-    /// of the whole each of them is.
-    fn parts(&self, from: f64, to: f64) -> impl Iterator<Item = (f64, f64, f64)> {
-        let length = to - from;
-        let step = self.step.unwrap_or(f64::INFINITY);
-        let is_same = self.is_fine || length / step > MOST_TILES;
-        let same = is_same.then_some((0.0, self.size, self.size / step));
-        let index = |place: f64| match self.step {
-            Some(step) => ((place - self.start) / step).floor() as i64,
-            None => 0,
-        };
-        let tiles = if is_same {
-            0..0
-        } else {
-            index(from)..index(to) + 1
-        };
-        let parts = tiles.filter_map(move |tile| {
-            let before = self.step.map_or(0.0, |step| step * tile as f64);
-            let start = self.start + before;
-            let (from, to) = ((from - start).max(0.0), (to - start).min(self.size));
-            (from < to).then_some((from, to, (to - from) / length))
-        });
-        same.into_iter().chain(parts)
-    }
-
-    fn fills(&self, from: f64, to: f64) -> bool {
-        const NEAR: f64 = 0.01;
-        match self.step {
-            Some(step) => step <= self.size + NEAR,
-            None => self.start <= from + NEAR && self.start + self.size >= to - NEAR,
-        }
-    }
-
-    fn is_single_within(&self, room: f64, thin: f64) -> bool {
-        self.step.is_none() && self.size < thin && self.size < room / 2.0
-    }
-}
-
-/// A gradient in a tile, whose upper left corner is at zero.
-struct Shades {
+/// A gradient in a rectangle, whose upper left corner is at zero.
+pub struct Shades {
     shape: Shape,
     ramp: Ramp,
 }
 
-/// How far each place in a tile is on the way through the colors.
+/// How far each place in the rectangle is on the way through the colors.
 enum Shape {
     /// What each pixel to the right and down adds, and where the corner is.
     Line {
@@ -230,7 +45,8 @@ enum Shape {
 }
 
 impl Shades {
-    fn new(gradient: &Description, size: Size, current: &AbsoluteColor) -> Option<Self> {
+    /// Nothing if there is nothing to see. `current` is what `currentcolor` stands for.
+    pub fn new(gradient: &Description, size: Size, current: &AbsoluteColor) -> Option<Self> {
         let is_repeating = |flags: &GradientFlags| flags.contains(GradientFlags::REPEATING);
         let on_line = |length: f64| move |place: &LengthPercentage| pixels(place, length) / length;
         let (shape, ramp) = match gradient {
@@ -285,7 +101,21 @@ impl Shades {
         Some(Self { shape, ramp: ramp? })
     }
 
-    fn mean(&self, part: Rect) -> Color4 {
+    /// Whether nothing behind it can be seen.
+    pub fn is_solid(&self) -> bool {
+        self.ramp.stops.iter().all(|(_, color)| color[3] >= 0.999)
+    }
+
+    /// Whether all colors beside each other are the same in an area with the given width.
+    pub fn is_even_across(&self, width: f64) -> bool {
+        let is_level = match self.shape {
+            Shape::Line { along, .. } => along.x.abs() * width < 0.001,
+            _ => false,
+        };
+        is_level || self.ramp.is_fine
+    }
+
+    pub fn mean(&self, part: Rect) -> Color4 {
         if let Shape::Line { along, start } = self.shape {
             let middle = start + along.dot(part.center().to_vec2());
             let reach = (along.x * part.width()).abs() + (along.y * part.height()).abs();
@@ -357,10 +187,6 @@ impl Ramp {
             is_repeating,
             is_fine: is_repeating && (last - first) * length < FINE.width,
         })
-    }
-
-    fn is_solid(&self) -> bool {
-        self.stops.iter().all(|(_, color)| color[3] >= 0.999)
     }
 
     /// How often the colors are repeated before a place, and where it is among them.
@@ -507,16 +333,6 @@ fn multiplied(color: AbsoluteColor) -> Color4 {
 
 fn between(first: Color4, last: Color4, part: f64) -> Color4 {
     std::array::from_fn(|index| first[index] + (last[index] - first[index]) * part)
-}
-
-fn add(sum: &mut Color4, color: Color4, weight: f64) {
-    for (sum, value) in sum.iter_mut().zip(color) {
-        *sum += value * weight;
-    }
-}
-
-fn pixels(length: &LengthPercentage, whole: f64) -> f64 {
-    length.resolve(Length::new(whole as f32)).px().into()
 }
 
 fn place_of(position: &Position, size: Size) -> Point {

@@ -415,7 +415,7 @@ fn describe(doc: &mut BaseDocument) -> String {
     }
     let mut all = String::new();
     write_box(doc, doc.root_element().id, 0, &mut all);
-    let ground = paint::Ground::white(40);
+    let ground = paint::Ground::white(40, true);
     let painting = paint::paint(doc, &Default::default(), None, &Default::default(), ground);
     all + &painting.grid.to_text()
 }

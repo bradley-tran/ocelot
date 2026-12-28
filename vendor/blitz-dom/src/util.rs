@@ -3,6 +3,10 @@ use color::{AlphaColor, Srgb};
 use keyboard_types::Modifiers;
 use std::borrow::Cow;
 use style::color::AbsoluteColor;
+use style::servo_arc::Arc as ServoArc;
+use style::url::ComputedUrl;
+use style::values::computed::Image;
+use url::Url;
 
 #[cfg(target_os = "macos")]
 pub(crate) const ACTION_MOD: Modifiers = Modifiers::META;
@@ -41,6 +45,15 @@ pub fn decode_font_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
 
 #[cfg(feature = "svg")]
 use std::sync::{Arc, Mutex};
+
+/// The address of a picture in a style. If there are several versions of it, this is the one that Stylo has chosen.
+pub(crate) fn address_of(image: &Image) -> Option<&ServoArc<Url>> {
+    match image {
+        Image::Url(ComputedUrl::Valid(url)) => Some(url),
+        Image::ImageSet(set) => address_of(&set.items.get(set.selected_index)?.image),
+        _ => None,
+    }
+}
 
 /// Which kind of CSS image layer list (`background-image` or `mask-image`) to
 /// flush from style to dedicated storage on the node.

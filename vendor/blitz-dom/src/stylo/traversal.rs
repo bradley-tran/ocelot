@@ -402,24 +402,21 @@ fn sync_pseudo_element_styles(
 /// from the image data currently stored on the node.
 fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
     use crate::node::ImageResourceData;
-    use style::url::ComputedUrl;
+    use crate::util::address_of;
     use style::values::computed::image::Image;
 
     fn out_of_sync(style_images: &[Image], stored: &[Option<ImageResourceData>]) -> bool {
         if style_images.len() != stored.len() {
             // Differing lengths only matter if either side references an image
             // (a style list of `none` layers and empty storage are in sync).
-            return style_images
-                .iter()
-                .any(|image| matches!(image, Image::Url(_)))
+            return style_images.iter().any(|image| address_of(image).is_some())
                 || stored.iter().any(Option::is_some);
         }
         std::iter::zip(style_images, stored).any(|(style_image, stored)| {
-            match (style_image, stored) {
-                (Image::Url(ComputedUrl::Valid(url)), Some(data)) => **url != *data.url,
-                (Image::Url(ComputedUrl::Valid(_)), None) => true,
-                (_, Some(_)) => true,
-                (_, None) => false,
+            match (address_of(style_image), stored) {
+                (Some(url), Some(data)) => **url != *data.url,
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
             }
         })
     }

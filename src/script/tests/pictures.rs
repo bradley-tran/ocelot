@@ -88,3 +88,31 @@ fn descriptions_come_and_go_in_every_kind_of_box() {
         assert!(look(&page) == missing, "{}", page.text());
     }
 }
+
+#[test]
+fn scripts_can_change_the_picture_behind_a_text() {
+    let mut page = Running::with_files(
+        "<style>* { margin: 0 } #d { width: 64px; height: 64px } .on { background: url(red.svg) }</style>
+        <div id=d></div>
+        <p><button onclick=\"d.className = 'on'\">Class</button>
+        <button onclick=\"d.className = ''\">Nothing</button>
+        <button onclick=\"d.style.backgroundImage = 'url(red.svg)'\">Style</button>
+        <button onclick=\"d.style.backgroundSize = '32px'; d.style.backgroundRepeat = 'no-repeat'\">One</button></p>",
+        &[("https://a.test/dir/red.svg", "image/svg+xml", RED_SVG)],
+    );
+    let colors = |page: &Running| {
+        let grid = &page.view().painting.grid;
+        [(0, 0), (7, 3)].map(|(col, row)| grid.background(col, row))
+    };
+    let (red, white) = ([255, 0, 0], [255; 3]);
+    assert_eq!(colors(&page), [white; 2]);
+    for (button, expected) in [
+        ("Class", [red; 2]),
+        ("Nothing", [white; 2]),
+        ("Style", [red; 2]),
+        ("One", [red, white]),
+    ] {
+        page.click(button);
+        assert_eq!(colors(&page), expected, "{button}");
+    }
+}

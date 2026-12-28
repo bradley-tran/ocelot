@@ -1700,6 +1700,7 @@ impl Viewer {
             scripts: Allow::Chosen,
             reuse,
             has_pictures: true,
+            has_backdrops: true,
         }
     }
 

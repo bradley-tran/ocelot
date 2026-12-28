@@ -747,7 +747,7 @@ impl Page {
         let part = url.fragment().map(str::to_owned);
         let make = move || {
             let doc = parse_still(&html.into(), cols, rows, base, None, "");
-            let mut sheet = Sheet::new(doc, Ground::white(cols), Arc::default(), true);
+            let mut sheet = Sheet::new(doc, Ground::white(cols, true), Arc::default(), true);
             sheet.aim(part.as_deref());
             sheet.doc.resolve_at_time_origin();
             sheet
@@ -1488,6 +1488,8 @@ pub struct Manner {
     pub reuse: Reuse,
     /// Whether to show pictures and not only text.
     pub has_pictures: bool,
+    /// The same for those that pages have behind their text.
+    pub has_backdrops: bool,
 }
 
 impl Manner {
@@ -1777,7 +1779,7 @@ impl Loader {
             };
             let ties = html.ties;
             let world = World::new(self.clone(), html.asker.clone(), manner, None);
-            let ground = Ground::white(manner.cols);
+            let ground = Ground::white(manner.cols, manner.has_backdrops);
             let started = self.start(html, manner, ground, is_on, None, &mut trail);
             let mut page = match started.await? {
                 Started::Page(page) => page,

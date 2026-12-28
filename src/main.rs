@@ -26,6 +26,7 @@ mod html;
 mod icons;
 mod labels;
 mod late;
+mod layer;
 mod live;
 mod media;
 mod net;
@@ -267,6 +268,8 @@ fn printed(args: &Args) -> Manner {
         scripts: if args.js { Allow::All } else { Allow::None },
         reuse: Reuse::Allowed,
         has_pictures: args.color || !args.article,
+        // Without colors, they would only be odd characters around the text.
+        has_backdrops: args.color,
     }
 }
 

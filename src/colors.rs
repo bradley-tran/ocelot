@@ -29,6 +29,8 @@ pub enum Behind {
     /// A picture that is not shown.
     Missing,
     Picture,
+    /// A small picture, such as a logo. Words say more than what can be seen of it.
+    Emblem,
 }
 
 impl Behind {
@@ -39,8 +41,17 @@ impl Behind {
             Self::Missing if contrast(text, under) >= LEAST_WITHOUT_PICTURE => (text, under),
             Self::Missing => (plain_on(under), under),
             // Lines of the same text would have different colors if the text changed here.
-            Self::Picture => (text, move_away(under, text, LEAST_ON_PICTURE)),
+            Self::Picture | Self::Emblem => (text, move_away(under, text, LEAST_ON_PICTURE)),
         }
+    }
+
+    pub fn is_picture(self) -> bool {
+        matches!(self, Self::Picture | Self::Emblem)
+    }
+
+    /// Whether the colors can be different in each cell although they belong together.
+    pub fn is_uneven(self) -> bool {
+        self == Self::Shades || self.is_picture()
     }
 }
 

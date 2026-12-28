@@ -7,12 +7,13 @@ use kurbo::Rect;
 use rustc_hash::FxHashSet;
 use style::properties::ComputedValues;
 
-use super::backdrops::{has_mask, has_picture};
-use super::{Area, Painter, SHORTEST_NAME, cell_col, cell_row, srgb};
-use crate::cell_font::{CELL_H, char_width};
+use super::backdrops::{has_mask, has_picture, letter_color};
+use super::{Area, Painter, SHORTEST_NAME, cell_col, cell_row, place_of, srgb};
+use crate::cell_font::{CELL_H, CELL_W, char_width};
 use crate::colors::readable;
 use crate::dom::{attr, shown_around, shown_inside};
 use crate::icons;
+use crate::layer::pixels;
 use crate::screen::width;
 
 /// The most rows that the name of an icon can have.
@@ -29,10 +30,15 @@ struct Blank<'a> {
 }
 
 impl<'a> Painter<'a> {
-    /// Whether this shows a picture instead of the text that is in it. Such texts have no size. The pictures
-    /// come from the styles of the page and are not shown here.
+    /// Whether this shows a picture instead of the text that is in it. Such texts have no size or color, or
+    /// start far away from their box.
     pub(super) fn stands_for_text(&self, node: &Node, style: &ComputedValues) -> bool {
-        if style.get_font().font_size.used_size().px() > 0.0 {
+        let width = f64::from(node.unrounded_layout().size.width);
+        let indent = pixels(&style.get_inherited_text().text_indent.length, width);
+        let is_hidden = style.get_font().font_size.used_size().px() == 0.0
+            || letter_color(style)[3] == 0.0
+            || indent.abs() >= width.max(CELL_W);
+        if !is_hidden {
             return false;
         }
         let has_picture = has_picture(style)
@@ -46,6 +52,9 @@ impl<'a> Painter<'a> {
     /// anything.
     pub(super) fn name_icons(&mut self) {
         let icons = self.blank_icons();
+        for icon in &icons {
+            self.clear_emblems(place_of(&icon.area));
+        }
         for (index, icon) in icons.iter().enumerate() {
             let Blank {
                 node, name, row, ..

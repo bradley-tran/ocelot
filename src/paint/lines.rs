@@ -1,7 +1,7 @@
 //! Finds the lines that boxes have around them: ordinary borders, and boxes that are only a line themselves.
 
 use blitz_dom::{CopyStyleGetters, Node};
-use kurbo::Rect;
+use kurbo::{Rect, Size};
 use style::computed_values::border_collapse::T as BorderCollapse;
 use style::properties::ComputedValues;
 use style::values::computed::{BorderSideWidth, Image, Size as Length};
@@ -9,8 +9,10 @@ use style::values::specified::border::BorderStyle;
 use style::values::specified::box_::DisplayInside;
 use taffy::Layout;
 
+use super::turned::is_tilted;
 use super::{Painter, background_color, cell_col, cell_row, cells, srgb};
 use crate::cell_font::{CELL_H, CELL_W};
+use crate::corners::radii_of;
 use crate::dom::tag;
 use crate::forms::Control;
 use crate::grid::{Frame, Line, Stroke};
@@ -22,19 +24,23 @@ const LEAST_SLANT: f64 = 3.0;
 /// Less wide boxes are too small to be a frame around something. They are check boxes and arrows.
 const LEAST_COLS: i64 = 4;
 
+/// Lines have no place for corners that are rounder than this, in pixels.
+const LARGEST_CORNER: f64 = 2.0 * CELL_H;
+
 const TOP: usize = 0;
 const RIGHT: usize = 1;
 const BOTTOM: usize = 2;
 const LEFT: usize = 3;
 
 impl Painter<'_> {
-    /// Draws the borders of an element whose box is drawn in an area, or notes them for later if they are thin.
+    /// Draws the borders of an element, or notes them for later if they are thin. The element is at `flat`
+    /// if it is not turned, and is drawn in `area`.
     pub(super) fn borders(
         &mut self,
         node: &Node,
         style: &ComputedValues,
         layout: &Layout,
-        area: Rect,
+        (flat, area): (Rect, Rect),
         clip: Rect,
     ) {
         if !self.can_have_lines() || !matches!(style.get_border().border_image_source, Image::None)
@@ -55,10 +61,6 @@ impl Painter<'_> {
         if is_drawn_as_text {
             return;
         }
-        let is_turned = node.transform().as_deref().is_some_and(|transform| {
-            let [_, along, across, ..] = transform.as_coeffs();
-            along.abs() > 0.01 || across.abs() > 0.01
-        });
         let mut sides = sides_of(style);
         let mut area = area;
         let is_cell = style.clone_display().inside() == DisplayInside::TableCell;
@@ -69,14 +71,29 @@ impl Painter<'_> {
             area.x0 -= half(sides[LEFT]);
             area.x1 += half(sides[RIGHT]);
         }
-        if is_turned || sides.iter().all(Option::is_none) {
+        if (self.turn.is_none() && is_tilted(node)) || sides.iter().all(Option::is_none) {
             return;
         }
         let is_slanted = |line: Line| line.width >= LEAST_SLANT && line.color[3] == 0.0;
         let is_arrow = sides.into_iter().flatten().any(is_slanted);
         let (cols, rows) = cells(area);
+        if is_arrow || self.turn.is_some() {
+            // These are rings with a gap, which show that something is loading.
+            if radii_of(style, flat.size()).is_some() {
+                return;
+            }
+            // The layout has whole rows for them.
+            let widths = [TOP, RIGHT, BOTTOM, LEFT].map(|side| match side {
+                TOP => layout.border.top.into(),
+                BOTTOM => layout.border.bottom.into(),
+                _ => sides[side].map_or(0.0, |line| line.width),
+            });
+            let colors = sides.map(|line| line.map(|line| line.color));
+            self.slanted_border(flat, widths, colors, clip);
+            return;
+        }
         let is_small = cols.end - cols.start < LEAST_COLS;
-        if is_arrow || (is_small && sides.iter().flatten().count() > 1) {
+        if is_small && sides.iter().flatten().count() > 1 {
             return;
         }
 
@@ -92,11 +109,14 @@ impl Painter<'_> {
             .collect();
         if !thick.is_empty() {
             let groups = self.groups.len();
-            self.start_corners(self.corners(style, area, area));
+            self.start_cut(self.corners(style, area, area));
             for (side, line) in thick {
                 self.thick_border(side, line, layout, area, clip);
             }
             self.end_groups(groups);
+        }
+        if self.is_like_circle(style, area) {
+            return;
         }
         let radius = style
             .get_border()
@@ -113,6 +133,13 @@ impl Painter<'_> {
             sides,
         };
         self.add_frame(frame, clip);
+    }
+
+    /// Whether the corners of a box are so round that a frame with corners would look wrong.
+    fn is_like_circle(&self, style: &ComputedValues, area: Rect) -> bool {
+        let radii = radii_of(style, area.size()).unwrap_or_default();
+        let is_large = |radius: &Size| radius.width.min(radius.height) >= LARGEST_CORNER;
+        radii.iter().any(is_large)
     }
 
     /// Whether lines can be shown. The dump as plain text has none, and masks cut out too much of them.
@@ -214,7 +241,9 @@ impl Painter<'_> {
         for line in frame.sides.iter_mut().flatten() {
             line.color[3] *= self.opacity;
         }
-        if frame.sides.iter().any(Option::is_some) {
+        let mut shapes = self.groups.iter().filter_map(|group| group.shape.as_ref());
+        let is_whole = shapes.all(|shape| shape.leaves(&frame.cols, &frame.rows));
+        if is_whole && frame.sides.iter().any(Option::is_some) {
             let cols = cell_col(clip.x0)..cell_col(clip.x1);
             let rows = cell_row(clip.y0)..cell_row(clip.y1);
             self.grid.add_frame(frame, cols, rows);

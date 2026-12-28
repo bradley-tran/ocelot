@@ -416,6 +416,18 @@ fn descriptions_are_not_repeated() {
         // Nobody can see the text of these links, so the description has to be there.
         (format!("<a>{image}<b hidden>Ann Lee</b></a>"), 1),
         (format!("<a>{image}<b style='{tiny}'>Ann Lee</b></a>"), 1),
+        (
+            format!("<a>{image}<p style='clip-path: inset(50% 0)'>Ann Lee</p></a>"),
+            1,
+        ),
+        (
+            format!("<a>{image}<p style='clip-path: inset(0 50%)'>Ann Lee</p></a>"),
+            1,
+        ),
+        (
+            format!("<a>{image}<b style='clip-path: inset(0)'>Ann Lee</b></a>"),
+            1,
+        ),
     ] {
         let text = lines_without(&html).join(" ").to_lowercase();
         assert_eq!(text.matches("ann lee").count(), times, "{html}: {text}");

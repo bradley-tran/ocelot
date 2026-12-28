@@ -248,6 +248,8 @@ fn labels_that_open_something_have_no_mark() {
         "<p style='height: 16px'><input type=checkbox style='{place}; clip: rect(0, 0, 0, 0)'></p>it"
     );
     assert_eq!(shown(&cut), "it");
+    let cut = cut.replace("clip: rect(0, 0, 0, 0)", "clip-path: inset(50%)");
+    assert_eq!(shown(&cut), "it");
     let hidden = format!(
         "<p style='height: 16px'><input type=checkbox style='{place}; opacity: 0; visibility: hidden'></p>it"
     );

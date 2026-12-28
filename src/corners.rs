@@ -39,27 +39,12 @@ impl Corners {
         area: Rect,
         cells: impl Fn(Rect) -> (Range<i64>, Range<i64>),
     ) -> Option<Self> {
-        let border = style.get_border();
-        let radii = [
-            &border.border_top_left_radius,
-            &border.border_top_right_radius,
-            &border.border_bottom_right_radius,
-            &border.border_bottom_left_radius,
-        ];
         let outer = border_box.size();
-        let of = |radius: &BorderCornerRadius| {
-            let (width, height) = (&radius.0.width.0, &radius.0.height.0);
-            Size::new(pixels(width, outer.width), pixels(height, outer.height))
-        };
-        let radii = radii.map(of);
-        if radii.iter().all(|radius| radius.is_zero_area()) {
-            return None;
-        }
+        let radii = radii_of(style, outer)?;
         let gap = |from: f64, to: f64| (to - from).max(0.0);
         let (left, right) = (gap(border_box.x0, area.x0), gap(area.x1, border_box.x1));
         let (top, bottom) = (gap(border_box.y0, area.y0), gap(area.y1, border_box.y1));
         let gaps = [(left, top), (right, top), (right, bottom), (left, bottom)];
-        let radii = fitted(radii, outer);
         let radii = std::array::from_fn(|corner| {
             let (radius, (across, down)) = (radii[corner], gaps[corner]);
             Size::new(gap(across, radius.width), gap(down, radius.height))
@@ -67,7 +52,11 @@ impl Corners {
         Self::at(cells(area), area.size(), radii)
     }
 
-    fn at((cols, rows): (Range<i64>, Range<i64>), size: Size, radii: [Size; 4]) -> Option<Self> {
+    pub fn at(
+        (cols, rows): (Range<i64>, Range<i64>),
+        size: Size,
+        radii: [Size; 4],
+    ) -> Option<Self> {
         if cols.is_empty() || rows.is_empty() || size.is_zero_area() {
             return None;
         }
@@ -163,6 +152,28 @@ impl Corners {
             cut(top_right, y).max(cut(bottom_right, below)),
         )
     }
+}
+
+/// The radii of the corners of a box, if any of them is round.
+pub fn radii_of(style: &ComputedValues, size: Size) -> Option<[Size; 4]> {
+    let border = style.get_border();
+    let all = [
+        &border.border_top_left_radius,
+        &border.border_top_right_radius,
+        &border.border_bottom_right_radius,
+        &border.border_bottom_left_radius,
+    ];
+    radii(all, size, size)
+}
+
+/// The same for some radii. `whole` is what their percentages are parts of.
+pub fn radii(all: [&BorderCornerRadius; 4], whole: Size, size: Size) -> Option<[Size; 4]> {
+    let radii = all.map(|radius| {
+        let (width, height) = (&radius.0.width.0, &radius.0.height.0);
+        Size::new(pixels(width, whole.width), pixels(height, whole.height))
+    });
+    let is_round = |radius: &Size| !radius.is_zero_area();
+    radii.iter().any(is_round).then(|| fitted(radii, size))
 }
 
 /// Makes all corners smaller until they have room beside each other.

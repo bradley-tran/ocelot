@@ -10,7 +10,7 @@ use blitz_dom::node::{
     ImageData, ListItemLayoutPosition, Marker, SpecialElementData, SvgImageData, TextBrush,
 };
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
-use kurbo::{Point, Rect, Size, Vec2};
+use kurbo::{Affine, Point, Rect, Size, Vec2};
 use parley::{GlyphRun, Layout, PositionedLayoutItem};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,7 @@ use crate::page::frames::FrameId;
 use crate::picture::{Look, Picture};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
+use crate::shapes::{Cut, Rest, Shape};
 use crate::toggles::{Toggle, Toggles};
 use crate::unfold::{Unfolded, place};
 use crate::vector;
@@ -48,10 +49,12 @@ mod lines;
 mod marks;
 mod masks;
 mod names;
+mod turned;
 
 use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, color_behind, letter_color};
 pub use backdrops::{has_mask, has_picture};
 use lines::is_underlined;
+use turned::{clip_shape, flat_box, shift, upright_box};
 
 pub const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
@@ -492,6 +495,7 @@ pub fn paint(
         rows: Vec::new(),
         is_label: false,
         is_lifted: false,
+        turn: None,
         opacity: 1.0,
         groups: Vec::new(),
         shell: None,
@@ -616,13 +620,14 @@ fn look_at(
     let Some((_, style)) = node.element_data().zip(node.primary_styles()) else {
         return;
     };
-    let place = border_box(node, origin);
+    let place = upright_box(doc, node, origin);
     if style.clone_display().outside() == DisplayOutside::None
         || style.get_effects().opacity == 0.0
         || is_clipped_away(&style, place.size())
     {
         return;
     }
+    let clip = clip_shape(&style, place, clip);
     let inside = clip_inside(doc, node, &style, place, clip);
     if style.get_inherited_box().visibility == Visibility::Visible {
         let text = text_place(node);
@@ -674,16 +679,7 @@ pub fn text_place(node: &Node) -> Option<Rect> {
 
 /// Where an element is, if the box that contains it starts at `origin`.
 pub fn border_box(node: &Node, origin: Point) -> Rect {
-    // The final layout has whole pixels, but only for boxes. Text would sometimes end up in another
-    // row than its background, which then covers what is there.
-    let layout = node.unrounded_layout();
-    let shift = node
-        .transform()
-        .as_deref()
-        .map_or(Vec2::ZERO, |t| t.translation());
-    let origin = origin + Vec2::new(layout.location.x.into(), layout.location.y.into()) + shift;
-    let size = Size::new(layout.size.width.into(), layout.size.height.into());
-    Rect::from_origin_size(origin, size)
+    flat_box(node, origin) + shift(node)
 }
 
 /// What can be seen of what is in an element.
@@ -889,6 +885,8 @@ struct Painter<'a> {
     is_label: bool,
     /// Whether it is in a box that is drawn where the user is.
     is_lifted: bool,
+    /// What leads from where it would be to where it is shown, if it is turned.
+    turn: Option<Affine>,
     /// How much can be seen of what is being drawn.
     opacity: f32,
     /// The see-through elements that it is in, from the outermost one.
@@ -906,6 +904,8 @@ struct Group {
     opacity: f32,
     /// Which parts of it can be seen, if that is not all of it.
     mask: Option<Mask>,
+    /// The shape that cuts off the rest of it.
+    shape: Option<Shape>,
     /// How many small pictures there were before it.
     emblems: usize,
 }
@@ -943,8 +943,14 @@ impl<'a> Painter<'a> {
         }
 
         let layout = node.unrounded_layout();
-        let border_box = border_box(node, origin);
-        let (origin, size) = (border_box.origin(), border_box.size());
+        let flat = flat_box(node, origin);
+        self.turn = self.turn_of(node, flat);
+        let upright = upright_box(self.doc, node, origin);
+        let (flat, border_box) = match self.turn {
+            Some(turn) => (flat, turn.transform_rect_bbox(flat)),
+            None => (upright, upright),
+        };
+        let (origin, size) = (border_box.origin(), flat.size());
         // What a box cuts off is found at the edge of the box.
         self.anchor(node, cell_row(origin.y.min(clip.y1).max(clip.y0)));
         let visible = style.get_inherited_box().visibility == Visibility::Visible;
@@ -956,6 +962,10 @@ impl<'a> Painter<'a> {
             }
             return;
         }
+        let (clip, shape) = match self.cut_out(&style, flat, border_box, clip) {
+            Some((area, shape)) => (clip.intersect(area), shape),
+            None => (clip, None),
+        };
         let opacity = style.get_effects().opacity;
         let is_in_line = is_in_line(self.doc, node);
         let is_masked = visible && has_mask(&style);
@@ -966,6 +976,8 @@ impl<'a> Painter<'a> {
         // Without its mask, an icon that is cut out of a solid color would show as a block.
         let is_block = is_masked && mask.is_none();
         let mut corners = None;
+        // Round corners can make a turned box smaller than what is around it.
+        let mut room = clip;
         if visible && !is_block && !node.is_inline_with_only_block_children() {
             let is_whole = !matches!(Control::of(node), Some(Control::Summary) | None);
             let area = if is_whole {
@@ -989,24 +1001,33 @@ impl<'a> Painter<'a> {
                 Cover::All
             };
             self.start_group(opacity, mask);
+            self.start_cut(shape);
+            corners = match self.turn {
+                Some(_) => self.turned_box(&style, flat, border_box, clip),
+                None => self.corners(&style, area, area),
+            };
+            let area = self.turn.map_or(area, |_| self.turned_area(border_box));
+            if let Some(Cut::Shape(shape)) = &corners {
+                room = shape.area();
+            }
             let edges = Edges::new(area, layout);
-            corners = self.corners(&style, area, area);
             let groups = self.groups.len();
             if color_behind(&style)[3] > 0.0 || has_picture(&style) {
-                self.start_corners(corners.clone());
+                self.start_cut(corners.clone());
             }
-            if !self.thin_box(&style, border_box, clip) {
-                self.backdrop(node, &style, edges, clip, cover);
+            if !self.is_lost() && !self.thin_box(&style, border_box, clip) {
+                self.backdrop(node, &style, edges, clip.intersect(room), cover);
             }
             self.end_groups(groups);
             self.border_image(node, &style, area, clip);
-            self.borders(node, &style, layout, area, clip);
+            self.borders(node, &style, layout, (flat, area), clip);
             self.keep_ink(node, &style, edges);
         } else {
             if is_in_line {
                 self.line_around(node, Rect::ZERO, clip);
             }
             self.start_group(opacity, None);
+            self.start_cut(shape);
         }
         if visible {
             let (doc, entered) = (self.doc, self.entered);
@@ -1021,9 +1042,13 @@ impl<'a> Painter<'a> {
             || is_media(node);
         let clip = clip_inside(self.doc, node, &style, border_box, clip);
         if !is_shown_alone && cuts_overflow(&style) && !is_page(self.doc, node) {
-            self.start_corners(corners);
+            self.start_cut(corners);
         }
-        let scrolled = origin_inside(node, border_box);
+        let clip = match cuts_overflow(&style) {
+            true => clip.intersect(room),
+            false => clip,
+        };
+        let scrolled = origin_inside(node, flat);
         let content = scrolled
             + Vec2::new(
                 (layout.border.left + layout.padding.left).into(),
@@ -1048,7 +1073,7 @@ impl<'a> Painter<'a> {
             );
             let groups = self.groups.len();
             if is_shown_alone {
-                self.start_corners(self.corners(&style, border_box, content_box));
+                self.start_cut(self.corners(&style, border_box, content_box));
             }
             if tag(node) == "canvas" {
                 self.drawing(node, content_box, clip, &style);
@@ -1170,7 +1195,7 @@ impl<'a> Painter<'a> {
             let [r, g, b, _] = srgb(&computed.clone_color());
             let area = whole_rows(border_box);
             let groups = self.groups.len();
-            self.start_corners(self.corners(computed, area, area));
+            self.start_cut(self.corners(computed, area, area));
             self.fill(area.intersect(clip), [r, g, b, FIELD_SHADE]);
             self.end_groups(groups);
         }
@@ -1367,7 +1392,7 @@ impl<'a> Painter<'a> {
             }
             return;
         }
-        let around = (self.is_label, self.is_lifted, self.shell);
+        let around = (self.is_label, self.is_lifted, self.shell, self.turn);
         let groups = self.groups.len();
         self.is_label = self.is_label(node);
         self.is_lifted |= self.unfolded.lifts.of(node.id).is_some();
@@ -1376,7 +1401,7 @@ impl<'a> Painter<'a> {
         }
         self.element(node, origin, clip);
         self.end_groups(groups);
-        (self.is_label, self.is_lifted, self.shell) = around;
+        (self.is_label, self.is_lifted, self.shell, self.turn) = around;
     }
 
     /// Starts to draw something of which only a part can be seen.
@@ -1387,27 +1412,33 @@ impl<'a> Painter<'a> {
             self.groups.push(Group {
                 opacity,
                 mask,
+                shape: None,
                 emblems: self.emblems.len(),
             });
         }
     }
 
     /// The round corners of a box, or of something inside of it.
-    fn corners(&self, style: &ComputedValues, border_box: Rect, area: Rect) -> Option<Corners> {
+    fn corners(&self, style: &ComputedValues, border_box: Rect, area: Rect) -> Option<Cut> {
         // Without colors, nobody could make out what they are.
         let has_colors = self.ground.has_backdrops;
         has_colors
             .then(|| Corners::within(style, border_box, area, cells))
             .flatten()
+            .map(Cut::Corners)
     }
 
-    /// Starts to draw something that loses its corners, if there are any to lose.
-    fn start_corners(&mut self, corners: Option<Corners>) {
-        if let Some(corners) = corners {
-            self.grid.start_corners(corners);
+    /// Starts to draw something that loses its corners or more, if there is anything to lose.
+    fn start_cut(&mut self, cut: Option<Cut>) {
+        if let Some(cut) = cut {
+            self.grid.start_cut(cut.clone());
             self.groups.push(Group {
                 opacity: 1.0,
                 mask: None,
+                shape: match cut {
+                    Cut::Shape(shape) => Some(shape),
+                    Cut::Corners(_) => None,
+                },
                 emblems: self.emblems.len(),
             });
         }
@@ -2472,7 +2503,17 @@ pub fn is_clipped_away(style: &ComputedValues, size: Size) -> bool {
     let is_shrunk = size.width <= 1.0
         && size.height <= 1.0
         && !matches!(style.get_box().overflow_x, Overflow::Visible);
-    positioned && (is_shrunk || shows_nothing(style, size))
+    (positioned && (is_shrunk || shows_nothing(style, size))) || is_cut_away(style, size)
+}
+
+/// Whether `clip-path` leaves nothing of an element.
+fn is_cut_away(style: &ComputedValues, size: Size) -> bool {
+    // The boxes of what is a part of a line are not known here.
+    let rest = Rest::of(style, size).filter(|_| !style.clone_display().is_inline_flow());
+    rest.is_some_and(|rest| {
+        let bounds = rest.bounds();
+        bounds.width() <= 1.0 || bounds.height() <= 1.0
+    })
 }
 
 /// Whether the part of a box that `clip` leaves is empty.

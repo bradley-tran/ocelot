@@ -528,7 +528,17 @@ and fine patterns become a single color.
 
 Boxes, buttons, fields and pictures have round corners if the page asks for them, so photos of people are circles and
 labels look like pills. A radius of up to about 5 pixels makes no difference, because a block is almost as large as
-that. A text in a corner is always shown completely. Shapes that pages cut out with `clip-path` are not drawn yet.
+that. A text in a corner is always shown completely.
+
+Pages can also cut a shape out of an element with `clip-path`, such as a circle, a triangle or a header with a slanted
+end. Texts stay whole here too, except for what is outside of the smallest box around the shape. What a page hides with
+an empty shape is left out. Shapes from an SVG picture (`clip-path: url(#id)`) are not cut out yet.
+
+A terminal cannot turn letters. So texts and pictures that a page has turned stay upright, in the middle of the place
+where they would be, and keep their size. Boxes that consist only of colors are turned and scaled, such as the slices
+of the charts on Wikipedia, a slanted band behind a title or the bar that shows how far something is. The direction of
+a gradient does not change with its box. Without `--color`, `--dump` leaves such boxes out.
+Triangles that pages make out of thick borders are drawn if they are at least 3 cells wide and 2 cells high.
 
 Borders and lines are drawn where there is an empty cell for them: the frame around a box or a button, the bar beside
 a quote, the lines in a table, below a heading or between two parts of a page. They take no room of their own, so a page

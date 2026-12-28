@@ -50,6 +50,7 @@ mod screen;
 mod script;
 mod session;
 mod settings;
+mod shapes;
 mod slots;
 mod sockets;
 mod states;

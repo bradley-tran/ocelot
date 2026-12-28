@@ -1,5 +1,7 @@
 //! A page drawn as terminal cells.
 
+mod groups;
+
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::ops::Range;
@@ -9,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::cell_font::{char_width, is_layout_control, is_private_use};
 use crate::colors::{Behind, is_readable};
 use crate::screen::width;
+use groups::{Before, shines_through};
+
+pub use groups::mix;
 
 pub type Rgb = [u8; 3];
 
@@ -412,6 +417,9 @@ pub struct Grid {
     rows: Vec<Row>,
     /// Characters drawn over other characters, which means the page's layout did not fit the grid.
     pub collisions: usize,
+    /// Those that are being drawn, from the outermost one.
+    #[serde(skip)]
+    groups: Vec<Before>,
 }
 
 impl Grid {
@@ -437,6 +445,7 @@ impl Grid {
             rows: vec![Row::default(); rows],
             blank,
             collisions: 0,
+            groups: Vec::new(),
         }
     }
 
@@ -478,10 +487,19 @@ impl Grid {
         }
         let blank = self.blank;
         let (cols, rows) = self.inside(cols, rows);
-        for row in &mut self.rows[rows] {
+        let [r, g, b, alpha] = color;
+        for row in rows {
+            let row = self.row_mut(row);
+            let is_picture = |(_, look): (_, &Look)| shines_through(look);
+            let shows_picture = alpha < 1.0 && row.runs(cols.clone()).any(is_picture);
+            let before = shows_picture.then(|| row.clone());
+            let color = if shows_picture { [r, g, b, 1.0] } else { color };
             row.cut(cols.clone());
             row.clear(cols.clone());
             row.change(cols.clone(), blank, |look| look.cover(color));
+            if let Some(before) = before {
+                row.let_through(&before, alpha, blank);
+            }
         }
     }
 
@@ -499,7 +517,7 @@ impl Grid {
         hides: bool,
         color: impl Fn(usize) -> [f32; 4],
     ) {
-        let (blank, row) = (self.blank, &mut self.rows[row]);
+        let (blank, row) = (self.blank, self.row_mut(row));
         if hides {
             row.cut(cols.clone());
             row.clear(cols.clone());
@@ -542,8 +560,8 @@ impl Grid {
     fn change(&mut self, cols: Range<i64>, rows: Range<i64>, change: impl Fn(&mut Look)) {
         let blank = self.blank;
         let (cols, rows) = self.inside(cols, rows);
-        for row in &mut self.rows[rows] {
-            row.change(cols.clone(), blank, &change);
+        for row in rows {
+            self.row_mut(row).change(cols.clone(), blank, &change);
         }
     }
 
@@ -557,8 +575,9 @@ impl Grid {
     pub fn mark(&mut self, cols: Range<i64>, row: i64) -> Vec<String> {
         let mark = |col| {
             let (col, row) = self.index(col, row)?;
-            let text = self.rows[row].text(col);
-            self.rows[row].set_text(col, MARK.encode_utf8(&mut [0; 4]));
+            let row = self.row_mut(row);
+            let text = row.text(col);
+            row.set_text(col, MARK.encode_utf8(&mut [0; 4]));
             Some(text)
         };
         cols.map(mark).map(Option::unwrap_or_default).collect()
@@ -584,6 +603,7 @@ impl Grid {
     }
 
     /// Whether a cell shows only a color.
+    #[cfg(test)]
     pub fn is_empty(&self, col: i64, row: i64) -> bool {
         self.index(col, row).is_none_or(|(col, row)| {
             let row = &self.rows[row];
@@ -591,16 +611,17 @@ impl Grid {
         })
     }
 
-    /// Whether an area has nothing to see except its background, or small pictures that have a name.
+    /// Whether an area has nothing to see except its background, or small pictures that have a name. A picture
+    /// that shines through a color belongs to the background.
     pub fn is_blank(&self, cols: Range<usize>, rows: Range<usize>) -> bool {
         let mut rows = self.rows[rows].iter();
         rows.all(|row| {
-            let is_emblem = |col: usize| {
-                let look = row.look(col);
-                look.is_some_and(|look| look.behind == Behind::Emblem) && !row.is_text(col)
+            let is_open = |col: usize| {
+                let is_open = |look: &Look| matches!(look.behind, Behind::Emblem | Behind::Veil);
+                row.look(col).is_some_and(is_open) && !row.is_text(col)
             };
             row.is_blank(cols.clone())
-                || (cols.clone()).all(|col| is_emblem(col) || row.is_blank(col..col + 1))
+                || (cols.clone()).all(|col| is_open(col) || row.is_blank(col..col + 1))
         })
     }
 
@@ -631,7 +652,7 @@ impl Grid {
             let most = if is_uneven == [true; 2] { SHADE } else { 0 };
             let mut colors = look.style.bg.into_iter().zip(beside.style.bg);
             let mut own = look.style.fg.into_iter().zip(look.style.bg);
-            let is_faint = look.behind.is_picture()
+            let is_faint = look.behind.makes_room()
                 && !row.is_text(col)
                 && own.all(|(fg, bg)| fg.abs_diff(bg) <= SHADE);
             look.action.is_none()
@@ -648,7 +669,8 @@ impl Grid {
     /// Leaves room for a frame.
     pub fn set_frame(&mut self, cols: Range<usize>, rows: Range<usize>, frame: Id) {
         let blank = self.blank;
-        for row in &mut self.rows[rows] {
+        for row in rows {
+            let row = self.row_mut(row);
             row.cut(cols.clone());
             row.clear(cols.clone());
             row.change(cols.clone(), blank, |look| {
@@ -791,7 +813,7 @@ impl Grid {
     ) {
         if let Some((col, row)) = self.index(col, row) {
             let blank = self.blank;
-            let row = &mut self.rows[row];
+            let row = self.row_mut(row);
             row.cut(col..col + 1);
             row.set_text(col, c.encode_utf8(&mut [0; 4]));
             row.change(col..col + 1, blank, |look| {
@@ -830,7 +852,7 @@ impl Grid {
                 && !is_layout_control(c)
                 && let Some((col, row)) = self.index(col - 1, row)
             {
-                let row = &mut self.rows[row];
+                let row = self.row_mut(row);
                 let is_rest = row.letter(col) == REST;
                 row.add_mark(col - usize::from(is_rest && col > 0), c);
             }
@@ -843,7 +865,8 @@ impl Grid {
             return;
         }
         let blank = self.blank;
-        let row = &mut self.rows[row];
+        let mut collisions = self.collisions;
+        let row = self.row_mut(row);
         let cols = col..col + width;
         let is_after_all = row.ends_before(col);
         let under = match is_after_all {
@@ -854,7 +877,7 @@ impl Grid {
         if !is_after_all {
             row.cut(cols.clone());
             if !c.is_whitespace() && cols.clone().any(|col| row.is_text(col)) {
-                self.collisions += 1;
+                collisions += 1;
             }
             row.clear(cols.clone());
         }
@@ -876,6 +899,7 @@ impl Grid {
         } else {
             row.change(cols, blank, |it| *it = look);
         }
+        self.collisions = collisions;
     }
 
     fn index(&self, col: i64, row: i64) -> Option<(usize, usize)> {

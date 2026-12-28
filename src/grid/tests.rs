@@ -285,6 +285,165 @@ fn storing_little_changes_nothing_about_the_cells() {
     }
 }
 
+/// Draws something in a random place.
+fn draw(grid: &mut Grid, dice: &mut Dice) {
+    let (cols, rows) = (dice.range(12), dice.range(3));
+    let (col, row) = (dice.roll(14) - 1, dice.roll(3));
+    let id = dice.roll(200) as Id;
+    let shade = id as f32 / 200.0;
+    match dice.roll(9) {
+        0 => grid.fill(cols, rows, [shade, 0.5, 0.2, 1.0]),
+        1 => grid.fill(cols, rows, [0.1, 0.5, shade, 0.7]),
+        2 => grid.color(cols, rows, SEE_THROUGH),
+        3 => grid.set_action(cols, rows, id),
+        4 | 5 => {
+            let c = ['▌', '\u{1fb0a}', ' '][id as usize % 3];
+            let colors = [[id as u8; 3], [9, 99, 200 - id as u8]];
+            let behind = [Behind::Picture, Behind::Emblem][id as usize % 2];
+            grid.put_picture((col, row), c, colors, behind, id % 5 == 0);
+        }
+        _ => {
+            let (mut col, piece) = (col, Piece { id, goes_on: false });
+            for c in [['a', 'b'], ['漢', '字'], ['e', '\u{301}'], ['x', ' ']][id as usize % 4] {
+                let style = style(grid);
+                grid.put(col, row, c, style, None, piece);
+                col += char_width(c) as i64;
+            }
+        }
+    }
+}
+
+#[test]
+fn groups_let_through_what_was_there_before_them() {
+    let mut dice = Dice(0x0ce1_0701);
+    for turn in 0..2000 {
+        let mut before = Grid::new(12, 3, WHITE);
+        for _ in 0..dice.roll(12) {
+            draw(&mut before, &mut dice);
+        }
+        let mut full = before.clone();
+        let mut grid = before.clone();
+        grid.start_group();
+        let seed = dice.roll(1 << 40) as u64 + 1;
+        let count = dice.roll(8);
+        for grid in [&mut full, &mut grid] {
+            let mut dice = Dice(seed);
+            (0..count).for_each(|_| draw(grid, &mut dice));
+        }
+        let opacity = [1.0, 0.8, 0.6, 0.3, 0.1][turn % 5];
+        grid.end_group(opacity);
+        assert!(grid.is_valid() && grid.groups.is_empty());
+        for row in 0..3 {
+            let runs = &grid.rows[row].runs;
+            assert!(runs.windows(2).all(|two| two[0].look != two[1].look));
+            assert!(runs.last().is_none_or(|run| run.look != grid.blank));
+            let [before, full, cells] = [&before, &full, &grid].map(|grid| grid.cells(row));
+            for ((before, full), cell) in before.iter().zip(&full).zip(&cells) {
+                let is_same = |a: &Cell, b: &Cell| (&a.text, a.look) == (&b.text, b.look);
+                if opacity == 1.0 || is_same(before, full) {
+                    assert!(is_same(cell, full), "{:?} {:?}", cell.look, full.look);
+                    continue;
+                }
+                let is_text = |cell: &Cell| cell.look.piece.is_some();
+                let is_plain = |cell: &Cell| is_text(cell) || cell.text == " ";
+                if is_plain(before) && is_plain(full) && !full.look.behind.makes_room() {
+                    let bg = mix(full.look.style.bg, before.look.style.bg, opacity);
+                    assert_eq!(cell.look.style.bg, bg);
+                }
+                // What has been written last can be read.
+                if is_text(full) && full.look.piece != before.look.piece {
+                    assert_eq!((&cell.text, cell.look.piece), (&full.text, full.look.piece));
+                } else if is_text(cell) {
+                    assert!(opacity <= 0.5 || is_text(full));
+                    assert_eq!(cell.look.piece, before.look.piece);
+                    assert!([&before.text, &full.text].contains(&&cell.text));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn blocks_that_are_text_are_no_picture() {
+    let mut grid = Grid::new(4, 1, WHITE);
+    let (colors, piece) = (
+        [[9; 3], [99; 3]],
+        Piece {
+            id: 7,
+            goes_on: false,
+        },
+    );
+    grid.put_picture((0, 0), '▌', colors, Behind::Picture, true);
+    grid.put(1, 0, '▌', style(&grid), None, piece);
+    grid.put(2, 0, ' ', style(&grid), None, piece);
+    let blocks = grid.blocks(0, 0).unwrap();
+    assert_eq!(
+        blocks,
+        std::array::from_fn(|block| [[9.0; 3], [99.0; 3]][block % 2])
+    );
+    assert_eq!(grid.blocks(1, 0), None);
+    assert_eq!(grid.blocks(2, 0), Some([[255.0; 3]; 6]));
+    grid.put(3, 0, '\u{301}', style(&grid), None, piece);
+    assert_eq!(grid.blocks(2, 0), None);
+}
+
+#[test]
+fn frames_in_groups_keep_their_room() {
+    for opacity in [0.3, 0.7] {
+        let mut grid = Grid::new(4, 2, WHITE);
+        write(&mut grid, 0, 0, "text");
+        grid.start_group();
+        grid.set_frame(1..3, 0..2, 5);
+        grid.end_group(opacity);
+        for row in &grid.rows {
+            let frame = |col| row.look(col).and_then(|look| look.frame);
+            assert_eq!([0, 1, 2, 3].map(frame), [None, Some(5), Some(5), None]);
+        }
+        assert_eq!(texts(&grid), ["t  t", "    "]);
+    }
+}
+
+#[test]
+fn texts_have_the_same_look_as_the_spaces_in_them() {
+    let mut grid = Grid::new(4, 1, WHITE);
+    write(&mut grid, 0, 0, "a  b");
+    grid.start_group();
+    grid.color(0..4, 0..1, [0.1, 0.1, 0.1, 0.95]);
+    grid.end_group(0.3);
+    assert_eq!(grid.rows[0].runs.len(), 1);
+    assert_eq!(texts(&grid), ["a  b"]);
+}
+
+#[test]
+fn pictures_behind_colors_are_still_uneven() {
+    let mut grid = Grid::new(4, 1, WHITE);
+    for col in 0..4 {
+        let shade = 100 + 4 * col as u8;
+        let colors = [[shade; 3], [shade + 8; 3]];
+        grid.put_picture((col, 0), '▌', colors, Behind::Picture, true);
+    }
+    grid.fill(0..3, 0..1, [0.0, 0.0, 0.0, 0.6]);
+    assert_eq!(grid.text_in(0, 0..4), "▌▌▌▌");
+    assert!(grid.is_free(0, 0, 1) && grid.is_free(1, 0, 2));
+    assert!(!grid.is_free(2, 0, 3));
+}
+
+#[test]
+fn groups_can_be_in_each_other() {
+    let mut grid = Grid::new(8, 2, WHITE);
+    grid.start_group();
+    grid.start_group();
+    grid.fill(0..4, 0..1, [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(grid.background_before(0, 0), WHITE);
+    grid.end_group(0.5);
+    assert_eq!(grid.background(0, 0), [128; 3]);
+    grid.fill(2..6, 0..2, [0.0, 0.0, 0.0, 1.0]);
+    grid.end_group(0.5);
+    let shades = |row| [0, 2, 5, 7].map(|col| grid.background(col, row)[0]);
+    assert_eq!(shades(0), [192, 128, 128, 255]);
+    assert_eq!(shades(1), [255, 128, 128, 255]);
+}
+
 #[test]
 fn small_pictures_can_be_taken_away_from_around_texts() {
     let mut grid = Grid::new(4, 1, [255; 3]);

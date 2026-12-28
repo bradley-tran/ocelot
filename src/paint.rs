@@ -488,6 +488,7 @@ pub fn paint(
         is_label: false,
         is_lifted: false,
         opacity: 1.0,
+        groups: Vec::new(),
         shell: None,
         piece: Piece::default(),
         pieces: 0,
@@ -782,6 +783,39 @@ fn is_faded(doc: &BaseDocument, node: &Node, painter: &Node) -> bool {
         .any(|style| style.get_effects().opacity == 0.0)
 }
 
+/// Whether the layout has added a box for what is between others. What pages add with `::before` and `::after`
+/// is an element like others.
+fn is_added(doc: &BaseDocument, node: &Node) -> bool {
+    let parent = node.parent.and_then(|id| doc.get_node(id));
+    let is_from_page =
+        parent.is_some_and(|parent| [parent.before(), parent.after()].contains(&Some(node.id)));
+    node.is_anonymous() && !is_from_page
+}
+
+/// How much one can see of what is between an element and the one that draws it. The elements in a line are not
+/// drawn on their own.
+fn opacity_between(doc: &BaseDocument, node: &Node, painter: &Node) -> f32 {
+    let outer = |node: &&Node| doc.get_node(node.layout_parent.get()?);
+    let mut painters = std::iter::successors(Some(painter), outer);
+    let Some(painter) = painters.find(|node| !is_added(doc, node)) else {
+        return 1.0;
+    };
+    let between = shown_around(doc, node.id).take_while(|between| between.id != painter.id);
+    let styles = between.filter_map(Node::primary_styles);
+    let styles = styles.filter(|style| !style.clone_display().is_contents());
+    styles.map(|style| style.get_effects().opacity).product()
+}
+
+/// Whether an element is a part of a line of text.
+fn is_in_line(doc: &BaseDocument, node: &Node) -> bool {
+    let is_in_line = |style: &ComputedValues| {
+        style.clone_display().outside() == DisplayOutside::Inline
+            && style.get_box().position == Position::Static
+    };
+    let mut styles = node.primary_styles().into_iter();
+    !is_added(doc, node) && styles.any(|style| is_in_line(&style))
+}
+
 /// Where the box starts that contains an element, or where it would start if the element has a place in the
 /// window. The element belongs to the drawing of `painter`, but may be laid out inside of something that
 /// comes in between.
@@ -835,8 +869,8 @@ struct Painter<'a> {
     media: HashMap<NodeId, Vec<Area>>,
     /// The names to write on them at the end, with the row and columns and what is there now.
     media_names: Vec<(&'static str, Range<i64>, i64, Vec<String>)>,
-    /// The part of each link and button that can be seen. One can have several.
-    boxes: Vec<(NodeId, Rect)>,
+    /// The part of each link and button that can be seen, and how much of that. One can have several.
+    boxes: Vec<(NodeId, Rect, f32)>,
     /// Check boxes and the like that pages draw themselves.
     toggles: Toggles,
     /// Links and buttons that show something.
@@ -849,14 +883,23 @@ struct Painter<'a> {
     is_label: bool,
     /// Whether it is in a box that is drawn where the user is.
     is_lifted: bool,
-    /// How much can be seen of what is around the element that is being drawn.
+    /// How much can be seen of what is being drawn.
     opacity: f32,
+    /// The see-through elements that it is in, from the outermost one.
+    groups: Vec<Group>,
     /// The control or the box with a gradient that is around it.
     shell: Option<Shell>,
     /// What the text that is being drawn belongs to.
     piece: Piece,
     /// How many pieces of text there are.
     pieces: Id,
+}
+
+/// Something that is drawn as a whole before it lets through what is behind it.
+struct Group {
+    opacity: f32,
+    /// How many small pictures there were before it.
+    emblems: usize,
 }
 
 struct ListMarker {
@@ -905,6 +948,8 @@ impl<'a> Painter<'a> {
             }
             return;
         }
+        let opacity = style.get_effects().opacity;
+        let is_in_line = is_in_line(self.doc, node);
         // A masked background is an icon cut out of a solid color, which would show as a block.
         if visible && !has_mask(&style) && !node.is_inline_with_only_block_children() {
             let is_whole = !matches!(Control::of(node), Some(Control::Summary) | None);
@@ -922,17 +967,21 @@ impl<'a> Painter<'a> {
                     area,
                 });
             }
-            let is_in_line = style.clone_display().outside() == DisplayOutside::Inline
-                && style.get_box().position == Position::Static;
             let cover = if is_in_line {
                 self.line_around(node, area, clip);
                 Cover::Nothing
             } else {
                 Cover::All
             };
+            self.start_group(opacity);
             let edges = Edges::new(area, layout);
             self.backdrop(node, &style, edges, clip, cover);
             self.keep_ink(node, &style, edges);
+        } else {
+            if is_in_line {
+                self.line_around(node, Rect::ZERO, clip);
+            }
+            self.start_group(opacity);
         }
         if visible {
             let (doc, entered) = (self.doc, self.entered);
@@ -954,7 +1003,8 @@ impl<'a> Painter<'a> {
             if seen.width() >= SMALLEST_ICON && seen.height() >= SMALLEST_ICON {
                 let actor = self.actor(node).map(|actor| actor.id);
                 let shown = actor.or_else(|| self.stands_for_text(node, &style).then_some(node.id));
-                self.boxes.extend(shown.map(|id| (id, seen)));
+                let opacity = self.opacity;
+                self.boxes.extend(shown.map(|id| (id, seen, opacity)));
             }
             let inset = layout.border + layout.padding;
             let content_box = Rect::new(
@@ -1255,19 +1305,58 @@ impl<'a> Painter<'a> {
         let lifts = &self.unfolded.lifts;
         each_child(self.doc, lifts, node, level, |child| {
             let origin = origin_of_child(self.doc, lifts, child, node, origin);
-            self.child(child, origin, clip);
+            self.child(child, node, origin, clip);
         });
     }
 
-    fn child(&mut self, node: &Node, origin: Point, clip: Rect) {
-        let around = (self.is_label, self.is_lifted, self.opacity, self.shell);
+    /// Draws an element that belongs to the drawing of `painter`.
+    fn child(&mut self, node: &Node, painter: &Node, origin: Point, clip: Rect) {
+        let opacity = opacity_between(self.doc, node, painter);
+        if opacity == 0.0 {
+            let is_box = matches!(Control::of(node), Some(Control::Check | Control::Radio));
+            let is_visible = |style: &ComputedValues| {
+                style.get_inherited_box().visibility == Visibility::Visible
+            };
+            if is_box && node.primary_styles().is_some_and(|it| is_visible(&it)) {
+                let entered = self.entered;
+                self.toggles
+                    .miss(node, entered, true, border_box(node, origin), clip);
+            }
+            return;
+        }
+        let around = (self.is_label, self.is_lifted, self.shell);
+        let groups = self.groups.len();
         self.is_label = self.is_label(node);
         self.is_lifted |= self.unfolded.lifts.of(node.id).is_some();
-        if let Some(style) = node.primary_styles() {
-            self.opacity *= style.get_effects().opacity;
+        if !is_in_line(self.doc, node) {
+            self.start_group(opacity);
         }
         self.element(node, origin, clip);
-        (self.is_label, self.is_lifted, self.opacity, self.shell) = around;
+        self.end_groups(groups);
+        (self.is_label, self.is_lifted, self.shell) = around;
+    }
+
+    /// Starts to draw something of which only a part can be seen.
+    fn start_group(&mut self, opacity: f32) {
+        if opacity < 1.0 {
+            self.grid.start_group();
+            self.opacity *= opacity;
+            self.groups.push(Group {
+                opacity,
+                emblems: self.emblems.len(),
+            });
+        }
+    }
+
+    /// Ends all groups except for the first ones.
+    fn end_groups(&mut self, first: usize) {
+        for group in self.groups.split_off(first).into_iter().rev() {
+            for emblem in &mut self.emblems[group.emblems..] {
+                emblem.fade(&self.grid, group.opacity);
+            }
+            self.grid.end_group(group.opacity);
+        }
+        self.opacity = self.groups.iter().map(|group| group.opacity).product();
     }
 
     /// Whether an element is a short text that the page has placed freely, or part of one.
@@ -1430,13 +1519,25 @@ impl<'a> Painter<'a> {
             return;
         }
 
+        let line = self.doc.get_node(inline_root);
+        let is_part = node_id != inline_root;
+        let opacity = computed.get_effects().opacity;
+        if is_part
+            && (opacity == 0.0
+                || line.is_some_and(|line| opacity_between(self.doc, node, line) == 0.0))
+        {
+            return;
+        }
+
         let (left, top) = start_of(run, origin);
         let row = cell_row(top);
         self.draw_markers(0, row);
 
-        if node_id != inline_root {
+        let groups = self.groups.len();
+        if is_part {
             let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
             self.line_around(node, area, clip);
+            self.start_group(opacity);
             self.backdrop(node, &computed, Edges::plain(area), clip, Cover::All);
         }
 
@@ -1508,6 +1609,7 @@ impl<'a> Painter<'a> {
             let (cols, rows) = cells(area.intersect(clip));
             self.grid.set_image(cols, rows, image);
         }
+        self.end_groups(groups);
     }
 
     /// The picture that a description stands for. The user can still try to open it.
@@ -1771,7 +1873,7 @@ impl<'a> Painter<'a> {
         let spots = texts.iter().flat_map(|text| &text.cells);
         let behind: FxHashSet<_> = spots.flat_map(Spot::cells).collect();
         let (cols, rows) = cells(shown.intersect(clip));
-        self.picture(picture, whole, shown, 1.0, |(col, row)| {
+        self.picture(picture, whole, shown, |(col, row)| {
             if !cols.contains(&col) || !rows.contains(&row) {
                 Look::Hidden
             } else if behind.contains(&(col, row)) {
@@ -1788,7 +1890,6 @@ impl<'a> Painter<'a> {
         picture: &Picture<'_>,
         whole: Rect,
         shown: Rect,
-        opacity: f32,
         look: impl Fn((i64, i64)) -> Look,
     ) {
         let scale_x = picture.width as f64 / whole.width();
@@ -1801,7 +1902,7 @@ impl<'a> Painter<'a> {
         );
         let (cols, rows) = cells(shown);
         let place = Placement { cols, rows, source };
-        picture.draw(&mut self.grid, &place, opacity, |col, row| look((col, row)));
+        picture.draw(&mut self.grid, &place, |col, row| look((col, row)));
     }
 
     /// Shows what scripts have drawn on a canvas.
@@ -2034,7 +2135,8 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Draws the backgrounds of the inline elements around another one, where that is in their line.
+    /// Draws the backgrounds of the inline elements around another one, where that is in their line. What is
+    /// drawn after that belongs to the groups of those that are see-through.
     fn line_around(&mut self, node: &Node, area: Rect, clip: Rect) {
         let mut around = Vec::new();
         for node in shown_around(self.doc, node.id) {
@@ -2044,6 +2146,7 @@ impl<'a> Painter<'a> {
             }
         }
         for (node, style) in around.into_iter().rev() {
+            self.start_group(style.get_effects().opacity);
             self.backdrop(node, &style, Edges::plain(area), clip, Cover::Nothing);
         }
     }

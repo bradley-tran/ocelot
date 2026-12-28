@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::grid::{Rgb, blend};
+use crate::grid::{Rgb, blend, mix};
 
 /// How different a text has to be from what is behind it. The same color would be 1.
 const LEAST_CONTRAST: f32 = 1.5;
@@ -31,6 +31,8 @@ pub enum Behind {
     Picture,
     /// A small picture, such as a logo. Words say more than what can be seen of it.
     Emblem,
+    /// A color that lets through a picture behind it.
+    Veil,
 }
 
 impl Behind {
@@ -41,7 +43,9 @@ impl Behind {
             Self::Missing if contrast(text, under) >= LEAST_WITHOUT_PICTURE => (text, under),
             Self::Missing => (plain_on(under), under),
             // Lines of the same text would have different colors if the text changed here.
-            Self::Picture | Self::Emblem => (text, move_away(under, text, LEAST_ON_PICTURE)),
+            Self::Picture | Self::Emblem | Self::Veil => {
+                (text, move_away(under, text, LEAST_ON_PICTURE))
+            }
         }
     }
 
@@ -51,7 +55,12 @@ impl Behind {
 
     /// Whether the colors can be different in each cell although they belong together.
     pub fn is_uneven(self) -> bool {
-        self == Self::Shades || self.is_picture()
+        self == Self::Shades || self.makes_room()
+    }
+
+    /// Whether this changes behind texts, so that they can keep their color.
+    pub fn makes_room(self) -> bool {
+        self == Self::Veil || self.is_picture()
     }
 }
 
@@ -83,6 +92,15 @@ pub fn plain_on(under: Rgb) -> Rgb {
 /// for texts whose letters have different colors.
 pub fn stand_out(text: Rgb, under: Rgb) -> Rgb {
     move_away(text, under, LEAST_WITHOUT_PICTURE)
+}
+
+/// The color of a text that lets through what is behind it, so that it can still be read. `full` has the colors
+/// of the text and of what is behind it without that. A text that nobody could read there stays like that.
+pub fn stay_apart([full, behind]: [Rgb; 2], [text, under]: [Rgb; 2]) -> Rgb {
+    let least = contrast(full, behind).min(LEAST_ON_PICTURE);
+    let mut steps = (0..=STEPS).map(|step| mix(full, text, f32::from(step) / f32::from(STEPS)));
+    let own = steps.find(|color| contrast(*color, under) >= least);
+    own.unwrap_or_else(|| move_away(text, under, least))
 }
 
 /// A darker or lighter color, if the given one is too much like another one.
@@ -160,6 +178,33 @@ mod tests {
         // Light texts are on something dark, and the other way round.
         assert!(set_apart(WHITE, [230; 3]).1 < [160; 3]);
         assert!(set_apart(BLACK, [30; 3]).1 > [90; 3]);
+    }
+
+    #[test]
+    fn faint_texts_stay_readable() {
+        let faint = |text, under, opacity| {
+            let [shown, behind] = [text, under].map(|color| mix(color, WHITE, opacity));
+            (stay_apart([text, under], [shown, behind]), behind)
+        };
+        assert_eq!(faint(BLACK, WHITE, 0.6), ([102; 3], WHITE));
+        for (text, under) in [
+            (BLACK, WHITE),
+            (WHITE, BLACK),
+            (YELLOW, [0, 0, 60]),
+            (GRAY, WHITE),
+        ] {
+            for opacity in [0.9, 0.5, 0.3, 0.1, 0.0] {
+                let (text, under) = faint(text, under, opacity);
+                let contrast = contrast(text, under);
+                assert!(contrast >= LEAST_WITHOUT_PICTURE, "{text:?} on {under:?}");
+            }
+        }
+        // It becomes fainter, never stronger.
+        assert_eq!(faint([190; 3], WHITE, 0.5), ([190; 3], WHITE));
+        assert!(faint(BLACK, WHITE, 0.1).0[0] > 100);
+        // Pages can hide a text by its color.
+        let (text, under) = faint(BLACK, BLACK, 0.5);
+        assert_eq!(text, under);
     }
 
     #[test]

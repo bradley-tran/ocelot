@@ -136,12 +136,12 @@ fn placed_boxes_are_in_the_order_of_the_page() {
     assert_eq!(rows(&format!("{}{near}", level(&free))), None);
     assert_eq!(rows(&format!("{}{free}", level(near))), white);
     // A box that is in another one is where that one is.
-    let inner = format!("<section style='opacity: .9'>{free}</section>");
+    let inner = format!("<section style='opacity: .999'>{free}</section>");
     assert_eq!(rows(&format!("{inner}{near}")), white);
     assert_eq!(rows(&format!("{near}{inner}")), None);
     // Those in it keep their own order.
     let front = "<i style='position: absolute; inset: 0; z-index: 2; background: #fff'>word</i>";
-    let inner = format!("<section style='opacity: .9'>{front}{free}</section>");
+    let inner = format!("<section style='opacity: .999'>{front}{free}</section>");
     let other = near.replace("word", "text");
     assert_eq!(
         rows(&format!(

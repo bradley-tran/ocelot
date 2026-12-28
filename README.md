@@ -534,6 +534,12 @@ A small one that says less than words, such as a logo in a link, is replaced by 
 ones are left out. Without colors, these pictures would only be in the way, so `--dump` leaves them out unless you add
 `--color`. You cannot open them with `i`.
 
+Pages can make an element see-through, such as a dark layer in front of a photo, a button that does not work yet or
+the next slide of a show. Ocelot draws all of it first, and then mixes it with what is behind it. If the element is at
+most half opaque, the text behind it stays readable, except in the rows in which it has text itself. Its own texts get
+fainter too, but only so far that you can still read them. One that cannot be seen at all is left out, also if it is
+only a part of a line. Pictures stay recognizable behind a see-through color.
+
 If a page has more than 200,000 cells with gradients and such pictures, the later ones only change from row to row.
 
 If a page offers a picture in several sizes, Ocelot loads the smallest one that has enough detail for your

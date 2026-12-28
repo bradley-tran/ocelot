@@ -19,7 +19,7 @@ use super::{Area, Painter, background_color, border_box, cells, filled_cells, is
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::colors::stand_out;
 use crate::dom::{shown_around, tag};
-use crate::grid::{Grid, Rgb, blend};
+use crate::grid::{Grid, Rgb, blend, mix};
 use crate::layer::{Layer, Natural, Placing};
 use crate::picture::{Look, Picture};
 
@@ -154,6 +154,15 @@ impl Ink<'_> {
 pub(super) struct Emblem {
     place: Rect,
     cells: Vec<((usize, usize), Rgb)>,
+}
+
+impl Emblem {
+    /// Mixes these colors with what is behind the group that they are in, which is about to end.
+    pub fn fade(&mut self, grid: &Grid, opacity: f32) {
+        for ((col, row), color) in &mut self.cells {
+            *color = mix(*color, grid.background_before(*col, *row), opacity);
+        }
+    }
 }
 
 /// The vector pictures that have been drawn for a place of some size. Some pages have one picture with all
@@ -292,11 +301,10 @@ impl<'a> Painter<'a> {
         clip: Rect,
         cover: Cover,
     ) -> bool {
-        let opacity = self.opacity;
         if part.is_gradient() {
             let layer = self.layer(part, part.area, current);
             if let Some(layer) = &layer {
-                self.shade(layer, part.shown.intersect(clip), cover, opacity);
+                self.shade(layer, part.shown.intersect(clip), cover);
             }
             return layer.is_some();
         }
@@ -334,7 +342,6 @@ impl<'a> Painter<'a> {
         let Some(Area { cols, rows }) = self.visible_cells(cols, rows, seen) else {
             return false;
         };
-        let opacity = self.opacity;
         // Icons are mostly see-through, and need more room to be recognized than photos.
         let is_opaque = layer.mean(seen)[3] > 0.5;
         let least = if is_opaque {
@@ -346,14 +353,14 @@ impl<'a> Painter<'a> {
             // It can still be what a button or the title of a list looks like.
             let is_area = is_opaque && seen.width() >= least.width;
             if is_area {
-                self.shade(&layer, seen, cover, opacity);
+                self.shade(&layer, seen, cover);
             }
             return is_area;
         }
         let count = cols.len() * rows.len();
         let picture = layer.picture().cloned();
         let Some(picture) = picture.filter(|_| self.shades + count <= MOST_SHADES) else {
-            self.shade(&layer, place, cover, opacity);
+            self.shade(&layer, place, cover);
             return true;
         };
         self.shades += count;
@@ -372,7 +379,7 @@ impl<'a> Painter<'a> {
         let (width, height) = (self.grid.cols as f64, self.grid.height() as f64);
         let place = place.intersect(Rect::new(0.0, 0.0, width * CELL_W, height * CELL_H));
         for whole in layer.places(place) {
-            self.picture(&picture, whole, whole.intersect(place), opacity, |_| look);
+            self.picture(&picture, whole, whole.intersect(place), |_| look);
         }
         true
     }
@@ -390,18 +397,17 @@ impl<'a> Painter<'a> {
     }
 
     /// Draws a gradient or the colors of a picture. Each cell gets the mean color of its area.
-    fn shade(&mut self, layer: &Layer, area: Rect, cover: Cover, opacity: f32) {
-        let Some((cols, rows)) = filled_cells(area, [0.0, 0.0, 0.0, opacity]) else {
+    fn shade(&mut self, layer: &Layer, area: Rect, cover: Cover) {
+        let Some((cols, rows)) = filled_cells(area, [0.0, 0.0, 0.0, 1.0]) else {
             return;
         };
         let Some(Area { cols, rows }) = self.visible_cells(cols, rows, area) else {
             return;
         };
-        let hides = cover == Cover::All && opacity >= 1.0 && layer.hides(area);
+        let hides = cover == Cover::All && layer.hides(area);
         let mean = |place: Rect| {
             let [r, g, b, alpha] = layer.mean(place.intersect(area));
-            let alpha = if hides { 1.0 } else { alpha * opacity };
-            [r, g, b, alpha]
+            [r, g, b, if hides { 1.0 } else { alpha }]
         };
         let count = cols.len() * rows.len();
         let is_even = layer.is_even_across(area) || self.shades + count > MOST_SHADES;

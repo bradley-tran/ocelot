@@ -10,8 +10,9 @@ use style::properties::ComputedValues;
 use super::backdrops::{has_mask, has_picture, letter_color};
 use super::{Area, Painter, SHORTEST_NAME, cell_col, cell_row, place_of, srgb};
 use crate::cell_font::{CELL_H, CELL_W, char_width};
-use crate::colors::readable;
+use crate::colors::{readable, stay_apart};
 use crate::dom::{attr, shown_around, shown_inside};
+use crate::grid::mix;
 use crate::icons;
 use crate::layer::pixels;
 use crate::screen::width;
@@ -27,6 +28,7 @@ struct Blank<'a> {
     area: Area,
     /// The one in the middle.
     row: usize,
+    opacity: f32,
 }
 
 impl<'a> Painter<'a> {
@@ -118,7 +120,9 @@ impl<'a> Painter<'a> {
                 let mut col = cols.start + (cols.len() - width(&line).min(cols.len())) / 2;
                 for c in line.chars() {
                     // Pages also hide the text of an icon by its color.
-                    style.fg = readable(color, self.grid.background(col as i64, row as i64));
+                    let under = self.grid.background(col as i64, row as i64);
+                    let full = readable(color, under);
+                    style.fg = stay_apart([full, under], [mix(full, under, icon.opacity), under]);
                     self.write(col as i64, row as i64, c, style, action);
                     col += char_width(c);
                 }
@@ -164,9 +168,9 @@ impl<'a> Painter<'a> {
             !is_field && self.grid.is_blank(area.cols.clone(), area.rows.clone())
         };
 
-        let mut icons: Vec<(NodeId, Area, usize)> = Vec::new();
+        let mut icons: Vec<(NodeId, Area, usize, f32)> = Vec::new();
         let mut filled = self.shown.clone();
-        for (id, place) in &self.boxes {
+        for (id, place, opacity) in &self.boxes {
             let (left, top) = (cell_col(place.x0), cell_row(place.y0));
             let cols = left..cell_col(place.x1).max(left + 1);
             let rows = top..cell_row(place.y1).max(top + 1);
@@ -181,14 +185,14 @@ impl<'a> Painter<'a> {
             if !icons.iter().any(|(other, ..)| other == id)
                 && let Some(middle) = self.visible_cells(cols, middle..middle + 1, everywhere)
             {
-                icons.push((*id, area, middle.rows.start));
+                icons.push((*id, area, middle.rows.start, *opacity));
             }
         }
         let mut icons: Vec<_> = icons
             .into_iter()
             .filter(|(id, ..)| !filled.contains(id))
             .filter(|(id, ..)| href(*id).is_none_or(|href| !shown_links.contains(href)))
-            .filter_map(|(id, area, row)| {
+            .filter_map(|(id, area, row, opacity)| {
                 let node = self.doc.get_node(id)?;
                 let name = icons::name(self.doc, node)?;
                 Some(Blank {
@@ -196,6 +200,7 @@ impl<'a> Painter<'a> {
                     name,
                     area,
                     row,
+                    opacity,
                 })
             })
             .collect();

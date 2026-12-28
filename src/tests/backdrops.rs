@@ -4,7 +4,7 @@ use super::*;
 use crate::colors::is_readable;
 
 /// The address of a picture with the given content.
-fn picture(size: &str, content: &str) -> String {
+pub fn picture(size: &str, content: &str) -> String {
     let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' {size}>{content}</svg>");
     let mut address = String::from("data:image/svg+xml,");
     for c in svg.chars() {
@@ -19,7 +19,7 @@ fn picture(size: &str, content: &str) -> String {
 }
 
 /// Four squares of 32 pixels: red and green above blue and yellow.
-const SQUARES: &str = "<path d='M0 0h32v32h-32z' fill='#f00'/><path d='M32 0h32v32h-32z' fill='#0f0'/>\
+pub const SQUARES: &str = "<path d='M0 0h32v32h-32z' fill='#f00'/><path d='M32 0h32v32h-32z' fill='#0f0'/>\
     <path d='M0 32h32v32h-32z' fill='#00f'/><path d='M32 32h32v32h-32z' fill='#ff0'/>";
 
 fn squares() -> String {

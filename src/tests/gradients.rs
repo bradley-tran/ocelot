@@ -555,7 +555,7 @@ fn gradients_tint_what_is_behind_them() {
     assert!(red > 230 && green == 128, "{red} {green}");
     let html = "<body style='margin: 0'><div style='opacity: .5'><div style='opacity: .5; \
         height: 64px; background: linear-gradient(#000, #000)'>";
-    assert_eq!(render(html, 40).colors(0, 0)[1], [191; 3]);
+    assert_eq!(render(html, 40).colors(0, 0)[1], [192; 3]);
 }
 
 #[test]

@@ -24,6 +24,7 @@ mod frames;
 mod gradients;
 mod levels;
 mod media;
+mod opacity;
 mod order;
 mod overlays;
 mod pictures;

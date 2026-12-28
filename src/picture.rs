@@ -238,15 +238,8 @@ impl<'a> Picture<'a> {
         places.map(|(x, y)| line(x, y)).collect()
     }
 
-    /// Draws the picture over the grid's background. `opacity` is how much of it can be seen, and `look` tells
-    /// what each cell is for.
-    pub fn draw(
-        &self,
-        grid: &mut Grid,
-        place: &Placement,
-        opacity: f32,
-        look: impl Fn(i64, i64) -> Look,
-    ) {
+    /// Draws the picture over what is in the grid. `look` tells what each cell is for.
+    pub fn draw(&self, grid: &mut Grid, place: &Placement, look: impl Fn(i64, i64) -> Look) {
         let all = Blocks::of(place);
         // Rows outside the grid cost nothing, however tall the picture is.
         let rows = place.rows.start.max(0)..place.rows.end.min(grid.height() as i64);
@@ -264,11 +257,10 @@ impl<'a> Picture<'a> {
                 let blocks: [[f32; 4]; BLOCKS] = std::array::from_fn(|block| {
                     let x = (col - place.cols.start) as usize * BLOCK_COLS + block % BLOCK_COLS;
                     let y = (row - place.rows.start) as usize * BLOCK_ROWS + block / BLOCK_COLS;
-                    let color = match &known {
+                    match &known {
                         Some((first, colors)) => colors[(y - first) * all.cols + x],
                         None => self.average(all.area(x, y)),
-                    };
-                    color.map(|value| value * opacity)
+                    }
                 });
                 // Pages put clear pictures over text to make a link of it.
                 if blocks.iter().all(|[.., alpha]| *alpha < LEAST_ALPHA) {
@@ -281,19 +273,16 @@ impl<'a> Picture<'a> {
                 {
                     let mean = mean_color(&blocks);
                     hides = can_hide && mean[3] > 0.5;
-                    if !hides && !grid.is_empty(col, row) {
+                    if !hides && grid.blocks(col, row).is_none() {
                         grid.color(col..col + 1, row..row + 1, mean);
                         continue;
                     }
                 }
-                let background = grid.background(col, row).map(f32::from);
-                let blocks = blocks.map(|[r, g, b, alpha]| {
-                    let mix = |over: f32, under: f32| over + under * (1.0 - alpha);
-                    [
-                        mix(r, background[0]),
-                        mix(g, background[1]),
-                        mix(b, background[2]),
-                    ]
+                let under = grid.blocks(col, row);
+                let under = under.unwrap_or([grid.background(col, row).map(f32::from); BLOCKS]);
+                let blocks = std::array::from_fn(|block| {
+                    let ([colors @ .., alpha], under) = (blocks[block], under[block]);
+                    std::array::from_fn(|part| colors[part] + under[part] * (1.0 - alpha))
                 });
                 let (c, fg, bg) = match look {
                     Look::Behind => {
@@ -385,7 +374,7 @@ fn main_color(blocks: &[[f32; 3]; BLOCKS]) -> Rgb {
 }
 
 /// The character and its two colors that come closest to six blocks of color.
-fn two_colors(blocks: &[[f32; 3]; BLOCKS]) -> (char, Rgb, Rgb) {
+pub fn two_colors(blocks: &[[f32; 3]; BLOCKS]) -> (char, Rgb, Rgb) {
     /// The eye is most sensitive to green and least to blue. These are the roots of the weights.
     const WEIGHTS: [f32; 3] = [0.547_722_6, 0.774_596_7, 0.316_227_77];
     /// The last block is always background, because swapping the colors gives the same picture.
@@ -428,12 +417,31 @@ fn two_colors(blocks: &[[f32; 3]; BLOCKS]) -> (char, Rgb, Rgb) {
     )
 }
 
+/// The pattern that Unicode has in another place than the others.
+const LEFT_HALF: u32 = 0b010101;
+
+/// The colors of the blocks that a character of a picture consists of. Nothing if it is another one.
+pub fn blocks_of(c: char, [fg, bg]: [Rgb; 2]) -> Option<[[f32; 3]; BLOCKS]> {
+    let pattern = match c {
+        ' ' => 0,
+        '▌' => LEFT_HALF,
+        '\u{1FB00}'..='\u{1FB3B}' => {
+            let pattern = u32::from(c) - 0x1FB00 + 1;
+            pattern + u32::from(pattern >= LEFT_HALF)
+        }
+        _ => return None,
+    };
+    Some(std::array::from_fn(|block| {
+        let is_front = pattern >> block & 1 == 1;
+        (if is_front { fg } else { bg }).map(f32::from)
+    }))
+}
+
 /// The character that fills the blocks in a pattern. Blocks are numbered by row, from the top left.
 fn block_character(pattern: u32) -> char {
-    const LEFT_HALF: u32 = 0b010101;
     match pattern {
         0 => ' ',
-        // Unicode has this one elsewhere, so the characters after it move up by one.
+        // The characters after it move up by one.
         LEFT_HALF => '▌',
         _ => char::from_u32(0x1FB00 + pattern - 1 - u32::from(pattern > LEFT_HALF)).unwrap_or(' '),
     }
@@ -478,6 +486,16 @@ mod tests {
             ('🬝', red, blue)
         );
         assert_eq!(pattern([[RED, RED], [RED, RED], [RED, RED]]).2, red);
+    }
+
+    #[test]
+    fn characters_can_be_split_into_their_blocks() {
+        for pattern in 0..1 << (BLOCKS - 1) {
+            let blocks = blocks_of(block_character(pattern), [[255, 0, 0], [0, 0, 255]]).unwrap();
+            let expected = |block| [BLUE, RED][(pattern >> block & 1) as usize];
+            assert_eq!(blocks, std::array::from_fn(expected), "{pattern}");
+        }
+        assert_eq!(blocks_of('a', [[0; 3]; 2]), None);
     }
 
     #[test]

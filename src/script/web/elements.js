@@ -235,7 +235,11 @@ for (const name of ARIA) {
   Object.defineProperty(ElementInternals.prototype, name, {
     configurable: true, enumerable: true,
     get() { return this[STATE].aria[name] ?? null; },
-    set(value) { this[STATE].aria[name] = value === null || value === undefined ? null : String(value); },
+    set(value) {
+      const { el, aria } = this[STATE], old = aria[name] ?? null;
+      aria[name] = value === null || value === undefined ? null : String(value);
+      if (aria[name] !== old && (name === "role" || name === "ariaChecked")) host.set_said(el[ID], aria.role ?? "", aria.ariaChecked ?? "");
+    },
   });
 }
 expose({ HTMLElement, DOMStringMap, CustomStateSet, ElementInternals });

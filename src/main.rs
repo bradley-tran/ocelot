@@ -53,6 +53,7 @@ mod storage;
 mod suggest;
 #[cfg(test)]
 mod tests;
+mod toggles;
 mod unfold;
 mod uploads;
 mod vector;

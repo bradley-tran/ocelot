@@ -37,6 +37,7 @@ mod scroll;
 mod selectors;
 mod shapes;
 mod states;
+mod toggles;
 mod workers;
 
 const URL: &str = "https://a.test/dir/page?q=1";
@@ -548,6 +549,62 @@ fn modules_run_whatever_arrives_first() {
         page.log,
         ["log: a", "log: b", "log: imported", "log: loaded"]
     );
+}
+
+#[test]
+fn modules_can_be_elsewhere() {
+    let mut page = Running::start(
+        "<button id=b>Go</button><script>b.onclick = () => {
+            const code = `import { name, place } from '/held/start.js'; console.log(name, place)`;
+            document.body.append(Object.assign(document.createElement('script'), { type: 'module', textContent: code }));
+        };</script>",
+    );
+    let button = page.find("Go");
+    page.tell(ToPage::Click(button));
+    // The modules beside this one are where it really is.
+    let start =
+        "import { name } from './next.js'; const place = import.meta.url; export { name, place };";
+    for (wanted, place, code) in [
+        ("start", "new/place", start),
+        ("new/next", "new/next", "export const name = 'found';"),
+    ] {
+        let held = loop {
+            let held = page.said.iter().filter_map(id_of);
+            if let Some((id, _)) = held.into_iter().find(|(_, name)| name == wanted) {
+                break id;
+            }
+            page.next();
+        };
+        page.tell(ToPage::Answer {
+            id: held,
+            result: Ok(Answer {
+                status: 200,
+                url: format!("https://a.test/held/{place}.js"),
+                headers: vec![("content-type".into(), "text/javascript".into())],
+                body: code.into(),
+                is_whole: true,
+            }),
+        });
+    }
+    page.settle();
+    assert_eq!(page.log, ["log: found https://a.test/held/new/place.js"]);
+}
+
+#[test]
+fn modules_inside_addresses_can_import_others() {
+    let html = "<script type=module>
+        import { name } from 'data:text/javascript,export%20{%20name%20}%20from%20%22https://a.test/b.js%22';
+        console.log(name);
+    </script>";
+    let page = Running::with_files(
+        html,
+        &[(
+            "https://a.test/b.js",
+            "text/javascript",
+            "export const name = 'b'",
+        )],
+    );
+    assert_eq!(page.log, ["log: b"]);
 }
 
 /// The number of a request for a module that the test answers itself, and its name.

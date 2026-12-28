@@ -548,6 +548,11 @@ them. Their content appears where the component has its place for it, and their 
 If a site lets its scripts run, components can also be fields of a form. Ocelot sends what is in them, and first asks
 them if it is right.
 
+Check boxes, radio buttons and switches are shown as `□`, `■`, `○` and `●`, and as `◪` if only some of what they stand
+for is on. Many pages draw their own, which tell on and off apart by a color or a tiny picture. Ocelot writes the same
+marks in those, as long as the page says what they are. If a page shows no text beside one, its name for people who
+use a screen reader appears there.
+
 Scripts can write dates for any time zone. They can also write dates, numbers, prices and plurals like
 people do in about 80 languages and in the countries where those are spoken, sort texts like in these
 languages, and look up what countries, languages and currencies are called in them. Without a wish from the

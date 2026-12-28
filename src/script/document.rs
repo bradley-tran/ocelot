@@ -37,6 +37,7 @@ use crate::paint::{self, Ground, Painting, Scripted};
 use crate::reading::Reading;
 use crate::slots::{self, SHADOW, Slots};
 use crate::states::{self, Places};
+use crate::toggles::Said;
 use crate::unfold::{FrameRows, Unfolded, place};
 use crate::wire::{Extent, FileWish, Upload};
 
@@ -1946,6 +1947,11 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         };
         set_rejected = |it, id: Id, is_rejected: bool| {
             it.entered.set_rejected(id.0, is_rejected);
+            it.enter();
+        };
+        // What the script of a component says about it for people who cannot see it.
+        set_said = |it, id: Id, role: Text, checked: Text| {
+            it.entered.set_said(id.0, Said { role: role.0, checked: checked.0 });
             it.enter();
         };
         // The user is done with these.

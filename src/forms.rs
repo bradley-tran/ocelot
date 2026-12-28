@@ -13,6 +13,7 @@ use crate::charset::Charset;
 use crate::dom::{around, attr, inside, named_near, near, plain_text, tag, tree_of};
 use crate::faults::Patterns;
 use crate::page::Place;
+use crate::toggles::Said;
 use crate::wire::{FileWish, Upload};
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -71,15 +72,7 @@ pub fn is_component(node: &Node) -> bool {
 /// to, because pages often hide the box itself and only show the label.
 pub fn target(doc: &BaseDocument, node: &Node) -> Option<NodeId> {
     if tag(node) == "label" {
-        let is_control = |node: &Node| Control::of(node).is_some() || is_component(node);
-        let control = match attr(node, "for") {
-            Some(id) => named_near(doc, node, id)?,
-            None => {
-                let tree = tree_of(doc, node.id);
-                let mut controls = inside(doc, node.id).filter(|node| is_control(node));
-                controls.find(|control| tree_of(doc, control.id) == tree)?
-            }
-        };
+        let control = labelled(doc, node)?;
         let is_box = matches!(
             Control::of(control),
             Some(Control::Check | Control::Radio | Control::File)
@@ -94,6 +87,17 @@ pub fn target(doc: &BaseDocument, node: &Node) -> Option<NodeId> {
         _ => true,
     };
     (usable && !is_disabled(doc, node)).then_some(node.id)
+}
+
+/// The control that a label belongs to.
+pub fn labelled<'a>(doc: &'a BaseDocument, label: &Node) -> Option<&'a Node> {
+    if let Some(id) = attr(label, "for") {
+        return named_near(doc, label, id);
+    }
+    let tree = tree_of(doc, label.id);
+    let is_control = |node: &&Node| Control::of(node).is_some() || is_component(node);
+    let mut controls = inside(doc, label.id).filter(is_control);
+    controls.find(|control| tree_of(doc, control.id) == tree)
 }
 
 /// The form that a control belongs to.
@@ -312,6 +316,8 @@ pub struct Entered {
     left: HashSet<NodeId>,
     /// The controls that a script has found something wrong with
     rejected: HashSet<NodeId>,
+    /// What the scripts of components say about them
+    said: HashMap<NodeId, Said>,
     pub patterns: Patterns,
 }
 
@@ -381,6 +387,15 @@ impl Entered {
         }
     }
 
+    /// What the script of a component says about it.
+    pub fn said(&self, component: NodeId) -> Option<&Said> {
+        self.said.get(&component)
+    }
+
+    pub fn set_said(&mut self, component: NodeId, said: Said) {
+        self.said.insert(component, said);
+    }
+
     /// A field's text, unless it is still the original one.
     pub fn changed_text(&self, field: &Node) -> Option<String> {
         self.texts.get(&field.id).cloned()
@@ -427,6 +442,7 @@ impl Entered {
         self.texts.retain(|id, _| doc.get_node(*id).is_some());
         self.chosen.retain(|id, _| doc.get_node(*id).is_some());
         self.files.retain(|id, _| doc.get_node(*id).is_some());
+        self.said.retain(|id, _| doc.get_node(*id).is_some());
         for noted in [&mut self.typed, &mut self.left, &mut self.rejected] {
             noted.retain(|id| doc.get_node(*id).is_some());
         }

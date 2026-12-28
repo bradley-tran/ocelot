@@ -26,6 +26,7 @@ mod pictures;
 mod scopes;
 mod selectors;
 mod states;
+mod toggles;
 mod updates;
 mod vector;
 mod wide;

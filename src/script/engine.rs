@@ -221,6 +221,8 @@ pub struct Shared {
     deadline: Cell<Option<Instant>>,
     was_stopped: Cell<bool>,
     modules: RefCell<HashMap<String, Source>>,
+    /// The addresses of modules that turned out to be elsewhere, with the places where they are.
+    moved_modules: RefCell<HashMap<String, String>>,
     /// Whether modules have arrived without the scripts that wait for them knowing it.
     has_new_modules: Cell<bool>,
     /// Short names for modules, from the page's import maps.
@@ -286,6 +288,7 @@ impl Shared {
             deadline: Cell::new(None),
             was_stopped: Cell::new(false),
             modules: RefCell::default(),
+            moved_modules: RefCell::default(),
             has_new_modules: Cell::new(false),
             imports: RefCell::default(),
             origin: url.origin(),
@@ -460,6 +463,10 @@ impl Shared {
             }
             Waiting::Module(name) => {
                 let source = result.and_then(refuse_problems).map(|answer| {
+                    if answer.url != name {
+                        let mut moved = self.moved_modules.borrow_mut();
+                        moved.insert(name.clone(), answer.url.clone());
+                    }
                     let code = String::from_utf8_lossy(&answer.body).into_owned();
                     // Scripts ask for one module after the other, so get the next ones already.
                     for import in imported(&code) {
@@ -529,14 +536,15 @@ impl Shared {
         }
     }
 
-    /// Whether the code of a module and everything that it imports has arrived.
+    /// Whether the code of a module and everything that it imports has arrived. Asks for what is missing.
     fn is_ready(&self, url: &str) -> bool {
-        let modules = self.modules.borrow();
         let mut seen = vec![url.to_owned()];
         let mut at = 0;
+        let mut is_ready = true;
         while let Some(url) = seen.get(at).cloned() {
             at += 1;
-            match modules.get(&url) {
+            self.load_module(&url);
+            match self.modules.borrow().get(&url) {
                 Some(Source::Here(Ok(code))) => {
                     for import in imported(code).filter_map(|import| self.resolve(&url, import)) {
                         if !seen.contains(&import) {
@@ -545,10 +553,16 @@ impl Shared {
                     }
                 }
                 Some(Source::Here(Err(_))) => {}
-                Some(Source::Coming) | None => return false,
+                Some(Source::Coming) | None => is_ready = false,
             }
         }
-        true
+        is_ready
+    }
+
+    /// Where a module really is, which is what its imports and the module itself go by.
+    fn place_of_module(&self, url: &str) -> String {
+        let moved = self.moved_modules.borrow();
+        moved.get(url).map_or(url, String::as_str).to_owned()
     }
 
     /// Waits for a message, without counting the time against the script that is running.
@@ -586,6 +600,7 @@ impl Shared {
 
     /// The address of a module that is imported by the script at the given address.
     fn resolve(&self, base: &str, name: &str) -> Option<String> {
+        let base = &self.place_of_module(base);
         let url = if name.starts_with("./") || name.starts_with("../") || name.starts_with('/') {
             Url::parse(base).ok()?.join(name).ok()?.to_string()
         } else {
@@ -678,7 +693,7 @@ impl Loader for Modules {
             _ => code,
         };
         let module = Module::declare(ctx.clone(), name, code)?;
-        module.meta()?.set("url", name)?;
+        module.meta()?.set("url", self.0.place_of_module(name))?;
         Ok(module)
     }
 }

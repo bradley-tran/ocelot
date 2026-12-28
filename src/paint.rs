@@ -37,8 +37,11 @@ use crate::page::frames::FrameId;
 use crate::picture::{Look, Picture, Placement};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
+use crate::toggles::{Toggle, Toggles};
 use crate::unfold::{Unfolded, place};
 use crate::vector;
+
+mod marks;
 
 pub const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
@@ -55,6 +58,8 @@ pub const SMALLEST_ICON: f64 = 4.0;
 const NUDGE: f64 = 0.01;
 /// The largest text that counts as a label on a picture, in cells.
 const LARGEST_LABEL: (f64, f64) = (30.0, 3.0);
+/// Names with less room than this, in cells, are not worth a change of place.
+const SHORTEST_NAME: usize = 6;
 /// How far a label can move to get out of the way of other text, in cells.
 const LABEL_REACH: (i64, i64) = (10, 2);
 /// Stops a broken layout from asking for an enormous grid. The longest pages of the web have about 200,000
@@ -457,7 +462,7 @@ pub fn paint(
         media: HashMap::new(),
         media_names: Vec::new(),
         boxes: Vec::new(),
-        replaced: Vec::new(),
+        toggles: Toggles::default(),
         shown: FxHashSet::default(),
         anchors: HashMap::new(),
         anchored: FxHashSet::default(),
@@ -476,7 +481,7 @@ pub fn paint(
         painter.grid = Grid::new(ground.cols, rows, color);
         painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, f64::MAX));
         painter.name_media();
-        painter.replaced_boxes();
+        painter.mark_toggles();
         painter.name_icons();
     }
     Painting {
@@ -781,8 +786,8 @@ struct Painter<'a> {
     media_names: Vec<(&'static str, Range<i64>, i64, Vec<String>)>,
     /// The part of each link and button that can be seen. One can have several.
     boxes: Vec<(NodeId, Rect)>,
-    /// Invisible check boxes and radio buttons, with the part of the page where they may show.
-    replaced: Vec<(NodeId, Rect, Rect)>,
+    /// Check boxes and the like that pages draw themselves.
+    toggles: Toggles,
     /// Links and buttons that show something.
     shown: FxHashSet<NodeId>,
     anchors: HashMap<String, usize>,
@@ -836,14 +841,12 @@ impl<'a> Painter<'a> {
         let (origin, size) = (border_box.origin(), border_box.size());
         // What a box cuts off is found at the edge of the box.
         self.anchor(node, cell_row(origin.y.min(clip.y1).max(clip.y0)));
-        if is_clipped_away(&style, size) {
-            return;
-        }
-
         let visible = style.get_inherited_box().visibility == Visibility::Visible;
-        if is_transparent {
-            if visible && size.width >= SMALLEST_ICON && size.height >= SMALLEST_ICON {
-                self.replaced.push((node.id, border_box, clip));
+        if is_transparent || is_clipped_away(&style, size) {
+            if visible {
+                let entered = self.entered;
+                self.toggles
+                    .miss(node, entered, is_transparent, border_box, clip);
             }
             return;
         }
@@ -864,6 +867,11 @@ impl<'a> Painter<'a> {
             } else {
                 self.fill(area, color);
             }
+        }
+        if visible {
+            let (doc, entered) = (self.doc, self.entered);
+            self.toggles
+                .see(doc, node, entered, &style, border_box, clip);
         }
 
         let clip = clip_inside(self.doc, node, &style, border_box, clip);
@@ -1012,7 +1020,10 @@ impl<'a> Painter<'a> {
             let Some(area) = self.box_cells(border_box, clip) else {
                 return;
             };
-            self.mark(node, &area, style);
+            if let Some(toggle) = Toggle::real(node) {
+                self.toggles.marked.insert(node.id);
+                self.mark(toggle, &area, style);
+            }
         } else if is_field {
             if let Some(Control::Text {
                 multiline: true, ..
@@ -1063,45 +1074,12 @@ impl<'a> Painter<'a> {
     }
 
     /// Draws a check box or radio button.
-    fn mark(&mut self, node: &Node, area: &Area, mut style: Style) {
-        let is_radio = Control::of(node) == Some(Control::Radio);
-        let mark = match (is_radio, forms::is_checked(node)) {
-            (false, true) => "■",
-            (false, false) => "□",
-            (true, true) => "●",
-            (true, false) => "○",
-        };
+    fn mark(&mut self, toggle: Toggle, area: &Area, mut style: Style) {
         // Pages do not expect their text color to apply to these, so it may be unreadable.
         let (col, row) = (area.cols.start as i64, area.rows.start as i64);
-        let background = self.grid.background(col, row).map(u32::from);
-        let is_dark = background.iter().sum::<u32>() < 384;
-        style.fg = if is_dark { WHITE } else { [0; 3] };
-        self.label(mark, col, row, place_of(area), style);
-    }
-
-    /// Draws the check boxes that pages make invisible because they show a picture of their own
-    /// instead, unless something else is there.
-    fn replaced_boxes(&mut self) {
-        for (id, border_box, clip) in std::mem::take(&mut self.replaced) {
-            let node = self.doc.get_node(id);
-            let Some((node, area)) = node.zip(self.box_cells(border_box, clip)) else {
-                continue;
-            };
-            let Some(style) = node.primary_styles().map(|style| self.text_style(&style)) else {
-                continue;
-            };
-            // A mark that touches the text beside it would be hard to tell from it.
-            let start = area.cols.start;
-            let around = start.saturating_sub(1)..(start + 2).min(self.grid.cols);
-            if !self.grid.is_blank(around, area.rows.clone()) {
-                continue;
-            }
-            self.mark(node, &area, style);
-            if let Some(action) = self.own_action(node) {
-                let (col, row) = (start as i64, area.rows.start as i64);
-                self.grid.set_action(col..col + 1, row..row + 1, action);
-            }
-        }
+        style.fg = plain_on(self.grid.background(col, row));
+        self.label(toggle.mark(), col, row, place_of(area), style);
+        self.toggles.marks.push((area.cols.start, area.rows.start));
     }
 
     fn field(&self, node: &Node, control: Option<Control>, area: Area) -> Option<Field> {
@@ -1455,7 +1433,7 @@ impl<'a> Painter<'a> {
             .as_ref()
             .map(|(svg, _)| vector::labels(&svg.tree, scale));
         let labels = labels.unwrap_or_default();
-        let is_small = cols.end - cols.start < 3 || rows.end - rows.start < 2;
+        let is_small = is_smudge(&cols, &rows);
         // Icons this small would only be a smudge. Their description may say it better.
         if is_small && labels.is_empty() {
             if alt.chars().map(char_width).sum::<usize>() as i64 <= cols.end - cols.start {
@@ -1820,11 +1798,22 @@ impl<'a> Painter<'a> {
                     })
             };
             // Each step checks one more cell, so that a space stays between the name and the rest.
-            while cols.len() < width(&name)
-                && is_free(cols.end)
-                && (cols.end + 1 == self.grid.cols || is_free(cols.end + 1))
-            {
-                cols.end += 1;
+            let widen = |cols: &mut Range<usize>| {
+                while cols.len() < width(&name)
+                    && is_free(cols.end)
+                    && (cols.end + 1 == self.grid.cols || is_free(cols.end + 1))
+                {
+                    cols.end += 1;
+                }
+            };
+            widen(&mut cols);
+            if cols.start > 0 && self.grid.has_text(cols.start as i64 - 1, row as i64) {
+                // The icon is right behind a text.
+                let mut later = cols.start + 1..cols.end;
+                widen(&mut later);
+                if later.len() >= width(&name).min(SHORTEST_NAME) {
+                    cols = later;
+                }
             }
             while cols.len() < width(&name)
                 && cols.start > 0
@@ -2125,6 +2114,17 @@ pub fn cell_row(y: f64) -> i64 {
     ((y + NUDGE) / CELL_H).round() as i64
 }
 
+/// Whether a picture of this size would show nothing that one can recognize.
+fn is_smudge(cols: &Range<i64>, rows: &Range<i64>) -> bool {
+    cols.end - cols.start < 3 || rows.end - rows.start < 2
+}
+
+/// The color of plain text that can be read on a background.
+fn plain_on(background: Rgb) -> Rgb {
+    let is_dark = background.map(u32::from).iter().sum::<u32>() < 384;
+    if is_dark { WHITE } else { [0; 3] }
+}
+
 /// The part of the page that is behind some cells.
 fn place_of(area: &Area) -> Rect {
     Rect::new(
@@ -2148,7 +2148,7 @@ fn contains(clip: Rect, x: f64, y: f64) -> bool {
     x >= clip.x0 && x < clip.x1 && y >= clip.y0 && y < clip.y1
 }
 
-fn srgb(color: &AbsoluteColor) -> [f32; 4] {
+pub fn srgb(color: &AbsoluteColor) -> [f32; 4] {
     *color.to_color_space(ColorSpace::Srgb).raw_components()
 }
 
@@ -2158,7 +2158,7 @@ pub fn has_color(node: &Node) -> bool {
         .is_some_and(|style| background_color(&style)[3] > 0.0)
 }
 
-fn background_color(style: &ComputedValues) -> [f32; 4] {
+pub fn background_color(style: &ComputedValues) -> [f32; 4] {
     srgb(
         &style
             .get_background()

@@ -513,6 +513,53 @@ fn files_and_modules_are_loaded() {
 }
 
 #[test]
+fn modules_run_whatever_arrives_first() {
+    let mut page = Running::start(
+        "<button id=b>Go</button><script>b.onclick = () => {
+            const script = Object.assign(document.createElement('script'), { type: 'module', src: '/held/a.js' });
+            script.onload = () => console.log('loaded');
+            document.body.append(script);
+            // Nothing else runs until this has arrived.
+            setTimeout(() => import('/held/b.js').then(() => console.log('imported')), 20);
+        };</script>",
+    );
+    let button = page.find("Go");
+    page.tell(ToPage::Click(button));
+    let mut held = Vec::new();
+    while held.len() < 2 {
+        page.next();
+        held = page.said.iter().filter_map(id_of).collect();
+    }
+    for (id, name) in held {
+        page.tell(ToPage::Answer {
+            id,
+            result: Ok(Answer {
+                status: 200,
+                url: format!("https://a.test/held/{name}.js"),
+                headers: vec![("content-type".into(), "text/javascript".into())],
+                body: format!("console.log('{name}')").into(),
+                is_whole: true,
+            }),
+        });
+    }
+    page.settle();
+    page.log.sort();
+    assert_eq!(
+        page.log,
+        ["log: a", "log: b", "log: imported", "log: loaded"]
+    );
+}
+
+/// The number of a request for a module that the test answers itself, and its name.
+fn id_of(said: &FromPage) -> Option<(u32, String)> {
+    let FromPage::Fetch(fetch) = said else {
+        return None;
+    };
+    let name = fetch.url.strip_prefix("https://a.test/held/")?;
+    Some((fetch.id, name.trim_end_matches(".js").to_owned()))
+}
+
+#[test]
 fn components_live_and_change() {
     let out = js(r#"
         class My extends HTMLElement {

@@ -221,6 +221,8 @@ pub struct Shared {
     deadline: Cell<Option<Instant>>,
     was_stopped: Cell<bool>,
     modules: RefCell<HashMap<String, Source>>,
+    /// Whether modules have arrived without the scripts that wait for them knowing it.
+    has_new_modules: Cell<bool>,
     /// Short names for modules, from the page's import maps.
     pub imports: RefCell<Vec<(String, String)>>,
     url: Url,
@@ -284,6 +286,7 @@ impl Shared {
             deadline: Cell::new(None),
             was_stopped: Cell::new(false),
             modules: RefCell::default(),
+            has_new_modules: Cell::new(false),
             imports: RefCell::default(),
             origin: url.origin(),
             url,
@@ -521,6 +524,8 @@ impl Shared {
             });
             let (id, result) = answer.ok_or("the page was closed")?;
             self.answer(id, result);
+            // A script is running, so the others hear of it later.
+            self.has_new_modules.set(true);
         }
     }
 
@@ -784,6 +789,9 @@ impl Engine {
                     let _ = stopped.call::<_, ()>(());
                 }
             });
+        }
+        if shared.has_new_modules.take() {
+            self.call::<_, ()>("modules", nothing);
         }
         let problem = match result {
             Ok(Ok(Ok(result))) => return Some(result),

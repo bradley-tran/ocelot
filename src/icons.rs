@@ -77,10 +77,10 @@ pub fn symbol(font: &str, text: &str) -> Option<&'static str> {
 /// has no name for it, or if it only repeats something beside it.
 pub fn name(doc: &BaseDocument, icon: &Node) -> Option<String> {
     let is_extra = match tag(icon) {
-        // Pages put links like these beside their headings and pictures.
+        // Pages put links like these beside their headings and pictures. One to nowhere is a button.
         "a" => {
             attr(icon, "aria-hidden") == Some("true")
-                || attr(icon, "href").is_some_and(|href| href.starts_with('#'))
+                || attr(icon, "href").is_some_and(|href| href.starts_with('#') && href != "#")
         }
         // These sit beside the text that they open and close.
         "summary" => true,

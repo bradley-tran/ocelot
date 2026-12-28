@@ -87,7 +87,8 @@ const CRASHED: &str = "This page crashed the layout engine";
 pub const MAX_FORWARDS: usize = 10;
 
 /// Gives all text the size of a terminal cell. `!important` in a browser stylesheet beats anything
-/// the page says. The root element keeps its own font size, because pages use it to scale `rem`.
+/// the page says, except that texts without a size stay hidden, see `vendor/stylo/properties/cascade.rs`.
+/// The root element keeps its own font size, because pages use it to scale `rem`.
 /// Headings are always bold, since their size can no longer set them apart. The sizes in vector
 /// pictures say how large their texts are in their own coordinates, so these stay.
 ///
@@ -110,6 +111,11 @@ svg|* {
 :not(:root, svg|*), svg|svg:not(:root, svg|* > svg|svg),
 :not(:root)::before, :not(:root)::after, :not(:root)::marker {
     font-size: 16px !important;
+    line-height: 1 !important;
+}
+/* As in other browsers, the texts in these do not take their size from the element around them. */
+input, select, textarea, button {
+    font-size: medium;
 }
 h1, h2, h3, h4, h5, h6 {
     font-weight: bold !important;
@@ -212,6 +218,10 @@ img[ocelot-described] {
     text-indent: 0 !important;
     white-space: normal !important;
     overflow-wrap: break-word !important;
+}
+/* Pages often take the size from the text around pictures, because there should not be any. */
+img[ocelot-described] {
+    font-size: medium;
 }
 /* It gets the room that it needs. What the page has placed freely has other things around it. */
 img[ocelot-described=""] {

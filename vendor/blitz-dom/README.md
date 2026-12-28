@@ -134,6 +134,9 @@ What is different from the original:
 - `src/stylo/prefs.rs` turns on `@scope`, `:nth-child()` with `of`, and some rules that have no effect but that pages
   and scripts expect to be there. `flush_page_styles` in `src/page_styles.rs` tells Stylo which element a stylesheet
   is in, for `@scope`.
+- A box in a line whose own text has no size, or that is in an element whose text has none, is level with the middle of
+  the text around it. See `vertical_align_of_box` in `src/text/parley/stylo_to_parley.rs` and `middle_of_text_around`
+  in `src/layout/inline/build.rs`. In the original, such boxes are too high or too low.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a new
@@ -158,7 +161,9 @@ copy with the same changes, unless it does this itself. These tests fail without
 `missing_pictures_have_their_description`, `descriptions_come_and_go_in_every_kind_of_box`,
 `content_appears_where_its_slot_is`, `content_moves_between_slots`, `articles_can_be_made_of_components`,
 `boxes_with_a_layer_are_above_others`, `boxes_are_in_front_of_what_they_are_in`,
-`texts_of_styles_can_be_anywhere_in_a_line`,
+`texts_of_styles_can_be_anywhere_in_a_line`, `texts_can_stand_for_a_picture`,
+`boxes_without_a_text_are_level_with_the_text_beside_them`, `pictures_are_level_with_other_boxes`,
+`pictures_are_level_with_the_text_around_those_without_a_size`,
 `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
 `changed_containers_have_the_styles_of_new_ones`, the tests in `src/tests/containers.rs` and
 `src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, `src/script/tests/rules.rs`,

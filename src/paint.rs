@@ -30,18 +30,18 @@ use crate::dom::{attr, is_described, is_frame, is_picture, tag};
 use crate::drawing::{self, Drawings, Placed, Spot, readable, scale_in};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::grid::{Grid, Id, Piece, Rgb, Shift, Style, blend};
-use crate::icons;
 use crate::media::{self, Media, is_media};
 use crate::overlays::Lifts;
 use crate::page::frames::FrameId;
 use crate::picture::{Look, Picture, Placement};
 use crate::prompt::{mask, wrap};
-use crate::screen::{fit, shorten_middle, width};
+use crate::screen::{fit, shorten_middle};
 use crate::toggles::{Toggle, Toggles};
 use crate::unfold::{Unfolded, place};
 use crate::vector;
 
 mod marks;
+mod names;
 
 pub const WHITE: Rgb = [255; 3];
 const IMAGE_COLOR: [f32; 4] = [0.5, 0.5, 0.5, 0.35];
@@ -884,11 +884,10 @@ impl<'a> Painter<'a> {
 
         if visible {
             let seen = border_box.intersect(clip);
-            if seen.width() >= SMALLEST_ICON
-                && seen.height() >= SMALLEST_ICON
-                && let Some(actor) = self.actor(node)
-            {
-                self.boxes.push((actor.id, seen));
+            if seen.width() >= SMALLEST_ICON && seen.height() >= SMALLEST_ICON {
+                let actor = self.actor(node).map(|actor| actor.id);
+                let shown = actor.or_else(|| self.stands_for_text(node, &style).then_some(node.id));
+                self.boxes.extend(shown.map(|id| (id, seen)));
             }
             let inset = layout.border + layout.padding;
             let content_box = Rect::new(
@@ -1307,7 +1306,7 @@ impl<'a> Painter<'a> {
             return;
         };
         if computed.get_inherited_box().visibility != Visibility::Visible
-            || computed.get_font().font_size.computed_size().px() == 0.0
+            || computed.get_font().font_size.used_size().px() == 0.0
         {
             return;
         }
@@ -1774,116 +1773,6 @@ impl<'a> Painter<'a> {
             current = parent.and_then(|id| self.doc.get_node(id));
         }
         None
-    }
-
-    /// Writes the name of links and buttons that take up space but show nothing, which are mostly
-    /// icons. A name can use the empty cells beside its icon, but never covers anything.
-    fn name_icons(&mut self) {
-        let icons = self.blank_icons();
-        for (index, (node, area)) in icons.iter().enumerate() {
-            let Some(name) = icons::name(self.doc, node) else {
-                continue;
-            };
-            let row = area.rows.start;
-            let mut cols = area.cols.clone();
-            let background = self.grid.background(cols.start as i64, row as i64);
-            let is_free = |col: usize| {
-                let mut others = icons
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, _)| *other != index);
-                self.grid.is_free(col, row, background)
-                    && !others.any(|(_, (_, other))| {
-                        other.cols.contains(&col) && other.rows.contains(&row)
-                    })
-            };
-            // Each step checks one more cell, so that a space stays between the name and the rest.
-            let widen = |cols: &mut Range<usize>| {
-                while cols.len() < width(&name)
-                    && is_free(cols.end)
-                    && (cols.end + 1 == self.grid.cols || is_free(cols.end + 1))
-                {
-                    cols.end += 1;
-                }
-            };
-            widen(&mut cols);
-            if cols.start > 0 && self.grid.has_text(cols.start as i64 - 1, row as i64) {
-                // The icon is right behind a text.
-                let mut later = cols.start + 1..cols.end;
-                widen(&mut later);
-                if later.len() >= width(&name).min(SHORTEST_NAME) {
-                    cols = later;
-                }
-            }
-            while cols.len() < width(&name)
-                && cols.start > 0
-                && is_free(cols.start - 1)
-                && (cols.start == 1 || is_free(cols.start - 2))
-            {
-                cols.start -= 1;
-            }
-            let name = icons::shorten(&name, cols.len());
-            if width(&name) == 1 {
-                cols = area.cols.clone();
-            }
-            let Some(style) = node.primary_styles().map(|style| self.text_style(&style)) else {
-                continue;
-            };
-            let action = self.own_action(node);
-            self.start_piece();
-            let mut col = cols.start + (cols.len() - width(&name).min(cols.len())) / 2;
-            for c in name.chars() {
-                self.write(col as i64, row as i64, c, style, action);
-                col += char_width(c);
-            }
-        }
-    }
-
-    /// Links and buttons that take up space but show nothing, with the cells in the row where their
-    /// name belongs. This leaves out the ones that lie over something else, and links that the page
-    /// also shows in another way.
-    fn blank_icons(&self) -> Vec<(&'a Node, Area)> {
-        let href = |id: NodeId| attr(self.doc.get_node(id)?, "href");
-        let shown_links: FxHashSet<_> = self.shown.iter().filter_map(|id| href(*id)).collect();
-        let cells = |cols: Range<i64>, rows: Range<i64>| {
-            let everywhere = Rect::new(0.0, 0.0, f64::MAX, f64::MAX);
-            self.visible_cells(cols, rows, everywhere)
-        };
-        let is_blank = |cols: Range<i64>, rows: Range<i64>| {
-            let Some(area) = cells(cols, rows) else {
-                return false;
-            };
-            let overlaps = |a: &Range<usize>, b: &Range<usize>| a.start < b.end && b.start < a.end;
-            let is_field = self.fields.iter().any(|field| {
-                overlaps(&field.area.cols, &area.cols) && overlaps(&field.area.rows, &area.rows)
-            });
-            !is_field && self.grid.is_blank(area.cols, area.rows)
-        };
-
-        let mut icons: Vec<(NodeId, Area)> = Vec::new();
-        let mut filled = self.shown.clone();
-        for (id, area) in &self.boxes {
-            let (left, top) = (cell_col(area.x0), cell_row(area.y0));
-            let cols = left..cell_col(area.x1).max(left + 1);
-            let rows = top..cell_row(area.y1).max(top + 1);
-            if filled.contains(id) || !is_blank(cols.clone(), rows) {
-                filled.insert(*id);
-                continue;
-            }
-            let middle = cell_row(area.center().y - CELL_H / 2.0);
-            // The first box is the outermost one.
-            if !icons.iter().any(|(other, _)| other == id)
-                && let Some(area) = cells(cols, middle..middle + 1)
-            {
-                icons.push((*id, area));
-            }
-        }
-        icons
-            .into_iter()
-            .filter(|(id, _)| !filled.contains(id))
-            .filter(|(id, _)| href(*id).is_none_or(|href| !shown_links.contains(href)))
-            .filter_map(|(id, area)| Some((self.doc.get_node(id)?, area)))
-            .collect()
     }
 
     fn own_action(&mut self, node: &Node) -> Option<Id> {

@@ -400,6 +400,16 @@ impl FontBaseSize {
     pub fn resolve(&self, context: &Context) -> computed::FontSize {
         let style = context.style();
         match *self {
+            // Everything around a text is made for the size that it is shown with.
+            #[cfg(feature = "servo")]
+            Self::CurrentStyle => {
+                let size = style.get_font().slow_clone_font_size();
+                computed::FontSize {
+                    computed_size: size.used_size,
+                    ..size
+                }
+            },
+            #[cfg(feature = "gecko")]
             Self::CurrentStyle => style.get_font().slow_clone_font_size(),
             Self::InheritedStyle => {
                 // If we're using the size from our inherited style, we still need to apply our

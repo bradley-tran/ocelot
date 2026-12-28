@@ -236,3 +236,37 @@ fn changed_rules_count_like_new_ones() {
     assert_eq!(logged(&page), ["true 0 "]);
     assert_eq!(logged(&tree), ["true 0 "]);
 }
+
+#[test]
+fn custom_properties_can_have_a_type() {
+    let mut page = Running::start(
+        "<style>
+            body { --step: calc(1em / 2); --plain: calc(1em / 2) } i { font-size: 1px }
+            b { margin-left: calc(2 * var(--step)); --own: red } u { margin-left: calc(2 * var(--plain)) }
+        </style><body style='margin: 0'><p><b>one</b><u><i>gone</i>two</u></p><button>go</button>
+        <script>
+            const step = { name: '--step', syntax: '<length>', inherits: true, initialValue: '1px' };
+            const value = (tag, name) => getComputedStyle(document.querySelector(tag)).getPropertyValue(name);
+            document.querySelector('button').onclick = () => {
+                CSS.registerProperty(step);
+                CSS.registerProperty({ name: '--own', inherits: false });
+                CSS.registerProperty({ name: '--new', syntax: '<color>', inherits: true, initialValue: 'red' });
+                console.log(value('b', '--step'), value('b', '--plain'), value('b', '--own'), value('b', '--new'));
+                for (const wrong of [
+                    step, { name: 'step', inherits: true }, { name: '--a', syntax: '<nothing>', inherits: true, initialValue: '1' },
+                    { name: '--a', syntax: '<length>', inherits: true }, { name: '--a', syntax: '<length>', inherits: true, initialValue: '2em' },
+                    { name: '--a' }, { inherits: true }, undefined,
+                ]) try { CSS.registerProperty(wrong); console.log('no error', JSON.stringify(wrong)); } catch (error) { console.log(error.name); }
+            };
+        </script>",
+    );
+    page.click("go");
+    assert_eq!(page.log[0], "log: 8px calc(1em / 2) red rgb(255, 0, 0)");
+    let errors: Vec<_> = page.log[1..]
+        .iter()
+        .map(|line| &line["log: ".len()..])
+        .collect();
+    assert_eq!(errors[0], "InvalidModificationError");
+    assert_eq!(errors[1..5], ["SyntaxError"; 4]);
+    assert_eq!(errors[5..], ["TypeError"; 3]);
+}

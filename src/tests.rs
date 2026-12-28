@@ -25,6 +25,7 @@ mod overlays;
 mod pictures;
 mod scopes;
 mod selectors;
+mod sizes;
 mod states;
 mod toggles;
 mod updates;
@@ -1278,6 +1279,9 @@ fn icons_are_replaced_by_their_name() {
         let text = with_icons(&named, 20);
         assert_eq!(text.join("").trim(), "Search", "{named}");
     }
+    // A link to nowhere is a button.
+    let button = format!("<a href='#' aria-label=Search>{icon}</a>");
+    assert_eq!(with_icons(&button, 20), ["Search"]);
     let vote = "<a href=x><div class=icon title=upvote></div></a>";
     assert_eq!(with_icons(vote, 20), ["▲"]);
     // A space is nothing to see, but takes the place of the name here.
@@ -1312,6 +1316,116 @@ fn icon_names_only_use_empty_space() {
     // Two icons share the space between them.
     let two = format!("{}{}", icon("First"), icon("Second"));
     assert_eq!(with_icons(&two, 20), ["◆ Second"]);
+}
+
+#[test]
+fn icon_names_can_have_several_rows() {
+    let icon = |name: &str, style: &str| {
+        let html = format!("<a href=x aria-label='{name}' style='display: block; {style}'></a>");
+        let text = render(
+            &format!("<style>body {{ margin: 0 }}</style>{html}<b>end"),
+            9,
+        )
+        .to_text();
+        text.lines()
+            .map(|row| row.trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let small = "width: 72px; height: 48px";
+    assert_eq!(
+        icon("Get it on Google", small),
+        ["Get it on", " Google", "", "end"]
+    );
+    assert_eq!(
+        icon("Get it on Google Play", small),
+        ["Get it on", " Google", "  Play", "end"]
+    );
+    assert_eq!(icon("Google", small), ["", " Google", "", "end"]);
+    assert_eq!(icon("Get it now", small), [" Get it", "   now", "", "end"]);
+    assert_eq!(
+        icon("Get it on Google", "width: 72px; height: 80px"),
+        ["", "Get it on", " Google", "", "", "end"]
+    );
+    // One row is better, if there is room beside the icon.
+    assert_eq!(
+        icon("Get it", "width: 24px; height: 48px"),
+        ["", "Get it", "", "end"]
+    );
+    // It is cut off if there is not enough room for it, or a word would not be in one piece.
+    assert_eq!(
+        icon("Get it on Google Play now and here", small),
+        ["", "Get it o…", "", "end"]
+    );
+    assert_eq!(icon("Get information", small), ["", "Get info…", "", "end"]);
+    assert_eq!(
+        icon("Get it on Google", "width: 72px; height: 16px"),
+        ["Get it o…", "end"]
+    );
+    let large = "width: 72px; height: 80px";
+    assert_eq!(
+        icon("Get it on Google Play now and here", large)[2],
+        "Get it o…"
+    );
+    // A space stays between it and a text beside it.
+    let html =
+        "<body style='margin: 0; position: relative'>Get<br>the<a href=x aria-label='one more'
+        style='position: absolute; left: 24px; top: 0; width: 40px; height: 32px'></a>";
+    assert_eq!(render(html, 8).to_text().trim_end(), "Get one\nthe more");
+    // Names can use the room of others in the rows that these do not need.
+    let beside = |name: &str| {
+        let html = format!(
+            "<style>a {{ position: absolute; top: 0 }}</style><body style='margin: 0; height: 64px; position: relative'>
+            <a href=x aria-label=Search style='left: 0; width: 16px; height: 16px'></a>
+            <a href=y aria-label='{name}' style='left: 24px; width: 72px; height: 48px'></a>"
+        );
+        let text = render(&html, 12).to_text();
+        text.lines()
+            .map(|row| row.trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(beside("Two")[..2], ["Search", "      Two"]);
+    assert_eq!(beside("Get it on Google")[..2], ["Search", "Get it on G…"]);
+}
+
+#[test]
+fn icons_around_others_have_no_name() {
+    let icon = |name: &str| format!("<a href={name} aria-label={name}><i class=icon></i></a>");
+    let html = format!(
+        "<button style='padding: 0'>{} &nbsp; &nbsp; {}</button>",
+        icon("One"),
+        icon("Two")
+    );
+    assert_eq!(with_icons(&html, 20), ["One   Two"]);
+    // The one inside has none here.
+    let html =
+        "<a href=x aria-label=Outside><button class=icon style='background: none'></button></a>";
+    assert_eq!(with_icons(html, 20), ["Outside"]);
+}
+
+#[test]
+fn icon_names_can_be_seen() {
+    // Whether the name is in this color.
+    let has_color = |style: &str, [r, g, b]: [u8; 3]| {
+        let html = format!(
+            "<body style='margin: 0; background: #123'>
+            <a href=x aria-label=Name style='display: block; height: 16px; {style}'></a>"
+        );
+        let row = render(&html, 20).to_ansi();
+        let name = &row[..row.find("Name").unwrap()];
+        name.rsplit("\x1b[")
+            .next()
+            .unwrap()
+            .contains(&format!("38;2;{r};{g};{b};"))
+    };
+    assert!(has_color("color: #ff0", [255, 255, 0]));
+    for style in [
+        "color: transparent",
+        "color: rgb(0 0 0 / 40%)",
+        "color: #112234",
+    ] {
+        assert!(has_color(style, [255; 3]), "{style}");
+    }
+    assert!(has_color("background: #eee; color: #fff", [0; 3]));
 }
 
 #[test]

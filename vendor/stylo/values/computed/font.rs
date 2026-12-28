@@ -346,7 +346,8 @@ impl ToResolvedValue for FontSize {
 
     #[inline]
     fn to_resolved_value(self, context: &ResolvedContext) -> Self::ResolvedValue {
-        self.computed_size.to_resolved_value(context)
+        // Scripts compare this with the room that a text takes.
+        self.used_size.to_resolved_value(context)
     }
 
     #[inline]
@@ -1526,7 +1527,7 @@ impl ToResolvedValue for LineHeight {
                     .style
                     .get_font()
                     .slow_clone_font_size()
-                    .computed_size();
+                    .used_size();
                 LineHeight::Length(NonNegativeLength::new(size.px() * num.0))
             } else {
                 self

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use blitz_dom::node::{Attribute, ImageData};
 use blitz_dom::{
     BaseDocument, BoundingRect, CopyStyleGetters, LocalName, Node, NodeData, NodeId, QualName,
-    ScrollBehavior, ns, parse_media_query,
+    RegisterCustomPropertyResult, ScrollBehavior, ns, parse_media_query,
 };
 use blitz_traits::events::DomEventData;
 use blitz_traits::net::Request;
@@ -1825,6 +1825,23 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         };
         media = |it, query: Text| parse_media_query(&query.0).matches(&mut it.doc);
         supports = |it, condition: Text| it.doc.css_supports_condition(&condition.0);
+        // Gives a custom property a type, and says what is wrong if that is not possible.
+        register_property = |it, name: Text, syntax: Text, inherits: bool, start: Option<Text>| {
+            use RegisterCustomPropertyResult::*;
+            let start = start.as_ref().map(|start| &*start.0);
+            let result = it.doc.register_custom_property(&name.0, &syntax.0, inherits, start);
+            it.touch();
+            match result {
+                SuccessfullyRegistered => None,
+                AlreadyRegistered => Some("is there already"),
+                InvalidName => Some("is not a name like --this"),
+                InvalidSyntax => Some("has an unknown syntax"),
+                NoInitialValue => Some("needs an initial value"),
+                InvalidInitialValue | InitialValueNotComputationallyIndependent => {
+                    Some("cannot have this initial value")
+                }
+            }
+        };
         has_styles = |it| it.has_styles();
         // The stylesheets that scripts add do not hold up anything.
         start_layout = |it| it.doc.stop_waiting_for_critical_resources();

@@ -28,9 +28,15 @@ What is different from the original:
 - `stylesheets/rule_parser.rs` also reads `@page`, `@counter-style` and `@position-try`. They have no effect.
 - `set_scope_root` in `stylesheets/stylesheet.rs` says which element a stylesheet is in. A `@scope` without a
   selector is about that element. In the original, it is about the whole page.
+- An important `font-size` in a stylesheet of the browser says how large texts are shown, whatever a page says and also
+  where the page uses `zoom`. The size that the page wants still counts for the sizes of the elements inside, and texts
+  that it makes smaller than 2 pixels get no size. In the original, all elements inside would only know the size from
+  the browser. `apply_font_size` and `show_font_size_if_needed` in `properties/cascade.rs` find out both sizes. All
+  other lengths go by the one that is shown, see `resolve` of `FontBaseSize` in `values/specified/length.rs`, and so do
+  the answers for scripts in `values/computed/font.rs`, line heights in `device/servo.rs`, and `rule_cache.rs`.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. It is no longer needed once Stylo reads
 these for Servo too. Another version of Blitz can need another version of Stylo, and then a new copy with the same
 changes. Without it, most of the tests in `src/tests/containers.rs`, `src/script/tests/containers.rs`,
-`src/tests/selectors.rs` and `src/script/tests/selectors.rs` fail, and also `texts_have_a_language` and
-`languages_can_change`.
+`src/tests/selectors.rs`, `src/script/tests/selectors.rs`, `src/tests/sizes.rs` and `src/script/tests/sizes.rs` fail,
+and also `texts_have_a_language` and `languages_can_change`.

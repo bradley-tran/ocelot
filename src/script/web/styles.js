@@ -304,7 +304,12 @@ const CSS = {
     return out;
   },
   supports(name, value) { return host.supports(value === undefined ? String(name) : `(${name}: ${value})`); },
-  registerProperty() {},
+  registerProperty(property) {
+    const { name, syntax = "*", inherits, initialValue } = property ?? {};
+    if (name === undefined || inherits === undefined) throw new TypeError("A property needs a name, and inherits says whether it is passed on");
+    const problem = host.register_property(String(name), String(syntax), Boolean(inherits), initialValue === undefined ? undefined : String(initialValue));
+    if (problem) throw new DOMException(`${name} ${problem}`, problem === "is there already" ? "InvalidModificationError" : "SyntaxError");
+  },
 };
 for (const unit of ["px", "em", "rem", "percent", "number", "vh", "vw", "deg", "s", "ms"]) CSS[unit] = (value) => ({ value, unit, toString: () => `${value}${unit === "percent" ? "%" : unit === "number" ? "" : unit}` });
 class FontFace {

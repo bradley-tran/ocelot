@@ -665,6 +665,19 @@ pub(crate) struct Declarations<'a> {
 }
 
 impl<'a> Declarations<'a> {
+    /// All declarations for a property, starting with the one that counts most.
+    #[cfg(feature = "servo")]
+    fn of_prioritary_property(
+        &self,
+        id: PrioritaryPropertyId,
+    ) -> impl Iterator<Item = &Declaration<'a>> {
+        let first = self.prioritary_positions[id as usize].most_important;
+        let at = |index: DeclarationIndex| self.longhand_declarations.get(index as usize);
+        std::iter::successors(at(first), move |decl| {
+            at(decl.next_index).filter(|_| decl.next_index != 0)
+        })
+    }
+
     fn note_prioritary_property(&mut self, id: PrioritaryPropertyId) {
         let new_index = self.longhand_declarations.len();
         if new_index >= DeclarationIndex::MAX as usize {
@@ -702,6 +715,12 @@ impl<'a> Declarations<'a> {
             next_index: 0,
         });
     }
+}
+
+/// Whether the browser itself insists on something, so that pages cannot change it.
+#[cfg(feature = "servo")]
+fn is_from_browser(priority: CascadePriority) -> bool {
+    priority.is_important() && priority.cascade_level().origin() == CascadeOrigin::UA
 }
 
 #[derive(Default)]
@@ -821,6 +840,10 @@ pub(crate) struct Cascade<'a> {
     references_from_non_custom_properties: NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
     /// Set of prioritary properties that have already been applied.
     ensured_prioritary: PrioritaryPropertyIdSet,
+    /// The size that the browser wants a text to be shown with, whatever the page says. This is what an
+    /// important rule of the browser is about. The page's own size is still the computed one.
+    #[cfg(feature = "servo")]
+    shown_font_size: Option<computed::NonNegativeLength>,
 }
 
 impl<'a> Cascade<'a> {
@@ -839,6 +862,8 @@ impl<'a> Cascade<'a> {
             declarations_to_apply_unless_overridden: Default::default(),
             may_have_custom_property_cycles: false,
             ensured_prioritary: PrioritaryPropertyIdSet::default(),
+            #[cfg(feature = "servo")]
+            shown_font_size: None,
             references_from_non_custom_properties: Default::default(),
         }
     }
@@ -856,6 +881,8 @@ impl<'a> Cascade<'a> {
             declarations_to_apply_unless_overridden: Default::default(),
             may_have_custom_property_cycles: false,
             ensured_prioritary: PrioritaryPropertyIdSet::default(),
+            #[cfg(feature = "servo")]
+            shown_font_size: None,
             references_from_non_custom_properties: Default::default(),
         }
     }
@@ -922,6 +949,16 @@ impl<'a> Cascade<'a> {
             !longhand_id.is_logical(),
             "That could require more book-keeping"
         );
+        #[cfg(feature = "servo")]
+        let shown_size = decls
+            .of_prioritary_property(id)
+            .find(|decl| longhand_id == LonghandId::FontSize && is_from_browser(decl.priority));
+        #[cfg(feature = "servo")]
+        if let Some(shown_size) = shown_size {
+            self.apply_font_size(context, decls, cache, attr_provider, shown_size.decl);
+            self.did_apply_prioritary_property(context, id);
+            return;
+        }
         loop {
             let decl = decls.longhand_declarations[index as usize];
             self.apply_one_longhand(
@@ -948,6 +985,58 @@ impl<'a> Cascade<'a> {
                 return;
             }
         }
+    }
+
+    /// Finds out the size that the page wants for a text, and the one that it is shown with.
+    #[cfg(feature = "servo")]
+    fn apply_font_size(
+        &mut self,
+        context: &mut computed::Context,
+        decls: &Declarations,
+        cache: &mut ShorthandsWithPropertyReferencesCache,
+        attr_provider: &mut AttributeTracker,
+        shown_size: &PropertyDeclaration,
+    ) {
+        for decl in decls.of_prioritary_property(PrioritaryPropertyId::FontSize) {
+            if !is_from_browser(decl.priority) {
+                self.apply_one_longhand(
+                    context,
+                    LonghandId::FontSize,
+                    decl.decl,
+                    decl.priority,
+                    cache,
+                    attr_provider,
+                );
+            }
+        }
+        self.seen.longhands.insert(LonghandId::FontSize);
+        let own_size = context.builder.get_font().slow_clone_font_size();
+        unsafe {
+            self.do_apply_declaration(context, LonghandId::FontSize, shown_size);
+        }
+        let shown_size = context.builder.get_font().slow_clone_font_size().used_size();
+        // This is also the size in pages that are made larger or smaller by `zoom`.
+        let shown_size = context.builder.effective_zoom.unzoom(shown_size.px());
+        self.shown_font_size = Some(computed::NonNegativeLength::new(shown_size));
+        context.builder.mutate_font().set_font_size(own_size);
+    }
+
+    /// Texts have the size that the browser wants. Pages hide some by giving them no size at all, or nearly
+    /// none, and those stay hidden.
+    #[cfg(feature = "servo")]
+    fn show_font_size_if_needed(&self, builder: &mut StyleBuilder) {
+        /// Nobody can read what is smaller, in pixels.
+        const SMALLEST: f32 = 2.0;
+        let Some(shown) = self.shown_font_size else {
+            return;
+        };
+        let mut size = builder.get_font().slow_clone_font_size();
+        size.used_size = if size.computed_size().px() < SMALLEST {
+            computed::NonNegativeLength::new(0.0)
+        } else {
+            shown
+        };
+        builder.mutate_font().set_font_size(size);
     }
 
     /// Some prioritary properties need book-keeping, which this takes care of.
@@ -1005,6 +1094,8 @@ impl<'a> Cascade<'a> {
                 }
                 #[cfg(feature = "gecko")]
                 self.constrain_font_size_if_needed(&mut context.builder);
+                #[cfg(feature = "servo")]
+                self.show_font_size_if_needed(&mut context.builder);
             },
             XTextScale => {
                 #[cfg(feature = "gecko")]

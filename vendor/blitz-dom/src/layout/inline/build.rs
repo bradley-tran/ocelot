@@ -124,6 +124,25 @@ pub(crate) fn build_inline_layout_into(
         }
     }
 
+    /// Ocelot: how far the middle of the text around a box is above the baseline, if the elements between them
+    /// give their own text no size, so that its middle is on the baseline.
+    fn middle_of_text_around(nodes: &crate::NodeTree, node: &crate::Node) -> f32 {
+        let mut is_known = true;
+        let mut parent = node.parent;
+        while let Some(element) = parent.map(|id| &nodes[id]) {
+            let size = element
+                .primary_styles()
+                .map_or(0.0, |style| stylo_to_parley::text_size(&style));
+            if size > 0.0 {
+                // Half of the height of an `x`, which is half as high as the text is large.
+                return if is_known { 0.0 } else { size / 4.0 };
+            }
+            is_known = false;
+            parent = element.parent;
+        }
+        0.0
+    }
+
     fn build_inline_layout_recursive(
         builder: &mut Builder,
         boxes: &mut Vec<InlineLayoutBox>,
@@ -219,7 +238,10 @@ pub(crate) fn build_inline_layout_into(
                                 height: 0.0,
                                 baseline: None,
                                 vertical_align: style
-                                    .map(|s| stylo_to_parley::vertical_align(s))
+                                    .map(|s| {
+                                        let middle = middle_of_text_around(nodes, node);
+                                        stylo_to_parley::vertical_align_of_box(s, middle)
+                                    })
                                     .unwrap_or_default(),
                             };
                             (

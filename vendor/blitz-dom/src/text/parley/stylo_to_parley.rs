@@ -481,6 +481,32 @@ pub(crate) fn vertical_align(style: &stylo::ComputedValues) -> parley::VerticalA
     parley::VerticalAlign::new(alignment, shift)
 }
 
+/// Ocelot: like [`vertical_align`], for a box in a line. If the text in it has no size, there is nothing in the
+/// box that could be level with the text beside it. Its middle is then level with the middle of that.
+///
+/// The middle of text is measured from the element that the box is in. If the text in that has no size either,
+/// `middle` says how far the middle of the text around it is above the baseline.
+pub(crate) fn vertical_align_of_box(
+    style: &stylo::ComputedValues,
+    middle: f32,
+) -> parley::VerticalAlign {
+    let mut align = vertical_align(style);
+    if text_size(style) == 0.0 && align == parley::VerticalAlign::default() {
+        align = parley::VerticalAlign::MIDDLE;
+    }
+    if let (parley::AlignmentBaseline::Middle, parley::BaselineShift::Length(shift)) =
+        (align.alignment, &mut align.shift)
+    {
+        *shift += middle;
+    }
+    align
+}
+
+/// Ocelot: how large the text in an element is shown, or 0 if the page hides it that way.
+pub(crate) fn text_size(style: &stylo::ComputedValues) -> f32 {
+    style.get_font().font_size.used_size.0.px()
+}
+
 pub(crate) fn style(
     span_id: NodeId,
     style: &stylo::ComputedValues,

@@ -8,7 +8,7 @@ use style::invalidation::element::restyle_hints::RestyleHint;
 use stylo_dom::ElementState;
 
 use crate::address::percent_decode;
-use crate::dom::{around, attr, inside, shown_around, tag};
+use crate::dom::{around, attr, inside, near, shown_around, tag, tree_of};
 use crate::faults::{Group, has_hint, has_range, is_checked_over, is_typed_in, kind};
 use crate::forms::{self, Entered};
 use crate::slots::SHADOW;
@@ -52,7 +52,7 @@ pub fn matters(node: &Node) -> bool {
             | "select"
             | "textarea"
     );
-    is_part || attr(node, "contenteditable").is_some()
+    is_part || forms::is_component(node) || attr(node, "contenteditable").is_some()
 }
 
 /// Whether states can depend on what is in an element, whatever that is.
@@ -108,7 +108,8 @@ struct Survey<'a> {
     menu: Option<(NodeId, Vec<NodeId>)>,
 }
 
-/// The radio buttons that belong together have the same form and the same name.
+/// The radio buttons that belong together have the same form and the same name. Without a form, they have
+/// to be in the same component.
 type GroupName<'a> = (Option<NodeId>, &'a str);
 
 impl<'a> Survey<'a> {
@@ -144,6 +145,7 @@ impl<'a> Survey<'a> {
                         let is_unknown = attr(node, "value").is_none();
                         survey.note(node, ElementState::INDETERMINATE, is_unknown);
                     }
+                    _ if forms::is_component(node) => controls.push(node),
                     _ => {}
                 }
             }
@@ -212,7 +214,7 @@ impl<'a> Survey<'a> {
             .collect();
         let mut groups: HashMap<GroupName, Group> = HashMap::new();
         for (node, owner) in controls.iter().zip(&owners) {
-            if let Some(name) = group_name(node, *owner) {
+            if let Some(name) = group_name(doc, node, *owner) {
                 groups.entry(name).or_default().add(node);
             }
         }
@@ -220,7 +222,7 @@ impl<'a> Survey<'a> {
         for (node, owner) in controls.iter().zip(owners) {
             let kind = kind(node);
             self.note_one_of(node, USABLE, forms::is_disabled(doc, node));
-            let group = group_name(node, owner).and_then(|name| groups.get(&name));
+            let group = group_name(doc, node, owner).and_then(|name| groups.get(&name));
             let group = group.copied().unwrap_or_else(|| {
                 let mut group = Group::default();
                 group.add(node);
@@ -253,7 +255,8 @@ impl<'a> Survey<'a> {
             }
             let faults = entered.faults(doc, node, group);
             self.note_one_of(node, RIGHT, faults.is_empty());
-            if entered.has_left(node.id) {
+            // Whether a component shows that something is wrong is up to itself.
+            if entered.has_left(node.id) && !forms::is_component(node) {
                 self.note_one_of(node, SHOWN_RIGHT, faults.is_empty());
             } else {
                 self.note(node, SHOWN_RIGHT, false);
@@ -266,7 +269,7 @@ impl<'a> Survey<'a> {
             }
             if !faults.is_empty() {
                 wrong.extend(owner);
-                let groups = around(doc, node.id).filter(|node| tag(node) == "fieldset");
+                let groups = near(doc, node.id).filter(|node| tag(node) == "fieldset");
                 wrong.extend(groups.map(|group| group.id));
             }
         }
@@ -279,9 +282,13 @@ fn is_writable(doc: &BaseDocument, field: &Node) -> bool {
 }
 
 /// Nothing for what is not a radio button or stands alone.
-fn group_name(node: &Node, owner: Option<NodeId>) -> Option<GroupName<'_>> {
+fn group_name<'a>(
+    doc: &BaseDocument,
+    node: &'a Node,
+    owner: Option<NodeId>,
+) -> Option<GroupName<'a>> {
     let name = attr(node, "name").filter(|name| !name.is_empty() && kind(node) == "radio");
-    name.map(|name| (owner, name))
+    name.map(|name| (owner.or_else(|| tree_of(doc, node.id)), name))
 }
 
 /// The element that the user works in, and the one that the address names.

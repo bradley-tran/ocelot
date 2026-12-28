@@ -22,6 +22,11 @@ impl BaseDocument {
         }
     }
 
+    /// Added for Ocelot: all nodes with an id, in no particular order. Every shadow tree can use the same one.
+    pub fn get_elements_by_id(&self, id: &str) -> &[NodeId] {
+        self.nodes_to_id.get(id).map_or(&[], |ids| ids.as_slice())
+    }
+
     /// Find the first of `candidates` in tree order
     fn first_in_tree_order(&self, candidates: &[NodeId]) -> Option<NodeId> {
         let mut stack = vec![self.root_node_id];

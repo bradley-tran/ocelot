@@ -7,7 +7,7 @@ use blitz_dom::{BaseDocument, Node};
 use regex::Regex;
 use url::Url;
 
-use crate::dom::{around, attr, tag};
+use crate::dom::{attr, near, tag};
 use crate::forms::{self, Entered};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -109,11 +109,12 @@ fn has_moments(kind: &str) -> bool {
 
 /// Whether what someone has entered here can be wrong at all.
 pub fn is_checked_over(doc: &BaseDocument, control: &Node) -> bool {
-    matches!(tag(control), "input" | "button" | "select" | "textarea")
-        && !matches!(kind(control), "button" | "hidden" | "reset")
+    let is_native = matches!(tag(control), "input" | "button" | "select" | "textarea")
+        && !matches!(kind(control), "button" | "hidden" | "reset");
+    (is_native || forms::is_component(control))
         && (tag(control) == "select" || attr(control, "readonly").is_none())
         && !forms::is_disabled(doc, control)
-        && !around(doc, control.id).any(|node| tag(node) == "datalist")
+        && !near(doc, control.id).any(|node| tag(node) == "datalist")
 }
 
 /// Whether a field only takes numbers or times from a part of all of them.
@@ -137,6 +138,7 @@ impl Entered {
         let is_required = attr(control, "required").is_some();
         let text = match kind {
             "submit" | "image" | "color" => return faults,
+            _ if forms::is_component(control) => return faults,
             "checkbox" | "radio" | "file" | "select" => {
                 let is_missing = match kind {
                     "checkbox" => is_required && !forms::is_checked(control),

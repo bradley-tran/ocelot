@@ -164,6 +164,22 @@ const react = (el, name, ...args) => {
     reportError(error, `<${el[NAME]}> ${name}`);
   }
 };
+/** Whether an element is a component that works as a field of a form. */
+const isField = (el) => !!el[DEFINITION]?.isField;
+/** The fields that are part of the page. */
+const fields = new Set();
+/** What a field knows about its place: the form that it belongs to, and whether it can be used. */
+const PLACE = Symbol("place");
+/** Tells a field what has changed about its place. */
+const settleField = (el) => {
+  const form = wrap(host.form(el[ID])), isDisabled = host.is_disabled(el[ID]);
+  if (!el[PLACE]) hide(el, { [PLACE]: { form: null, isDisabled: false } });
+  const old = { ...el[PLACE] };
+  Object.assign(el[PLACE], { form, isDisabled });
+  if (form !== old.form) react(el, "formAssociatedCallback", form);
+  if (isDisabled !== old.isDisabled) react(el, "formDisabledCallback", isDisabled);
+};
+/** Gives an element what a script has said about it. If it is already on the page, it also has to `connect`. */
 const upgrade = (el) => {
   const definition = definitions.get(el[NAME]);
   if (!definition || el[DEFINITION]) return;
@@ -175,25 +191,35 @@ const upgrade = (el) => {
     reportError(error, `<${el[NAME]}> constructor`);
   }
   if (upgrading.at(-1) === el) upgrading.pop();
-  host.set_defined(el[ID]);
+  host.set_defined(el[ID], definition.isField);
+  if (definition.isField) version++;
   for (const name of definition.observed) {
     const value = el.getAttribute(name);
     if (value !== null) react(el, "attributeChangedCallback", name, null, value, null);
   }
 };
 const connect = (el) => {
+  const isNew = !el[DEFINITION];
   upgrade(el);
-  if (el[DEFINITION] && !el[IS_CONNECTED] && host.is_shown(el[ID])) {
+  if (!el[DEFINITION]) return;
+  const isShown = host.is_shown(el[ID]);
+  if (isField(el)) {
+    if (isShown) fields.add(el);
+    if (!isNew) settleField(el);
+  }
+  if (!el[IS_CONNECTED] && isShown) {
     el[IS_CONNECTED] = true;
     react(el, "connectedCallback");
   }
+  if (isNew && isField(el)) settleField(el);
 };
 class CustomElementRegistry {
   define(name, constructor) {
     if (typeof constructor !== "function") throw new TypeError("This is not a constructor");
     if (!/^[a-z][^A-Z\s/>]*-/.test(name)) throw new DOMException(`"${name}" is not a valid name for an element`, "SyntaxError");
     if (definitions.has(name)) throw new DOMException(`"${name}" is already defined`, "NotSupportedError");
-    const definition = { name, constructor, observed: new Set([...(constructor.observedAttributes ?? [])].map(String)) };
+    const list = (key) => new Set([...(constructor[key] ?? [])].map(String));
+    const definition = { name, constructor, observed: list("observedAttributes"), refused: list("disabledFeatures"), isField: !!constructor.formAssociated };
     definitions.set(name, definition);
     constructors.set(constructor, definition);
     for (const el of wrapAll(host.named(name))) connect(el);
@@ -207,7 +233,14 @@ class CustomElementRegistry {
     if (!awaited.has(name)) awaited.set(name, Promise.withResolvers());
     return awaited.get(name).promise;
   }
-  upgrade(root) { for (const id of host.special(root[ID])) if (definitions.has(host.name(id))) upgrade(wrap(id)); }
+  upgrade(root) {
+    for (const id of host.special(root[ID])) {
+      if (!definitions.has(host.name(id))) continue;
+      const el = wrap(id), isNew = !el[DEFINITION];
+      upgrade(el);
+      if (isNew && isField(el)) settleField(el);
+    }
+  }
 }
 expose({ CustomElementRegistry, customElements: new CustomElementRegistry() });
 
@@ -230,6 +263,7 @@ const left = (node) => {
       el[IS_CONNECTED] = false;
       react(el, "disconnectedCallback");
     }
+    if (fields.delete(el)) settleField(el);
   }
 };
 const takeOut = (node) => {
@@ -356,6 +390,7 @@ class Node extends EventTarget {
     }
     if (hasTrees) findTrees();
     if (this[DEFINITION]) upgrade(copy);
+    if (isField(copy)) settleField(copy);
     return copy;
   }
   contains(other) { return isNode(other) && host.contains(this[ID], other[ID]); }
@@ -485,7 +520,7 @@ hide(CharacterData.prototype, beside);
 class Text extends CharacterData {
   constructor(data = "") { return document.createTextNode(String(data)); }
   get wholeText() { return this.data; }
-  get assignedSlot() { const root = this.parentNode?.shadowRoot; return root ? wrap(host.place(root[ID], this[ID])) : null; }
+  get assignedSlot() { return this.parentNode?.shadowRoot ? slotOf(this) : null; }
   splitText(at) {
     const rest = document.createTextNode(this.data.slice(at));
     this.data = this.data.slice(0, at);
@@ -516,7 +551,7 @@ class ShadowRoot extends DocumentFragment {
   set innerHTML(html) { setHtml(this, html ?? ""); }
   setHTMLUnsafe(html) { setHtml(this, html, true); }
   getHTML() { return this.innerHTML; }
-  get activeElement() { const el = document.activeElement; return el && OWN.contains.call(this, el) ? el : null; }
+  get activeElement() { return activeIn(this); }
   get styleSheets() { return sheetsIn(this); }
   get adoptedStyleSheets() { return adoptedBy(this); }
   set adoptedStyleSheets(sheets) { adopt(this, sheets); }
@@ -813,6 +848,7 @@ class Element extends Node {
   }
   attachShadow(options = {}) {
     const mode = options.mode ?? "open", old = this[SHADOW];
+    if (this[DEFINITION]?.refused.has("shadow")) throw new DOMException("This element does not want a shadow tree", "NotSupportedError");
     if (old) {
       // One that was only written in the HTML makes room once.
       if (!old[STATE].isWritten || old.mode !== mode) throw new DOMException("This element already has a shadow tree", "NotSupportedError");
@@ -827,7 +863,7 @@ class Element extends Node {
     return treeOf(this, id, state);
   }
   get shadowRoot() { return this[SHADOW]?.mode === "open" ? this[SHADOW] : null; }
-  get assignedSlot() { const root = this.parentNode?.shadowRoot; return root ? wrap(host.place(root[ID], this[ID])) : null; }
+  get assignedSlot() { return this.parentNode?.shadowRoot ? slotOf(this) : null; }
 
   getBoundingClientRect() { return rectOf(host.rect(this[ID])); }
   getClientRects() {
@@ -865,7 +901,8 @@ class Element extends Node {
 hide(Element.prototype, beside);
 hide(Element.prototype, within);
 hide(Element.prototype, search);
-for (const name of ["role", "ariaAtomic", "ariaBusy", "ariaChecked", "ariaCurrent", "ariaDescription", "ariaDisabled", "ariaExpanded", "ariaHasPopup", "ariaHidden", "ariaInvalid", "ariaLabel", "ariaLevel", "ariaLive", "ariaModal", "ariaMultiSelectable", "ariaOrientation", "ariaPlaceholder", "ariaPosInSet", "ariaPressed", "ariaReadOnly", "ariaRequired", "ariaRoleDescription", "ariaSelected", "ariaSetSize", "ariaSort", "ariaValueMax", "ariaValueMin", "ariaValueNow", "ariaValueText"]) {
+const ARIA = ["role", "ariaAtomic", "ariaBusy", "ariaChecked", "ariaCurrent", "ariaDescription", "ariaDisabled", "ariaExpanded", "ariaHasPopup", "ariaHidden", "ariaInvalid", "ariaLabel", "ariaLevel", "ariaLive", "ariaModal", "ariaMultiSelectable", "ariaOrientation", "ariaPlaceholder", "ariaPosInSet", "ariaPressed", "ariaReadOnly", "ariaRequired", "ariaRoleDescription", "ariaSelected", "ariaSetSize", "ariaSort", "ariaValueMax", "ariaValueMin", "ariaValueNow", "ariaValueText"];
+for (const name of ARIA) {
   const attribute = name === "role" ? name : "aria-" + name.slice(4).toLowerCase();
   Object.defineProperty(Element.prototype, name, {
     configurable: true, enumerable: true,

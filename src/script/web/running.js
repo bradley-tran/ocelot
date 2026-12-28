@@ -170,7 +170,8 @@ const trusted = (act) => {
   hasOpened = false;
   try { act(); } finally { [isTrusting, actedAt] = [false, host.now()]; }
 };
-const pathOf = (el) => { const path = []; for (; el; el = el.parentNode ?? el[SHADOW_HOST]) if (el[KIND] === 1) path.push(el); return path; };
+/** An element and everything that people see around it. */
+const pathOf = (el) => { const path = []; for (; el; el = slotOf(el) ?? el.parentNode ?? el[SHADOW_HOST]) if (el[KIND] === 1) path.push(el); return path; };
 const point = (el, init) => {
   if (pointed === el) return;
   const old = pointed?.isConnected ? pathOf(pointed) : [], path = pathOf(el);
@@ -183,6 +184,8 @@ const point = (el, init) => {
   for (const [Kind, type] of [[PointerEvent, "pointermove"], [MouseEvent, "mousemove"]]) dispatch(el, new Kind(type, init));
   pointed = el;
 };
+/** Whether an element is a control that does not work now, together with everything in it. */
+const isOff = (el) => el[NAME] !== "fieldset" && host.is_disabled(el[ID]);
 const click = (id) => trusted(() => {
   const el = wrap(id);
   if (!el?.isConnected) return;
@@ -192,12 +195,13 @@ const click = (id) => trusted(() => {
   const isDown = dispatch(el, new PointerEvent("pointerdown", { ...init, buttons: 1, pressure: 0.5 }));
   // Pages stop this to keep the user in the field where they are.
   if (dispatch(el, new MouseEvent("mousedown", { ...init, buttons: 1 })) || !isDown) {
-    const target = pathOf(el).find(isFocusable) ?? null;
+    let target = null;
+    for (const node of pathOf(el)) if ((target = focusIn(node))) break;
     if (target || focused) moveFocus(target, target, true);
   }
   dispatch(el, new PointerEvent("pointerup", init));
   dispatch(el, new MouseEvent("mouseup", init));
-  if (el.isConnected && !host.is_disabled(el[ID])) dispatch(el, new PointerEvent("click", init));
+  if (el.isConnected && !pathOf(el).some(isOff)) dispatch(el, new PointerEvent("click", init));
   offerTyping();
 });
 /** Lets the user type in the field that a script has moved them to. */

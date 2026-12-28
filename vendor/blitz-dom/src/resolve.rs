@@ -277,7 +277,12 @@ impl BaseDocument {
                 continue;
             }
             let child_rect_in_self = self.resolve_transforms(child_id, resolve_all);
-            overflow = overflow.union(child_rect_in_self);
+            // Added for Ocelot: what stays at one place of the window does not make the page larger.
+            let is_in_window = self.nodes[node_id].is_root_element()
+                && self.nodes[child_id].position() == style::computed_values::position::T::Fixed;
+            if !is_in_window {
+                overflow = overflow.union(child_rect_in_self);
+            }
         }
         *self.nodes[node_id].hoisted_children.borrow_mut() = hoisted_children;
         for pseudo in [self.nodes[node_id].before(), self.nodes[node_id].after()] {

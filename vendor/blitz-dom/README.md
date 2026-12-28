@@ -27,6 +27,8 @@ What is different from the original:
   showed many photos from phones sideways.
 - `overflow_to_pass_on` in `src/resolve.rs` leaves out what a box cuts off when it works out how large the
   boxes around it are. In the original, pages with a code editor were hundreds of thousands of rows long.
+- `resolve_transforms` in `src/resolve.rs` leaves out boxes that stay at one place of the window when it works out how
+  large the page is, as CSS asks for. In the original, a sheet that waits below the window made short pages longer.
 - Rows that are not in a table get one around them. In the original, the cells of a table with
   `display: block` did not line up. `wrap_rows_in_tables` in `src/layout/construct.rs` makes the tables,
   and `default_sheet` in `src/stylo/user_agent.rs` has their style.
@@ -96,7 +98,10 @@ What is different from the original:
   `src/shadow.rs` keeps the stylesheets of each one, and `src/stylo/dom.rs` tells Stylo where they are. Equal
   stylesheets share what is in them, so that hundreds of the same component take little time.
 - Custom elements only match `:defined` after `set_defined` in `src/mutator.rs` was called for them. In the
-  original, nothing matches it.
+  original, nothing matches it. `set_defined` also notes if an element works as a field of a form, for `is_field` in
+  `src/node/node.rs`.
+- `get_elements_by_id` in `src/query_selector.rs` gives all elements with an id. The original only gives the first
+  one, but every shadow tree can use the same ids.
 - A new `order` counts for the box around, also if there are elements with `display: contents` in between. See
   `propagate_damage_flags` in `src/layout/damage.rs`.
 - Stylesheets count in the order of the page, wherever scripts add them or move them to. `flush_page_styles` in
@@ -136,7 +141,8 @@ copy with the same changes, unless it does this itself. These tests fail without
 `captions_leave_the_columns_of_a_table_alone`, `everything_in_a_table_is_shown`,
 `pictures_in_frames_are_shown`, `boxes_that_float_can_have_labels`, `scripts_can_change_tables`,
 `photos_are_shown_upright`, `what_boxes_cut_off_does_not_make_pages_longer`,
-`the_height_of_a_page_follows_what_boxes_cut_off`, `rows_do_not_need_a_table`,
+`the_height_of_a_page_follows_what_boxes_cut_off`, `boxes_that_wait_below_the_window_are_not_there`,
+`boxes_outside_of_the_window_do_not_make_the_page_larger`, `rows_do_not_need_a_table`,
 `scripts_can_change_rows_without_a_table`, `wide_tables_are_split_like_on_paper`,
 `split_tables_keep_cells_that_span_others`, `scripts_can_change_tables_that_are_too_wide`,
 `areas_stay_open_while_scripts_add_styles`, `pages_can_say_what_their_links_are_relative_to`,
@@ -158,6 +164,6 @@ copy with the same changes, unless it does this itself. These tests fail without
 `src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, `src/script/tests/rules.rs`,
 `src/script/tests/selectors.rs` and `src/tests/selectors.rs`, and
 most of the other tests in `src/tests/components.rs`, `src/script/tests/components.rs`, `src/tests/states.rs` and
-`src/script/tests/states.rs`.
+`src/script/tests/states.rs`, and those in `src/script/tests/fields.rs`.
 `updated_layouts_look_like_new_ones` has a page for each of the changes that it is about, and also makes
 random ones. Without `build_on_threads` and `is_asked_for_size`, everything works, but some pages take longer.

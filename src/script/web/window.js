@@ -67,10 +67,7 @@ class Document extends Node {
   get activeElement() {
     if (this !== document) return this.body;
     if (focused && !focused.isConnected) focused = null;
-    let el = focused;
-    // From outside, only the component that something is in can be seen.
-    for (let node = el; node; node = node.parentNode) if (node[SHADOW_HOST]) node = el = node[SHADOW_HOST];
-    return el ?? this.body;
+    return activeIn(this) ?? this.body;
   }
   get fullscreenElement() { return null; }
   get fullscreenEnabled() { return false; }

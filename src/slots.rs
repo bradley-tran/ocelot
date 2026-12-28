@@ -105,21 +105,36 @@ pub fn places(
 ) -> Vec<(NodeId, Option<NodeId>)> {
     let mut named = HashMap::new();
     for slot in slots(doc, root) {
-        let name = doc.get_node(slot).and_then(|node| attr(node, "name"));
-        named.entry(name.unwrap_or_default()).or_insert(slot);
+        named.entry(slot_name(doc, slot)).or_insert(slot);
     }
     let host = doc.get_node(root).and_then(|root| root.parent);
     let children = host.and_then(|host| doc.get_node(host));
     let children = children.iter().flat_map(|host| &host.children);
     let places = children.filter(|id| is_seen(**id)).filter_map(|id| {
-        let node = doc.get_node(*id)?;
-        let name = match &node.data {
-            NodeData::Element(_) if tag(node) == SHADOW => return None,
-            NodeData::Element(_) => attr(node, "slot").unwrap_or_default(),
-            NodeData::Text(_) => "",
-            _ => return None,
-        };
+        let name = wanted_slot(doc.get_node(*id)?)?;
         Some((*id, named.get(name).copied()))
     });
     places.collect()
+}
+
+/// The slot of a shadow tree that one of the elements and texts in the component around it belongs in.
+pub fn place(doc: &BaseDocument, root: NodeId, node: &Node) -> Option<NodeId> {
+    let name = wanted_slot(node)?;
+    let mut slots = slots(doc, root).into_iter();
+    slots.find(|slot| slot_name(doc, *slot) == name)
+}
+
+fn slot_name(doc: &BaseDocument, slot: NodeId) -> &str {
+    let name = doc.get_node(slot).and_then(|node| attr(node, "name"));
+    name.unwrap_or_default()
+}
+
+/// The name of the slot that something in a component belongs in, if that is shown at all.
+fn wanted_slot(node: &Node) -> Option<&str> {
+    match &node.data {
+        NodeData::Element(_) if tag(node) == SHADOW => None,
+        NodeData::Element(_) => Some(attr(node, "slot").unwrap_or_default()),
+        NodeData::Text(_) => Some(""),
+        _ => None,
+    }
 }

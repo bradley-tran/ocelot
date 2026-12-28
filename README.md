@@ -481,7 +481,8 @@ so lists that load more as you go on work.
 Some boxes stay in the window while a page scrolls. Here, a header like that is only at the top of the page. A
 dialog, menu or message that opens because of something you did is drawn where you are, and stays there until it
 closes. You can scroll through a dialog that is taller than the screen, and get back to where you were when it
-closes. What opens by itself later on, such as a question about cookies, is on the first screen of the page.
+closes. What opens by itself later on, such as a question about cookies, is on the first screen of the page. A
+sheet that waits below the window until it is needed is not shown before that.
 
 Nothing scrolls sideways either. Long lines of code go on in the next line, rows of boxes go on below, and
 wide pictures get smaller. Tables that are too wide get less space between their columns. If that is not
@@ -544,6 +545,8 @@ On newer sites, how something looks can depend on the room that it has, and not 
 Many sites are built from their own components (custom elements with shadow trees and slots). If a component is
 written out in the HTML of a page, Ocelot also shows it without scripts. Others only appear when a script makes
 them. Their content appears where the component has its place for it, and their styles only apply inside of them.
+If a site lets its scripts run, components can also be fields of a form. Ocelot sends what is in them, and first asks
+them if it is right.
 
 Scripts can write dates for any time zone. They can also write dates, numbers, prices and plurals like
 people do in about 80 languages and in the countries where those are spoken, sort texts like in these

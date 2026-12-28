@@ -10,7 +10,7 @@ use stylo_dom::ElementState;
 use url::{Url, form_urlencoded};
 
 use crate::charset::Charset;
-use crate::dom::{around, attr, inside, plain_text, tag};
+use crate::dom::{around, attr, inside, named_near, near, plain_text, tag, tree_of};
 use crate::faults::Patterns;
 use crate::page::Place;
 use crate::wire::{FileWish, Upload};
@@ -55,21 +55,37 @@ impl Control {
             _ => return None,
         })
     }
+
+    /// Whether an `input` is a picture that works as a button.
+    fn is_picture(input: &Node) -> bool {
+        attr(input, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
+    }
+}
+
+/// Whether this is a component of the page that works as a field of a form.
+pub fn is_component(node: &Node) -> bool {
+    node.flags.is_field()
 }
 
 /// The control that picking this element operates, if any. For a label, that is the box it belongs
 /// to, because pages often hide the box itself and only show the label.
 pub fn target(doc: &BaseDocument, node: &Node) -> Option<NodeId> {
     if tag(node) == "label" {
+        let is_control = |node: &Node| Control::of(node).is_some() || is_component(node);
         let control = match attr(node, "for") {
-            Some(id) => doc.get_node(doc.get_element_by_id(id)?)?,
-            None => inside(doc, node.id).find(|node| Control::of(node).is_some())?,
+            Some(id) => named_near(doc, node, id)?,
+            None => {
+                let tree = tree_of(doc, node.id);
+                let mut controls = inside(doc, node.id).filter(|node| is_control(node));
+                controls.find(|control| tree_of(doc, control.id) == tree)?
+            }
         };
         let is_box = matches!(
             Control::of(control),
             Some(Control::Check | Control::Radio | Control::File)
         );
-        return (is_box && !is_disabled(doc, control)).then_some(control.id);
+        let is_usable = (is_box || is_component(control)) && !is_disabled(doc, control);
+        return is_usable.then_some(control.id);
     }
     let usable = match Control::of(node)? {
         Control::Submit | Control::Reset => owner(doc, node).is_some(),
@@ -83,10 +99,10 @@ pub fn target(doc: &BaseDocument, node: &Node) -> Option<NodeId> {
 /// The form that a control belongs to.
 pub fn owner(doc: &BaseDocument, control: &Node) -> Option<NodeId> {
     let named = attr(control, "form")
-        .and_then(|id| doc.get_node(doc.get_element_by_id(id)?))
+        .and_then(|id| named_near(doc, control, id))
         .filter(|node| tag(node) == "form");
     named
-        .or_else(|| around(doc, control.id).find(|node| tag(node) == "form"))
+        .or_else(|| near(doc, control.id).find(|node| tag(node) == "form"))
         .map(|form| form.id)
 }
 
@@ -116,16 +132,19 @@ pub fn window(doc: &BaseDocument, id: NodeId) -> String {
     window.trim().to_owned()
 }
 
-/// Everything that belongs to a form, in page order.
-pub fn controls(doc: &BaseDocument, form: NodeId) -> Vec<NodeId> {
+/// Everything that belongs to a form, in page order. Scripts only see pictures that are buttons if they
+/// ask for them.
+pub fn controls(doc: &BaseDocument, form: NodeId, has_pictures: bool) -> Vec<NodeId> {
+    let is_picture = |node: &Node| tag(node) == "input" && Control::is_picture(node);
     inside(doc, doc.root_node().id)
         .filter(|node| {
-            matches!(
+            let is_native = matches!(
                 tag(node),
                 "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"
-            )
+            );
+            is_native || is_component(node)
         })
-        .filter(|node| attr(node, "type") != Some("image") && owner(doc, node) == Some(form))
+        .filter(|node| (has_pictures || !is_picture(node)) && owner(doc, node) == Some(form))
         .map(|node| node.id)
         .collect()
 }
@@ -136,13 +155,21 @@ fn details(doc: &BaseDocument, summary: &Node) -> Option<NodeId> {
     (tag(parent) == "details").then_some(parent.id)
 }
 
+/// Whether the page does not let the user use a control. Other elements always work.
 pub fn is_disabled(doc: &BaseDocument, control: &Node) -> bool {
+    let is_native = matches!(
+        tag(control),
+        "button" | "fieldset" | "input" | "select" | "textarea"
+    );
+    if !is_native && !is_component(control) {
+        return false;
+    }
     if attr(control, "disabled").is_some() {
         return true;
     }
     // A disabled group disables everything in it except what is in its heading.
     let mut in_legend = false;
-    for node in around(doc, control.id) {
+    for node in near(doc, control.id) {
         match tag(node) {
             "legend" => in_legend = true,
             "fieldset" if attr(node, "disabled").is_some() && !in_legend => return true,
@@ -183,7 +210,8 @@ pub fn toggle(doc: &mut BaseDocument, id: NodeId) {
 pub fn rivals<'a>(doc: &'a BaseDocument, button: &'a Node) -> impl Iterator<Item = &'a Node> {
     let is_radio = Control::of(button) == Some(Control::Radio);
     let name = attr(button, "name").filter(|name| is_radio && !name.is_empty());
-    let form = owner(doc, button);
+    // The ones in other components have nothing to do with it.
+    let (form, tree) = (owner(doc, button), tree_of(doc, button.id));
     let all = name.map(|name| (name, inside(doc, doc.root_node().id)));
     all.into_iter().flat_map(move |(name, all)| {
         all.filter(move |other| {
@@ -191,6 +219,7 @@ pub fn rivals<'a>(doc: &'a BaseDocument, button: &'a Node) -> impl Iterator<Item
                 && Control::of(other) == Some(Control::Radio)
                 && attr(other, "name") == Some(name)
                 && owner(doc, other) == form
+                && tree_of(doc, other.id) == tree
         })
     })
 }
@@ -450,75 +479,12 @@ impl Entered {
             |node: &&Node| Control::of(node) == Some(Control::Submit) && !is_disabled(doc, node);
         let button = doc.get_node(control).filter(is_button);
         let button = button.map(|button| button.id);
-        self.request(
-            doc,
-            page,
-            form,
-            button.or_else(|| default_button(doc, form)),
-        )
+        let button = button.or_else(|| default_button(doc, form));
+        let pairs = self.pairs(doc, form, button, charset(doc, form, page.1));
+        request(doc, page, form, button, pairs)
     }
 
-    /// What to ask the server for to send a form with the given button, or without one. Takes the
-    /// address and character set of the page.
-    pub fn request(
-        &self,
-        doc: &BaseDocument,
-        page: (&Url, Charset),
-        form: NodeId,
-        button: Option<NodeId>,
-    ) -> Result<Request, String> {
-        let form = doc.get_node(form).ok_or("This form no longer exists")?;
-        let button = button.and_then(|button| doc.get_node(button));
-        // A button can override how its form is sent.
-        let setting = |on_button: &str, on_form: &str| {
-            button
-                .and_then(|button| attr(button, on_button))
-                .or(attr(form, on_form))
-                .unwrap_or_default()
-                .trim()
-        };
-
-        // Servers expect the letters in the same form as they are on the page, or as it asks for.
-        let wanted = attr(form, "accept-charset").unwrap_or_default();
-        let mut wanted = wanted.split([' ', '\t', '\n', '\r', ',']);
-        let charset = wanted.find_map(|name| Encoding::for_label(name.as_bytes()));
-        let charset = charset.unwrap_or(page.1).output_encoding();
-        let pairs = self.pairs(doc, form.id, button.map(|button| button.id), charset);
-        let mut url = match setting("formaction", "action") {
-            "" => {
-                let mut url = page.0.clone();
-                url.set_fragment(None);
-                url
-            }
-            action => Place {
-                page: page.0,
-                base: doc.base_url(),
-                charset: page.1,
-            }
-            .resolve(action)?,
-        };
-        let method = setting("formmethod", "method").to_ascii_lowercase();
-        if method == "dialog" {
-            return Err("This button only works with JavaScript".into());
-        }
-        if method != "post" || url.scheme() == "file" {
-            url.set_query(Some(&url_encoded(&pairs, charset)));
-            return Ok(Request::get(url));
-        }
-
-        let is_multipart =
-            setting("formenctype", "enctype").eq_ignore_ascii_case("multipart/form-data");
-        let (content_type, body) = if is_multipart {
-            multipart(&pairs, charset)?
-        } else {
-            (
-                "application/x-www-form-urlencoded".into(),
-                url_encoded(&pairs, charset).into_bytes(),
-            )
-        };
-        Ok(post(page.0, url, content_type, body))
-    }
-
+    /// What a form sends, in the order of the page.
     fn pairs(
         &self,
         doc: &BaseDocument,
@@ -532,7 +498,7 @@ impl Entered {
             if !is_control || owner(doc, node) != Some(form) || is_disabled(doc, node) {
                 continue;
             }
-            if around(doc, node.id).any(|node| tag(node) == "datalist") {
+            if near(doc, node.id).any(|node| tag(node) == "datalist") {
                 continue;
             }
             let name = attr(node, "name").unwrap_or_default();
@@ -594,6 +560,98 @@ impl Entered {
         }
         pairs
     }
+}
+
+/// What a script wants a form to send.
+pub enum Entry {
+    Text(String),
+    File(Upload),
+}
+
+/// What to ask the server for to send this with a form.
+pub fn send(
+    doc: &BaseDocument,
+    page: (&Url, Charset),
+    form: NodeId,
+    button: Option<NodeId>,
+    entries: &[(String, Entry)],
+) -> Result<Request, String> {
+    let pairs = entries.iter().map(|(name, entry)| Pair {
+        name: with_crlf(name),
+        value: match entry {
+            Entry::Text(text) => Value::Text(with_crlf(text)),
+            Entry::File(file) => Value::File(Some(file)),
+        },
+    });
+    request(doc, page, form, button, pairs.collect())
+}
+
+/// The character set that a form is sent in. Servers expect the letters in the same form as they are on the
+/// page, or as it asks for.
+pub fn charset(doc: &BaseDocument, form: NodeId, page: Charset) -> Charset {
+    let form = doc.get_node(form);
+    let wanted = form.and_then(|form| attr(form, "accept-charset"));
+    let mut wanted = wanted
+        .unwrap_or_default()
+        .split([' ', '\t', '\n', '\r', ',']);
+    let charset = wanted.find_map(|name| Encoding::for_label(name.as_bytes()));
+    charset.unwrap_or(page).output_encoding()
+}
+
+/// What to ask the server for to send a form with the given button, or without one. Takes the address and
+/// character set of the page.
+fn request(
+    doc: &BaseDocument,
+    page: (&Url, Charset),
+    form: NodeId,
+    button: Option<NodeId>,
+    pairs: Vec<Pair>,
+) -> Result<Request, String> {
+    let form = doc.get_node(form).ok_or("This form no longer exists")?;
+    let button = button.and_then(|button| doc.get_node(button));
+    // A button can override how its form is sent.
+    let setting = |on_button: &str, on_form: &str| {
+        button
+            .and_then(|button| attr(button, on_button))
+            .or(attr(form, on_form))
+            .unwrap_or_default()
+            .trim()
+    };
+
+    let charset = charset(doc, form.id, page.1);
+    let mut url = match setting("formaction", "action") {
+        "" => {
+            let mut url = page.0.clone();
+            url.set_fragment(None);
+            url
+        }
+        action => Place {
+            page: page.0,
+            base: doc.base_url(),
+            charset: page.1,
+        }
+        .resolve(action)?,
+    };
+    let method = setting("formmethod", "method").to_ascii_lowercase();
+    if method == "dialog" {
+        return Err("This button only works with JavaScript".into());
+    }
+    if method != "post" || url.scheme() == "file" {
+        url.set_query(Some(&url_encoded(&pairs, charset)));
+        return Ok(Request::get(url));
+    }
+
+    let is_multipart =
+        setting("formenctype", "enctype").eq_ignore_ascii_case("multipart/form-data");
+    let (content_type, body) = if is_multipart {
+        multipart(&pairs, charset)?
+    } else {
+        (
+            "application/x-www-form-urlencoded".into(),
+            url_encoded(&pairs, charset).into_bytes(),
+        )
+    };
+    Ok(post(page.0, url, content_type, body))
 }
 
 /// The button that Enter presses in the fields of a form.

@@ -27,7 +27,10 @@ class Event {
   }
   stopPropagation() { this[STATE].isStopped = true; }
   stopImmediatePropagation() { this[STATE].isStopped = this[STATE].isEnded = true; }
-  composedPath() { return this[STATE].currentTarget ? [...this[STATE].path] : []; }
+  composedPath() {
+    const { currentTarget, path } = this[STATE];
+    return currentTarget ? path.filter((node) => !isNode(node) || !isClosedTo(node, currentTarget)) : [];
+  }
   initEvent(type, bubbles = false, cancelable = false) {
     Object.assign(this[STATE], { type: String(type), bubbles: !!bubbles, cancelable: !!cancelable, isPrevented: false });
   }
@@ -196,31 +199,104 @@ const EVENT_PARENT = Symbol("event parent");
 /** The event that scripts hear of right now. Old ones ask the window for it. */
 let currentEvent;
 
+/** The slot that shows a node which is in a component. */
+const slotOf = (node, parent = node.parentNode) => {
+  const shadow = parent?.[SHADOW];
+  return shadow ? wrap(host.place(shadow[ID], node[ID])) : null;
+};
+/** The shadow tree that a node is in. */
+const shadowAround = (node) => wrap(host.tree(node[ID]));
+/** What scripts at some node know another one as. From outside, that is the component that it is in. */
+const seenFrom = (node, place) => {
+  while (isNode(node)) {
+    const tree = shadowAround(node);
+    if (!tree || (isNode(place) && host.surrounds(tree[ID], place[ID]))) break;
+    node = tree[SHADOW_HOST];
+  }
+  return node;
+};
+/** Whether a node is in a component that does not let the ones outside see it. */
+const isClosedTo = (node, place) => {
+  for (let tree = shadowAround(node); tree; tree = shadowAround(tree[SHADOW_HOST])) {
+    if (tree.mode === "closed" && !(isNode(place) && host.surrounds(tree[ID], place[ID]))) return true;
+  }
+  return false;
+};
+/** The way of an event through the page, with components on it. Each step has what is the target there, and the other
+ * element that the event is about. Some steps are targets themselves. */
+const stepsFrom = (first, { composed, relatedTarget }) => {
+  const own = shadowAround(first), steps = [];
+  let target = first, tree = own;
+  const add = (node, isTarget, related) => steps.push({ node, isTarget, target, related });
+  add(first, true, seenFrom(relatedTarget, first));
+  // Nobody outside learns that the user goes from one part of a component to another.
+  if (steps[0].related === first && relatedTarget !== first) return [];
+  for (let node = first; node;) {
+    // What is shown in a slot goes through the component that the slot is in.
+    if (node[SHADOW_HOST]) node = composed || node !== own ? node[SHADOW_HOST] : null;
+    else {
+      const parent = node.parentNode;
+      node = slotOf(node, parent) ?? parent;
+    }
+    if (!node) break;
+    const related = seenFrom(relatedTarget, node);
+    if (!tree || host.surrounds(tree[ID], node[ID])) add(node, false, related);
+    else if (node === related) break;
+    else {
+      [target, tree] = [node, shadowAround(node)];
+      add(node, true, related);
+    }
+  }
+  return steps;
+};
+
 /** Sends an event to its target and everything around it. Gives whether nobody objected. */
 const dispatch = (target, event) => {
-  const state = event[STATE], path = [target], before = currentEvent;
+  const state = event[STATE], before = currentEvent;
+  let path = [target], steps = null;
   if (isNode(target)) {
-    let node = target;
-    while ((node = node.parentNode ?? node[SHADOW_HOST])) path.push(node);
-    if (path.at(-1) === document && state.type !== "load") path.push(g);
+    if (hasTrees) {
+      steps = stepsFrom(target, state);
+      path = steps.map(({ node }) => node);
+    } else {
+      for (let node = target; (node = node.parentNode);) path.push(node);
+    }
+    if (path.at(-1) === document && state.type !== "load") {
+      path.push(g);
+      steps?.push({ ...steps.at(-1), isTarget: false });
+    }
   } else {
     for (let other = target[EVENT_PARENT]; other; other = other[EVENT_PARENT]) path.push(other);
   }
   Object.assign(state, { target, path, isStopped: false, isEnded: false });
+  /** Goes to a step. Gives whether the event is about it. */
+  const enter = (index) => {
+    const step = steps?.[index];
+    if (!step) return index === 0;
+    state.target = step.target;
+    if (state.relatedTarget) state.relatedTarget = step.related;
+    return step.isTarget;
+  };
   // Some elements already react before anyone hears of the click, and undo that if it is stopped.
   const isClick = state.type === "click" && event instanceof MouseEvent;
   const actor = isClick ? path.find((node, index) => (index === 0 || state.bubbles) && isActive(node)) : null;
   const undo = actor ? beforeClick(actor) : null;
   currentEvent = event;
   for (let i = path.length - 1; i >= 0 && !state.isStopped; i--) {
-    state.eventPhase = i ? 1 : 2;
+    state.eventPhase = enter(i) ? 2 : 1;
     invoke(path[i], event, true);
   }
   for (let i = 0; i < path.length && !state.isStopped; i++) {
-    state.eventPhase = i ? 3 : 2;
-    if (i === 0 || state.bubbles) invoke(path[i], event, false);
+    const isTarget = enter(i);
+    state.eventPhase = isTarget ? 2 : 3;
+    if (isTarget || state.bubbles) invoke(path[i], event, false);
   }
   currentEvent = before;
+  if (steps) {
+    enter(steps.length - 1);
+    // What stays in a component is nobody else's business later on.
+    if (shadowAround(state.target)) state.target = null;
+  }
   Object.assign(state, { eventPhase: 0, currentTarget: null, isStopped: false, isEnded: false });
   if (state.isPrevented) undo?.();
   else if (actor) afterClick(actor, target, event);

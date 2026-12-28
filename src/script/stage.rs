@@ -8,7 +8,7 @@ use blitz_traits::net::Body;
 use rquickjs::{Ctx, Function, Object, Result};
 
 use super::crew::{Parcel, lock};
-use super::document::{self, Document, Id, Text};
+use super::document::{self, Document, Entries, Id, Text};
 use super::engine::{Shared, host_steps};
 use super::styles;
 use crate::forms;
@@ -207,8 +207,8 @@ pub fn define<'js>(
         };
         // The name of the window that a link or the form of a button leads to.
         window_of = |it, link: Id| forms::window(&it.page.borrow().doc, link.0);
-        send_form = |it, address: Text, form: Id, button: Id, kind: Text, name: Text| {
-            let request = it.page.borrow().submission(&address.0, form, button);
+        send_form = |it, address: Text, form: Id, button: Id, entries: Entries, to: Text, name: Text| {
+            let request = it.page.borrow().submission(&address.0, (form, button), &entries);
             let Some(request) = request else {
                 return;
             };
@@ -224,7 +224,7 @@ pub fn define<'js>(
                 url: request.url.into(),
                 form: request.content_type.map(|kind| (kind, body)),
                 is_replacement: false,
-                window: window(&kind.0, name.0),
+                window: window(&to.0, name.0),
             }));
         };
         pick_file = |it, field: Id| {

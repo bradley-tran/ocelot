@@ -187,8 +187,9 @@ impl DocumentMutator<'_> {
         self.doc.create_node(NodeData::Element(Box::new(data)))
     }
 
-    /// Notes that a script has said what a custom element does.
-    pub fn set_defined(&mut self, node_id: NodeId) {
+    /// Notes that a script has said what a custom element does, and whether it works as a field of a form.
+    pub fn set_defined(&mut self, node_id: NodeId, is_field: bool) {
+        self.doc.nodes[node_id].flags.set(NodeFlags::IS_FIELD, is_field);
         let state = ElementState::DEFINED;
         let node = &self.doc.nodes[node_id];
         if node.is_element() && !node.element_state().contains(state) {

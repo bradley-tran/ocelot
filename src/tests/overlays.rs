@@ -291,6 +291,49 @@ fn boxes_are_in_front_of_what_they_are_in() {
 }
 
 #[test]
+fn boxes_that_wait_below_the_window_are_not_there() {
+    // The window has 20 rows. What is in another box that waits can be in the window all the same.
+    for (html, expected, rows) in [
+        ("top: 320px'>a sheet", &["the page"][..], 3),
+        ("top: 304px'>a bar", &["the page", "a bar"], 20),
+        (
+            "top: 304px'>a bar<br>that is long",
+            &["the page", "a bar", "that is long"],
+            21,
+        ),
+        (
+            "top: 64px; width: 80px; height: 80px; background: red'>",
+            &["the page"],
+            9,
+        ),
+        ("top: 100%'><button>go</button>", &["the page"], 3),
+        ("top: 64px; font-size: 4px'>i", &["the page", "i"], 5),
+        (
+            "top: 0; transform: translateY(400px)'>a sheet",
+            &["the page"],
+            3,
+        ),
+        (
+            "top: 320px'>a sheet<b style='position: fixed; top: 32px'>its header</b>",
+            &["the page", "its header"],
+            3,
+        ),
+        (
+            "top: 320px'>a sheet</div><div style='position: absolute; top: 640px'>far below",
+            &["the page", "far below"],
+            41,
+        ),
+    ] {
+        let html = format!("<p>the page</p><div style='position: fixed; {html}</div>");
+        let grid = open(&html, "").painting.grid;
+        let text = grid.to_text();
+        let shown = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        assert_eq!(shown.collect::<Vec<_>>(), expected, "{html}");
+        assert_eq!(grid.height(), rows, "{html}");
+    }
+}
+
+#[test]
 fn see_through_elements_hide_the_boxes_in_them() {
     let html = "<div style='opacity: 0'>one<div style='position: fixed; top: 0'>two</div><p><b style='position: absolute; top: 0'>three</b></p></div>
         <div style='position: relative; opacity: .5'>four<b style='position: absolute; left: 80px'>five</b></div>";

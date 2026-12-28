@@ -64,15 +64,37 @@ const everyElement = {
     return Number.isNaN(number) ? (isFocusable(this) ? 0 : -1) : number;
   },
   set tabIndex(value) { setAttr(this, "tabindex", Number(value) || 0); },
-  focus() { moveFocus(isFocusable(this) ? this : null, this); },
-  blur() { if (focused === this) moveFocus(null); },
+  focus() { moveFocus(focusIn(this), this); },
+  blur() { if (activeIn(this.getRootNode()) === this) moveFocus(null); },
 };
 const FOCUSABLE = new Set(["button", "input", "select", "textarea", "summary", "iframe"]);
 const isFocusable = (el) => {
-  if (el[KIND] !== 1 || !el.isConnected) return false;
+  if (el[KIND] !== 1 || !el.isConnected || (isField(el) && host.is_disabled(el[ID]))) return false;
   if ((host.attr(el[ID], "tabindex") ?? null) !== null || (host.attr(el[ID], "contenteditable") ?? "false") !== "false") return true;
   return FOCUSABLE.has(el[NAME]) ? !host.is_disabled(el[ID]) : el[NAME] === "a" && (host.attr(el[ID], "href") ?? null) !== null;
 };
+/** Where the user is, as seen from the page or from a shadow tree. What is in other components is not seen,
+ * only the components. */
+const activeIn = (root) => {
+  let el = focused;
+  for (let node = el; node; node = node.parentNode) {
+    if (node === root) return el;
+    if (node[SHADOW_HOST]) node = el = node[SHADOW_HOST];
+  }
+  return null;
+};
+/** What the user gets to who goes to an element. Some components pass them on to the first thing in them. */
+const focusIn = (el) => {
+  if (!el[SHADOW]?.delegatesFocus || !el.isConnected || (isField(el) && host.is_disabled(el[ID]))) return isFocusable(el) ? el : null;
+  if (focused && pathOf(focused).includes(el)) return focused;
+  for (const inner of wrapAll(host.find_all(el[SHADOW][ID], "*") ?? [])) {
+    const found = focusIn(inner);
+    if (found) return found;
+  }
+  return null;
+};
+/** Moves the user to a control. Some components only know themselves what that means for them. */
+const goTo = (el) => react(el, "focus");
 const takesText = (el) => el[NAME] === "textarea" || (el[NAME] === "input" && !NOT_TEXT.has(el.type)) || (host.attr(el[ID], "contenteditable") ?? "false") !== "false";
 const NOT_TEXT = new Set(["button", "checkbox", "color", "file", "image", "radio", "range", "reset", "submit"]);
 let focused = null;
@@ -105,7 +127,7 @@ class HTMLElement extends Element {
     if (el?.[DEFINITION] === definition) upgrading.pop();
     else {
       el = hide(makeElement(definition.name), { [DEFINITION]: definition });
-      host.set_defined(el[ID]);
+      host.set_defined(el[ID], definition.isField);
     }
     return Object.setPrototypeOf(el, new.target.prototype);
   }
@@ -138,13 +160,20 @@ class HTMLElement extends Element {
   set translate(value) { setAttr(this, "translate", value ? "yes" : "no"); }
   get accessKeyLabel() { return ""; }
   click() {
-    if (host.is_disabled(this[ID]) && this.form !== undefined) return;
+    if (host.is_disabled(this[ID])) return;
     dispatch(this, new PointerEvent("click", { bubbles: true, cancelable: true, composed: true, view: g, detail: 1 }));
   }
   showPopover() { togglePopover(this, true); }
   hidePopover() { togglePopover(this, false); }
   togglePopover(force) { togglePopover(this, typeof force === "object" ? force?.force : force); return !!this[STATE]?.isPopover; }
-  attachInternals() { return new ElementInternals(this); }
+  attachInternals() {
+    const definition = this[DEFINITION], refuse = (reason) => { throw new DOMException(reason, "NotSupportedError"); };
+    if (!definition) refuse("This element is not a component");
+    if (definition.refused.has("internals")) refuse("This component does not want to be changed from inside");
+    if (this[INTERNALS]) refuse("This component was already asked for its inside");
+    hide(this, { [INTERNALS]: hide(Object.create(ElementInternals.prototype), { [STATE]: { el: this, states: new CustomStateSet(this), value: null, faults: {}, aria: {} } }) });
+    return this[INTERNALS];
+  }
 }
 hide(HTMLElement.prototype, everyElement);
 reflect(HTMLElement, "text", "title lang dir accessKey nonce inputMode enterKeyHint autocapitalize");
@@ -170,18 +199,44 @@ class CustomStateSet extends Set {
   delete(name) { host.set_custom_state(this[STATE][ID], String(name), false); return super.delete(String(name)); }
   clear() { for (const name of [...this]) this.delete(name); }
 }
+/** What a component knows about itself, and that pages do not get to see. */
+const INTERNALS = Symbol("internals");
+/** The component that this belongs to, if it works as a field. */
+const fieldOf = (internals) => {
+  const { el } = internals[STATE];
+  if (!isField(el)) throw new DOMException("This component is not a field of a form", "NotSupportedError");
+  return el;
+};
 class ElementInternals {
-  constructor(el) { hide(this, { [STATE]: el }); this.states = new CustomStateSet(el); }
-  get shadowRoot() { return this[STATE][SHADOW] ?? null; }
-  get form() { return wrap(host.form(this[STATE][ID])); }
-  get labels() { return NO_NODES; }
-  get willValidate() { return false; }
-  get validity() { return makeValidity({}); }
-  get validationMessage() { return ""; }
-  setFormValue() {}
-  setValidity() {}
-  checkValidity() { return true; }
-  reportValidity() { return true; }
+  constructor() { illegal(); }
+  get shadowRoot() { return this[STATE].el[SHADOW] ?? null; }
+  get states() { return this[STATE].states; }
+  get form() { return wrap(host.form(fieldOf(this)[ID])); }
+  get labels() { return labelsOf(fieldOf(this)); }
+  get willValidate() { return willValidate(fieldOf(this)); }
+  get validity() { return makeValidity(faultsOf(fieldOf(this))); }
+  get validationMessage() { return Object.values(faultsOf(fieldOf(this)))[0] ?? ""; }
+  setFormValue(value) {
+    fieldOf(this);
+    // What a script does with it later does not matter.
+    this[STATE].value = value instanceof FormData ? [...value] : value === null || value === undefined ? null : formValue(value);
+  }
+  setValidity(flags, message, anchor) {
+    const el = fieldOf(this), names = FAULTS.filter((name) => flags?.[name]);
+    if (names.length && !message) throw new TypeError("This needs a message about what is wrong");
+    if (anchor && !pathOf(anchor).includes(el)) throw new DOMException("This place is not in the component", "NotFoundError");
+    this[STATE].faults = Object.fromEntries(names.map((name) => [name, String(message)]));
+    host.set_rejected(el[ID], names.length > 0);
+  }
+  checkValidity() { return checkAll([fieldOf(this)]).isFine; }
+  reportValidity() { return complain(checkAll([fieldOf(this)])); }
+}
+for (const name of ARIA) {
+  Object.defineProperty(ElementInternals.prototype, name, {
+    configurable: true, enumerable: true,
+    get() { return this[STATE].aria[name] ?? null; },
+    set(value) { this[STATE].aria[name] = value === null || value === undefined ? null : String(value); },
+  });
 }
 expose({ HTMLElement, DOMStringMap, CustomStateSet, ElementInternals });
 
@@ -671,8 +726,15 @@ const checkParts = (url, isGood) => {
   awaitedParts.delete(url);
   for (const el of all ?? []) partDone(el, isGood);
 };
-const NOTICED = new Set(["src", "srcdoc", "href", "srcset", "open", "width", "height"]);
+const NOTICED = new Set(["disabled", "form", "id", "src", "srcdoc", "href", "srcset", "open", "width", "height"]);
 const attrChanged = (el, name, value) => {
+  if (name === "disabled" || name === "form" || name === "id") {
+    // Forms are found by their id, and a group disables what is in it.
+    const changed = name === "id" ? el[NAME] === "form" : name === "disabled" && el[NAME] === "fieldset";
+    if (name !== "id" && isField(el)) settleField(el);
+    else if (changed && fields.size) for (const field of [...fields]) if (name === "id" || el.contains(field)) settleField(field);
+    return;
+  }
   if (name === "width" || name === "height") {
     if (el[NAME] === "canvas") emptyCanvas(el);
     return;
@@ -835,7 +897,7 @@ const namedControls = {
     return key in target || (typeof key === "string" && controlsOf(target).some((el) => el.id === key || host.attr(el[ID], "name") === key));
   },
 };
-const controlsOf = (form) => wrapAll(host.controls(form[ID]));
+const controlsOf = (form) => wrapAll(host.controls(form[ID], false));
 const HTMLFormElement = elementKind("HTMLFormElement", "form");
 reflect(HTMLFormElement, "text", "name target acceptCharset=accept-charset enctype encoding=enctype autocomplete rel");
 reflect(HTMLFormElement, "flag", "noValidate");
@@ -852,19 +914,24 @@ hide(HTMLFormElement.prototype, {
   reset() {
     if (!dispatch(this, new Event("reset", { bubbles: true, cancelable: true }))) return;
     host.reset(this[ID]);
-    for (const el of controlsOf(this)) if (el[KEPT]?.files) el[KEPT].files = new FileList();
+    for (const el of controlsOf(this)) {
+      if (el[KEPT]?.files) el[KEPT].files = new FileList();
+      if (isField(el)) react(el, "formResetCallback");
+    }
   },
-  checkValidity() { return checkAll(controlsOf(this)).length === 0; },
+  checkValidity() { return checkAll(controlsOf(this)).isFine; },
   reportValidity() { return complain(checkAll(controlsOf(this))); },
 });
 const submitForm = (form, submitter) => {
   if (!form.isConnected) return;
   const isUnchecked = form.noValidate || (submitter && submitter.hasAttribute("formnovalidate"));
-  if (!isUnchecked) host.leave_controls(host.controls(form[ID]));
+  if (!isUnchecked) host.leave_controls(host.controls(form[ID], false));
   if (!isUnchecked && !form.reportValidity()) return;
   if (dispatch(form, new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }))) sendForm(form, submitter);
 };
 const sendForm = (form, submitter) => {
+  const entries = gather(form, submitter, host.form_charset(form[ID]));
+  if (!entries) return;
   const method = submitter?.getAttribute("formmethod") ?? form.method;
   if (method.toLowerCase() === "dialog") {
     form.closest("dialog")?.close(submitter?.value);
@@ -872,11 +939,13 @@ const sendForm = (form, submitter) => {
   }
   const [kind, name] = windowFor(submitter ?? form);
   if (kind === "inside") leaveFrame(wrap(Number(name)));
-  host.send_form(document.URL, form[ID], submitter ? submitter[ID] : 0, kind, name);
+  const sent = entries.map(([name, value]) => [name, value instanceof File ? fileParts(value) : value]);
+  host.send_form(document.URL, form[ID], submitter ? submitter[ID] : 0, sent, kind, name);
 };
 
 /** What is wrong with a control, as names of the fields of a `ValidityState`, each with a text for the user. */
 const faultsOf = (el) => {
+  if (isField(el)) return el[INTERNALS]?.[STATE].faults ?? {};
   const faults = {}, type = el[NAME] === "input" ? el.type : el[NAME];
   const names = new Set(host.faults(el[ID])), limit = (name) => el.getAttribute(name);
   const pattern = type === "textarea" ? null : limit("pattern");
@@ -906,38 +975,45 @@ const faultsOf = (el) => {
   return faults;
 };
 const willValidate = (el) => host.is_checked_over(el[ID]);
+const FAULTS = ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"];
 class ValidityState { constructor() { illegal(); } }
 const makeValidity = (faults) => {
   const state = Object.create(ValidityState.prototype);
-  for (const name of ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"]) state[name] = name in faults;
+  for (const name of FAULTS) state[name] = name in faults;
   state.valid = Object.keys(faults).length === 0;
   return state;
 };
 expose({ ValidityState });
-/** The controls that something is wrong with, after telling them. */
-const checkAll = (controls) =>
-  controls.filter((el) => willValidate(el) && Object.keys(faultsOf(el)).length && dispatch(el, new Event("invalid", { cancelable: true })));
-const complain = (wrong) => {
-  if (!wrong.length) return true;
-  const [first] = wrong, label = first.labels?.[0]?.textContent.trim() || first.getAttribute("aria-label") || first.getAttribute("placeholder") || first.getAttribute("name");
+/** Whether controls are fine, and those that the user has to be told about. The page can do that itself. */
+const checkAll = (controls) => {
+  const wrong = controls.filter((el) => willValidate(el) && Object.keys(faultsOf(el)).length);
+  return { isFine: !wrong.length, unhandled: wrong.filter((el) => dispatch(el, new Event("invalid", { cancelable: true }))) };
+};
+const complain = ({ isFine, unhandled: [first] }) => {
+  if (!first) return isFine;
+  const label = labelsOf(first)[0]?.textContent.trim() || (isField(first) && first.getAttribute("label")) || first.getAttribute("aria-label") || first.getAttribute("placeholder") || first.getAttribute("name");
   host.say(`${label ? label.slice(0, 60) + ": " : ""}${Object.values(faultsOf(first))[0]}`);
-  first.focus();
+  goTo(first);
   return false;
 };
+const labelsOf = (el) =>
+  keep(el, "labels", () => liveList(NodeList.prototype, () => {
+    const id = host.attr(el[ID], "id"), labels = id ? wrapAll(host.find_all(el.getRootNode()[ID], `label[for="${CSS.escape(id)}"]`) ?? []) : [];
+    const around = OWN.closest.call(el, "label");
+    if (around && !around.hasAttribute("for")) {
+      const after = labels.findIndex((label) => around.compareDocumentPosition(label) & 4);
+      labels.splice(after < 0 ? labels.length : after, 0, around);
+    }
+    return labels.filter((label) => label.control === el);
+  }));
 /** Members that all controls share. */
 const controlMembers = {
   get form() { return wrap(host.form(this[ID])); },
-  get labels() {
-    return keep(this, "labels", () => liveList(NodeList.prototype, () => {
-      const named = this.id ? wrapAll(host.find_all(document[ID], `label[for="${CSS.escape(this.id)}"]`) ?? []) : [];
-      const around = OWN.closest.call(this, "label");
-      return around && !named.includes(around) && !around.hasAttribute("for") ? [around, ...named] : named;
-    }));
-  },
+  get labels() { return labelsOf(this); },
   get willValidate() { return willValidate(this); },
   get validity() { return makeValidity(faultsOf(this)); },
   get validationMessage() { return Object.values(faultsOf(this))[0] ?? ""; },
-  checkValidity() { return checkAll([this]).length === 0; },
+  checkValidity() { return checkAll([this]).isFine; },
   reportValidity() { return complain(checkAll([this])); },
   setCustomValidity(message) {
     keep(this, "customError", () => "");
@@ -969,7 +1045,7 @@ const INPUT_TYPES = new Set("button checkbox color date datetime-local email fil
 const FIXED_VALUES = new Set(["button", "hidden", "image", "reset", "submit", "checkbox", "radio"]);
 const groupOf = (el) => {
   const name = host.attr(el[ID], "name") ?? null;
-  const all = name === null ? [] : wrapAll(host.find_all(document[ID], `input[type=radio i][name="${CSS.escape(name)}"]`) ?? []);
+  const all = name === null ? [] : wrapAll(host.find_all(el.getRootNode()[ID], `input[type=radio i][name="${CSS.escape(name)}"]`) ?? []);
   return all.filter((other) => other.form === el.form);
 };
 const HTMLInputElement = control("HTMLInputElement", "input");
@@ -1041,8 +1117,9 @@ expose({ FileList, DataTransfer });
 const setFiles = (input, files) => {
   keep(input, "files", () => null);
   input[KEPT].files = new FileList(files);
-  host.set_files(input[ID], files.map((file) => [file.name, file.type, file.lastModified, file[BYTES]]));
+  host.set_files(input[ID], files.map(fileParts));
 };
+const fileParts = (file) => [file.name, file.type, file.lastModified, file[BYTES]];
 /** The field that the user is choosing files for. Pages often do not keep it themselves. */
 let picking = null;
 const pickFile = (input) => { picking = input; host.pick_file(input[ID]); };
@@ -1056,7 +1133,7 @@ const step = (el, count) => {
 hide(HTMLInputElement.prototype, {
   get files() { return this.type === "file" ? keep(this, "files", () => new FileList()) : null; },
   set files(files) { if (this.type === "file" && files instanceof FileList) setFiles(this, [...files]); },
-  get list() { const id = OWN.getAttribute.call(this, "list"); return id ? document.getElementById(id) : null; },
+  get list() { const id = OWN.getAttribute.call(this, "list"); return id ? namedNear(this, id) : null; },
   stepUp(count = 1) { step(this, count); }, stepDown(count = 1) { step(this, -count); },
   showPicker() { if (this.type === "file") pickFile(this); },
 });
@@ -1165,11 +1242,13 @@ reflect(HTMLOptGroupElement, "text", "label");
 reflect(HTMLOptGroupElement, "flag", "disabled");
 hide(elementKind("HTMLDataListElement", "datalist").prototype, { get options() { return keep(this, "options", () => liveList(HTMLCollection.prototype, () => optionsOf(this))); } });
 
+/** The element with an id that another one means, which has to be in the same tree. */
+const namedNear = (el, id) => el.getRootNode().getElementById?.(id) ?? null;
 /** Another element that a button is for. Scripts can name one that has no id. */
 const TARGETS = Symbol("targets");
 const targetOf = (el, name) => {
   const id = el.getAttribute(name), target = el[TARGETS]?.[name];
-  return target && id === "" ? target : id ? document.getElementById(id) : null;
+  return target && id === "" ? target : id ? namedNear(el, id) : null;
 };
 const setTarget = (el, name, target) => {
   if (!el[TARGETS]) hide(el, { [TARGETS]: {} });
@@ -1189,19 +1268,28 @@ hide(HTMLButtonElement.prototype, {
   set commandForElement(el) { setTarget(this, "commandfor", el); },
 });
 const HTMLFieldSetElement = control("HTMLFieldSetElement", "fieldset");
-hide(HTMLFieldSetElement.prototype, { get type() { return "fieldset"; }, get elements() { return keep(this, "elements", () => liveList(HTMLFormControlsCollection.prototype, () => wrapAll(host.find_all(this[ID], "button,fieldset,input,object,output,select,textarea") ?? []))); } });
+hide(HTMLFieldSetElement.prototype, { get type() { return "fieldset"; }, get elements() { return keep(this, "elements", () => liveList(HTMLFormControlsCollection.prototype, () => {
+  const listed = "button,fieldset,input,object,output,select,textarea";
+  if (!fields.size) return wrapAll(host.find_all(this[ID], listed) ?? []);
+  return wrapAll(host.find_all(this[ID], "*") ?? []).filter((el) => isField(el) || OWN.matches.call(el, listed));
+})); } });
 const HTMLOutputElement = control("HTMLOutputElement", "output");
 hide(HTMLOutputElement.prototype, { get type() { return "output"; }, get value() { return this.textContent; }, set value(value) { this.textContent = value; }, get defaultValue() { return this.textContent; } });
 reflect(HTMLOutputElement, "tokens", "htmlFor=for");
+const LABELED = "button,input:not([type=hidden i]),meter,output,progress,select,textarea";
+const canHaveLabel = (el) => isField(el) || OWN.matches.call(el, LABELED);
 const HTMLLabelElement = elementKind("HTMLLabelElement", "label");
 reflect(HTMLLabelElement, "text", "htmlFor=for");
 hide(HTMLLabelElement.prototype, {
   get control() {
     const id = OWN.getAttribute.call(this, "for");
-    const el = id === null ? OWN.querySelector.call(this, "button,input:not([type=hidden]),meter,output,progress,select,textarea") : document.getElementById(id);
-    return el && /^(button|input|meter|output|progress|select|textarea)$/.test(el[NAME]) ? el : null;
+    if (id !== null) {
+      const el = namedNear(this, id);
+      return el && canHaveLabel(el) ? el : null;
+    }
+    return wrapAll(host.find_all(this[ID], fields.size ? "*" : LABELED) ?? []).find(canHaveLabel) ?? null;
   },
-  get form() { return this.control?.form ?? null; },
+  get form() { const { control } = this; return control && wrap(host.form(control[ID])); },
 });
 hide(elementKind("HTMLLegendElement", "legend").prototype, { get form() { return OWN.closest.call(this, "form"); } });
 const decimals = (made, names, fallback) => {
@@ -1259,9 +1347,9 @@ const afterClick = (el, target, event) => {
     const { control } = el;
     // A click on the control inside a label already did what it should.
     const inner = target.closest?.("a[href],button,input,select,textarea");
-    if (!control || control.contains(target) || (inner && el.contains(inner))) return;
-    control.click();
-    if (event.isTrusted) control.focus();
+    if (!control || pathOf(target).includes(control) || (inner && el.contains(inner))) return;
+    HTMLElement.prototype.click.call(control);
+    if (event.isTrusted) goTo(control);
   } else {
     const other = targetOf(el, "popovertarget");
     if (other?.popover !== null && other) {

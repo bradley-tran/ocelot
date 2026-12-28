@@ -28,7 +28,7 @@ use crate::dom::{DRAWN, around, attr, inside, tag};
 use crate::drawing::{Drawings, Memory, scale_in};
 use crate::faults::{self, Group};
 use crate::fixes::Fixes;
-use crate::forms::{self, Control, Entered};
+use crate::forms::{self, Control, Entered, Entry};
 use crate::formulas::{self, Drafts, TextWriter};
 use crate::html;
 use crate::overlays::{Lifts, Overlays};
@@ -182,11 +182,16 @@ impl Document {
     }
 
     /// What to ask the server for to send a form with the given button, or without one.
-    pub fn submission(&self, page: &str, form: Id, button: Id) -> Option<Request> {
+    pub fn submission(
+        &self,
+        page: &str,
+        (form, button): (Id, Id),
+        entries: &Entries,
+    ) -> Option<Request> {
         let page = Url::parse(page).ok()?;
         let button = Some(button.0).filter(|id| self.doc.get_node(*id).is_some());
         let page = (&page, self.charset);
-        self.entered.request(&self.doc, page, form.0, button).ok()
+        forms::send(&self.doc, page, form.0, button, &entries.0).ok()
     }
 
     pub fn file_wish(&self, field: Id) -> Option<FileWish> {
@@ -381,7 +386,7 @@ impl Document {
             let reading = page.reads.then(|| Reading::new(&mut page.doc)).flatten();
             let lifts = if reading.is_some() {
                 page.overlays.forget();
-                Lifts::new()
+                Lifts::default()
             } else {
                 page.find_overlays()
             };
@@ -563,20 +568,36 @@ impl Document {
         let cursor = node.primary_styles();
         let has_hand = cursor
             .is_some_and(|style| style.get_inherited_ui().cursor.keyword == CursorKind::Pointer);
-        let children = node.children.iter().filter_map(|id| self.doc.get_node(*id));
+        let children = self.doc.shown_children(node).iter();
+        let children = children.filter_map(|id| self.doc.get_node(*id));
         let mut inner = 0;
         for child in children.filter(|child| child.is_element()) {
             inner += self.find_clickable(child, has_hand, found);
         }
+        let can_listen = || can_listen(node) && !forms::is_disabled(&self.doc, node);
         let is_wanted = is_scripted_control(node)
-            || (inner <= FEW && self.listening.contains(&node.id) && can_listen(node))
+            || (inner <= FEW && self.listening.contains(&node.id) && can_listen())
             // The hand is inherited, so what the page means is the outermost element that has it.
-            || (inner == 0 && has_hand && !in_hand && can_listen(node));
-        if is_wanted {
+            || (inner == 0 && has_hand && !in_hand && can_listen());
+        if is_wanted && tag(node) == "slot" {
+            found.extend(self.shown_in(node));
+        } else if is_wanted {
             found.insert(node.id);
         }
         let is_control = Control::of(node).is_some() || tag(node) == "a";
         inner + usize::from(is_wanted || is_control)
+    }
+
+    /// What the user picks in a slot: the elements that are shown there. Only texts belong to the slot itself.
+    fn shown_in(&self, slot: &Node) -> Vec<NodeId> {
+        let children = self.doc.shown_children(slot).iter();
+        let children = children.filter_map(|id| self.doc.get_node(*id));
+        let elements = children.flat_map(|child| match tag(child) {
+            "slot" => self.shown_in(child),
+            _ if child.is_element() => vec![child.id],
+            _ => vec![slot.id],
+        });
+        elements.collect()
     }
 
     fn is_seen(&self, node: NodeId) -> bool {
@@ -1246,7 +1267,7 @@ impl Document {
         {
             let (wide, high) = self.doc.viewport().window_size;
             (width, height) = (wide.into(), high.into());
-            whole.1 = self.height();
+            whole.1 = self.height().max(height);
         }
         vec![
             width,
@@ -1489,20 +1510,40 @@ fn without_halves(text: &[u8]) -> String {
 /// Files as lists of their name, type, time and content.
 pub struct Files(pub Vec<Upload>);
 
+fn read_file(file: &Array) -> Result<Upload> {
+    let content = file.get::<TypedArray<u8>>(3)?;
+    Ok(Upload {
+        name: file.get::<Text>(0)?.0,
+        kind: file.get::<Text>(1)?.0,
+        modified: file.get::<f64>(2)? as u64,
+        content: bytes_of(&content),
+    })
+}
+
 impl<'js> FromJs<'js> for Files {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         let files = Array::from_js(ctx, value)?;
-        let files = files.iter::<Array>().map(|file| {
-            let file = file?;
-            let content = file.get::<TypedArray<u8>>(3)?;
-            Ok(Upload {
-                name: file.get::<Text>(0)?.0,
-                kind: file.get::<Text>(1)?.0,
-                modified: file.get::<f64>(2)? as u64,
-                content: bytes_of(&content),
-            })
-        });
+        let files = files.iter::<Array>().map(|file| read_file(&file?));
         Ok(Self(files.collect::<Result<_>>()?))
+    }
+}
+
+/// What a form sends: names, each with a text or a file.
+pub struct Entries(Vec<(String, Entry)>);
+
+impl<'js> FromJs<'js> for Entries {
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        let entries = Array::from_js(ctx, value)?;
+        let entries = entries.iter::<Array>().map(|entry| {
+            let entry = entry?;
+            let value = entry.get::<Value>(1)?;
+            let value = match value.as_array() {
+                Some(file) => Entry::File(read_file(file)?),
+                None => Entry::Text(Text::from_js(ctx, value)?.0),
+            };
+            Ok((entry.get::<Text>(0)?.0, value))
+        });
+        Ok(Self(entries.collect::<Result<_>>()?))
     }
 }
 
@@ -1585,8 +1626,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         };
         // The slot of a shadow tree that a node belongs in.
         place = |it, tree: Id, node: Id| {
-            let place = it.places(tree.0).into_iter().find(|(id, _)| *id == node.0);
-            Id::from(place.and_then(|(_, slot)| slot))
+            Id::from(it.node(node).and_then(|node| slots::place(&it.doc, tree.0, node)))
         };
         contains = |it, id: Id, other: Id| {
             // What is around a shadow tree does not contain it, as far as scripts can see.
@@ -1638,9 +1678,12 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             let trees = std::mem::take(&mut it.new_trees);
             Ids(trees)
         };
-        // Notes that a script has said what an element of its own does.
-        set_defined = |it, id: Id| {
-            it.doc.mutate().set_defined(id.0);
+        // Notes that a script has said what an element of its own does, such as being a field of a form.
+        set_defined = |it, id: Id, is_field: bool| {
+            it.doc.mutate().set_defined(id.0, is_field);
+            if is_field {
+                it.enter();
+            }
             if it.is_shown(id.0) {
                 it.touch();
             }
@@ -1937,7 +1980,10 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             it.node(id).is_some_and(|node| forms::is_disabled(&it.doc, node))
         };
         form = |it, id: Id| Id::from(it.node(id).and_then(|node| forms::owner(&it.doc, node)));
-        controls = |it, form: Id| Ids(forms::controls(&it.doc, form.0));
+        controls = |it, form: Id, has_pictures: bool| {
+            Ids(forms::controls(&it.doc, form.0, has_pictures))
+        };
+        form_charset = |it, form: Id| forms::charset(&it.doc, form.0, it.charset).name();
         default_button = |it, form: Id| Id::from(forms::default_button(&it.doc, form.0));
         reset = |it, form: Id| {
             it.entered.reset(&mut it.doc, form.0);

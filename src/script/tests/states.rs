@@ -386,3 +386,36 @@ fn what_the_user_has_chosen_is_checked_at_once() {
     ];
     assert_eq!(page.log, expected);
 }
+
+#[test]
+fn pages_can_say_themselves_what_is_wrong() {
+    let html = "<form id=f action=/to><label>One <input name=a required></label><label>Two <input name=b required></label><button>Send</button></form>";
+    for (who, notes) in [
+        ("none", vec!["One: Please fill in this field"]),
+        ("a", vec!["Two: Please fill in this field"]),
+        ("a b", vec![]),
+    ] {
+        let script = format!("f.addEventListener('invalid', (event) => {{ console.log(event.target.name); if ('{who}'.split(' ').includes(event.target.name)) event.preventDefault(); }}, true);
+            f.onsubmit = () => console.log('submit'); console.log(f.checkValidity(), f.elements.a.checkValidity());");
+        let mut page = Running::start(&format!("{html}<script>{script}</script>"));
+        page.click("Send");
+        assert_eq!(
+            page.log,
+            [
+                "log: a",
+                "log: b",
+                "log: a",
+                "log: false false",
+                "log: a",
+                "log: b"
+            ],
+            "{who}"
+        );
+        let said = page.said.iter().filter_map(|said| match said {
+            FromPage::Say(text) => Some(&**text),
+            FromPage::Open(_) => Some("sent"),
+            _ => None,
+        });
+        assert_eq!(said.collect::<Vec<_>>(), notes, "{who}");
+    }
+}

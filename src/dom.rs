@@ -4,6 +4,8 @@ use blitz_dom::traversal::{AncestorTraverser, TreeTraverser};
 use blitz_dom::{BaseDocument, CopyStyleGetters, ElementData, Node, NodeId};
 use style::computed_values::visibility::T as Visibility;
 
+use crate::slots::SHADOW;
+
 pub fn attr<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
     node.attrs()?
         .iter()
@@ -56,6 +58,36 @@ pub fn around(doc: &BaseDocument, node: NodeId) -> impl Iterator<Item = &Node> {
     AncestorTraverser::new(doc, node)
         .filter(move |id| *id != node)
         .filter_map(|id| doc.get_node(id))
+}
+
+/// The shadow tree that a node is in. Nothing if that is the page itself.
+pub fn tree_of(doc: &BaseDocument, node: NodeId) -> Option<NodeId> {
+    let tree = around(doc, node).find(|node| tag(node) == SHADOW);
+    tree.map(|node| node.id)
+}
+
+/// The elements around this one that are in the same tree. What is in a component has nothing to do with the
+/// elements around the component.
+pub fn near(doc: &BaseDocument, node: NodeId) -> impl Iterator<Item = &Node> {
+    around(doc, node).take_while(|node| tag(node) != SHADOW)
+}
+
+/// The element with an id that another one means, which has to be in the same tree.
+pub fn named_near<'a>(doc: &'a BaseDocument, node: &Node, id: &str) -> Option<&'a Node> {
+    let tree = tree_of(doc, node.id);
+    let all = doc.get_elements_by_id(id).iter();
+    let mut found = all.copied().filter(|found| tree_of(doc, *found) == tree);
+    let first = found.next()?;
+    let first = match found.next() {
+        None => first,
+        Some(_) => {
+            let root = tree.unwrap_or(doc.root_node().id);
+            let is_wanted =
+                |node: &&Node| attr(node, "id") == Some(id) && tree_of(doc, node.id) == tree;
+            return inside(doc, root).find(is_wanted);
+        }
+    };
+    doc.get_node(first)
 }
 
 /// The same as people see them. What is in a component is in its shadow tree then.

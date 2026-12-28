@@ -330,7 +330,7 @@ fn areas_stay_as_they_are_if_opening_them_would_not_help() {
     let mut page = page::parse_still(&html.into(), 20, 40, None, None, "");
     page.resolve_at_time_origin();
     assert!(
-        Unfolded::new(&mut page, &FrameRows::new(), Lifts::new())
+        Unfolded::new(&mut page, &FrameRows::new(), Lifts::default())
             .areas
             .is_empty()
     );
@@ -2290,4 +2290,29 @@ fn pages_without_scripts_have_no_transitions() {
     doc.resolve_at_time_origin();
     let node = doc.get_element_by_id("a").unwrap();
     assert_eq!(doc.resolved_style_value(node, "transition-duration"), "0s");
+}
+
+#[test]
+fn fields_show_what_is_in_them_wherever_they_are() {
+    // Fields can be half a row down, and cut off what is too long for them.
+    for style in ["", "overflow: hidden", "overflow: clip"] {
+        for (field, shown) in [
+            ("<input value=text style='STYLE'>", "text"),
+            ("<select style='STYLE'><option>text</select>", "text ▾"),
+            (
+                "<input type=checkbox checked style='STYLE; height: 16px'>",
+                "■",
+            ),
+        ] {
+            let field = field.replace(
+                "STYLE",
+                &format!("border: none; margin: 0; padding: 0; background: none; {style}"),
+            );
+            let html = format!(
+                "<div style='display: flex; align-items: center; height: 32px'>{field}</div>"
+            );
+            let text = render(&html, 40).to_text();
+            assert_eq!(text.trim(), shown, "{html}");
+        }
+    }
 }

@@ -69,6 +69,8 @@ bitflags! {
         const IS_SHADOW_HOST = 0b00100000;
         /// Ocelot: whether the node is in a shadow tree, while it is in the document
         const IS_IN_SHADOW_TREE = 0b01000000;
+        /// Ocelot: whether the node is a component that works as a field of a form
+        const IS_FIELD = 0b10000000;
     }
 }
 
@@ -86,6 +88,11 @@ impl NodeFlags {
     #[inline(always)]
     pub fn is_in_document(&self) -> bool {
         self.contains(Self::IS_IN_DOCUMENT)
+    }
+
+    #[inline(always)]
+    pub fn is_field(&self) -> bool {
+        self.contains(Self::IS_FIELD)
     }
 
     #[inline(always)]

@@ -382,22 +382,60 @@ const headerValue = (value) => {
   if (/[\0\r\n]/.test(value)) throw new TypeError("This is not a valid value for a header");
   return value;
 };
+/** What the user has entered in a form, before the page can change it. */
+const entriesOf = (form, submitter, charset) => {
+  const list = [], add = (name, value) => list.push([name, formValue(value)]);
+  for (const el of wrapAll(host.controls(form[ID], true))) {
+    const kind = el[NAME], name = host.attr(el[ID], "name");
+    const type = kind === "input" || kind === "button" ? el.type : kind;
+    if (host.is_disabled(el[ID]) || el.closest("datalist")) continue;
+    if (isField(el)) {
+      const value = el[INTERNALS]?.[STATE].value ?? null;
+      if (Array.isArray(value)) for (const [name, part] of value) add(name, part);
+      else if (value !== null && name) add(name, value);
+    } else if (type === "image") {
+      // It sends where it was clicked, whether it has a name or not.
+      if (el === submitter) for (const side of ["x", "y"]) add(name ? `${name}.${side}` : side, "0");
+    } else if (!name || ["fieldset", "output", "object", "reset", "button"].includes(type)) continue;
+    else if (type === "submit") { if (el === submitter) add(name, el.value); }
+    else if (type === "checkbox" || type === "radio") { if (el.checked) add(name, el.value); }
+    else if (type === "select") {
+      const isChoosable = ({ disabled, parentNode }) => !disabled && !(parentNode?.[NAME] === "optgroup" && parentNode.disabled);
+      for (const option of el.selectedOptions) if (isChoosable(option)) add(name, option.value);
+    } else if (type === "file") {
+      const none = [new File([], "", { type: "application/octet-stream" })];
+      for (const file of el.files.length ? el.files : none) add(name, file);
+    } else add(name, type === "hidden" && name.toLowerCase() === "_charset_" ? charset : el.value);
+  }
+  return list;
+};
+/** The forms whose content is being put together. */
+const gathering = new Set();
+let gather;
 class FormData {
   #list = [];
   constructor(form, submitter = null) {
     if (form === undefined || form === null) return;
-    for (const el of controlsOf(form)) {
-      const type = el[NAME] === "input" ? el.type : el[NAME], name = el.getAttribute("name");
-      if (!name || host.is_disabled(el[ID]) || ["fieldset", "output", "object", "reset", "image"].includes(type) || el.closest("datalist")) continue;
-      if ((["submit", "button"].includes(type) && el !== submitter) || ((type === "checkbox" || type === "radio") && !el.checked)) continue;
-      if (type === "select") for (const option of el.selectedOptions) this.append(name, option.value);
-      else if (type === "file") {
-        const none = [new File([], "", { type: "application/octet-stream" })];
-        for (const file of el.files.length ? el.files : none) this.append(name, file);
+    if (!(form instanceof HTMLFormElement)) throw new TypeError("This is not a form");
+    if (submitter && !/^(submit|image)$/.test(submitter.type)) throw new TypeError("This is not a button that sends a form");
+    if (submitter && submitter.form !== form) throw new DOMException("This button belongs to another form", "NotFoundError");
+    if (gathering.has(form)) throw new DOMException("This form is already being read", "InvalidStateError");
+    this.#list = gather(form, submitter);
+  }
+  static {
+    /** What a form sends with one of its buttons or without one. Nothing if the page is about to find out. */
+    gather = (form, submitter, charset = "UTF-8") => {
+      if (gathering.has(form)) return null;
+      const data = new FormData();
+      gathering.add(form);
+      try {
+        data.#list = entriesOf(form, submitter, charset);
+        dispatch(form, new g.FormDataEvent("formdata", { bubbles: true, formData: data }));
+      } finally {
+        gathering.delete(form);
       }
-      else this.append(name, el.value);
-    }
-    dispatch(form, new g.FormDataEvent("formdata", { bubbles: true, formData: this }));
+      return data.#list;
+    };
   }
   append(name, value, file) { this.#list.push([String(name), formValue(value, file)]); }
   set(name, value, file) {

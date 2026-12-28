@@ -280,11 +280,37 @@ fn boxes_from_below_the_window_come_up_where_the_user_is() {
         "<div class=shade><div id=it style='margin: 80px; transform: translateY(400px)'>the box</div></div>",
     ] {
         let mut page = long("", &format!("{button}{html}"), "");
+        page.catch_up();
+        assert_eq!(rows(&page, "the box"), [0; 0], "{html}");
         page.click("open");
         assert_eq!(rows(&page, "the box"), [TOP + 5], "{html}");
         page.click("open");
-        assert_eq!(rows(&page, "the box"), [30], "{html}");
+        assert_eq!(rows(&page, "the box"), [0; 0], "{html}");
     }
+}
+
+#[test]
+fn boxes_outside_of_the_window_do_not_make_the_page_larger() {
+    // The window has 20 rows and 60 columns.
+    for (page, expected) in [
+        ("<p>short</p>", "480 320"),
+        ("<div style='height: 960px'>long</div>", "480 960"),
+    ] {
+        for place in [
+            "top: 100%",
+            "top: 400px; left: 100%",
+            "bottom: -200px; height: 100px",
+            "left: 500px; top: 0",
+        ] {
+            let html = format!("<style>body {{ margin: 0 }}</style>{page}<div style='position: fixed; {place}'><p>one<p>two</div>
+                <script>const {{ scrollWidth, scrollHeight }} = document.documentElement; console.log(scrollWidth, scrollHeight)</script>");
+            assert_eq!(logged(&html), [expected], "{html}");
+        }
+    }
+    // This box has its place in the other one.
+    let html = "<div id=box style='transform: translateX(0); height: 64px; overflow: hidden'><div style='position: fixed; top: 960px; height: 16px'>far</div></div>
+        <script>console.log(box.scrollHeight)</script>";
+    assert_eq!(logged(html), ["976"]);
 }
 
 #[test]

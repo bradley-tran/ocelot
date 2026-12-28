@@ -22,8 +22,14 @@ use crate::unfold::{Unfolded, is_in_flow, place, place_in};
 /// A box that opens later than this has nothing to do with what the user has done last.
 const PATIENCE: Duration = Duration::from_secs(15);
 
-/// How far below its place in the window a box is drawn, in pixels. The others are on the first screen.
-pub type Lifts = HashMap<NodeId, f64>;
+/// Which boxes are not drawn at their place in the window. That is on the first screen of the drawing.
+#[derive(Clone, Default)]
+pub struct Lifts {
+    /// How far below that the others are, in pixels.
+    places: HashMap<NodeId, f64>,
+    /// Those that wait below the window until they are needed. They are not drawn at all.
+    waiting: HashSet<NodeId>,
+}
 
 #[derive(Default)]
 pub struct Overlays {
@@ -78,6 +84,8 @@ struct Found {
     is_seen: bool,
     /// Whether it would if the window was tall enough.
     is_there: bool,
+    /// How far down it would show something then.
+    end: f64,
     /// Where the first thing in it is that can be read or used.
     first: Option<f64>,
 }
@@ -180,6 +188,8 @@ impl Overlays {
             };
             self.open.insert(found.id, open);
         }
+        let waiting = hidden.iter().filter(|found| found.is_there);
+        let waiting = waiting.map(|found| found.id).collect();
         self.hidden = hidden.into_iter().map(|found| found.id).collect();
         // Long ones have to be scrolled through.
         let was_in = |gone: &Open| {
@@ -190,9 +200,12 @@ impl Overlays {
         let left = left.filter_map(|gone| gone.spot);
         let left = left.min_by(|one, other| one.top.total_cmp(&other.top));
         self.back = left.filter(|_| !has_new);
-        let lifts = self.open.iter();
-        let lifts = lifts.filter_map(|(id, open)| Some((*id, open.spot.as_ref()?.top)));
-        lifts.collect()
+        let places = self.open.iter();
+        let places = places.filter_map(|(id, open)| Some((*id, open.spot.as_ref()?.top)));
+        Lifts {
+            places: places.collect(),
+            waiting,
+        }
     }
 
     /// How far below its place in the window a box has to be to stay where it was in the drawing. Pages can
@@ -212,24 +225,23 @@ impl Overlays {
         if let Some(here) = &mut self.here {
             here.spot.top = here.spot.now(doc);
         }
-        if unfolded.lifts.is_empty() {
+        if !unfolded.lifts.has_places() {
             return back;
         }
         unfolded.own_height = Some(paint::height(doc));
-        let mut lifts = Lifts::new();
+        let lifts = &mut unfolded.lifts;
         for (id, open) in &mut self.open {
             let Some((spot, node)) = open.spot.as_mut().zip(doc.get_node(*id)) else {
                 continue;
             };
             spot.top = spot.now(doc);
-            lifts.insert(*id, spot.top);
+            lifts.places.insert(*id, spot.top);
             let place = place(doc, node);
             open.drawn = (place.y0 + spot.top, place.y1 + spot.top);
         }
         for area in &mut unfolded.areas {
-            area.now += lift_of(doc, &lifts, area.id);
+            area.now += lift_of(doc, lifts, area.id);
         }
-        unfolded.lifts = lifts;
         back
     }
 
@@ -309,15 +321,47 @@ fn is_mark(doc: &BaseDocument, id: NodeId) -> bool {
         && place_in(doc, node, own, root).is_some_and(starts_there)
 }
 
-/// Whether something is in one of these boxes.
+/// Whether something is in a box that is further down than in the window.
 pub fn is_lifted(doc: &BaseDocument, lifts: &Lifts, id: NodeId) -> bool {
-    !lifts.is_empty() && boxes_around(doc, id).any(|node| lifts.contains_key(&node.id))
+    lifts.has_places() && boxes_around(doc, id).any(|node| lifts.of(node.id).is_some())
 }
 
 /// How far below its place in the window something is drawn, in pixels.
 fn lift_of(doc: &BaseDocument, lifts: &Lifts, id: NodeId) -> f64 {
-    let lift = boxes_around(doc, id).find_map(|node| lifts.get(&node.id));
-    lift.copied().unwrap_or(0.0)
+    let lift = boxes_around(doc, id).find_map(|node| lifts.of(node.id));
+    lift.unwrap_or(0.0)
+}
+
+impl Lifts {
+    /// Knows only which boxes wait below the window, as the page is now. Also gives how far down the others
+    /// reach that show something in the window.
+    pub fn waiting(doc: &BaseDocument) -> (Self, f64) {
+        let (seen, others): (Vec<_>, Vec<_>) = find_all(doc).partition(|found| found.is_seen);
+        let waiting = others.iter().filter(|found| found.is_there);
+        let lifts = Self {
+            places: HashMap::new(),
+            waiting: waiting.map(|found| found.id).collect(),
+        };
+        (
+            lifts,
+            seen.iter().fold(0.0, |end, found| found.end.max(end)),
+        )
+    }
+
+    /// Whether some boxes are further down than in the window.
+    pub fn has_places(&self) -> bool {
+        !self.places.is_empty()
+    }
+
+    /// How far below its place in the window a box is drawn, if it is not on the first screen.
+    pub fn of(&self, id: NodeId) -> Option<f64> {
+        self.places.get(&id).copied()
+    }
+
+    /// Whether a box is not drawn because nobody can see it yet.
+    pub fn hides(&self, id: NodeId) -> bool {
+        self.waiting.contains(&id)
+    }
 }
 
 /// The boxes that something is placed in, starting with its own.
@@ -349,6 +393,7 @@ impl Found {
             place: place(doc, node),
             is_seen: false,
             is_there: false,
+            end: 0.0,
             first: None,
         };
         let mut around = shown_around(doc, node.id).filter_map(Node::primary_styles);
@@ -365,7 +410,10 @@ impl Found {
                     && part.height() >= SMALLEST_ICON
                     && (is_thing || paint::has_color(node))
             };
-            found.is_there |= is_visible(part);
+            if is_visible(part) {
+                found.is_there = true;
+                found.end = found.end.max(part.y1);
+            }
             let part = part.intersect(window);
             if !is_visible(part) {
                 return;
@@ -397,7 +445,7 @@ mod tests {
                 here.at -= Duration::from_secs(wait);
             }
             let lifts = overlays.find(&doc, 320.0, None);
-            let lifts: Vec<_> = lifts.into_values().collect();
+            let lifts: Vec<_> = lifts.places.into_values().collect();
             assert_eq!(lifts, expected, "{wait}");
         }
     }

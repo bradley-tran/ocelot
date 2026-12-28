@@ -681,7 +681,7 @@ impl Sheet {
         let (doc, overlays) = (&mut self.doc, &mut self.overlays);
         let is_touched = std::mem::take(&mut self.is_touched);
         if self.reading.is_some() {
-            self.unfolded = Unfolded::new(doc, frames, Lifts::new());
+            self.unfolded = Unfolded::new(doc, frames, Lifts::default());
             return (self.draw(), None);
         }
         let top = top as f64 * CELL_H;

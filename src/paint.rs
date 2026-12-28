@@ -502,7 +502,7 @@ pub fn height(doc: &BaseDocument) -> f64 {
 /// The same for its drawing, where some boxes are further down than in the window.
 fn drawn_height(doc: &BaseDocument, lifts: &Lifts) -> f64 {
     let mut end = height(doc);
-    if !lifts.is_empty() {
+    if lifts.has_places() {
         look_with(doc, lifts, &mut |_, sight| {
             if let Sight::Thing(place) = sight {
                 end = end.max(place.y1);
@@ -521,8 +521,9 @@ pub fn measure(doc: &BaseDocument, mut see_box: impl FnMut(&Node, Rect)) -> f64 
     let height = root.scrollable_overflow().y1.max(height);
     // What a box cuts off does not make the page longer. But if the page has moved something in there in
     // front of others, it is drawn all the same, because it may be all that there is to read.
-    let mut end = height;
-    look(doc, &mut |node, sight| match sight {
+    let (waiting, end) = Lifts::waiting(doc);
+    let mut end = height.max(end);
+    look_with(doc, &waiting, &mut |node, sight| match sight {
         Sight::Box { place, .. } => see_box(node, place),
         Sight::Thing(place) => end = end.max(place.y1),
     });
@@ -545,7 +546,7 @@ pub enum Sight {
 
 /// Goes through what the user can see of a page, like [`Painter::element`] does.
 pub fn look(doc: &BaseDocument, see: &mut impl FnMut(&Node, Sight)) {
-    look_with(doc, &Lifts::new(), see);
+    look_with(doc, &Lifts::default(), see);
 }
 
 /// The same for its drawing, where some boxes are further down than in the window.
@@ -565,7 +566,7 @@ pub fn look_in(doc: &BaseDocument, node: &Node, see: &mut impl FnMut(&Node, Sigh
         y0: f64::MIN,
         ..whole_page(doc)
     };
-    look_at(doc, &Lifts::new(), node, origin, everywhere, see);
+    look_at(doc, &Lifts::default(), node, origin, everywhere, see);
 }
 
 /// Everywhere that a page can have something to see.
@@ -606,7 +607,7 @@ fn look_at(
         }
     }
     let origin = origin_inside(node, place);
-    each_child(doc, node, |child| {
+    each_child(doc, lifts, node, |child| {
         let origin = origin_of_child(doc, lifts, child, node, origin);
         look_at(doc, lifts, child, origin, inside, see);
     });
@@ -678,9 +679,15 @@ fn origin_inside(node: &Node, border_box: Rect) -> Point {
 }
 
 /// Goes through what belongs to the drawing of an element, from back to front.
-fn each_child<'a>(doc: &'a BaseDocument, node: &Node, mut work: impl FnMut(&'a Node)) {
+fn each_child<'a>(
+    doc: &'a BaseDocument,
+    lifts: &Lifts,
+    node: &Node,
+    mut work: impl FnMut(&'a Node),
+) {
+    let is_drawn = |child: &&Node| !lifts.hides(child.id) && !is_faded(doc, child, node);
     let mut work = |id| {
-        if let Some(child) = doc.get_node(id).filter(|child| !is_faded(doc, child, node)) {
+        if let Some(child) = doc.get_node(id).filter(is_drawn) {
             work(child);
         }
     };
@@ -735,7 +742,7 @@ fn origin_of_child(
         origin += Vec2::new(location.x.into(), location.y.into()) - Vec2::new(scroll.x, scroll.y);
         outer = between.containing_block();
     }
-    origin + Vec2::new(0.0, lifts.get(&node.id).copied().unwrap_or(0.0))
+    origin + Vec2::new(0.0, lifts.of(node.id).unwrap_or(0.0))
 }
 
 /// The page background comes from the root element, or from the body if the root has none.
@@ -1005,7 +1012,7 @@ impl<'a> Painter<'a> {
             let Some(area) = self.box_cells(border_box, clip) else {
                 return;
             };
-            self.mark(node, &area, clip, style);
+            self.mark(node, &area, style);
         } else if is_field {
             if let Some(Control::Text {
                 multiline: true, ..
@@ -1025,7 +1032,13 @@ impl<'a> Painter<'a> {
             let lines = self.field_text(node, control, &area, &mut style);
             for (row, line) in area.rows.clone().zip(lines) {
                 let line = fit(&line, area.cols.len());
-                self.label(&line, area.cols.start as i64, row as i64, clip, style);
+                self.label(
+                    &line,
+                    area.cols.start as i64,
+                    row as i64,
+                    place_of(&area),
+                    style,
+                );
             }
             self.fields.extend(self.field(node, control, area));
         }
@@ -1050,7 +1063,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Draws a check box or radio button.
-    fn mark(&mut self, node: &Node, area: &Area, clip: Rect, mut style: Style) {
+    fn mark(&mut self, node: &Node, area: &Area, mut style: Style) {
         let is_radio = Control::of(node) == Some(Control::Radio);
         let mark = match (is_radio, forms::is_checked(node)) {
             (false, true) => "■",
@@ -1063,7 +1076,7 @@ impl<'a> Painter<'a> {
         let background = self.grid.background(col, row).map(u32::from);
         let is_dark = background.iter().sum::<u32>() < 384;
         style.fg = if is_dark { WHITE } else { [0; 3] };
-        self.label(mark, col, row, clip, style);
+        self.label(mark, col, row, place_of(area), style);
     }
 
     /// Draws the check boxes that pages make invisible because they show a picture of their own
@@ -1083,7 +1096,7 @@ impl<'a> Painter<'a> {
             if !self.grid.is_blank(around, area.rows.clone()) {
                 continue;
             }
-            self.mark(node, &area, clip, style);
+            self.mark(node, &area, style);
             if let Some(action) = self.own_action(node) {
                 let (col, row) = (start as i64, area.rows.start as i64);
                 self.grid.set_action(col..col + 1, row..row + 1, action);
@@ -1192,8 +1205,8 @@ impl<'a> Painter<'a> {
 
     /// Draws what belongs to the drawing of an element.
     fn children(&mut self, node: &Node, origin: Point, clip: Rect) {
-        each_child(self.doc, node, |child| {
-            let lifts = &self.unfolded.lifts;
+        let lifts = &self.unfolded.lifts;
+        each_child(self.doc, lifts, node, |child| {
             let origin = origin_of_child(self.doc, lifts, child, node, origin);
             self.child(child, origin, clip);
         });
@@ -1202,7 +1215,7 @@ impl<'a> Painter<'a> {
     fn child(&mut self, node: &Node, origin: Point, clip: Rect) {
         let around = (self.is_label, self.is_lifted);
         self.is_label = self.is_label(node);
-        self.is_lifted |= self.unfolded.lifts.contains_key(&node.id);
+        self.is_lifted |= self.unfolded.lifts.of(node.id).is_some();
         self.element(node, origin, clip);
         (self.is_label, self.is_lifted) = around;
     }
@@ -1751,8 +1764,8 @@ impl<'a> Painter<'a> {
                 is_lifted: self.is_lifted,
             });
             // Who goes to a box that is on screen stays there, wherever it starts.
-            let lift = self.unfolded.lifts.get(&node.id);
-            let row = lift.map_or(row, |lift| cell_row(*lift) as usize);
+            let lift = self.unfolded.lifts.of(node.id);
+            let row = lift.map_or(row, |lift| cell_row(lift) as usize);
             for name in [attr(node, "id"), attr(node, "name")].into_iter().flatten() {
                 self.anchors.entry(name.to_owned()).or_insert(row);
             }
@@ -1779,7 +1792,8 @@ impl<'a> Painter<'a> {
             if is_link || forms::target(self.doc, node).is_some() || is_clickable() {
                 return Some(node);
             }
-            current = node.parent.and_then(|id| self.doc.get_node(id));
+            let parent = self.doc.shown_parent(node);
+            current = parent.and_then(|id| self.doc.get_node(id));
         }
         None
     }
@@ -1957,7 +1971,8 @@ impl<'a> Painter<'a> {
             if let Some(style) = node.primary_styles() {
                 lines |= style.get_text().text_decoration_line;
             }
-            current = node.parent.filter(|_| node.id != inline_root);
+            let parent = self.doc.shown_parent(node);
+            current = parent.filter(|_| node.id != inline_root);
         }
         lines
     }
@@ -2108,6 +2123,16 @@ fn cell_col(x: f64) -> i64 {
 
 pub fn cell_row(y: f64) -> i64 {
     ((y + NUDGE) / CELL_H).round() as i64
+}
+
+/// The part of the page that is behind some cells.
+fn place_of(area: &Area) -> Rect {
+    Rect::new(
+        area.cols.start as f64 * CELL_W,
+        area.rows.start as f64 * CELL_H,
+        area.cols.end as f64 * CELL_W,
+        area.rows.end as f64 * CELL_H,
+    )
 }
 
 /// The columns and rows that get a color, unless nothing of it can be seen.

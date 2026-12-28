@@ -522,6 +522,11 @@ the link that the picture belongs to. Ocelot leaves the description out if the s
 anyway, such as the title of an article, and if it blocks the picture as an ad. With `i` you can still try to
 open such a picture, for example if its server works again later.
 
+The pictures and color gradients that pages have behind their text are not shown. The colors of a text are chosen for
+what is behind it though, so Ocelot makes a text black or white where it could not be read otherwise. If a text is
+on a picture that is shown, the picture gets a little darker or lighter behind it. What a page hides on purpose, such as
+white text in a white box, stays hidden.
+
 If a page offers a picture in several sizes, Ocelot loads the smallest one that has enough detail for your
 terminal. When you open the picture, you get the largest. Many pages have a script that loads their pictures when
 you come near them. Ocelot also finds most of these pictures if scripts are off.

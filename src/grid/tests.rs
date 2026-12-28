@@ -125,12 +125,14 @@ impl Plain {
             return;
         }
         let mut text = c.to_string();
-        let mut bg = None;
+        let mut under = None;
         for cell in self.area(&cols, &(row..row + 1), true) {
-            let bg = *bg.get_or_insert(cell.look.style.bg);
+            let under = *under.get_or_insert(cell.look);
             cell.text = std::mem::take(&mut text);
             cell.look = look;
-            cell.look.style.bg = bg;
+            cell.look.behind = under.behind;
+            let style = &mut cell.look.style;
+            (style.fg, style.bg) = under.behind.set_apart(style.fg, under.style.bg);
         }
     }
 }
@@ -166,7 +168,7 @@ fn storing_little_changes_nothing_about_the_cells() {
             let (cols, rows) = (dice.range(COLS), dice.range(ROWS));
             let (col, row) = (dice.roll(COLS + 2) - 1, dice.roll(ROWS));
             let id = dice.roll(3) as Id;
-            match dice.roll(12) {
+            match dice.roll(13) {
                 0 => {
                     let (color, bg) = [(RED, [255, 0, 0]), ([1.0; 4], WHITE)][id as usize % 2];
                     grid.fill(cols.clone(), rows.clone(), color);
@@ -212,7 +214,7 @@ fn storing_little_changes_nothing_about_the_cells() {
                 }
                 5 => {
                     let (fg, bg) = ([id as u8; 3], [9; 3]);
-                    grid.put_picture(col, row, '▌', fg, bg);
+                    grid.put_picture((col, row), '▌', [fg, bg], false);
                     for cell in plain.area(&(col..col + 1), &(row..row + 1), true) {
                         let style = Style {
                             fg,
@@ -224,8 +226,17 @@ fn storing_little_changes_nothing_about_the_cells() {
                             style,
                             frame: None,
                             piece: None,
+                            behind: Behind::Picture,
                             ..cell.look
                         };
+                    }
+                }
+                6 => {
+                    grid.miss_picture(cols.clone(), rows.clone());
+                    for cell in plain.area(&cols, &rows, false) {
+                        if cell.look.behind == Behind::Color {
+                            cell.look.behind = Behind::Missing;
+                        }
                     }
                 }
                 _ => {
@@ -233,6 +244,7 @@ fn storing_little_changes_nothing_about_the_cells() {
                     let c = letters[dice.roll(letters.len() as i64) as usize];
                     let piece = Piece { id, goes_on: false };
                     let style = Style {
+                        fg: [[0; 3], [0, 0, 90], WHITE][id as usize],
                         bold: id == 1,
                         underline: id == 2,
                         ..blank.style

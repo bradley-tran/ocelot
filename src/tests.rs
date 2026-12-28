@@ -16,6 +16,7 @@ use crate::paint::Action;
 use crate::storage::Sites;
 use crate::unfold::{FrameRows, Unfolded};
 
+mod colors;
 mod components;
 mod containers;
 mod frames;
@@ -147,6 +148,49 @@ fn pages_are_as_wide_as_the_window() {
             ];
             assert_eq!(lines(&html, 16), expected, "{display} {style}");
         }
+    }
+}
+
+#[test]
+fn boxes_keep_their_proportions() {
+    let row_of = |html: &str, word: &str| {
+        let text = render(html, 40).to_text();
+        text.lines().position(|row| row.contains(word)).unwrap()
+    };
+    let height = |style: &str, inside: &str| {
+        let html = format!(
+            "<div style='width: 160px'><div style='aspect-ratio: 5 / 4; {style}'>{inside}</div>End"
+        );
+        row_of(&html, "End")
+    };
+    for display in ["block", "flex", "grid", "flex; flex-direction: column"] {
+        let height =
+            |style: &str, inside: &str| height(&format!("display: {display}; {style}"), inside);
+        assert_eq!(height("", ""), 8, "{display}");
+        assert_eq!(height("", "one"), 8, "{display}");
+        assert_eq!(height("overflow: hidden", "<p>one</p>"), 8, "{display}");
+        assert_eq!(height("max-height: 64px", "one"), 4, "{display}");
+        assert_eq!(height("height: 32px", "one"), 2, "{display}");
+        // What is in them can be placed anywhere.
+        let placed = "<p style='position: absolute; top: 200px'>one</p>";
+        assert_eq!(height("position: relative", placed), 8, "{display}");
+        // They still have room for all of their text.
+        let long = "word ".repeat(40);
+        assert_eq!(height("", &long), 10, "{display}");
+    }
+    // Percentages count for what is in them.
+    for display in ["flex", "grid"] {
+        let inside = "<div style='width: 100%; height: 50%'></div>";
+        assert_eq!(height(&format!("display: {display}"), inside), 8);
+        let html = format!(
+            "<div style='width: 160px'>\
+            <div style='aspect-ratio: 5 / 4; display: {display}; align-items: end'>\
+            <p style='margin: 0'>low</p></div></div>"
+        );
+        assert_eq!(row_of(&html, "low"), 7, "{display}");
+        let limits = "max-width: 400px; max-height: 64px";
+        let html = html.replace("5 / 4;", &format!("5 / 4; {limits};"));
+        assert_eq!(row_of(&html, "low"), 3, "{display}");
     }
 }
 

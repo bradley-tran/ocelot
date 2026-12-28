@@ -227,6 +227,32 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     node: NodeId,
     inputs: LayoutInput,
 ) -> LayoutOutput {
+    let style = tree.get_grid_container_style(node);
+    let aspect_ratio = style.aspect_ratio();
+    if aspect_ratio.is_none() || inputs.axis == RequestedAxis::Horizontal {
+        drop(style);
+        return compute_sized_grid_layout(tree, node, inputs);
+    }
+    let GridContainerConstants { outer_node_size, .. } = compute_container_constants(tree, &style, inputs);
+    drop(style);
+
+    // A known width gives the box a height, like that of a block. It is still as tall as its content.
+    let from_ratio = outer_node_size.maybe_apply_aspect_ratio(aspect_ratio);
+    let mut known_dimensions = inputs.known_dimensions;
+    if let (Size { width: Some(_), height: None }, Some(height)) = (outer_node_size, from_ratio.height) {
+        let measured =
+            compute_sized_grid_layout(tree, node, LayoutInput { run_mode: RunMode::ComputeSize, ..inputs });
+        known_dimensions.height = Some(f32_max(height, measured.size.height));
+    }
+    compute_sized_grid_layout(tree, node, LayoutInput { known_dimensions, ..inputs })
+}
+
+/// Lays out a grid whose size does not depend on its proportions anymore
+fn compute_sized_grid_layout<Tree: LayoutGridContainer>(
+    tree: &mut Tree,
+    node: NodeId,
+    inputs: LayoutInput,
+) -> LayoutOutput {
     let LayoutInput { known_dimensions, run_mode, .. } = inputs;
 
     let style = tree.get_grid_container_style(node);

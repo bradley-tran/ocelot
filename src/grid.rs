@@ -7,6 +7,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::cell_font::{char_width, is_layout_control, is_private_use};
+use crate::colors::Behind;
 use crate::screen::width;
 
 pub type Rgb = [u8; 3];
@@ -31,6 +32,9 @@ struct Look {
     frame: Option<Id>,
     /// Nothing if the cell has no text, or only had it before something covered it.
     piece: Option<Piece>,
+    /// Only counts while the page is drawn.
+    #[serde(skip)]
+    behind: Behind,
 }
 
 /// Text that belongs together, such as a paragraph.
@@ -370,6 +374,7 @@ impl Grid {
             image: None,
             frame: None,
             piece: None,
+            behind: Behind::Color,
         };
         Self {
             cols,
@@ -398,11 +403,7 @@ impl Grid {
     }
 
     pub fn background(&self, col: i64, row: i64) -> Rgb {
-        self.index(col, row)
-            .and_then(|(col, row)| self.rows[row].look(col))
-            .unwrap_or(&self.blank)
-            .style
-            .bg
+        self.behind(col, row).1
     }
 
     /// The columns and rows of an area that are in the grid.
@@ -432,6 +433,7 @@ impl Grid {
                 look.image = None;
                 look.frame = None;
                 look.piece = None;
+                look.behind = Behind::Color;
             });
         }
     }
@@ -441,6 +443,30 @@ impl Grid {
         self.change(cols, rows, |look| {
             look.style.bg = blend(color, look.style.bg)
         });
+    }
+
+    /// Notes that the page has a picture in an area that is not shown.
+    pub fn miss_picture(&mut self, cols: Range<i64>, rows: Range<i64>) {
+        self.change(cols, rows, |look| {
+            if look.behind == Behind::Color {
+                look.behind = Behind::Missing;
+            }
+        });
+    }
+
+    /// The colors of a cell and of what is behind its text.
+    #[cfg(test)]
+    pub fn colors(&self, col: usize, row: usize) -> [Rgb; 2] {
+        let style = self.rows[row].look(col).unwrap_or(&self.blank).style;
+        [style.fg, style.bg]
+    }
+
+    /// What is behind the text of a cell, and its color.
+    pub fn behind(&self, col: i64, row: i64) -> (Behind, Rgb) {
+        let look = self.index(col, row);
+        let look = look.and_then(|(col, row)| self.rows[row].look(col));
+        let look = look.unwrap_or(&self.blank);
+        (look.behind, look.style.bg)
     }
 
     fn change(&mut self, cols: Range<i64>, rows: Range<i64>, change: impl Fn(&mut Look)) {
@@ -642,8 +668,14 @@ impl Grid {
         frames.all(|frame| (frame as usize) < count)
     }
 
-    /// Draws one cell of a picture.
-    pub fn put_picture(&mut self, col: i64, row: i64, c: char, fg: Rgb, bg: Rgb) {
+    /// Draws one cell of a picture. Texts of the picture itself have the right color for it.
+    pub fn put_picture(
+        &mut self,
+        (col, row): (i64, i64),
+        c: char,
+        [fg, bg]: [Rgb; 2],
+        is_for_own_text: bool,
+    ) {
         if let Some((col, row)) = self.index(col, row) {
             let blank = self.blank;
             let row = &mut self.rows[row];
@@ -652,6 +684,11 @@ impl Grid {
             row.change(col..col + 1, blank, |look| {
                 look.frame = None;
                 look.piece = None;
+                look.behind = if is_for_own_text {
+                    Behind::Color
+                } else {
+                    Behind::Picture
+                };
                 look.style = Style {
                     fg,
                     bg,
@@ -661,7 +698,8 @@ impl Grid {
         }
     }
 
-    /// Draws one character, keeping the background that is already there.
+    /// Draws one character, keeping the background that is already there. It only changes if the character
+    /// could not be read otherwise.
     pub fn put(
         &mut self,
         col: i64,
@@ -695,15 +733,17 @@ impl Grid {
         let row = &mut self.rows[row];
         let cols = col..col + width;
         let is_after_all = row.ends_before(col);
+        let under = match is_after_all {
+            true => blank,
+            false => *row.look(col).unwrap_or(&blank),
+        };
+        (style.fg, style.bg) = under.behind.set_apart(style.fg, under.style.bg);
         if !is_after_all {
             row.cut(cols.clone());
             if !c.is_whitespace() && cols.clone().any(|col| row.is_text(col)) {
                 self.collisions += 1;
             }
-            style.bg = row.look(col).unwrap_or(&blank).style.bg;
             row.clear(cols.clone());
-        } else {
-            style.bg = blank.style.bg;
         }
         // Non-breaking spaces only matter to layout, and would be a nuisance in copied text.
         row.set_letter(col, if c == '\u{a0}' { ' ' } else { c });
@@ -716,6 +756,7 @@ impl Grid {
             image: None,
             frame: None,
             piece: Some(piece),
+            behind: under.behind,
         };
         if is_after_all {
             row.add_run(cols, blank, look);

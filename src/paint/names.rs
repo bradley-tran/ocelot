@@ -6,12 +6,11 @@ use blitz_dom::{CopyStyleGetters, Node, NodeData, NodeId};
 use kurbo::Rect;
 use rustc_hash::FxHashSet;
 use style::properties::ComputedValues;
-use style::values::computed::Image;
 
-use super::{Area, Painter, SHORTEST_NAME, cell_col, cell_row, plain_on, srgb};
+use super::{Area, Painter, SHORTEST_NAME, cell_col, cell_row, has_mask, has_picture, srgb};
 use crate::cell_font::{CELL_H, char_width};
+use crate::colors::readable;
 use crate::dom::{attr, shown_around, shown_inside};
-use crate::grid::Rgb;
 use crate::icons;
 use crate::screen::width;
 
@@ -35,14 +34,8 @@ impl<'a> Painter<'a> {
         if style.get_font().font_size.used_size().px() > 0.0 {
             return false;
         }
-        let is_picture = |image: &Image| !matches!(image, Image::None);
-        let has_picture = style
-            .get_background()
-            .background_image
-            .0
-            .iter()
-            .any(is_picture)
-            || style.get_svg().mask_image.0.iter().any(is_picture)
+        let has_picture = has_picture(style)
+            || has_mask(style)
             || node.before().or_else(|| node.after()).is_some();
         let is_text = |node: &Node| matches!(&node.data, NodeData::Text(text) if !text.content.trim().is_empty());
         has_picture && shown_inside(self.doc, node.id).any(is_text)
@@ -104,10 +97,7 @@ impl<'a> Painter<'a> {
                 continue;
             };
             let mut style = self.text_style(&computed);
-            // Pages also hide the text of an icon by its color.
-            if srgb(&computed.clone_color())[3] < 0.5 || is_same(style.fg, background) {
-                style.fg = plain_on(background);
-            }
+            let color = srgb(&computed.clone_color());
             let action = self.own_action(node);
             self.start_piece();
             let rows = &icon.area.rows;
@@ -118,6 +108,8 @@ impl<'a> Painter<'a> {
             for (row, line) in (first..).zip(lines) {
                 let mut col = cols.start + (cols.len() - width(&line).min(cols.len())) / 2;
                 for c in line.chars() {
+                    // Pages also hide the text of an icon by its color.
+                    style.fg = readable(color, self.grid.background(col as i64, row as i64));
                     self.write(col as i64, row as i64, c, style, action);
                     col += char_width(c);
                 }
@@ -206,10 +198,4 @@ impl<'a> Painter<'a> {
         icons.retain(|icon| !around.contains(&icon.node.id));
         icons
     }
-}
-
-/// Whether nobody can tell two colors apart.
-fn is_same(one: Rgb, other: Rgb) -> bool {
-    let mut channels = one.into_iter().zip(other);
-    channels.all(|(one, other)| one.abs_diff(other) < 32)
 }

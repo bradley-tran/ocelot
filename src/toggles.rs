@@ -8,13 +8,13 @@ use blitz_dom::{BaseDocument, BoundingRect, CopyStyleGetters, Node, NodeId};
 use kurbo::{Point, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use style::properties::ComputedValues;
-use style::values::computed::{BorderSideWidth, BorderStyle, Image};
+use style::values::computed::{BorderSideWidth, BorderStyle};
 use stylo_dom::ElementState;
 
 use crate::cell_font::char_width;
 use crate::dom::{attr, is_picture, shown_around, tag};
 use crate::forms::{self, Control, Entered};
-use crate::paint::{SMALLEST_ICON, background_color, srgb};
+use crate::paint::{SMALLEST_ICON, background_color, has_mask, has_picture, srgb};
 
 /// The sizes, in pixels, of what can be the box of a toggle. Some have a wide space around them, so that
 /// they are easier to touch.
@@ -328,8 +328,7 @@ fn look_of(node: &Node, style: &ComputedValues, color: [f32; 4]) -> Option<Drawn
             Drawn::Photo
         });
     }
-    let is_image = |image: &Image| !matches!(image, Image::None);
-    if style.get_svg().mask_image.0.iter().any(is_image) {
+    if has_mask(style) {
         return Some(Drawn::Icon);
     }
     // A line on only some of the sides is an arrow or a line between other things.
@@ -350,12 +349,7 @@ fn look_of(node: &Node, style: &ComputedValues, color: [f32; 4]) -> Option<Drawn
     if color[3] > 0.0
         || has_border
         || !style.get_effects().box_shadow.0.is_empty()
-        || style
-            .get_background()
-            .background_image
-            .0
-            .iter()
-            .any(is_image)
+        || has_picture(style)
     {
         return Some(Drawn::Box);
     }

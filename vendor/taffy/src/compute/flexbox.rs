@@ -299,7 +299,7 @@ pub fn compute_flexbox_layout(
     });
 
     // The size of the container should be floored by the padding and border
-    let styled_based_known_dimensions =
+    let mut styled_based_known_dimensions =
         known_dimensions.or(min_max_definite_size.or(clamped_style_size).maybe_max(padding_border_sum));
 
     // Skip layout when both dimensions are known, or when only the known width was requested.
@@ -337,6 +337,23 @@ pub fn compute_flexbox_layout(
     let known_dimensions_are_definite = inputs
         .known_dimensions_are_definite
         .zip_map(known_dimensions, |is_definite, known_dimension| is_definite || known_dimension.is_none());
+
+    // A known width gives the box a height, like that of a block. It is still as tall as its content.
+    let from_ratio =
+        styled_based_known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+    if let (Size { width: Some(_), height: None }, Some(height)) = (styled_based_known_dimensions, from_ratio.height) {
+        let measured = compute_preliminary(
+            tree,
+            node,
+            LayoutInput {
+                known_dimensions: styled_based_known_dimensions,
+                known_dimensions_are_definite,
+                run_mode: RunMode::ComputeSize,
+                ..inputs
+            },
+        );
+        styled_based_known_dimensions.height = Some(f32_max(height, measured.size.height));
+    }
 
     let mut output = compute_preliminary(
         tree,

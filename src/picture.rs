@@ -201,7 +201,7 @@ impl<'a> Picture<'a> {
                     }
                     _ => two_colors(&blocks),
                 };
-                grid.put_picture(col, row, c, fg, bg);
+                grid.put_picture((col, row), c, [fg, bg], look == Look::Behind);
             }
         }
     }

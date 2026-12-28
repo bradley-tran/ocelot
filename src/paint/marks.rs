@@ -5,8 +5,9 @@ use std::ops::Range;
 use blitz_dom::Node;
 use kurbo::Rect;
 
-use super::{Area, Painter, SHORTEST_NAME, cells, is_smudge, plain_on};
+use super::{Area, Painter, SHORTEST_NAME, cells, is_smudge};
 use crate::cell_font::{CELL_H, CELL_W};
+use crate::colors::plain_on;
 use crate::dom::{around, attr, tag};
 use crate::grid::{Id, Style};
 use crate::icons;

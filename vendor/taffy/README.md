@@ -15,7 +15,11 @@ What is different from the original:
   is around a box could get another height when the size of the box came from the cache.
 - `Contain::FORMATTING` in `src/style/mod.rs` is new. It is for boxes that keep the floating boxes and the margins
   in them inside, and are like any other box otherwise. CSS asks for that where styles depend on the size of a box.
+- In `src/compute/flexbox.rs` and `src/compute/grid/mod.rs`, a box with an `aspect-ratio` gets its height from its width
+  if only that is known, as a box in `block.rs` does. It is taller if its content needs that. In the original, such a
+  box was only as tall as its content, so areas for pictures collapsed.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. It is no longer needed once Taffy
 does this itself. The tests `boxes_below_floats_do_not_cover_text`, `pages_are_as_wide_as_the_window`,
-`updated_layouts_look_like_new_ones` and `containers_keep_floats_and_margins_inside` fail without it.
+`updated_layouts_look_like_new_ones`, `containers_keep_floats_and_margins_inside` and `boxes_keep_their_proportions` fail
+without it.

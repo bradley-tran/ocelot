@@ -20,14 +20,16 @@ use style::computed_values::{
 };
 use style::properties::ComputedValues;
 use style::values::computed::{
-    ClipRectOrAuto, Image, LengthOrAuto, Overflow, TextDecorationLine, font::FontStyle,
+    BackgroundClip, ClipRectOrAuto, Image, LengthOrAuto, Overflow, TextDecorationLine,
+    font::FontStyle,
 };
 use style::values::specified::box_::{AlignmentBaseline, DisplayOutside};
 use style::values::specified::text::TextAlignKeyword;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
-use crate::dom::{attr, is_described, is_frame, is_picture, tag};
-use crate::drawing::{self, Drawings, Placed, Spot, readable, scale_in};
+use crate::colors::{Behind, is_readable, plain_on, readable};
+use crate::dom::{attr, is_described, is_frame, is_picture, shown_around, tag};
+use crate::drawing::{self, Drawings, Placed, Spot, scale_in};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::grid::{Grid, Id, Piece, Rgb, Shift, Style, blend};
 use crate::media::{self, Media, is_media};
@@ -668,13 +670,17 @@ fn clip_inside(
     clip: Rect,
 ) -> Rect {
     // The whole page scrolls instead of its root and body, which are often only one screen high.
-    let root = doc.try_root_element().map(|root| root.id);
-    let is_page = Some(node.id) == root || (tag(node) == "body" && node.parent == root);
-    if is_page {
+    if is_page(doc, node) {
         clip
     } else {
         clip_overflow(style, border_box, clip)
     }
+}
+
+/// Whether this is the root element or the body.
+fn is_page(doc: &BaseDocument, node: &Node) -> bool {
+    let root = doc.try_root_element().map(|root| root.id);
+    Some(node.id) == root || (tag(node) == "body" && node.parent == root)
 }
 
 /// Where the box starts that contains what is in an element.
@@ -851,21 +857,23 @@ impl<'a> Painter<'a> {
             return;
         }
         // A masked background is an icon cut out of a solid color, which would show as a block.
-        let masks = &style.get_svg().mask_image.0;
-        let is_masked = masks.iter().any(|mask| !matches!(mask, Image::None));
-        if visible && !is_masked && !node.is_inline_with_only_block_children() {
+        if visible && !has_mask(&style) && !node.is_inline_with_only_block_children() {
             let area = match Control::of(node) {
                 Some(Control::Summary) | None => border_box,
                 Some(_) => whole_rows(border_box),
             };
-            let (area, color) = (area.intersect(clip), background_color(&style));
+            let (area, color) = (area.intersect(clip), color_behind(&style));
             let is_in_line = style.clone_display().outside() == DisplayOutside::Inline
                 && style.get_box().position == Position::Static;
             if is_in_line {
+                self.line_around(node, area);
                 // It can reach a bit into the next line, but is never meant to cover that.
                 self.color(area, color);
             } else {
                 self.fill(area, color);
+            }
+            if has_picture(&style) && !is_page(self.doc, node) {
+                self.miss_picture(area);
             }
         }
         if visible {
@@ -1317,7 +1325,8 @@ impl<'a> Painter<'a> {
 
         if node_id != inline_root {
             let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
-            self.fill(area.intersect(clip), background_color(&computed));
+            self.line_around(node, area.intersect(clip));
+            self.fill(area.intersect(clip), color_behind(&computed));
         }
 
         self.anchor(node, row);
@@ -1328,17 +1337,38 @@ impl<'a> Painter<'a> {
         style.underline = decoration.contains(TextDecorationLine::UNDERLINE);
         style.strike = decoration.contains(TextDecorationLine::LINE_THROUGH);
 
-        let mut shows = false;
-        for (col, c) in columns(clusters, left, top, clip) {
+        let color = self.text_color(node, &computed);
+        let is_description = is_described(node);
+        // Such as a second copy of a label.
+        let is_over_text = color[3] == 0.0
+            && columns(clusters, left, top, clip).any(|(col, _)| self.grid.has_text(col, row));
+        let (mut shows, mut below) = (false, None);
+        for (col, mut c) in columns(clusters, left, top, clip) {
             shows |= !c.is_whitespace() && char_width(c) > 0;
+            let (behind, under) = self.grid.behind(col, row);
+            if below.replace((behind, under)) != Some((behind, under)) {
+                style.fg = blend(color, under);
+                if behind != Behind::Picture
+                    && !is_readable(style.fg, under)
+                    && (is_description || self.is_meant_to_be_seen(node, color))
+                {
+                    style.fg = plain_on(under);
+                }
+            }
+            if color[3] == 0.0 {
+                // The picture shows what a hidden text is about.
+                if behind == Behind::Picture && char_width(c) == 1 {
+                    c = ' ';
+                } else if style.fg == under && is_over_text {
+                    continue;
+                }
+            }
             self.write(col, row, c, style, action);
         }
         if let Some(actor) = actor.filter(|_| shows) {
             self.shown.insert(actor.id);
         }
-        if is_described(node)
-            && let Some(image) = self.described_image(node)
-        {
+        if is_description && let Some(image) = self.described_image(node) {
             let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
             let (cols, rows) = cells(area.intersect(clip));
             self.grid.set_image(cols, rows, image);
@@ -1391,6 +1421,10 @@ impl<'a> Painter<'a> {
         {
             // Wait for the image before deciding that there is nothing to see.
             self.shown.insert(actor.id);
+        }
+        if tag(node) == "img" || data.is_some() {
+            // Only until it is drawn. Pages also load an empty picture first.
+            self.miss_picture(content.intersect(clip));
         }
         if is_described(node) {
             return;
@@ -1480,6 +1514,7 @@ impl<'a> Painter<'a> {
         let is_sound = tag(node) == "audio";
         if !is_sound {
             self.fill(seen, MEDIA_COLOR);
+            self.miss_picture(seen);
             self.image(node, content, clip, computed);
         }
 
@@ -1622,6 +1657,7 @@ impl<'a> Painter<'a> {
 
     /// Shows what scripts have drawn on a canvas.
     fn drawing(&mut self, node: &Node, content: Rect, clip: Rect, computed: &ComputedValues) {
+        self.miss_picture(content.intersect(clip));
         let drawings = self.scripted.map(|scripted| scripted.drawings);
         let Some(drawing) = drawings.and_then(|drawings| drawings.get(&node.id)) else {
             return;
@@ -1821,6 +1857,12 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Notes that there would be a picture in another browser.
+    fn miss_picture(&mut self, area: Rect) {
+        let (cols, rows) = cells(area);
+        self.grid.miss_picture(cols, rows);
+    }
+
     fn color(&mut self, area: Rect, color: [f32; 4]) {
         if let Some((cols, rows)) = filled_cells(area, color) {
             self.grid.color(cols, rows, color);
@@ -1838,6 +1880,55 @@ impl<'a> Painter<'a> {
             underline: false,
             strike: false,
         }
+    }
+
+    /// Draws the backgrounds of the inline elements around another one, where that is in their line.
+    fn line_around(&mut self, node: &Node, area: Rect) {
+        let mut colors = Vec::new();
+        for node in shown_around(self.doc, node.id) {
+            match node.primary_styles() {
+                Some(style) if style.clone_display().is_inline_flow() => {
+                    colors.push(color_behind(&style));
+                }
+                _ => break,
+            }
+        }
+        for color in colors.into_iter().rev() {
+            self.color(area, color);
+        }
+    }
+
+    /// Whether a text would be readable in front of the background that its page has for it. It can end
+    /// up beside that, for example if it is in an area that would have to be scrolled.
+    fn is_meant_to_be_seen(&self, node: &Node, color: [f32; 4]) -> bool {
+        let mut around = std::iter::once(node).chain(shown_around(self.doc, node.id));
+        let is_seen = around.find_map(|node| {
+            let style = node.primary_styles()?;
+            // A see-through text can stand for a picture, but not for the one behind the whole page.
+            if has_picture(&style) && (color[3] > 0.0 || !is_page(self.doc, node)) {
+                return Some(true);
+            }
+            let [r, g, b, alpha] = color_behind(&style);
+            let background = blend([r, g, b, 1.0], WHITE);
+            (alpha > 0.5).then(|| is_readable(blend(color, background), background))
+        });
+        is_seen.unwrap_or(false)
+    }
+
+    /// The color of an element's text. Pages can also make it see-through, and show the background of
+    /// an element only where the text in it is.
+    fn text_color(&self, node: &Node, computed: &ComputedValues) -> [f32; 4] {
+        let color = srgb(&computed.clone_color());
+        if color[3] > 0.0 {
+            return color;
+        }
+        let mut around = std::iter::once(node).chain(shown_around(self.doc, node.id));
+        around
+            .find_map(|node| {
+                let style = node.primary_styles()?;
+                is_seen_in_text(&style).then(|| background_color(&style))
+            })
+            .unwrap_or(color)
     }
 
     /// Decorations are not inherited, but an element's decoration also covers the text inside its
@@ -2008,12 +2099,6 @@ fn is_smudge(cols: &Range<i64>, rows: &Range<i64>) -> bool {
     cols.end - cols.start < 3 || rows.end - rows.start < 2
 }
 
-/// The color of plain text that can be read on a background.
-fn plain_on(background: Rgb) -> Rgb {
-    let is_dark = background.map(u32::from).iter().sum::<u32>() < 384;
-    if is_dark { WHITE } else { [0; 3] }
-}
-
 /// The part of the page that is behind some cells.
 fn place_of(area: &Area) -> Rect {
     Rect::new(
@@ -2054,6 +2139,35 @@ pub fn background_color(style: &ComputedValues) -> [f32; 4] {
             .background_color
             .resolve_to_absolute(&style.clone_color()),
     )
+}
+
+/// The color that fills the box of an element.
+fn color_behind(style: &ComputedValues) -> [f32; 4] {
+    if is_seen_in_text(style) {
+        [0.0; 4]
+    } else {
+        background_color(style)
+    }
+}
+
+/// Whether the background of an element is only shown where there are letters in front of it.
+fn is_seen_in_text(style: &ComputedValues) -> bool {
+    let mut parts = style.get_background().background_clip.0.iter();
+    parts.any(|part| *part == BackgroundClip::Text)
+}
+
+/// Whether an element has a picture or a color gradient behind it. Those are not shown.
+pub fn has_picture(style: &ComputedValues) -> bool {
+    is_any(&style.get_background().background_image.0)
+}
+
+/// Whether only parts of an element are shown, in the shape of a picture.
+pub fn has_mask(style: &ComputedValues) -> bool {
+    is_any(&style.get_svg().mask_image.0)
+}
+
+fn is_any(images: &[Image]) -> bool {
+    images.iter().any(|image| !matches!(image, Image::None))
 }
 
 fn clip_overflow(style: &ComputedValues, border_box: Rect, clip: Rect) -> Rect {

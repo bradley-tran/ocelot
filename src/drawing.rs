@@ -13,7 +13,6 @@ use kurbo::{Point, Rect, Size, Vec2};
 use resvg::tiny_skia::{Color, Pixmap};
 
 use crate::cell_font::{CELL_H, CELL_W, char_width};
-use crate::grid::{Rgb, blend};
 use crate::screen::width;
 
 /// How many texts a drawing keeps. Nobody could read more of them.
@@ -22,8 +21,6 @@ const MOST_LABELS: usize = 3_000;
 pub const WEAKEST: f32 = 0.35;
 /// How far the middle of a text can be from the middle of its row, in pixels.
 const ROW_REACH: f64 = 13.0;
-/// How different a text has to be from what is behind it. The same color would be 1.
-const LEAST_CONTRAST: f32 = 1.5;
 
 /// The drawings of a page, by the canvas that shows them.
 pub type Drawings = HashMap<NodeId, Rc<RefCell<Drawing>>>;
@@ -493,30 +490,6 @@ impl Place<'_> {
     }
 }
 
-/// The color for a text of the given color, so that it can be read in front of another one.
-pub fn readable(color: [f32; 4], under: Rgb) -> Rgb {
-    let color = blend(color, under);
-    if contrast(color, under) >= LEAST_CONTRAST {
-        return color;
-    }
-    let [black, white] = [[0; 3], [255; 3]];
-    if contrast(black, under) > contrast(white, under) {
-        black
-    } else {
-        white
-    }
-}
-
-/// How different two colors are for the eye, from 1 to 21.
-fn contrast(a: Rgb, b: Rgb) -> f32 {
-    let brightness = |color: Rgb| {
-        let [r, g, b] = color.map(|value| (f32::from(value) / 255.0).powf(2.2));
-        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
-    };
-    let (a, b) = (brightness(a), brightness(b));
-    (a / b).max(b / a)
-}
-
 /// How many pixels of a drawing are one of the page if it is shown in this size.
 pub fn scale_in(drawing: &Drawing, shown: Size) -> Option<Vec2> {
     let is_shown =
@@ -676,13 +649,6 @@ mod tests {
         drawing.write(label("a", 9.0, 8.0, 0.0));
         drawing.write(outline);
         assert_eq!(drawing.labels, [label("a", 9.0, 8.0, 0.0)]);
-    }
-
-    #[test]
-    fn texts_are_readable_on_their_own_color() {
-        assert_eq!(readable([1.0, 1.0, 1.0, 1.0], [250; 3]), [0; 3]);
-        assert_eq!(readable([0.0, 0.0, 0.0, 1.0], [10; 3]), [255; 3]);
-        assert_eq!(readable([1.0, 0.0, 0.0, 1.0], [255; 3]), [255, 0, 0]);
     }
 
     #[test]

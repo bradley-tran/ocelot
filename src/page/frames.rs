@@ -28,8 +28,8 @@ use crate::address::readable;
 use crate::avif;
 use crate::cell_font::char_width;
 use crate::charset;
+use crate::colors;
 use crate::downloads::Offer;
-use crate::drawing;
 use crate::forms::{self, Control};
 use crate::grid::{Grid, Piece, Style};
 use crate::live;
@@ -683,7 +683,7 @@ fn notice(opening: &Opening, address: &Url) -> Painting {
     let background = opening.background;
     let mut grid = Grid::new(cols, 1, background);
     let style = Style {
-        fg: drawing::readable(LINK_COLOR, background),
+        fg: colors::readable(LINK_COLOR, background),
         bg: background,
         bold: false,
         italic: false,

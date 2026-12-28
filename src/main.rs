@@ -5,6 +5,7 @@ mod bookmarks;
 mod cache;
 mod cell_font;
 mod charset;
+mod colors;
 mod crypto;
 mod databases;
 mod dom;

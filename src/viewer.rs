@@ -2367,8 +2367,12 @@ impl Viewer {
     /// Lays the current page out again, keeping the same content at the top of the screen. If that takes
     /// a while, the page looks as before until then.
     fn refresh(&mut self) {
-        if let Some(page) = self.page() {
-            page.borrow_mut().begin_refit(self.cols, self.rows);
+        if let Some(entry) = self.tab.history.get(self.tab.current)
+            && let Some(page) = &entry.page
+        {
+            let mut page = page.borrow_mut();
+            page.begin_refit(self.cols, self.rows, entry.scroll);
+            drop(page);
             self.show_refit(self.patience);
         }
     }

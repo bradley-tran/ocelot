@@ -478,6 +478,11 @@ see their start: those that would cover other text, such as an open menu, and li
 rows. Scripts still measure what other browsers show, and they notice when you get to the end of an area,
 so lists that load more as you go on work.
 
+Some boxes stay in the window while a page scrolls. Here, a header like that is only at the top of the page. A
+dialog, menu or message that opens because of something you did is drawn where you are, and stays there until it
+closes. You can scroll through a dialog that is taller than the screen, and get back to where you were when it
+closes. What opens by itself later on, such as a question about cookies, is on the first screen of the page.
+
 Nothing scrolls sideways either. Long lines of code go on in the next line, rows of boxes go on below, and
 wide pictures get smaller. Tables that are too wide get less space between their columns. If that is not
 enough, they are split into parts below each other, like on paper, each with the names of the rows. What

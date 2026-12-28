@@ -27,6 +27,7 @@ mod late;
 mod live;
 mod media;
 mod net;
+mod overlays;
 mod page;
 mod paint;
 mod peers;

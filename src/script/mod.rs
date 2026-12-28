@@ -265,8 +265,12 @@ impl Running {
             }
             News::Ocelot(message) if message.is_input() => {
                 self.handled = self.handled.wrapping_add(1);
+                let mut page = self.stage.page.borrow_mut();
                 // Ocelot waits for a view that says so, even if nothing else is new.
-                self.stage.page.borrow_mut().has_changed = true;
+                page.has_changed = true;
+                if let Some(node) = message.used() {
+                    page.note_use(node);
+                }
             }
             News::Ocelot(message) if message.is_from_frames() => {
                 self.heard = self.heard.wrapping_add(1);

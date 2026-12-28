@@ -151,7 +151,7 @@ fn pictures_that_arrive_during_a_long_layout_wait_for_the_next_one() {
     let guard = page.hold_up();
     page.get_picture();
     assert!(page.is_stale());
-    page.begin_refit(80, 9);
+    page.begin_refit(80, 9, 0);
     // Starting again each time would never come to an end.
     page.get_picture();
     assert!(!page.is_stale());
@@ -186,7 +186,7 @@ fn a_page_shows_what_was_entered_after_its_last_layout() {
     let page = viewer.page().unwrap();
     let mut page = page.borrow_mut();
     let field = page.painting.fields[0].id;
-    page.begin_refit(40, 9);
+    page.begin_refit(40, 9, 0);
     page.set_text(field, "new".into()).unwrap();
     assert!(!page.awaits_refit());
     assert_eq!(page.painting.grid.cols, 40);

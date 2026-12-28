@@ -25,8 +25,9 @@ use crate::cell_font::{CELL_H, CELL_W};
 use crate::dom::{is_frame, is_picture, shown_around, shown_inside, tag};
 use crate::fit::Fitted;
 use crate::forms::Control;
+use crate::overlays::{Lifts, is_lifted};
 use crate::page::lay_out;
-use crate::paint::{self, Sight, border_box, look, text_place};
+use crate::paint::{self, Sight, border_box, look, look_with, text_place};
 
 /// Marks everything that is taller than the page wants it. The styles in `page.rs` use it.
 const FULL: &str = "ocelot-full";
@@ -51,6 +52,10 @@ pub struct Unfolded {
     frames: HashMap<NodeId, f64>,
     /// How long the page was before, in pixels.
     pub height: f64,
+    /// Which boxes are further down in the drawing than in the window.
+    pub lifts: Lifts,
+    /// How long the page is now without them, if there are any.
+    pub own_height: Option<f64>,
     /// What wraps or got narrower.
     fitted: Fitted,
     /// Boxes that the page has placed freely, with an area that is in them.
@@ -118,12 +123,14 @@ struct Opened {
 }
 
 impl Unfolded {
-    /// Opens the areas of a page that has been laid out, and lays it out again.
-    pub fn new(doc: &mut BaseDocument, frames: &FrameRows) -> Self {
+    /// Opens the areas of a page that has been laid out, and lays it out again. The boxes that open where the
+    /// user is get their final places afterwards, see `overlays.rs`.
+    pub fn new(doc: &mut BaseDocument, frames: &FrameRows, lifts: Lifts) -> Self {
         let mut refused = HashSet::new();
         loop {
             let mut this = Self {
                 fitted: Fitted::new(doc, &refused),
+                lifts: lifts.clone(),
                 ..Self::default()
             };
             this.open_all(doc, frames, &refused);
@@ -480,7 +487,10 @@ impl Unfolded {
             let before = self.fitted.place_before(id)?;
             Some((id, id, before))
         });
-        let grown = opened.chain(fitted).filter_map(|(id, area, before)| {
+        // Boxes that the user has opened go away again.
+        let grown = opened.chain(fitted);
+        let grown = grown.filter(|(id, ..)| !is_lifted(doc, &self.lifts, *id));
+        let grown = grown.filter_map(|(id, area, before)| {
             // This is all that there is to see at first, whatever is behind it.
             let is_everything =
                 before.width() >= window.0 * 0.9 && before.height() >= window.1 * 0.9;
@@ -493,7 +503,7 @@ impl Unfolded {
         if grown.is_empty() {
             return covering;
         }
-        look(doc, &mut |node, sight| {
+        look_with(doc, &self.lifts, &mut |node, sight| {
             let Sight::Thing(thing) = sight else { return };
             for (id, area, place) in &grown {
                 let both = thing.intersect(*place);
@@ -548,7 +558,7 @@ impl Opened {
 }
 
 /// Whether what comes after an element on the page has to make room for it, wherever that is.
-fn is_in_flow(doc: &BaseDocument, node: &Node, areas: &[Area]) -> bool {
+pub fn is_in_flow(doc: &BaseDocument, node: &Node, areas: &[Area]) -> bool {
     let is_placed = |node: &Node| {
         let style = node.primary_styles();
         style.is_none_or(|style| {
@@ -665,7 +675,7 @@ fn has_more(doc: &BaseDocument, area: &Node) -> bool {
 
 /// Where a part of an element is in the box of another one around it, as far as it can be seen.
 /// Nothing if it is see-through or not placed in there.
-fn place_in(doc: &BaseDocument, node: &Node, part: Rect, outer: &Node) -> Option<Rect> {
+pub fn place_in(doc: &BaseDocument, node: &Node, part: Rect, outer: &Node) -> Option<Rect> {
     let (mut part, mut node) = (part, node);
     loop {
         let style = node.primary_styles();

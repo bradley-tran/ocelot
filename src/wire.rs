@@ -122,14 +122,18 @@ pub enum ToPage {
 impl ToPage {
     /// Whether this is something that the user did with an element of the page.
     pub fn is_input(&self) -> bool {
-        matches!(
-            self,
-            Self::Click(_)
-                | Self::Type(_)
-                | Self::Leave(_)
-                | Self::Choose { .. }
-                | Self::Attach { .. }
-        )
+        matches!(self, Self::Leave(_)) || self.used().is_some()
+    }
+
+    /// The element of the page that the user is using, if this is about that.
+    pub fn used(&self) -> Option<NodeId> {
+        match self {
+            Self::Click(node) => Some(*node),
+            Self::Type(typed) => Some(typed.field),
+            Self::Choose { select, .. } => Some(*select),
+            Self::Attach { field, .. } => Some(*field),
+            _ => None,
+        }
     }
 
     /// Whether this is something that has happened in a frame of the page, or around it.

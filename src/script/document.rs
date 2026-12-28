@@ -31,6 +31,7 @@ use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered};
 use crate::formulas::{self, Drafts, TextWriter};
 use crate::html;
+use crate::overlays::{Lifts, Overlays};
 use crate::page::{NO_TRANSITIONS, guarded, lay_out, viewport};
 use crate::paint::{self, Ground, Painting, Scripted};
 use crate::reading::Reading;
@@ -118,6 +119,8 @@ pub struct Document {
     has_scrolled: bool,
     /// The areas that are open in the last drawing.
     areas: Areas,
+    /// The boxes that stay at their place in the window.
+    overlays: Overlays,
     /// Whether the user wants to see only the article.
     pub reads: bool,
     /// What the last drawing shows, and which parts of the page are in it if that is only the article.
@@ -168,6 +171,7 @@ impl Document {
             scroll: 0.0,
             has_scrolled: false,
             areas: Areas::default(),
+            overlays: Overlays::default(),
             reads: false,
             extent: Extent::Whole,
             excerpt: None,
@@ -375,7 +379,14 @@ impl Document {
                 drawing.borrow_mut().is_new = false;
             }
             let reading = page.reads.then(|| Reading::new(&mut page.doc)).flatten();
-            let mut unfolded = Unfolded::new(&mut page.doc, &page.frame_rows);
+            let lifts = if reading.is_some() {
+                page.overlays.forget();
+                Lifts::new()
+            } else {
+                page.find_overlays()
+            };
+            let mut unfolded = Unfolded::new(&mut page.doc, &page.frame_rows, lifts);
+            let back = page.overlays.put(&page.doc, &mut unfolded);
             let mut clickable = HashSet::new();
             if let Some(root) = page.doc.try_root_element() {
                 page.find_clickable(root, false, &mut clickable);
@@ -405,7 +416,13 @@ impl Document {
             } else {
                 unfolded.undo(&mut page.doc);
                 page.excerpt = None;
-                page.find_row(unfolded, painting.grid.height())
+                page.overlays.remember(&page.doc, &painting.rows);
+                let row = page.find_row(unfolded, painting.grid.height());
+                let row = row.or(back.map(|back| (back / CELL_H).round() as usize));
+                if let Some(row) = row {
+                    page.overlays.follow(&page.doc, row as f64 * CELL_H);
+                }
+                row
             };
             // Animations also start again when something was hidden for the drawing.
             while page.doc.pop_pending_event().is_some() {}
@@ -413,14 +430,45 @@ impl Document {
         })
     }
 
+    /// Finds the boxes that stay at their place in the window.
+    fn find_overlays(&mut self) -> Lifts {
+        let wanted = self.wanted_row();
+        // This is still a row of the article if that was shown until now.
+        let row = self.excerpt.as_ref().map_or(self.row, |_| wanted);
+        let [top, wanted] = [row, wanted].map(|row| row as f64 * CELL_H);
+        let moved = self.has_scrolled.then_some(wanted - top);
+        self.overlays.find(&self.doc, top, moved)
+    }
+
+    /// Notes that the user does something with an element.
+    pub fn note_use(&mut self, node: NodeId) {
+        let rect = self.rect_list(Id(node), |doc| {
+            doc.get_client_bounding_rect(node).into_iter().collect()
+        });
+        let used = rect.get(1).map(|place| (node, *place));
+        let top = self.row as f64 * CELL_H;
+        self.overlays.touch(&self.doc, top, used);
+    }
+
+    /// Which row of the last drawing is at the top of the screen when the page is scrolled as it is now.
+    fn wanted_row(&self) -> usize {
+        (self.areas.find(self.scroll) / CELL_H).round() as usize
+    }
+
     /// Which row of a new drawing scripts want at the top of the screen, if they have scrolled.
     fn find_row(&mut self, unfolded: Unfolded, rows: usize) -> Option<usize> {
         let window = f64::from(self.doc.viewport().window_size.1);
-        let areas = Areas::new(unfolded, rows as f64 * CELL_H, window);
+        let height = unfolded
+            .own_height
+            .map(|height| (height / CELL_H).ceil() * CELL_H);
+        let height = height.unwrap_or(rows as f64 * CELL_H);
+        let areas = Areas::new(unfolded, height, window);
         let last = std::mem::replace(&mut self.areas, areas);
         let has_scrolled = std::mem::take(&mut self.has_scrolled);
         if self.has_other_rows && !has_scrolled {
-            // The user has scrolled these in the article, and Ocelot finds the row for that.
+            // The user has scrolled these in the article, and Ocelot finds the row for that. Until then, this
+            // is about where it is.
+            self.row = self.wanted_row();
             return None;
         }
         let top = self.row as f64 * CELL_H;
@@ -453,6 +501,7 @@ impl Document {
             // The user has gone where scripts wanted, which they know.
             return None;
         }
+        self.overlays.leave(row as f64 * CELL_H);
         self.has_new_drawing |= self.has_hidden_drawing;
         self.lay_out();
         let before = self.scroll;
@@ -1104,6 +1153,7 @@ impl Document {
                 vec![area.x0, area.y0, area.width(), area.height()]
             });
         }
+        let rects = self.in_window(of);
         // Blitz also moves the box that scrolls, not only what is in it.
         let own = self.doc.get_node(id.0);
         let own = own.filter(|_| self.doc.inline_fragment_rects(id.0).is_none());
@@ -1111,13 +1161,23 @@ impl Document {
             let scroll = node.scroll_offset();
             Vec2::new(scroll.x, scroll.y)
         });
-        let rects = of(&self.doc).into_iter();
+        let rects = rects.into_iter();
         rects
-            .flat_map(|rect| {
-                let top = rect.y + own.y - self.scroll;
-                [rect.x + own.x, top, rect.width, rect.height]
-            })
+            .flat_map(|rect| [rect.x + own.x, rect.y + own.y, rect.width, rect.height])
             .collect()
+    }
+
+    /// Looks at the page while it is scrolled to where the user is. Only boxes that stay at their place in
+    /// the window do not move with it.
+    fn in_window<T>(&mut self, look: impl FnOnce(&BaseDocument) -> T) -> T {
+        let scroll = blitz_dom::Point {
+            x: 0.0,
+            y: self.scroll,
+        };
+        self.doc.set_viewport_scroll(scroll);
+        let seen = look(&self.doc);
+        self.doc.set_viewport_scroll(blitz_dom::Point::ZERO);
+        seen
     }
 
     /// Whether an element scrolls together with the whole page.
@@ -1774,7 +1834,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         inner_sizes = |it, id: Id| it.inner_sizes(id);
         at_point = |it, x: f64, y: f64| {
             it.lay_out();
-            let found = it.doc.element_from_point(x as f32, (y + it.scroll) as f32);
+            let found = it.in_window(|doc| doc.element_from_point(x as f32, y as f32));
             let mut found = std::iter::successors(found, |id| it.doc.get_node(*id)?.parent);
             Id::from(found.find(|id| it.is_seen(*id)))
         };
@@ -1785,11 +1845,17 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         box_scroll = |it, id: Id| it.box_scroll(id);
         scroll_box = |it, id: Id, x: f64, y: f64| it.scroll_box(id, x, y);
         scroller = |it, id: Id| Id::from(it.scroller(id));
+        stays_in_window = |it, id: Id| {
+            it.lay_out();
+            it.node(id).is_some_and(Node::is_viewport_anchored)
+        };
         scroll_to = |it, y: f64| {
             let end = it.height() - f64::from(it.doc.viewport().window_size.1);
             let y = y.min(end).max(0.0);
-            it.has_scrolled |= y != it.scroll;
-            it.scroll = y;
+            if y != it.scroll {
+                (it.has_scrolled, it.has_changed) = (true, true);
+                it.scroll = y;
+            }
         };
         image_size = |it, id: Id| {
             let (width, height) = match it.image(id)? {

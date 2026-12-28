@@ -19,7 +19,9 @@ use style::computed_values::{
     object_fit::T as ObjectFit, position::T as Position, visibility::T as Visibility,
 };
 use style::properties::ComputedValues;
-use style::values::computed::{Image, Overflow, TextDecorationLine, font::FontStyle};
+use style::values::computed::{
+    ClipRectOrAuto, Image, LengthOrAuto, Overflow, TextDecorationLine, font::FontStyle,
+};
 use style::values::specified::box_::{AlignmentBaseline, DisplayOutside};
 use style::values::specified::text::TextAlignKeyword;
 
@@ -30,11 +32,12 @@ use crate::forms::{self, Choice, Control, Entered};
 use crate::grid::{Grid, Id, Piece, Rgb, Shift, Style, blend};
 use crate::icons;
 use crate::media::{self, Media, is_media};
+use crate::overlays::Lifts;
 use crate::page::frames::FrameId;
 use crate::picture::{Look, Picture, Placement};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
-use crate::unfold::Unfolded;
+use crate::unfold::{Unfolded, place};
 use crate::vector;
 
 pub const WHITE: Rgb = [255; 3];
@@ -46,7 +49,7 @@ const LABEL_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// would be invisible without this.
 const FIELD_SHADE: f32 = 0.1;
 /// Links and buttons smaller than this, in pixels, are hidden on purpose.
-const SMALLEST_ICON: f64 = 4.0;
+pub const SMALLEST_ICON: f64 = 4.0;
 /// Keeps places in the middle of two cells, which are common, from going either way because of tiny
 /// errors in calculations. In pixels.
 const NUDGE: f64 = 0.01;
@@ -314,6 +317,8 @@ pub struct Start {
     #[serde(with = "crate::dom::id")]
     pub node: NodeId,
     pub row: usize,
+    /// Whether it is in a box that is drawn where the user is, see `overlays.rs`.
+    pub is_lifted: bool,
 }
 
 /// A text field or menu.
@@ -458,11 +463,14 @@ pub fn paint(
         anchored: FxHashSet::default(),
         rows: Vec::new(),
         is_label: false,
+        is_lifted: false,
         piece: Piece::default(),
         pieces: 0,
     };
     if let Some(root) = doc.try_root_element() {
-        let rows = (height(doc) / CELL_H).ceil().clamp(0.0, MAX_ROWS) as usize;
+        let rows = (drawn_height(doc, &unfolded.lifts) / CELL_H)
+            .ceil()
+            .clamp(0.0, MAX_ROWS) as usize;
         let color =
             canvas_color(doc, root).map_or(ground.color, |color| blend(color, ground.color));
         painter.grid = Grid::new(ground.cols, rows, color);
@@ -489,6 +497,19 @@ pub fn paint(
 /// How long a page is, in pixels.
 pub fn height(doc: &BaseDocument) -> f64 {
     measure(doc, |_, _| {})
+}
+
+/// The same for its drawing, where some boxes are further down than in the window.
+fn drawn_height(doc: &BaseDocument, lifts: &Lifts) -> f64 {
+    let mut end = height(doc);
+    if !lifts.is_empty() {
+        look_with(doc, lifts, &mut |_, sight| {
+            if let Sight::Thing(place) = sight {
+                end = end.max(place.y1);
+            }
+        });
+    }
+    end
 }
 
 /// How long a page is, in pixels. Shows where its elements are on the way.
@@ -524,15 +545,38 @@ pub enum Sight {
 
 /// Goes through what the user can see of a page, like [`Painter::element`] does.
 pub fn look(doc: &BaseDocument, see: &mut impl FnMut(&Node, Sight)) {
+    look_with(doc, &Lifts::new(), see);
+}
+
+/// The same for its drawing, where some boxes are further down than in the window.
+pub fn look_with(doc: &BaseDocument, lifts: &Lifts, see: &mut impl FnMut(&Node, Sight)) {
     if let Some(root) = doc.try_root_element() {
-        let width = doc.viewport().window_size.0.into();
-        let everything = Rect::new(0.0, 0.0, width, f64::MAX);
-        look_at(doc, root, Point::ZERO, everything, see);
+        look_at(doc, lifts, root, Point::ZERO, whole_page(doc), see);
     }
+}
+
+/// The same for a box that stays at its place in the window, also for what is above or below that.
+pub fn look_in(doc: &BaseDocument, node: &Node, see: &mut impl FnMut(&Node, Sight)) {
+    let around = node.containing_block().and_then(|id| doc.get_node(id));
+    let origin = around.map_or(Point::ZERO, |around| {
+        origin_inside(around, place(doc, around))
+    });
+    let everywhere = Rect {
+        y0: f64::MIN,
+        ..whole_page(doc)
+    };
+    look_at(doc, &Lifts::new(), node, origin, everywhere, see);
+}
+
+/// Everywhere that a page can have something to see.
+fn whole_page(doc: &BaseDocument) -> Rect {
+    let width = doc.viewport().window_size.0.into();
+    Rect::new(0.0, 0.0, width, f64::MAX)
 }
 
 fn look_at(
     doc: &BaseDocument,
+    lifts: &Lifts,
     node: &Node,
     origin: Point,
     clip: Rect,
@@ -562,11 +606,9 @@ fn look_at(
         }
     }
     let origin = origin_inside(node, place);
-    each_child(node, |id| {
-        if let Some(child) = doc.get_node(id) {
-            let origin = origin_of_child(doc, child, node, origin);
-            look_at(doc, child, origin, inside, see);
-        }
+    each_child(doc, node, |child| {
+        let origin = origin_of_child(doc, lifts, child, node, origin);
+        look_at(doc, lifts, child, origin, inside, see);
     });
 }
 
@@ -636,7 +678,12 @@ fn origin_inside(node: &Node, border_box: Rect) -> Point {
 }
 
 /// Goes through what belongs to the drawing of an element, from back to front.
-fn each_child(node: &Node, mut work: impl FnMut(NodeId)) {
+fn each_child<'a>(doc: &'a BaseDocument, node: &Node, mut work: impl FnMut(&'a Node)) {
+    let mut work = |id| {
+        if let Some(child) = doc.get_node(id).filter(|child| !is_faded(doc, child, node)) {
+            work(child);
+        }
+    };
     let stacking = node.stacking_context.as_deref();
     let below = stacking
         .into_iter()
@@ -655,9 +702,30 @@ fn each_child(node: &Node, mut work: impl FnMut(NodeId)) {
     }
 }
 
-/// Where the box starts that contains an element. The element belongs to the drawing of `painter`, but
-/// may be laid out inside of something that comes in between.
-fn origin_of_child(doc: &BaseDocument, node: &Node, painter: &Node, mut origin: Point) -> Point {
+/// Whether something between an element and the one that draws it is see-through. What the page has placed
+/// freely belongs to the box that it is placed in, which can be further out.
+fn is_faded(doc: &BaseDocument, node: &Node, painter: &Node) -> bool {
+    if node.oof_containing_block.get().is_none() {
+        return false;
+    }
+    let outer = |node: &Node| doc.get_node(node.layout_parent.get()?);
+    let around = std::iter::successors(outer(node), |node| outer(node));
+    around
+        .take_while(|between| between.id != painter.id)
+        .filter_map(Node::primary_styles)
+        .any(|style| style.get_effects().opacity == 0.0)
+}
+
+/// Where the box starts that contains an element, or where it would start if the element has a place in the
+/// window. The element belongs to the drawing of `painter`, but may be laid out inside of something that
+/// comes in between.
+fn origin_of_child(
+    doc: &BaseDocument,
+    lifts: &Lifts,
+    node: &Node,
+    painter: &Node,
+    mut origin: Point,
+) -> Point {
     let mut outer = node.containing_block();
     while let Some(between) = outer.filter(|id| *id != painter.id) {
         let Some(between) = doc.get_node(between) else {
@@ -667,7 +735,7 @@ fn origin_of_child(doc: &BaseDocument, node: &Node, painter: &Node, mut origin: 
         origin += Vec2::new(location.x.into(), location.y.into()) - Vec2::new(scroll.x, scroll.y);
         outer = between.containing_block();
     }
-    origin
+    origin + Vec2::new(0.0, lifts.get(&node.id).copied().unwrap_or(0.0))
 }
 
 /// The page background comes from the root element, or from the body if the root has none.
@@ -716,6 +784,8 @@ struct Painter<'a> {
     rows: Vec<Start>,
     /// Whether what is being drawn is a short text that the page has placed freely.
     is_label: bool,
+    /// Whether it is in a box that is drawn where the user is.
+    is_lifted: bool,
     /// What the text that is being drawn belongs to.
     piece: Piece,
     /// How many pieces of text there are.
@@ -1122,19 +1192,19 @@ impl<'a> Painter<'a> {
 
     /// Draws what belongs to the drawing of an element.
     fn children(&mut self, node: &Node, origin: Point, clip: Rect) {
-        each_child(node, |id| {
-            if let Some(child) = self.doc.get_node(id) {
-                let origin = origin_of_child(self.doc, child, node, origin);
-                self.child(child, origin, clip);
-            }
+        each_child(self.doc, node, |child| {
+            let lifts = &self.unfolded.lifts;
+            let origin = origin_of_child(self.doc, lifts, child, node, origin);
+            self.child(child, origin, clip);
         });
     }
 
     fn child(&mut self, node: &Node, origin: Point, clip: Rect) {
-        let around = self.is_label;
+        let around = (self.is_label, self.is_lifted);
         self.is_label = self.is_label(node);
+        self.is_lifted |= self.unfolded.lifts.contains_key(&node.id);
         self.element(node, origin, clip);
-        self.is_label = around;
+        (self.is_label, self.is_lifted) = around;
     }
 
     /// Whether an element is a short text that the page has placed freely, or part of one.
@@ -1675,7 +1745,14 @@ impl<'a> Painter<'a> {
         let mut current = Some(node);
         let row = usize::try_from(row).unwrap_or(0).min(self.grid.height());
         while let Some(node) = current.filter(|node| self.anchored.insert(node.id)) {
-            self.rows.push(Start { node: node.id, row });
+            self.rows.push(Start {
+                node: node.id,
+                row,
+                is_lifted: self.is_lifted,
+            });
+            // Who goes to a box that is on screen stays there, wherever it starts.
+            let lift = self.unfolded.lifts.get(&node.id);
+            let row = lift.map_or(row, |lift| cell_row(*lift) as usize);
             for name in [attr(node, "id"), attr(node, "name")].into_iter().flatten() {
                 self.anchors.entry(name.to_owned()).or_insert(row);
             }
@@ -2029,7 +2106,7 @@ fn cell_col(x: f64) -> i64 {
     ((x + NUDGE) / CELL_W).round() as i64
 }
 
-fn cell_row(y: f64) -> i64 {
+pub fn cell_row(y: f64) -> i64 {
     ((y + NUDGE) / CELL_H).round() as i64
 }
 
@@ -2048,6 +2125,12 @@ fn contains(clip: Rect, x: f64, y: f64) -> bool {
 
 fn srgb(color: &AbsoluteColor) -> [f32; 4] {
     *color.to_color_space(ColorSpace::Srgb).raw_components()
+}
+
+/// Whether an element has a background.
+pub fn has_color(node: &Node) -> bool {
+    node.primary_styles()
+        .is_some_and(|style| background_color(&style)[3] > 0.0)
 }
 
 fn background_color(style: &ComputedValues) -> [f32; 4] {
@@ -2072,14 +2155,29 @@ fn clip_overflow(style: &ComputedValues, border_box: Rect, clip: Rect) -> Rect {
     clip
 }
 
-/// Pages hide text meant only for screen readers by shrinking it to a pixel and clipping it.
+/// Pages hide text meant only for screen readers by shrinking it to a pixel and clipping it, or by showing
+/// an empty part of it.
 pub fn is_clipped_away(style: &ComputedValues, size: Size) -> bool {
     let positioned = matches!(
         style.get_box().position,
         Position::Absolute | Position::Fixed
     );
-    positioned
-        && size.width <= 1.0
+    let is_shrunk = size.width <= 1.0
         && size.height <= 1.0
-        && !matches!(style.get_box().overflow_x, Overflow::Visible)
+        && !matches!(style.get_box().overflow_x, Overflow::Visible);
+    positioned && (is_shrunk || shows_nothing(style, size))
+}
+
+/// Whether the part of a box that `clip` leaves is empty.
+fn shows_nothing(style: &ComputedValues, size: Size) -> bool {
+    let ClipRectOrAuto::Rect(part) = &style.get_effects().clip else {
+        return false;
+    };
+    let place = |edge: &LengthOrAuto, auto: f64| match edge {
+        LengthOrAuto::Auto => auto,
+        LengthOrAuto::LengthPercentage(length) => length.px().into(),
+    };
+    let width = place(&part.right, size.width) - place(&part.left, 0.0);
+    let height = place(&part.bottom, size.height) - place(&part.top, 0.0);
+    width <= 1.0 || height <= 1.0
 }

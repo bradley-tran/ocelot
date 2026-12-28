@@ -10,6 +10,7 @@
 
 use blitz_traits::node_id::NodeId;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::range::Range;
 use stylo_taffy::CopyStyleGetters;
 use thin_vec::ThinVec;
@@ -21,6 +22,7 @@ use style::properties::generated::longhands::position::computed_value::T as Posi
 use style::selector_parser::RestyleDamage;
 use style::values::computed::Float;
 use style::values::specified::box_::DisplayInside;
+use style_dom::ElementState;
 use taffy::{Point, Rect};
 
 /// Offset of the hoisted child `child_id` from the border box of its
@@ -65,6 +67,12 @@ pub fn hoisted_child_position(tree: &NodeTree, sc_root_id: NodeId, child_id: Nod
     }
     position
 }
+
+/// The z-index of a stacking context, and which one it is in the order of the page.
+type Layer = (i32, usize);
+
+/// Dialogs and popovers that are in front of everything.
+const ON_TOP: ElementState = ElementState::MODAL.union(ElementState::POPOVER_OPEN);
 
 /// A child with a z_index that is hoisted up to it's containing Stacking Context for paint purposes
 #[derive(Debug, Clone)]
@@ -297,7 +305,9 @@ impl BaseDocument {
             // and listed in tree order, directly after that child (CSS 2.1
             // Appendix E). Boxes whose layout-parent chain does not lead through
             // a layout child of this node come after all of them.
-            let mut hoisted_past_parent: Vec<(usize, NodeId)> = self.nodes[node_id]
+            // Changed for Ocelot: those in the same child also go by their layers.
+            let mut contexts = HashMap::new();
+            let mut hoisted_past_parent: Vec<(usize, Vec<Layer>, NodeId)> = self.nodes[node_id]
                 .hoisted_children
                 .borrow()
                 .iter()
@@ -312,10 +322,11 @@ impl BaseDocument {
                         .layout_child_containing(node_id, id)
                         .and_then(|anchor| children.iter().position(|&c| c == anchor))
                         .unwrap_or(children.len());
-                    (anchor, id)
+                    let layers = self.layers_past_parent(node_id, id, &mut contexts);
+                    (anchor, layers, id)
                 })
                 .collect();
-            hoisted_past_parent.sort_by_key(|&(anchor, _)| anchor);
+            hoisted_past_parent.sort();
             let mut next_hoisted = 0;
 
             let is_layer_root =
@@ -372,15 +383,25 @@ impl BaseDocument {
                     }
                 }
 
-                while let Some(&(anchor, hoisted_id)) = hoisted_past_parent.get(next_hoisted)
-                    && anchor == index
+                while let Some((anchor, layers, hoisted_id)) = hoisted_past_parent.get(next_hoisted)
+                    && *anchor == index
                 {
-                    self.attach_hoisted_past_parent(hoisted_id, is_flex_or_grid, &mut entries);
+                    self.attach_hoisted_past_parent(
+                        *hoisted_id,
+                        layers[0].0,
+                        is_flex_or_grid,
+                        &mut entries,
+                    );
                     next_hoisted += 1;
                 }
             }
-            for &(_, hoisted_id) in &hoisted_past_parent[next_hoisted..] {
-                self.attach_hoisted_past_parent(hoisted_id, is_flex_or_grid, &mut entries);
+            for (_, layers, hoisted_id) in &hoisted_past_parent[next_hoisted..] {
+                self.attach_hoisted_past_parent(
+                    *hoisted_id,
+                    layers[0].0,
+                    is_flex_or_grid,
+                    &mut entries,
+                );
             }
 
             self.scratch.keyed_children[keyed_base..].sort_by_key(|&(paint_order, _)| paint_order);
@@ -435,6 +456,7 @@ impl BaseDocument {
     fn attach_hoisted_past_parent(
         &mut self,
         child_id: NodeId,
+        z_index: i32,
         is_flex_or_grid: bool,
         entries: &mut ThinVec<HoistedPaintChild>,
     ) {
@@ -446,13 +468,51 @@ impl BaseDocument {
             },
         );
 
-        let z_index = self.nodes[child_id].z_index();
         if z_index != 0 {
             entries.push(HoistedPaintChild::new(child_id, z_index));
         } else {
             let paint_order = node_to_paint_order(&self.nodes[child_id], is_flex_or_grid);
             self.scratch.keyed_children.push((paint_order, child_id));
         }
+    }
+
+    /// Added for Ocelot: the layers that a box is in, starting with the outermost one. Those between it and
+    /// its containing block belong to other boxes, such as the shade that a dialog is in. The box is in front
+    /// of these, and only as far in front of the rest of the page as they are.
+    fn layers_past_parent(
+        &self,
+        containing_block: NodeId,
+        id: NodeId,
+        contexts: &mut HashMap<NodeId, usize>,
+    ) -> Vec<Layer> {
+        let mut layers = Vec::new();
+        let mut current = Some(id);
+        while let Some(node) = current
+            .filter(|id| *id != containing_block)
+            .and_then(|id| self.nodes.get(id))
+        {
+            current = node.layout_parent.get();
+            // These leave all layers around them.
+            let is_on_top = node.element_state().intersects(ON_TOP);
+            let around = current.and_then(|id| self.nodes.get(id)?.display_style());
+            let is_item = around.is_some_and(|display| {
+                matches!(
+                    display.inside(),
+                    DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
+                )
+            });
+            if node.id == id || node.is_stacking_context_root(is_item) {
+                // The first box that is in it says where it is on the page.
+                let next = contexts.len();
+                let place = *contexts.entry(node.id).or_insert(next);
+                layers.push((node.z_index(), place));
+            }
+            if is_on_top {
+                break;
+            }
+        }
+        layers.reverse();
+        layers
     }
 }
 

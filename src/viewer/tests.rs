@@ -172,6 +172,37 @@ fn links_within_the_page_scroll_and_can_be_undone() {
 }
 
 #[test]
+fn links_can_open_boxes_on_screen() {
+    let lines = "<p>line</p>".repeat(20);
+    let html = format!(
+        "<style>* {{ margin: 0 }} #it {{ display: none; position: fixed; top: 32px; left: 80px }} #it:target {{ display: block }}</style>
+        {lines}<a href=#it>open</a><div id=it>the box <a href=#none>close</a></div>{lines}"
+    );
+    let mut viewer = viewer();
+    show(&mut viewer, "https://a.test/box", &html);
+    press(&mut viewer, &"j".repeat(15));
+    let row = |viewer: &Viewer| {
+        let rows = cells(viewer)
+            .into_iter()
+            .map(|row| row.into_iter().collect::<String>());
+        rows.into_iter().position(|row| row.contains("the box"))
+    };
+    let go = |viewer: &mut Viewer, part: &str| {
+        viewer.open(Url::parse(&format!("https://a.test/box{part}")).unwrap());
+        (scroll(viewer), row(viewer))
+    };
+    assert_eq!((scroll(&viewer), row(&viewer)), (15, None));
+    assert_eq!(go(&mut viewer, "#it"), (15, Some(2)));
+    press(&mut viewer, "j");
+    assert_eq!((scroll(&viewer), row(&viewer)), (16, Some(1)));
+    assert_eq!(go(&mut viewer, "#none"), (16, None));
+    viewer.go(-1);
+    assert_eq!((scroll(&viewer), row(&viewer)), (16, Some(2)));
+    viewer.go(-1);
+    assert_eq!((scroll(&viewer), row(&viewer)), (15, None));
+}
+
+#[test]
 fn links_within_the_page_can_open_parts_of_it() {
     let html = "<style>*{margin:0} #menu, #end { display: none } :target { display: block !important }</style>
         <a href=#menu>open</a><p id=menu>Menu <a href=#none>close</a></p><p>Text</p><p id=end>End</p><a href=#other>nothing</a>";

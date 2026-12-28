@@ -577,7 +577,7 @@ const showElement = (el, place = "start") => {
     const box = wrap(id), top = box.getBoundingClientRect().top + box.clientTop;
     scrollBox(box, { top: box.scrollTop + distance(top, box.clientHeight) });
   }
-  scrollTo(g.scrollY + distance(0, g.innerHeight));
+  if (!host.stays_in_window(el[ID])) scrollTo(g.scrollY + distance(0, g.innerHeight));
 };
 
 // === What only pages ask the browser ===

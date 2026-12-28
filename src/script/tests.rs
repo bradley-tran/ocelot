@@ -25,6 +25,7 @@ mod containers;
 mod crypto;
 mod languages;
 mod order;
+mod overlays;
 mod packing;
 mod pictures;
 mod ports;

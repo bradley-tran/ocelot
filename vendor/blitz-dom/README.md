@@ -20,6 +20,9 @@ What is different from the original:
   order of the page. The original drew it over what the page puts on top of it, such as the labels of a
   map. Everything with a stacking context of its own counts as positioned there. In the original, the
   backgrounds of some buttons covered their labels.
+- A box that is placed in the window, or in another box further out, belongs to the layers (`z-index`) that it is in
+  on the page, see `layers_past_parent` in `src/layout/paint_tree.rs`. The original only looks at its own `z-index`,
+  and hid many dialogs behind the shade that they are in.
 - `ImageHandler::parse` in `src/net.rs` turns photos the way that the camera has noted. The original
   showed many photos from phones sideways.
 - `overflow_to_pass_on` in `src/resolve.rs` leaves out what a box cuts off when it works out how large the
@@ -148,7 +151,8 @@ copy with the same changes, unless it does this itself. These tests fail without
 `scripts_know_which_version_of_a_picture_is_shown`, `icon_fonts_do_not_show_the_names_of_icons`,
 `missing_pictures_have_their_description`, `descriptions_come_and_go_in_every_kind_of_box`,
 `content_appears_where_its_slot_is`, `content_moves_between_slots`, `articles_can_be_made_of_components`,
-`boxes_with_a_layer_are_above_others`, `texts_of_styles_can_be_anywhere_in_a_line`,
+`boxes_with_a_layer_are_above_others`, `boxes_are_in_front_of_what_they_are_in`,
+`texts_of_styles_can_be_anywhere_in_a_line`,
 `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
 `changed_containers_have_the_styles_of_new_ones`, the tests in `src/tests/containers.rs` and
 `src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, `src/script/tests/rules.rs`,

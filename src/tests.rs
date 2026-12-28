@@ -10,6 +10,7 @@ use crate::blocker::Blocker;
 use crate::dom::{around, inside};
 use crate::files::{self, Temp};
 use crate::grid::Grid;
+use crate::overlays::Lifts;
 use crate::page::{self, Page};
 use crate::paint::Action;
 use crate::storage::Sites;
@@ -20,6 +21,7 @@ mod containers;
 mod frames;
 mod media;
 mod order;
+mod overlays;
 mod pictures;
 mod scopes;
 mod selectors;
@@ -327,7 +329,11 @@ fn areas_stay_as_they_are_if_opening_them_would_not_help() {
     let html = app("", "<pre style='overflow: auto'>one\ntwo\n\n</pre>");
     let mut page = page::parse_still(&html.into(), 20, 40, None, None, "");
     page.resolve_at_time_origin();
-    assert!(Unfolded::new(&mut page, &FrameRows::new()).areas.is_empty());
+    assert!(
+        Unfolded::new(&mut page, &FrameRows::new(), Lifts::new())
+            .areas
+            .is_empty()
+    );
     for (css, body, expected) in [
         // Nobody could read what is in there.
         (

@@ -551,7 +551,7 @@ async fn complete(
         if page.is_finished() && !page.is_waiting() {
             if page.is_stale() {
                 let cols = page.painting.grid.cols;
-                page.begin_refit(cols, rows);
+                page.begin_refit(cols, rows, 0);
                 if page.awaits_refit() {
                     poll_fn(|cx| page.poll_refit(cx)).await;
                 }

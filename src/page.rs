@@ -52,6 +52,7 @@ use crate::icons;
 use crate::late;
 use crate::live::{self, Live, Scripts};
 use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time};
+use crate::overlays::{Lifts, Overlays};
 use crate::paint::{self, Field, Ground, Painting, Start};
 use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::reading::Reading;
@@ -304,6 +305,26 @@ mjx-container:has(> mjx-assistive-mml) > :not(mjx-assistive-mml),
 [data-mathml]:has(> .MJX_Assistive_MathML) > :not(.MJX_Assistive_MathML) {
     display: none !important;
 }
+/* Popovers stay at their place in the window. The style sheet of Blitz has this only for Firefox. */
+[popover] {
+    position: fixed;
+    inset: 0;
+    width: fit-content;
+    height: fit-content;
+    margin: auto;
+    border: solid;
+    padding: 0.25em;
+    overflow: auto;
+    background: Canvas;
+    color: CanvasText;
+}
+dialog:popover-open {
+    display: block;
+}
+/* These are in front of everything, wherever they are on the page. */
+dialog:modal, :popover-open {
+    z-index: 2147483647 !important;
+}
 /* Areas that scroll are as tall as all that is in them, and what is around them grows along. See
    `unfold.rs`. */
 [ocelot-full] {
@@ -543,6 +564,8 @@ struct Still {
 struct Fit {
     cols: usize,
     rows: usize,
+    /// The row at the top of the screen.
+    top: usize,
     is_article: bool,
     frame_rows: FrameRows,
 }
@@ -558,6 +581,8 @@ struct Redraw {
 
 struct Drawn {
     painting: Painting,
+    /// The row that should be at the top of the screen, if the user gets back to one.
+    back: Option<usize>,
     extent: Extent,
     /// How many resources had arrived.
     used: usize,
@@ -570,7 +595,10 @@ struct Sheet {
     fixes: Fixes,
     entered: Entered,
     places: Places,
+    /// Whether the page may look different now because of what the user has done.
+    is_touched: bool,
     unfolded: Unfolded,
+    overlays: Overlays,
     ground: Ground,
     /// Set if it only shows its article.
     reading: Option<Reading>,
@@ -592,7 +620,9 @@ impl Sheet {
             fixes: Fixes::new(has_pictures),
             entered: Entered::default(),
             places: Places::default(),
+            is_touched: false,
             unfolded: Unfolded::default(),
+            overlays: Overlays::default(),
             ground,
             reading: None,
             counts,
@@ -618,6 +648,7 @@ impl Sheet {
         let has_effect = self.doc.style_depends_on_state(changed);
         if has_effect {
             states::restyle(&mut self.doc);
+            self.is_touched = true;
         }
         has_effect
     }
@@ -631,10 +662,10 @@ impl Sheet {
         let controls = controls.collect();
         let has_scripts = nodes().any(|node| tag(node) == "script" && attr(node, "src").is_some());
         self.fixes.apply(doc);
-        self.unfolded = Unfolded::new(doc, &FrameRows::default());
+        let (painting, _) = self.unfold(&FrameRows::default(), 0);
         Opened {
             title,
-            painting: self.draw(),
+            painting,
             controls,
             has_scripts,
         }
@@ -642,6 +673,30 @@ impl Sheet {
 
     fn draw(&self) -> Painting {
         paint::paint(&self.doc, &self.entered, None, &self.unfolded, self.ground)
+    }
+
+    /// Opens the areas of the page and draws it. Takes the row at the top of the screen, and gives the one that
+    /// should be there afterwards if the user gets back to one.
+    fn unfold(&mut self, frames: &FrameRows, top: usize) -> (Painting, Option<usize>) {
+        let (doc, overlays) = (&mut self.doc, &mut self.overlays);
+        let is_touched = std::mem::take(&mut self.is_touched);
+        if self.reading.is_some() {
+            self.unfolded = Unfolded::new(doc, frames, Lifts::new());
+            return (self.draw(), None);
+        }
+        let top = top as f64 * CELL_H;
+        if is_touched {
+            overlays.touch(doc, top, None);
+        } else {
+            overlays.leave(top);
+        }
+        let lifts = overlays.find(doc, top, None);
+        self.unfolded = Unfolded::new(doc, frames, lifts);
+        let back = overlays.put(doc, &mut self.unfolded);
+        let painting = self.draw();
+        self.overlays.remember(&self.doc, &painting.rows);
+        let back = back.map(|back| (back / CELL_H).round() as usize);
+        (painting, back)
     }
 
     /// Lays the page out again.
@@ -661,9 +716,10 @@ impl Sheet {
         if fit.is_article {
             self.reading = Reading::new(doc);
         }
-        self.unfolded = Unfolded::new(doc, &fit.frame_rows);
+        let (painting, back) = self.unfold(&fit.frame_rows, fit.top);
         Drawn {
-            painting: self.draw(),
+            painting,
+            back,
             extent: match self.reading {
                 Some(_) => Extent::Article,
                 None if fit.is_article => Extent::NoArticle,
@@ -887,7 +943,7 @@ impl Page {
         self.starts_at = Some(row);
         if !self.is_live() {
             let (cols, rows) = self.size();
-            self.begin_refit(cols, rows);
+            self.begin_refit(cols, rows, 0);
         }
     }
 
@@ -919,18 +975,19 @@ impl Page {
     /// Takes the row at the top of the screen, and gives the row where the same content is now.
     /// Pages with scripts do this themselves when they get to it.
     pub fn refit(&mut self, cols: usize, rows: usize, top: usize) -> Result<usize, String> {
-        self.begin_refit(cols, rows);
+        self.begin_refit(cols, rows, top);
         self.show_refit(top, None).unwrap_or(Ok(top))
     }
 
     /// Starts to lay the page out again. It looks as before until [`Page::show_refit`].
-    pub fn begin_refit(&mut self, cols: usize, rows: usize) {
+    pub fn begin_refit(&mut self, cols: usize, rows: usize, top: usize) {
         let has_new_frames = self.renew_frames();
         match &mut self.source {
             Source::Still(_) => {
                 let fit = Fit {
                     cols,
                     rows,
+                    top,
                     is_article: self.wants_article,
                     frame_rows: self.frames.rows(),
                 };
@@ -1036,7 +1093,9 @@ impl Page {
                 picture.rows = fit.rows;
             }
             let is_start = drawn.extent.is_article() && self.starts_at.take() == Some(top);
-            if !is_start {
+            if let Some(back) = drawn.back {
+                top = back;
+            } else if !is_start {
                 top = self.follow_row(top, &drawn.painting, drawn.extent);
             }
             self.extent = drawn.extent;
@@ -1230,6 +1289,7 @@ impl Page {
                 sheet.entered.leave([control]);
                 sheet.settle();
                 states::restyle(&mut sheet.doc);
+                sheet.is_touched = true;
             };
             still.workshop.tell(toggle);
         }
@@ -1269,13 +1329,13 @@ impl Page {
 
     /// Finds the row in a new painting that shows what is in the given row now.
     fn follow_row(&self, row: usize, new: &Painting, extent: Extent) -> usize {
-        let new_rows = new.rows.iter().map(|start| (start.node, start.row));
-        let new_rows: HashMap<NodeId, usize> = new_rows.collect();
-        let moved = self
-            .painting
-            .rows
-            .iter()
-            .filter_map(|Start { node, row }| Some((*row, *new_rows.get(node)?)));
+        let new_rows = new.rows.iter().map(|start| (start.node, start));
+        let new_rows: HashMap<NodeId, &Start> = new_rows.collect();
+        // Boxes that open and close can go far, but what is behind them stays.
+        let moved = self.painting.rows.iter().filter_map(|old| {
+            let new = new_rows.get(&old.node)?;
+            (old.is_lifted == new.is_lifted).then_some((old.row, new.row))
+        });
         // The last element that starts at this row or above it.
         let (old, new_row) = moved
             .clone()

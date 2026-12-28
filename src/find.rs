@@ -66,8 +66,12 @@ impl PageText {
             let is_new_line = letters
                 .last()
                 .is_some_and(|last| last.row != shown.row as u32);
+            // A line or a color can be where a space was.
+            let is_after_gap = letters.last().is_some_and(|last| {
+                last.row == shown.row as u32 && last.col + u32::from(last.width) < shown.col as u32
+            });
             let is_space = shown.is_space();
-            if is_space || (is_new_line && !piece.goes_on) {
+            if is_space || is_after_gap || (is_new_line && !piece.goes_on) {
                 if letters.last().is_some_and(|last| last.c != ' ') {
                     letters.push(letter(' '));
                 }

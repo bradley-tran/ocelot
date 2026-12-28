@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use rustc_hash::FxHashSet;
+
 use super::{Grid, REST, Rgb, Row, Style, blend};
 
 /// A shorter line is a part of an icon, or what is left of one that something covers.
@@ -47,6 +49,8 @@ pub struct Frame {
     pub is_round: bool,
     /// The row that a line goes through the middle of.
     pub middle: Option<i64>,
+    /// Whether it is around a part of a text, rather than a box with a place of its own.
+    pub is_in_text: bool,
 }
 
 impl Frame {
@@ -108,6 +112,27 @@ impl Lines {
         }
         let Range { start, end } = along;
         tracks[at].insert(start, Part { end, frame, side });
+    }
+
+    /// Removes the lines above and below parts of texts, and says which of these had all of both.
+    fn take_in_text(&mut self) -> Vec<usize> {
+        let frames = &self.frames;
+        let mut seen: BTreeMap<usize, i64> = BTreeMap::new();
+        for track in &mut self.across {
+            track.retain(|start, part| {
+                let is_in_text = frames[part.frame].is_in_text;
+                if is_in_text {
+                    *seen.entry(part.frame).or_default() += (part.end - start) as i64;
+                }
+                !is_in_text
+            });
+        }
+        let is_whole = |(index, count): &(usize, i64)| {
+            let Frame { cols, .. } = &frames[*index];
+            frames[*index].is_closed() && *count == 2 * (cols.end - cols.start)
+        };
+        let whole = seen.into_iter().filter(is_whole);
+        whole.map(|(index, _)| index).collect()
     }
 }
 
@@ -219,7 +244,55 @@ impl Grid {
             track.retain(|_, part| !is_drawn[part.frame]);
         }
         self.draw_upright(&lines);
+        let in_text = lines.take_in_text();
         self.draw_across(&lines);
+        self.draw_in_text(&lines, in_text);
+    }
+
+    /// Draws the lines above and below parts of texts, if there is room for both. Only a few have it.
+    fn draw_in_text(&mut self, lines: &Lines, frames: Vec<usize>) {
+        let mut places = Vec::new();
+        for index in frames {
+            let Frame { cols, rows, .. } = &lines.frames[index];
+            let Some(above) = (rows.start as usize).checked_sub(1) else {
+                continue;
+            };
+            let (cols, below) = (cols.start as usize..cols.end as usize, rows.end as usize);
+            let is_free = |row: usize| {
+                let is_free = |col| self.rows[row].room(col) == Room::Free;
+                row < self.rows.len() && cols.clone().all(is_free)
+            };
+            if is_free(above) && is_free(below) {
+                places.push((above, cols.clone(), index, Edge::Bottom));
+                places.push((below, cols, index, Edge::Top));
+            }
+        }
+        places.sort_by_key(|(row, cols, ..)| (*row, cols.start));
+        // A cell has no room for two of them. Then neither gets it, so that things that belong together look alike.
+        let mut without = FxHashSet::default();
+        let mut last: Option<(usize, usize, usize)> = None;
+        for (row, cols, index, _) in &places {
+            if let Some((_, end, other)) = last.filter(|(on, ..)| on == row)
+                && end > cols.start
+            {
+                without.extend([other, *index]);
+                last = Some((*row, end.max(cols.end), *index));
+            } else {
+                last = Some((*row, cols.end, *index));
+            }
+        }
+        for (row, cols, index, edge) in places {
+            let (side, inside) = match edge {
+                Edge::Bottom => (TOP, row + 1),
+                _ => (BOTTOM, row - 1),
+            };
+            let line = lines.frames[index].sides[side].filter(|_| !without.contains(&index));
+            for (col, line) in cols.zip(line.into_iter().cycle()) {
+                let beyond = self.background(col as i64, inside as i64);
+                let (letter, is_turned) = letter_at(edge, line);
+                self.put_line(col, row, letter, is_turned, line.color, Some(beyond));
+            }
+        }
     }
 
     /// Draws the frames of boxes that have an empty cell on all sides, and says which ones these are.

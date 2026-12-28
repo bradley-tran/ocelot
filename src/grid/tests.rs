@@ -693,6 +693,7 @@ fn lines_are_nothing_to_read() {
         sides: [Some(line); 4],
         is_round: false,
         middle: None,
+        is_in_text: false,
     };
     grid.add_frame(frame, 0..6, 0..3);
     grid.draw_lines();

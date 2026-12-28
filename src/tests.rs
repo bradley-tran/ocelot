@@ -34,6 +34,7 @@ mod opacity;
 mod order;
 mod overlays;
 mod pictures;
+mod pieces;
 mod scopes;
 mod selectors;
 mod shadows;

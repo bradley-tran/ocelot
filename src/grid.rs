@@ -612,6 +612,19 @@ impl Grid {
         is_free
     }
 
+    /// Whether a cell only has a background, also if it is a space in a text.
+    pub fn is_space(&self, col: i64, row: i64) -> bool {
+        self.index(col, row).is_some_and(|(col, row)| {
+            let row = &self.rows[row];
+            row.letter(col) == ' ' && row.marks(col).is_empty()
+        })
+    }
+
+    /// Makes room for something else in spaces that belong to a text.
+    pub fn free_up(&mut self, cols: Range<i64>, row: i64) {
+        self.change(cols, row..row + 1, |look| look.piece = None);
+    }
+
     pub fn has_text(&self, col: i64, row: i64) -> bool {
         self.index(col, row)
             .is_some_and(|(col, row)| self.rows[row].is_text(col))

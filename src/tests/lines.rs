@@ -451,7 +451,9 @@ fn plain_dumps_have_no_lines() {
         has_backdrops: false,
         ..manner(20)
     };
-    let html = "one<hr>two<div style='border: 1px solid; padding: 16px'>text</div>";
+    let html = "one<hr>two<div style='border: 1px solid; padding: 16px'>text</div>
+        <i style='border: 1px solid; padding: 0 8px'>key</i> <b style='background: red; padding: 0 4px'>code</b>";
     let text = load_as(html, manner).painting.grid.to_text();
-    assert!(text.is_ascii(), "{text}");
+    let is_plain = |c: char| c.is_ascii() || c == '\u{a0}';
+    assert!(text.chars().all(is_plain), "{text}");
 }

@@ -131,6 +131,7 @@ impl Painter<'_> {
         let frame = Frame {
             is_round: radius.is_none_or(|radius| radius.px() >= 2.0),
             middle: (rows.is_empty()).then(|| middle_of(area.y0)).flatten(),
+            is_in_text: false,
             cols,
             rows,
             sides,
@@ -146,7 +147,7 @@ impl Painter<'_> {
     }
 
     /// Whether lines can be shown. The dump as plain text has none, and masks cut out too much of them.
-    fn can_have_lines(&self) -> bool {
+    pub(super) fn can_have_lines(&self) -> bool {
         self.ground.has_backdrops && self.groups.iter().all(|group| group.mask.is_none())
     }
 
@@ -228,6 +229,7 @@ impl Painter<'_> {
                 sides: [Some(line), None, None, None],
                 is_round: false,
                 middle: middle_of(place.y0 + height / 2.0),
+                is_in_text: false,
             },
             false => Frame {
                 cols: cols.start..cols.start,
@@ -235,13 +237,14 @@ impl Painter<'_> {
                 sides: [None, None, None, Some(line)],
                 is_round: false,
                 middle: None,
+                is_in_text: false,
             },
         };
         self.add_frame(frame, clip);
         true
     }
 
-    fn add_frame(&mut self, mut frame: Frame, clip: Rect) {
+    pub(super) fn add_frame(&mut self, mut frame: Frame, clip: Rect) {
         for line in frame.sides.iter_mut().flatten() {
             line.color[3] *= self.opacity;
         }
@@ -297,17 +300,27 @@ fn sides_of(style: &ComputedValues) -> [Option<Line>; 4] {
     ]
 }
 
+/// The lines around an element in a line of text, by its borders and shadows. Its text is always beside them.
+pub(super) fn sides_of_line(style: &ComputedValues) -> [Option<Line>; 4] {
+    let mut sides = sides_of(style);
+    for (side, shadow) in sides.iter_mut().zip(sides_of_shadows(style)) {
+        let is_seen = |line: &Line| line.color[3] > 0.0;
+        *side = side.filter(is_seen).or(shadow).map(|line| Line {
+            is_outside: false,
+            ..line
+        });
+    }
+    sides
+}
+
 /// Whether an element in a line has a border or a shadow only below its text, which looks like it is underlined.
 pub(super) fn is_underlined(style: &ComputedValues) -> bool {
     // The blocks around a line also give their decoration to it, but not their border.
     if !style.clone_display().is_inline_flow() {
         return false;
     }
-    let is_seen = |line: Line| line.color[3] > 0.0;
-    let has_only_bottom = |[top, right, bottom, left]: [Option<Line>; 4]| {
-        bottom.is_some_and(is_seen) && [top, right, left].iter().all(Option::is_none)
-    };
-    has_only_bottom(sides_of(style)) || has_only_bottom(sides_of_shadows(style))
+    let [top, right, bottom, left] = sides_of_line(style);
+    bottom.is_some() && [top, right, left].iter().all(Option::is_none)
 }
 
 /// The row that something is in the middle of, rather than at its top or bottom.

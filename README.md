@@ -550,6 +550,10 @@ Pages also make frames, lines and bands with `box-shadow`, and these are drawn t
 beyond a box, or at its edges, is filled with its color. A soft shadow is a faint line around its box, as a terminal
 has no smooth shades. A wide glow inside of a box is left out.
 
+Parts of a sentence such as keys, code and tags also have their frames and their color as far as it goes, down to half
+a cell. Their frame needs a free row above and below them, and otherwise only has its left and right side. One that
+goes over several rows is left out, but its color is not.
+
 A border can also consist of a picture or a gradient (`border-image`). It is drawn if it is at least half a cell thick
 on all sides that it has. Pages also use these to give a text a color that goes from one side of the window to the
 other. `--dump` only shows borders, lines and round corners with `--color`.

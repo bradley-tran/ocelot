@@ -49,12 +49,14 @@ mod lines;
 mod marks;
 mod masks;
 mod names;
+mod pieces;
 mod shadows;
 mod turned;
 
 use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, color_behind, letter_color};
 pub use backdrops::{has_mask, has_picture};
 use lines::is_underlined;
+use pieces::Bit;
 use turned::{clip_shape, flat_box, shift, upright_box};
 
 pub const WHITE: Rgb = [255; 3];
@@ -1551,10 +1553,23 @@ impl<'a> Painter<'a> {
         clip: Rect,
     ) {
         self.start_piece();
+        let mut bits = Vec::new();
         each_run(layout, text, |goes_on, run, clusters| {
             self.piece.goes_on = goes_on;
             self.run(run, clusters, origin, inline_root, clip);
+            let node = run.style().brush.id;
+            if node != inline_root {
+                let (left, top) = start_of(run, origin);
+                bits.push(Bit {
+                    node,
+                    row: cell_row(top),
+                    cols: cell_col(left)..cell_col(left + f64::from(run.advance())),
+                });
+            }
         });
+        if !bits.is_empty() {
+            self.pieces(&bits, layout, inline_root, clip);
+        }
     }
 
     /// Draws the texts of an element again that it has placed in front of the boxes in it, where one of those

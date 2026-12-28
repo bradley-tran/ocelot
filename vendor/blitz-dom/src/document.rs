@@ -430,6 +430,9 @@ pub struct BaseDocument {
     /// elements without re-fetching from the network.
     pub(crate) image_cache: HashMap<String, ImageData>,
 
+    /// Ocelot: the numbers and quotation marks that styles ask for
+    pub(crate) counted: crate::layout::counters::Counted,
+
     /// How much larger vector pictures are than they say
     #[cfg(feature = "svg")]
     pub(crate) svg_zoom: Option<fn(&crate::node::SvgImageData) -> f32>,
@@ -632,6 +635,7 @@ impl BaseDocument {
             has_changes: false,
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
+            counted: Default::default(),
             #[cfg(feature = "svg")]
             svg_zoom: config.svg_zoom,
             image_density: config.image_density,

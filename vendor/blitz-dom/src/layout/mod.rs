@@ -31,11 +31,14 @@ use taffy::{
 
 pub(crate) mod construct;
 pub(crate) mod content;
+pub(crate) mod counters;
 pub(crate) mod damage;
 pub(crate) mod inline;
 pub(crate) mod list;
 pub(crate) mod multicol;
+pub(crate) mod numbers;
 pub(crate) mod paint_tree;
+pub(crate) mod quotes;
 pub(crate) mod replaced;
 pub(crate) mod round;
 pub(crate) mod table;

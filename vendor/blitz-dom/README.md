@@ -74,8 +74,6 @@ What is different from the original:
   - `flush_pseudo_elements` in `src/layout/construct.rs` leaves `::before` and `::after` alone if they are the
     same. Their texts disappeared when something else changed. `flush_pseudos_of_contents` makes those of
     elements with `display: contents` in time.
-  - Items right in other items are counted once, and numbers in the text of an item follow the items before
-    it. These are in `src/layout/construct.rs` and `src/layout/list.rs`.
   - What is hidden is not laid out, see `dispatch_child_layout` in `src/layout/mod.rs`. The original crashed
     if it had been a part of a line.
 - `::before` and `::after` are also shown for elements inside of others in a line, such as an icon in a link.
@@ -144,7 +142,17 @@ What is different from the original:
   version.
 - `content: url()` shows pictures, see `src/layout/content.rs`. In `::before` and `::after`, they are boxes between the
   texts, and `clear_damage_and_dirty_flags` in `src/layout/damage.rs` also looks at them there. In other elements, a
-  picture replaces everything inside once it has arrived, and `shown_image` gives it. The original leaves them out.
+  picture replaces everything inside once it has arrived, and `shown_image` gives it. Everything
+  inside keeps its damage until it is shown again. The original leaves these pictures out.
+- Counters and quotation marks in `content` are shown, and the numbers of lists are one of these counters. `count` in
+  `src/layout/counters.rs` works them out for the whole page before boxes are made, and marks every element that shows
+  another one than before. `src/layout/numbers.rs` writes the numbers, also for `@counter-style`, and
+  `src/layout/quotes.rs` has the marks of each language. `set_marker` in `src/layout/list.rs` gives a list item its
+  number, or the `content` of its `::marker`. `start`, `reversed`, `value` and `type` are hints in
+  `src/stylo/presentational_hints.rs`. The original leaves counters and marks out, starts each list on its own, and
+  only writes decimals and letters.
+- With one font for everything, `vertical-align` does not move text, see `style` in
+  `src/text/parley/stylo_to_parley.rs`. A raised text would get a row of its own.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a new
@@ -174,7 +182,7 @@ copy with the same changes, unless it does this itself. These tests fail without
 `boxes_without_a_text_are_level_with_the_text_beside_them`, `pictures_are_level_with_other_boxes`,
 `pictures_are_level_with_the_text_around_those_without_a_size`,
 `pages_can_offer_several_versions_of_a_picture`, `scripts_can_insert_pictures_with_styles`, most of those in
-`src/tests/inserted.rs`,
+`src/tests/inserted.rs` and `src/tests/counters.rs`,
 `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
 `changed_containers_have_the_styles_of_new_ones`, the tests in `src/tests/containers.rs` and
 `src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, `src/script/tests/rules.rs`,

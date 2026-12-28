@@ -83,14 +83,16 @@ impl BaseDocument {
         }
 
         let mut damage_from_children = RestyleDamage::empty();
+        // Ocelot: what a picture stands for has no boxes. Its damage stays until it is shown again.
+        let is_hidden = self.nodes[node_id].is_picture_from_style();
         let children = std::mem::take(&mut self.nodes[node_id].children);
-        for child in children.iter() {
+        for child in children.iter().filter(|_| !is_hidden) {
             damage_from_children |= self.propagate_damage_flags(*child);
         }
-        if let Some(before_id) = self.nodes[node_id].before() {
+        if let Some(before_id) = self.nodes[node_id].before().filter(|_| !is_hidden) {
             damage_from_children |= self.propagate_damage_flags(before_id);
         }
-        if let Some(after_id) = self.nodes[node_id].after() {
+        if let Some(after_id) = self.nodes[node_id].after().filter(|_| !is_hidden) {
             damage_from_children |= self.propagate_damage_flags(after_id);
         }
 
@@ -316,6 +318,7 @@ impl BaseDocument {
         if !has_damage && !node.has_damaged_descendants() && !is_anonymous {
             return;
         }
+        let is_hidden = node.is_picture_from_style();
         let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
         let children = std::mem::take(&mut node.children);
         let (before, after) = (node.before(), node.after());
@@ -323,17 +326,17 @@ impl BaseDocument {
         for anon_id in anonymous_blocks.iter() {
             self.clear_damage_and_dirty_flags(*anon_id);
         }
-        for child in children.iter() {
+        for child in children.iter().filter(|_| !is_hidden) {
             // Ocelot: the pictures in `::before` and `::after` are only there. Everything else in an
             // anonymous box is also in an element.
             if !is_anonymous || self.nodes.get(*child).is_some_and(|child| child.is_anonymous()) {
                 self.clear_damage_and_dirty_flags(*child);
             }
         }
-        if let Some(before_id) = before {
+        if let Some(before_id) = before.filter(|_| !is_hidden) {
             self.clear_damage_and_dirty_flags(before_id);
         }
-        if let Some(after_id) = after {
+        if let Some(after_id) = after.filter(|_| !is_hidden) {
             self.clear_damage_and_dirty_flags(after_id);
         }
 
@@ -428,7 +431,18 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
             }
         }
 
-        new.is_pseudo_style() && old.get_counters().content != new.get_counters().content
+        // Ocelot: numbers further down can also be others then, see `BaseDocument::count`.
+        let (old_content, new_content) = (old.get_counters(), new.get_counters());
+        if old_content.counter_reset != new_content.counter_reset
+            || old_content.counter_increment != new_content.counter_increment
+            || old_content.counter_set != new_content.counter_set
+        {
+            return true;
+        }
+
+        new.is_pseudo_style()
+            && (old_content.content != new_content.content
+                || old.get_list().quotes != new.get_list().quotes)
     };
 
     let text_shaping_needs_recollect = || {

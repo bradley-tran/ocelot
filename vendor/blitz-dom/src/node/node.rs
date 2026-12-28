@@ -593,10 +593,8 @@ impl Node {
             DisplayOutside::Block => true,
             _ => {
                 // Ocelot: a picture from `content` hides what is in there.
-                let element = self.element_data();
-                let is_picture = element.is_some_and(|element| element.shown_content().is_some());
                 display.inside() == DisplayInside::Flow
-                    && !is_picture
+                    && !self.is_picture_from_style()
                     && self.any_child_is_or_contains_block()
             }
         }

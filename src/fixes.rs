@@ -340,10 +340,10 @@ enum Item {
         starts_word: bool,
         ends_word: bool,
     },
-    /// The start or end of an inline element, with its margin, border and padding on that side.
+    /// The start or end of an inline element, with its margin, border and padding on that side. A space can
+    /// go before or after some node there.
     Edge {
-        node: NodeId,
-        is_start: bool,
+        place: Option<(NodeId, bool)>,
         width: f64,
     },
     /// The edge of anything that is not inline text.
@@ -388,11 +388,7 @@ fn spaces(doc: &BaseDocument, fixes: &Fixes) -> HashMap<(NodeId, bool), String> 
         );
         let cells = ((gap / CELL_W).round() as usize).max((joins_words && gap >= 2.0).into());
         let edge = edges.iter().find_map(|item| match item {
-            Item::Edge {
-                node,
-                is_start,
-                width,
-            } if *width > 0.0 => Some((*node, *is_start)),
+            Item::Edge { place, width } if *width > 0.0 => *place,
             _ => None,
         });
         if let Some(place) = edge.filter(|_| cells > 0) {
@@ -457,13 +453,7 @@ fn collect_items(doc: &BaseDocument, fixes: &Fixes, node: &Node, items: &mut Vec
         return;
     }
     if let NodeData::Text(text) = &node.data {
-        let text = text.shown();
-        if !text.is_empty() {
-            items.push(Item::Text {
-                starts_word: text.starts_with(char::is_alphanumeric),
-                ends_word: text.ends_with(char::is_alphanumeric),
-            });
-        }
+        collect_text(text.shown(), items);
         return;
     }
     let edges = {
@@ -482,16 +472,74 @@ fn collect_items(doc: &BaseDocument, fixes: &Fixes, node: &Node, items: &mut Vec
         return;
     }
     let edge = |is_start, width| Item::Edge {
-        node: node.id,
-        is_start,
+        place: Some((node.id, is_start)),
         width,
     };
+    let is_inline = edges.is_some();
+    let own = |id: &&NodeId| !fixes.is_added(**id);
 
     items.push(edges.map_or(Item::Break, |(start, _)| edge(true, start)));
+    if let Some(before) = node.before().and_then(|id| doc.get_node(id)) {
+        let first = node.children.iter().find(own);
+        let places = [
+            is_inline.then_some((node.id, true)),
+            first.map(|id| (*id, true)),
+        ];
+        collect_pseudo(doc, before, places, items);
+    }
     for child in node.children.iter().filter_map(|id| doc.get_node(*id)) {
         collect_items(doc, fixes, child, items);
     }
+    if let Some(after) = node.after().and_then(|id| doc.get_node(id)) {
+        let last = node.children.iter().rfind(own);
+        let places = [
+            last.map(|id| (*id, false)),
+            is_inline.then_some((node.id, false)),
+        ];
+        collect_pseudo(doc, after, places, items);
+    }
     items.push(edges.map_or(Item::Break, |(_, end)| edge(false, end)));
+}
+
+fn collect_text(text: &str, items: &mut Vec<Item>) {
+    if !text.is_empty() {
+        items.push(Item::Text {
+            starts_word: text.starts_with(char::is_alphanumeric),
+            ends_word: text.ends_with(char::is_alphanumeric),
+        });
+    }
+}
+
+/// Looks at a `::before` or `::after`. Nothing can go right beside it, but there are places nearby.
+fn collect_pseudo(
+    doc: &BaseDocument,
+    pseudo: &Node,
+    places: [Option<(NodeId, bool)>; 2],
+    items: &mut Vec<Item>,
+) {
+    let texts = pseudo
+        .children
+        .iter()
+        .filter_map(|id| doc.get_node(*id)?.text_data());
+    let text = texts.map(|text| &*text.content).collect::<String>();
+    let Some(style) = pseudo.primary_styles().filter(|_| !text.trim().is_empty()) else {
+        return;
+    };
+    if !style.clone_display().is_inline_flow() {
+        items.push(Item::Break);
+        return;
+    }
+    let (start, end) = inline_edges(&style);
+    let [before, after] = places;
+    items.push(Item::Edge {
+        place: before,
+        width: start,
+    });
+    collect_text(&text, items);
+    items.push(Item::Edge {
+        place: after,
+        width: end,
+    });
 }
 
 /// Space an inline element adds on its left and right, in pixels.

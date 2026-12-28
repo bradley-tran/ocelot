@@ -25,7 +25,8 @@ What is different from the original:
   `zh-XX` in `zh-Hant-TW`, and `*` in texts without a language. Both are corrected in `extended_filtering`.
 - `get_lang` in `invalidation/element/element_wrapper.rs` finds the language that the elements around had before a
   script changed it. The original looks at the wrong element, so that styles do not change.
-- `stylesheets/rule_parser.rs` also reads `@page`, `@counter-style` and `@position-try`. They have no effect.
+- `stylesheets/rule_parser.rs` also reads `@page`, `@counter-style` and `@position-try`. Only the second one
+  has an effect, in Blitz.
 - `mask-composite` also has the names that only `-webkit-mask-composite` has in other browsers, such as `xor`. They are
   in `values/specified/svg.rs`.
 - `content` can also have a text that says what it means, such as `'•' / 'point'`. The original drops the whole rule.

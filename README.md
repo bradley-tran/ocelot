@@ -548,6 +548,11 @@ whole list that goes on there. Until its picture has arrived, a mask only hides 
 Pictures that a page adds before or after a text, or in the place of an element, with its styles (`content`) are drawn
 like all others. Until such a picture has arrived, you see what the element has in it.
 
+The same goes for the numbers and quotation marks that styles add, such as those of chapters, figures, lines of code
+and footnotes. Lists have the numbers and signs that the page asks for, in all systems that browsers know and in those
+that a page defines itself. Quotations get the marks of the language around them. The numbers that KaTeX gives to
+equations are missing, because Ocelot writes the equations itself.
+
 If a page has more than 200,000 cells with gradients and such pictures, the later ones only change from row to row.
 
 If a page offers a picture in several sizes, Ocelot loads the smallest one that has enough detail for your

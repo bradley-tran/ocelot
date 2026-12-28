@@ -124,7 +124,7 @@ impl BaseDocument {
 
             self.flush_content_pictures();
             // Propagate damage flags (from mutation and restyles) up and down the tree
-            self.propagate_damage_flags(root_node_id);
+            self.count(root_node_id);
             timer.record_time("damage");
 
             // Fix up tree for layout (insert anonymous blocks as necessary, etc)

@@ -646,6 +646,54 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
         }
     }
 
+    // Ocelot: how lists are numbered.
+    // https://html.spec.whatwg.org/multipage/rendering.html#lists
+    if elem.name.ns == ns!(html) && matches_tag!(tag, "ol" | "ul" | "li") {
+        use crate::layout::counters::first_number;
+        use style::counter_style::CounterStyle;
+        use style::values::CustomIdent;
+        use style::values::generics::counters::CounterPair;
+        use style::values::specified::{CounterReset, CounterSet, Integer, ListStyleType};
+
+        let pair = |value: i32, is_reversed: bool| CounterPair {
+            name: CustomIdent(Atom::from("list-item")),
+            value: Integer::new(value),
+            is_reversed,
+        };
+        if *tag == local_name!("ol")
+            && let Some((number, is_reversed)) = first_number(elem)
+        {
+            let reset = CounterReset::new(vec![pair(number, is_reversed)]);
+            hints.push(PropertyDeclaration::CounterReset(reset));
+        }
+        let own = elem.attr(local_name!("value")).filter(|_| *tag == local_name!("li"));
+        if let Some(number) = own.and_then(|value| style::servo::attr::parse_integer(value.chars()).ok()) {
+            let set = CounterSet::new(vec![pair(number, false)]);
+            hints.push(PropertyDeclaration::CounterSet(set));
+        }
+        let kind = elem.attr(local_name!("type")).unwrap_or_default();
+        let numbers = match kind {
+            "1" => Some("decimal"),
+            "a" => Some("lower-alpha"),
+            "A" => Some("upper-alpha"),
+            "i" => Some("lower-roman"),
+            "I" => Some("upper-roman"),
+            _ => None,
+        };
+        let mut signs = ["disc", "circle", "square"].into_iter();
+        let sign = signs.find(|sign| kind.eq_ignore_ascii_case(sign));
+        let name = numbers.filter(|_| *tag != local_name!("ul"));
+        let name = name.or(sign.filter(|_| *tag != local_name!("ol")));
+        let kind = match name {
+            Some(name) => Some(CounterStyle::Name(CustomIdent(Atom::from(name)))),
+            None if kind.eq_ignore_ascii_case("none") && *tag != local_name!("ol") => Some(CounterStyle::None),
+            None => None,
+        };
+        if let Some(kind) = kind {
+            hints.push(PropertyDeclaration::ListStyleType(ListStyleType(kind)));
+        }
+    }
+
     if let Some(lang) = lang {
         hints.push(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
     }

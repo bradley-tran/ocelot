@@ -523,7 +523,12 @@ pub(crate) fn style(
         stylo::LineHeight::Number(num) => parley::LineHeight::FontSizeRelative(num.0),
         stylo::LineHeight::Length(value) => parley::LineHeight::Absolute(value.0.px()),
     };
-    let vertical_align = self::vertical_align(style);
+    // Ocelot: in the cells of a terminal, text cannot be a bit higher than the text beside it. It would get a
+    // row of its own.
+    let vertical_align = match crate::text::only_font() {
+        Some(_) => parley::VerticalAlign::default(),
+        None => self::vertical_align(style),
+    };
 
     let letter_spacing = itext_styles
         .letter_spacing

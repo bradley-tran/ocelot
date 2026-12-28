@@ -10,6 +10,7 @@ use style::servo_arc::Arc as ServoArc;
 use style::stylist::Stylist;
 use style::url::ComputedUrl;
 use style::values::computed::{Content, ContentItem, Image};
+use style::values::specified::box_::DisplayInside;
 use url::Url;
 
 use super::damage::ALL_DAMAGE;
@@ -55,8 +56,8 @@ fn source_of(image: &Image) -> Option<(ServoArc<Url>, f32)> {
     }
 }
 
-/// What an element shows because of its `content`. Counters and quotes are not known, and left out.
-pub(crate) fn parts(style: &ComputedValues) -> Vec<Part> {
+/// What an element shows because of its `content`, with a text for each counter and quotation mark in it.
+pub(crate) fn parts(style: &ComputedValues, counted: &[String]) -> Vec<Part> {
     let Content::Items(content) = &style.get_counters().content else {
         return Vec::new();
     };
@@ -68,6 +69,7 @@ pub(crate) fn parts(style: &ComputedValues) -> Vec<Part> {
     let description = words.collect::<String>();
     let mut description = Some(description.into_boxed_str()).filter(|text| !text.is_empty());
     let mut parts = Vec::new();
+    let mut counted = counted.iter();
     for item in items {
         match item {
             ContentItem::String(text) => parts.push(Part::Text(text.to_string())),
@@ -82,7 +84,15 @@ pub(crate) fn parts(style: &ComputedValues) -> Vec<Part> {
                     })
                 }));
             }
-            _ => {}
+            ContentItem::Counter(..)
+            | ContentItem::Counters(..)
+            | ContentItem::OpenQuote
+            | ContentItem::CloseQuote
+            | ContentItem::NoOpenQuote
+            | ContentItem::NoCloseQuote => {
+                let text = counted.next().filter(|text| !text.is_empty());
+                parts.extend(text.map(|text| Part::Text(text.clone())));
+            }
         }
     }
     parts
@@ -116,10 +126,20 @@ fn replacement(node: &Node, style: &ComputedValues) -> Option<Wanted> {
             | "object"
             | "embed"
     );
-    if !is_one || has_use || style.get_box().display.is_none() {
+    // Tables are made with the cells in these, which no picture can take the place of.
+    let is_part_of_table = matches!(
+        style.get_box().display.inside(),
+        DisplayInside::TableRow
+            | DisplayInside::TableRowGroup
+            | DisplayInside::TableHeaderGroup
+            | DisplayInside::TableFooterGroup
+            | DisplayInside::TableColumn
+            | DisplayInside::TableColumnGroup
+    );
+    if !is_one || has_use || is_part_of_table || style.get_box().display.is_none() {
         return None;
     }
-    parts(style).into_iter().find_map(|part| match part {
+    parts(style, &[]).into_iter().find_map(|part| match part {
         Part::Picture(wanted) => Some(wanted),
         Part::Text(_) => None,
     })
@@ -214,9 +234,15 @@ impl BaseDocument {
         children.filter_map(part).collect()
     }
 
-    /// Makes what a `::before` or `::after` shows, unless it is there already. Says whether something changed.
-    pub(crate) fn update_pseudo_content(&mut self, id: NodeId, style: &ComputedValues) -> bool {
-        let wanted = parts(style);
+    /// Makes what a `::before` or `::after` of an element shows, unless it is there already. Says whether
+    /// something changed.
+    pub(crate) fn update_pseudo_content(
+        &mut self,
+        id: NodeId,
+        style: &ComputedValues,
+        (element, pseudo): (NodeId, usize),
+    ) -> bool {
+        let wanted = parts(style, self.counted.texts(element, pseudo));
         if self.current_parts(id) == wanted {
             return false;
         }
@@ -252,6 +278,14 @@ impl BaseDocument {
         node.layout_parent.set(Some(parent));
         self.set_content_picture(id, Some(wanted));
         id
+    }
+}
+
+impl Node {
+    /// Whether a picture from `content` takes the place of all that is in this element.
+    pub(crate) fn is_picture_from_style(&self) -> bool {
+        let element = self.data.downcast_element();
+        element.is_some_and(|element| element.shown_content().is_some())
     }
 }
 

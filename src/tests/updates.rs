@@ -10,9 +10,9 @@ use crate::page::viewport;
 use crate::paint;
 use crate::slots::{SHADOW, Slots};
 
-const TAGS: [&str; 14] = [
-    "div", "div", "div", "section", "p", "span", "b", "ul", "table", "table", "button", "input",
-    "textarea", "hr",
+const TAGS: [&str; 15] = [
+    "div", "div", "div", "section", "p", "span", "b", "ul", "ol", "table", "table", "button",
+    "input", "textarea", "hr",
 ];
 
 /// The elements that can be in another one, so that there are whole tables and lists.
@@ -21,14 +21,14 @@ fn tag_inside(parent: &str, number: usize) -> &'static str {
         "table" => ["tr", "tr", "tr", "caption", "tbody"][number % 5],
         "tbody" => "tr",
         "tr" => ["td", "td", "th"][number % 3],
-        "ul" => "li",
+        "ul" | "ol" => "li",
         "p" | "span" | "b" | "button" => ["span", "b"][number % 2],
         _ => TAGS[number % TAGS.len()],
     }
 }
 
 /// Everything that has a meaning for boxes and texts, except what the stylesheet of all pages fixes.
-const STYLES: [(&str, &[&str]); 51] = [
+const STYLES: [(&str, &[&str]); 55] = [
     (
         "display",
         &[
@@ -104,7 +104,17 @@ const STYLES: [(&str, &[&str]); 51] = [
     ("box-sizing", &["content-box", "border-box"]),
     ("visibility", &["visible", "hidden"]),
     ("columns", &["auto", "2"]),
-    ("list-style-type", &["disc", "decimal", "none"]),
+    (
+        "list-style-type",
+        &["disc", "decimal", "none", "lower-roman", "'- '"],
+    ),
+    ("counter-reset", &["none", "n", "n 4", "list-item 2"]),
+    (
+        "counter-increment",
+        &["none", "n", "n -2", "list-item 0", "list-item 2 n"],
+    ),
+    ("counter-set", &["none", "n 7", "list-item 7"]),
+    ("quotes", &["auto", "none", "'<' '>' '(' ')'"]),
     ("list-style-position", &["inside", "outside"]),
     ("aspect-ratio", &["auto", "2"]),
     ("table-layout", &["auto", "fixed"]),
@@ -123,10 +133,26 @@ const RULES: &str = "body { margin: 0 }
     .g::before { content: 'g' url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='32'/>\") }
     .a.g::before { content: url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='32'/>\") }
     .c.g::before { visibility: hidden }
-    .f > .g::after { content: url(gone.svg) / 'gone'; float: right }";
+    .f > .g::after { content: url(gone.svg) / 'gone'; float: right }
+    .h { counter-increment: n } .h::before { content: counters(n, '.') ' ' }
+    .i::before { content: open-quote; counter-increment: n } .i::after { content: close-quote counter(n, upper-roman) }
+    .h.i::before { display: block }
+    .h > .i { counter-reset: n } .i > li::marker { content: counter(list-item) ') ' counter(n) ' ' }";
 
-const CLASSES: [&str; 14] = [
-    "a", "b", "c", "d", "e", "a b", "b d", "a e", "c d", "f", "g", "a g", "c g", "",
+const CLASSES: [&str; 18] = [
+    "a", "b", "c", "d", "e", "a b", "b d", "a e", "c d", "f", "g", "a g", "c g", "h", "h", "i",
+    "h i", "",
+];
+
+/// What decides about numbers and quotation marks.
+const ATTRIBUTES: [(&str, &str); 7] = [
+    ("value", "5"),
+    ("value", ""),
+    ("start", "-1"),
+    ("start", "9"),
+    ("reversed", ""),
+    ("type", "a"),
+    ("lang", "de"),
 ];
 
 const WORDS: [&str; 8] = [
@@ -165,7 +191,7 @@ enum Change {
     Move(usize, usize),
     Insert(usize, &'static str, usize, &'static str),
     Width(usize),
-    /// Gives an element a name for a slot, or a slot a name.
+    /// Gives an element an attribute, such as a name for a slot or a number.
     Place(usize, &'static str, &'static str),
 }
 
@@ -234,6 +260,10 @@ fn random_case(seed: usize, has_components: bool) -> Case {
             }
             4 => Width([20, 30, 40, 60][random(4)]),
             5 | 6 => Class(random(count), CLASSES[random(CLASSES.len())]),
+            7 => {
+                let (name, value) = ATTRIBUTES[random(ATTRIBUTES.len())];
+                Place(random(count), name, value)
+            }
             _ => {
                 let (name, values) = STYLES[random(STYLES.len())];
                 Style(random(count), name, values[random(values.len())])
@@ -480,7 +510,24 @@ fn difference(html: &str, changes: &[Change]) -> Option<String> {
 }
 
 /// Pages that looked wrong after these changes once.
-const FOUND: [(&str, &[Change]); 19] = [
+const FOUND: [(&str, &[Change]); 23] = [
+    // What a picture hides can change until it is shown again.
+    (
+        "<ol id=e0 class=f></ol><div id=e1><div id=e3>margaywildcats</div></div>",
+        &[Move(3, 0), Class(3, "c d"), Move(3, 1)],
+    ),
+    (
+        "<ul id=e0 class=f><li><hr><div class='a g'></div></ul>",
+        &[Class(0, "g")],
+    ),
+    (
+        "<b id=e0 style='transform: translateX(16px)'><b><b style='display: flex'><span id=e7 class=e></span></b></b></b>",
+        &[Class(0, "f"), Remove(7)],
+    ),
+    (
+        "<table><tr id=e3><td class='c d'>margay</table>",
+        &[Class(3, "f")],
+    ),
     // Lines that were beside a box have more room when it is gone.
     (
         "<ul id=e0></ul><section>two three</section>",

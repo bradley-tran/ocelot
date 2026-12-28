@@ -31,7 +31,7 @@ use crate::{
 };
 
 use super::{
-    damage::ALL_DAMAGE, list::collect_list_item_children, replaced::is_inline_box_element,
+    damage::ALL_DAMAGE, list::set_marker, replaced::is_inline_box_element,
     table::build_table_context,
 };
 
@@ -450,9 +450,12 @@ fn collect_layout_children_with_wrap(
         element_data.take_inline_layout();
     }
 
+    set_marker(doc, container_node_id);
+
     // Ocelot: a picture from `content` takes the place of everything inside.
-    let element = doc.nodes[container_node_id].data.downcast_element();
-    if element.is_some_and(|element| element.shown_content().is_some()) {
+    if doc.nodes[container_node_id].is_picture_from_style() {
+        // Nothing in there has a place any more.
+        doc.clear_subtree_hoisted_children(container_node_id);
         return;
     }
 
@@ -518,22 +521,6 @@ fn collect_layout_children_with_wrap(
                 }
             };
             return;
-        }
-
-        //Only ol tags have start and reversed attributes
-        let (mut index, reversed) = if tag_name == "ol" {
-            (
-                el.attr_parsed(local_name!("start"))
-                    .map(|start: usize| start - 1)
-                    .unwrap_or(0),
-                el.attr_parsed(local_name!("reversed")).unwrap_or(false),
-            )
-        } else {
-            (0, false)
-        };
-        // Ocelot: items right inside others have got their numbers with these.
-        if el.list_item_data.is_none() {
-            collect_list_item_children(doc, &mut index, reversed, container_node_id);
         }
     }
 
@@ -820,7 +807,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                     .insert(NodeFlags::IS_IN_DOCUMENT);
             }
 
-            doc.update_pseudo_content(new_node_id, pe_style);
+            doc.update_pseudo_content(new_node_id, pe_style, (node_id, idx));
 
             doc.nodes[new_node_id].record_out_of_flow(pe_style);
             let mut element_data = StyloElementData::default();
@@ -847,7 +834,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
             // the style-pointer comparison below, as the pseudo-element's style may
             // already have been updated by `sync_pseudo_element_styles` during the
             // style traversal without the content having been updated.
-            let has_changed = doc.update_pseudo_content(pe_node_id, &pe_style);
+            let has_changed = doc.update_pseudo_content(pe_node_id, &pe_style, (node_id, idx));
             if has_changed {
                 doc.nodes[node_id].insert_damage(ALL_DAMAGE);
             }

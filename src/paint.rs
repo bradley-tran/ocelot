@@ -4,7 +4,7 @@
 //! end up in the right order.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 
 use blitz_dom::node::{
     ImageData, ListItemLayoutPosition, Marker, SpecialElementData, SvgImageData, TextBrush,
@@ -30,6 +30,7 @@ use crate::colors::{is_readable, plain_on, readable};
 use crate::corners::Corners;
 use crate::dom::{attr, is_described, is_frame, is_picture, shown_around, tag};
 use crate::drawing::{self, Drawings, Placed, Spot, scale_in};
+use crate::filters::{Filter, opacity_of};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::grid::{Grid, Id, Mask, Piece, Rgb, Shift, Style, blend};
 use crate::media::{self, Media, is_media};
@@ -499,6 +500,7 @@ pub fn paint(
         is_label: false,
         is_lifted: false,
         turn: None,
+        filter: Filter::default(),
         opacity: 1.0,
         groups: Vec::new(),
         shell: None,
@@ -625,7 +627,7 @@ fn look_at(
     };
     let place = upright_box(doc, node, origin);
     if style.clone_display().outside() == DisplayOutside::None
-        || style.get_effects().opacity == 0.0
+        || opacity_of(&style) == 0.0
         || is_clipped_away(&style, place.size())
     {
         return;
@@ -785,7 +787,7 @@ fn is_faded(doc: &BaseDocument, node: &Node, painter: &Node) -> bool {
     around
         .take_while(|between| between.id != painter.id)
         .filter_map(Node::primary_styles)
-        .any(|style| style.get_effects().opacity == 0.0)
+        .any(|style| opacity_of(&style) == 0.0)
 }
 
 /// Whether the layout has added a box for what is between others. What pages add with `::before` and `::after`
@@ -800,15 +802,31 @@ fn is_added(doc: &BaseDocument, node: &Node) -> bool {
 /// How much one can see of what is between an element and the one that draws it. The elements in a line are not
 /// drawn on their own.
 fn opacity_between(doc: &BaseDocument, node: &Node, painter: &Node) -> f32 {
-    let outer = |node: &&Node| doc.get_node(node.layout_parent.get()?);
+    let styles = styles_between(doc, node, painter);
+    styles.map(|style| opacity_of(&style)).product()
+}
+
+/// The styles of the elements between two others, from the inner one.
+fn styles_between<'a>(
+    doc: &'a BaseDocument,
+    node: &'a Node,
+    painter: &'a Node,
+) -> impl Iterator<Item = impl Deref<Target = style::servo_arc::Arc<ComputedValues>>> {
+    let outer = |node: &&'a Node| doc.get_node(node.layout_parent.get()?);
     let mut painters = std::iter::successors(Some(painter), outer);
-    let Some(painter) = painters.find(|node| !is_added(doc, node)) else {
-        return 1.0;
-    };
-    let between = shown_around(doc, node.id).take_while(|between| between.id != painter.id);
+    let painter = painters.find(|node| !is_added(doc, node));
+    let between = painter.into_iter().flat_map(move |painter| {
+        shown_around(doc, node.id).take_while(move |between| between.id != painter.id)
+    });
     let styles = between.filter_map(Node::primary_styles);
-    let styles = styles.filter(|style| !style.clone_display().is_contents());
-    styles.map(|style| style.get_effects().opacity).product()
+    styles.filter(|style| !style.clone_display().is_contents())
+}
+
+/// What the elements between another one and the one that draws it do to its colors, with all around them.
+fn filter_between(doc: &BaseDocument, node: &Node, painter: &Node, around: &Filter) -> Filter {
+    let styles: Vec<_> = styles_between(doc, node, painter).collect();
+    let outer_first = styles.iter().rev();
+    outer_first.fold(around.clone(), |filter, style| filter.within(style))
 }
 
 /// Whether an element is a part of a line of text.
@@ -892,6 +910,8 @@ struct Painter<'a> {
     turn: Option<Affine>,
     /// How much can be seen of what is being drawn.
     opacity: f32,
+    /// What the elements that it is in do to its colors.
+    filter: Filter,
     /// The see-through elements that it is in, from the outermost one.
     groups: Vec<Group>,
     /// The control or the box with a gradient that is around it.
@@ -937,7 +957,7 @@ impl<'a> Painter<'a> {
         }
         let hidden_input = tag(node) == "input" && attr(node, "type") == Some("hidden");
         let is_box = matches!(Control::of(node), Some(Control::Check | Control::Radio));
-        let is_transparent = style.get_effects().opacity == 0.0;
+        let is_transparent = opacity_of(&style) == 0.0;
         if style.clone_display().outside() == DisplayOutside::None
             || (is_transparent && !is_box)
             || hidden_input
@@ -969,7 +989,7 @@ impl<'a> Painter<'a> {
             Some((area, shape)) => (clip.intersect(area), shape),
             None => (clip, None),
         };
-        let opacity = style.get_effects().opacity;
+        let opacity = opacity_of(&style);
         let is_in_line = is_in_line(self.doc, node);
         let is_masked = visible && has_mask(&style);
         let mask = match is_masked {
@@ -1003,6 +1023,7 @@ impl<'a> Painter<'a> {
             } else {
                 Cover::All
             };
+            self.filter = self.filter.within(&style);
             self.start_group(opacity, mask);
             self.start_cut(shape);
             corners = match self.turn {
@@ -1031,6 +1052,7 @@ impl<'a> Painter<'a> {
             if is_in_line {
                 self.line_around(node, Rect::ZERO, clip);
             }
+            self.filter = self.filter.within(&style);
             self.start_group(opacity, None);
             self.start_cut(shape);
         }
@@ -1398,14 +1420,17 @@ impl<'a> Painter<'a> {
             return;
         }
         let around = (self.is_label, self.is_lifted, self.shell, self.turn);
+        let filter = self.filter.clone();
         let groups = self.groups.len();
         self.is_label = self.is_label(node);
         self.is_lifted |= self.unfolded.lifts.of(node.id).is_some();
         if !is_in_line(self.doc, node) {
+            self.filter = filter_between(self.doc, node, painter, &filter);
             self.start_group(opacity, None);
         }
         self.element(node, origin, clip);
         self.end_groups(groups);
+        self.filter = filter;
         (self.is_label, self.is_lifted, self.shell, self.turn) = around;
     }
 
@@ -1641,7 +1666,7 @@ impl<'a> Painter<'a> {
 
         let line = self.doc.get_node(inline_root);
         let is_part = node_id != inline_root;
-        let opacity = computed.get_effects().opacity;
+        let opacity = opacity_of(&computed);
         if is_part
             && (opacity == 0.0
                 || line.is_some_and(|line| opacity_between(self.doc, node, line) == 0.0))
@@ -1654,9 +1679,11 @@ impl<'a> Painter<'a> {
         self.draw_markers(0, row);
 
         let groups = self.groups.len();
+        let filter = self.filter.clone();
         if is_part {
             let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
             self.line_around(node, area, clip);
+            self.filter = self.filter.within(&computed);
             self.start_group(opacity, None);
             self.backdrop(node, &computed, Edges::plain(area), clip, Cover::All);
         }
@@ -1685,6 +1712,8 @@ impl<'a> Painter<'a> {
             // It can be see-through only in browsers that would show a background in it.
             color = srgb(&computed.clone_color());
         }
+        // What the page has in mind, and what that looks like in the end.
+        let (plain, color) = (color, self.filter.color(color));
         let is_description = is_described(node);
         // Such as a second copy of a label.
         let is_over_text = color[3] == 0.0
@@ -1701,12 +1730,12 @@ impl<'a> Painter<'a> {
                 .and_then(|id| self.inks.get(&id))
                 .or(own_ink.as_ref());
             if let Some(ink) = ink {
-                style.fg = ink.at(col, row, under);
+                style.fg = self.filter.rgb(ink.at(col, row, under));
             } else if below.replace((behind, under)) != Some((behind, under)) {
                 style.fg = blend(color, under);
                 if !behind.is_picture()
                     && !is_readable(style.fg, under)
-                    && (is_description || self.is_meant_to_be_seen(node, color))
+                    && (is_description || self.is_meant_to_be_seen(node, plain))
                 {
                     style.fg = plain_on(under);
                 }
@@ -1730,6 +1759,7 @@ impl<'a> Painter<'a> {
             self.grid.set_image(cols, rows, image);
         }
         self.end_groups(groups);
+        self.filter = filter;
     }
 
     /// The picture that a description stands for. The user can still try to open it.
@@ -1970,7 +2000,10 @@ impl<'a> Painter<'a> {
             for Spot { col, row, c } in text.cells {
                 if cols.contains(&col) && rows.contains(&row) {
                     let style = Style {
-                        fg: readable(text.label.color, self.grid.background(col, row)),
+                        fg: readable(
+                            self.filter.color(text.label.color),
+                            self.grid.background(col, row),
+                        ),
                         bold: text.label.is_bold,
                         italic: text.label.is_italic,
                         ..plain
@@ -2015,7 +2048,9 @@ impl<'a> Painter<'a> {
         look: impl Fn((i64, i64)) -> Look,
     ) {
         let place = picture.placement(whole, shown, cells);
-        picture.draw(&mut self.grid, &place, |col, row| look((col, row)));
+        picture.draw(&mut self.grid, &place, &self.filter, |col, row| {
+            look((col, row))
+        });
     }
 
     /// Shows what scripts have drawn on a canvas.
@@ -2216,7 +2251,7 @@ impl<'a> Painter<'a> {
 
     fn fill(&mut self, area: Rect, color: [f32; 4]) {
         if let Some((cols, rows)) = filled_cells(area, color) {
-            self.grid.fill(cols, rows, color);
+            self.grid.fill(cols, rows, self.filter.color(color));
         }
     }
 
@@ -2228,7 +2263,7 @@ impl<'a> Painter<'a> {
 
     fn color(&mut self, area: Rect, color: [f32; 4]) {
         if let Some((cols, rows)) = filled_cells(area, color) {
-            self.grid.color(cols, rows, color);
+            self.grid.color(cols, rows, self.filter.color(color));
         }
     }
 
@@ -2239,7 +2274,7 @@ impl<'a> Painter<'a> {
             color => color,
         };
         Style {
-            fg: blend(color, WHITE),
+            fg: blend(self.filter.color(color), WHITE),
             bg: WHITE,
             bold: font.font_weight.value() >= 600.0,
             italic: font.font_style != FontStyle::NORMAL,
@@ -2259,7 +2294,8 @@ impl<'a> Painter<'a> {
             }
         }
         for (node, style) in around.into_iter().rev() {
-            self.start_group(style.get_effects().opacity, None);
+            self.filter = self.filter.within(&style);
+            self.start_group(opacity_of(&style), None);
             self.backdrop(node, &style, Edges::plain(area), clip, Cover::Nothing);
         }
     }
@@ -2279,7 +2315,10 @@ impl<'a> Painter<'a> {
             let background = blend([r, g, b, 1.0], WHITE);
             (alpha > 0.5).then(|| is_readable(blend(color, background), background))
         });
-        is_seen.unwrap_or(false)
+        // A filter does not change the window behind the page together with the text.
+        is_seen.unwrap_or_else(|| {
+            self.filter.color(color) != color && is_readable(blend(color, WHITE), WHITE)
+        })
     }
 
     /// Decorations are not inherited, but an element's decoration also covers the text inside its

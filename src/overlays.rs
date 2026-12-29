@@ -16,6 +16,7 @@ use style::computed_values::position::T as Position;
 
 use crate::cell_font::CELL_H;
 use crate::dom::shown_around;
+use crate::filters::opacity_of;
 use crate::paint::{self, SMALLEST_ICON, Sight, Start, cell_row};
 use crate::unfold::{Unfolded, is_in_flow, place, place_in};
 
@@ -397,7 +398,7 @@ impl Found {
             first: None,
         };
         let mut around = shown_around(doc, node.id).filter_map(Node::primary_styles);
-        if around.any(|style| style.get_effects().opacity == 0.0) {
+        if around.any(|style| opacity_of(&style) == 0.0) {
             return found;
         }
         paint::look_in(doc, node, &mut |node, sight| {

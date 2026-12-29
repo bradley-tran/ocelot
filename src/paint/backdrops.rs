@@ -236,7 +236,24 @@ impl<'a> Painter<'a> {
     /// has nothing.
     pub(super) fn canvas(&mut self, root: &'a Node, cols: usize, rows: usize, ground: Rgb) {
         let color = canvas_color(self.doc, root).map_or(ground, |color| blend(color, ground));
-        self.grid = Grid::new(cols, rows, color);
+        // What is behind the page is not a part of the root element, unless that has a background.
+        let around = self.filter.clone();
+        let mut owners = [Some(root), body(self.doc, root)].into_iter().flatten();
+        let has_background = |node: &Node| {
+            let style = node.primary_styles();
+            style.is_some_and(|style| background_color(&style)[3] > 0.0 || has_picture(&style))
+        };
+        if owners.any(has_background)
+            && let Some(style) = root.primary_styles()
+        {
+            self.filter = around.within(&style);
+        }
+        self.background_of_page(root, cols, rows, color);
+        self.filter = around;
+    }
+
+    fn background_of_page(&mut self, root: &'a Node, cols: usize, rows: usize, color: Rgb) {
+        self.grid = Grid::new(cols, rows, self.filter.rgb(color));
         let mut owners = [Some(root), body(self.doc, root)].into_iter().flatten();
         let Some((owner, style)) = owners.find_map(|node| {
             let style = node.primary_styles()?;
@@ -260,7 +277,7 @@ impl<'a> Painter<'a> {
             let layer = self.layer(part, part.area, &current);
             layer.map_or(under, |layer| blend(layer.mean(last), under))
         });
-        self.grid = Grid::new(cols, rows, end);
+        self.grid = Grid::new(cols, rows, self.filter.rgb(end));
         let [r, g, b] = color.map(|value| f32::from(value) / 255.0);
         self.fill(page, [r, g, b, 1.0]);
         for part in &mut parts {
@@ -442,9 +459,10 @@ impl<'a> Painter<'a> {
             return;
         };
         let hides = cover == Cover::All && layer.hides(area);
+        let filter = self.filter.clone();
         let mean = |place: Rect| {
             let [r, g, b, alpha] = layer.mean(place.intersect(area));
-            [r, g, b, if hides { 1.0 } else { alpha }]
+            filter.color([r, g, b, if hides { 1.0 } else { alpha }])
         };
         let count = cols.len() * rows.len();
         let is_even = layer.is_even_across(area) || self.shades + count > MOST_SHADES;

@@ -18,6 +18,7 @@ use style::values::specified::box_::{DisplayInside, Overflow};
 
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::dom::{around, attr, is_frame, is_picture, tag};
+use crate::filters::opacity_of;
 use crate::page::lay_out;
 use crate::paint::{Sight, border_box, look, measure};
 use crate::slots;
@@ -314,7 +315,7 @@ impl Wide {
                 break is_out.then_some((None, window))?;
             }
             let is_loose = node.is_out_of_flow() || !style.get_box().transform.0.is_empty();
-            if style.get_effects().opacity == 0.0 || (is_loose && width < window * 0.9) {
+            if opacity_of(&style) == 0.0 || (is_loose && width < window * 0.9) {
                 return None;
             }
             let origin = border_box(node, Point::ZERO).origin().to_vec2();

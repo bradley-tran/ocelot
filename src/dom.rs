@@ -4,6 +4,7 @@ use blitz_dom::traversal::{AncestorTraverser, TreeTraverser};
 use blitz_dom::{BaseDocument, CopyStyleGetters, ElementData, Node, NodeId};
 use style::computed_values::visibility::T as Visibility;
 
+use crate::filters::opacity_of;
 use crate::slots::SHADOW;
 
 pub fn attr<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
@@ -27,7 +28,7 @@ pub fn is_shown(node: &Node) -> bool {
     node.primary_styles().is_some_and(|style| {
         let display = style.clone_display();
         !display.is_none()
-            && style.get_effects().opacity != 0.0
+            && opacity_of(&style) != 0.0
             && style.get_inherited_box().visibility == Visibility::Visible
     })
 }

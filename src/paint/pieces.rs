@@ -17,10 +17,11 @@ use style::values::computed::{BorderCornerRadius, Image, LengthPercentage};
 
 use super::backdrops::{Cover, Edges, color_behind, has_picture};
 use super::lines::sides_of_line;
-use super::{Painter, contains, opacity_between};
+use super::{Painter, contains, filter_between, opacity_between};
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::corners;
 use crate::dom::shown_around;
+use crate::filters::opacity_of;
 use crate::grid::{Frame, Line};
 use crate::shapes::{Cut, Shape, rounded};
 
@@ -121,9 +122,13 @@ impl Painter<'_> {
                 continue;
             };
             let around = root.map_or(1.0, |root| opacity_between(self.doc, node, root));
-            let opacity = style.get_effects().opacity * around;
+            let opacity = opacity_of(&style) * around;
             if opacity == 0.0 {
                 continue;
+            }
+            let filter = self.filter.clone();
+            if let Some(root) = root {
+                self.filter = filter_between(self.doc, node, root, &filter).within(&style);
             }
             let groups = self.groups.len();
             self.start_group(opacity, None);
@@ -138,6 +143,7 @@ impl Painter<'_> {
                 self.ends_in_row(node, &style, &look, (row, cols, has_end), clip, &mut taken);
             }
             self.end_groups(groups);
+            self.filter = filter;
         }
     }
 

@@ -11,6 +11,7 @@ use kurbo::{Point, Rect, Size, Vec2};
 use resvg::tiny_skia::{Pixmap, Transform};
 
 use crate::colors::Behind;
+use crate::filters::Filter;
 use crate::grid::{Grid, Rgb};
 use crate::layer::Color4;
 
@@ -288,7 +289,13 @@ impl<'a> Picture<'a> {
     }
 
     /// Draws the picture over what is in the grid. `look` tells what each cell is for.
-    pub fn draw(&self, grid: &mut Grid, place: &Placement, look: impl Fn(i64, i64) -> Look) {
+    pub fn draw(
+        &self,
+        grid: &mut Grid,
+        place: &Placement,
+        filter: &Filter,
+        look: impl Fn(i64, i64) -> Look,
+    ) {
         // Rows outside the grid cost nothing, however tall the picture is.
         let rows = place.rows.start.max(0)..place.rows.end.min(grid.height() as i64);
         let blocks_at = self.blocks_in(place, rows.clone());
@@ -298,7 +305,7 @@ impl<'a> Picture<'a> {
                 if look == Look::Hidden {
                     continue;
                 }
-                let blocks = blocks_at(col, row);
+                let blocks = filter.blocks(blocks_at(col, row));
                 // Pages put clear pictures over text to make a link of it.
                 if blocks.iter().all(|[.., alpha]| *alpha < LEAST_ALPHA) {
                     continue;

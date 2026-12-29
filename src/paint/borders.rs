@@ -127,7 +127,8 @@ impl<'a> Painter<'a> {
                 }
                 self.shades += 1;
                 let parts = frame.iter().chain(&middle);
-                self.edge((col as i64, row as i64), &blocks_in(cell, parts));
+                let blocks = self.filter.blocks(blocks_in(cell, parts));
+                self.edge((col as i64, row as i64), &blocks);
             }
         }
     }

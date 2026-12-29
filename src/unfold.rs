@@ -23,6 +23,7 @@ use style::values::specified::box_::{DisplayInside, Overflow};
 
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::dom::{is_frame, is_picture, shown_around, shown_inside, tag};
+use crate::filters::opacity_of;
 use crate::fit::Fitted;
 use crate::forms::Control;
 use crate::overlays::{Lifts, is_lifted};
@@ -679,7 +680,7 @@ pub fn place_in(doc: &BaseDocument, node: &Node, part: Rect, outer: &Node) -> Op
     let (mut part, mut node) = (part, node);
     loop {
         let style = node.primary_styles();
-        if style.is_some_and(|style| style.get_effects().opacity == 0.0) {
+        if style.is_some_and(|style| opacity_of(&style) == 0.0) {
             return None;
         }
         part = part + border_box(node, Point::ZERO).origin().to_vec2();

@@ -23,6 +23,7 @@ mod components;
 mod containers;
 mod corners;
 mod counters;
+mod filters;
 mod frames;
 mod gradients;
 mod inserted;

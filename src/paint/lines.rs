@@ -246,6 +246,7 @@ impl Painter<'_> {
 
     pub(super) fn add_frame(&mut self, mut frame: Frame, clip: Rect) {
         for line in frame.sides.iter_mut().flatten() {
+            line.color = self.filter.color(line.color);
             line.color[3] *= self.opacity;
         }
         let mut shapes = self.groups.iter().filter_map(|group| group.shape.as_ref());

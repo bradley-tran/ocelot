@@ -8,6 +8,7 @@ use std::fmt::Write;
 use markup5ever::local_name;
 use style::color::{AbsoluteColor, ColorSpace};
 use style::properties::ComputedValues;
+use style::values::computed::effects::Filter;
 use style::values::computed::{CSSPixelLength, SVGPaint, SVGPaintKind};
 use style::values::generics::svg::SVGPaintFallback;
 use style::values::specified::box_::DisplayInside;
@@ -92,10 +93,23 @@ pub(super) fn write_declarations(node: &Node, is_root: bool, has_sheet: bool, ou
         put("stop-opacity", &css(&svg.stop_opacity), out);
     }
 
+    let opacity = style.get_effects().opacity;
+    let filters = &style.get_effects().filter.0;
+    let is_known = |filter: &Filter| !matches!(filter, Filter::Url(_) | Filter::DropShadow(_));
+    let has_filter = !filters.is_empty() && filters.iter().all(is_known);
     if is_root {
+        // The page itself draws the box with these, so that usvg must not do it, too.
+        if opacity != 1.0 {
+            put("opacity", "1", out);
+        }
+        if has_filter {
+            put("filter", "none", out);
+        }
         return;
     }
-    let opacity = style.get_effects().opacity;
+    if has_filter {
+        put("filter", &css(&style.slow_clone_filter()), out);
+    }
     if opacity != 1.0 || is_own("opacity") {
         put("opacity", &css(&opacity), out);
     }

@@ -572,6 +572,10 @@ most half opaque, the text behind it stays readable, except in the rows in which
 fainter too, but only so far that you can still read them. One that cannot be seen at all is left out, also if it is
 only a part of a line. Pictures stay recognizable behind a see-through color.
 
+Color filters (`filter`) work for texts, boxes and pictures: a logo that is made white for a dark bar, a gray photo, or
+a page that turns its colors around for a dark design. A blur and the shadows of a filter are not drawn, and neither
+are filters from an SVG picture. What a page does to the colors behind an element (`backdrop-filter`) is left out.
+
 Pages can also show only a part of an element with a mask. Ocelot draws the icons and logos that are cut out of a color
 like this under the same conditions as the pictures behind texts, and gives photos their shape. Ends that fade do so
 here too, but their texts stay readable. The same goes for a text behind an empty layer that fades, because you see the

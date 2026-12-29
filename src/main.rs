@@ -15,6 +15,7 @@ mod drawing;
 mod external;
 mod faults;
 mod files;
+mod filters;
 mod find;
 mod fit;
 mod fixes;

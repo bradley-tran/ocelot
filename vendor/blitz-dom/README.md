@@ -48,6 +48,7 @@ What is different from the original:
 - The stylesheets of a page also change the pictures in it. The original only gave usvg, which draws them,
   the attributes of an inline `<svg>` and the `<style>` elements in it, so the lines of many charts were
   black areas, and hidden labels were shown. `write_declarations` in `src/node/svg_style.rs` adds the rest.
+  It also takes out what the box on the page already has, because `opacity` in a `style` attribute counted twice.
 - HTML in a `<foreignObject>` is written as text into the picture, because usvg leaves it out. Many diagrams
   have their labels there. `write_foreign_texts` in `src/node/svg_foreign.rs` does this, unless the picture
   has another text for programs that do not know HTML.

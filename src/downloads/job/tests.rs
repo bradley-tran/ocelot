@@ -85,8 +85,9 @@ impl Desk {
     /// Waits for the end, and gives the name of the file.
     fn end(&self, download: Download) -> Result<String, Failure> {
         let file = self.runtime.block_on(finished(&mut vec![download]))?;
-        assert_eq!(file.parent().unwrap(), self.folder());
-        Ok(file.file_name().unwrap().to_str().unwrap().to_owned())
+        assert_eq!(file.path.parent().unwrap(), self.folder());
+        assert_eq!(file.size, fs::metadata(&file.path).unwrap().len());
+        Ok(file.name())
     }
 
     /// What the list says, also about files that nobody has any more.

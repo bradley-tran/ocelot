@@ -1,5 +1,6 @@
 //! Shows pages above the address that the user is typing, so that they can pick one instead.
 
+use super::lists::{page_row, title_cols};
 use super::*;
 use crate::suggest::{Suggestion, suggest};
 use crate::visited::now;
@@ -193,7 +194,9 @@ impl Viewer {
         self.note_visits();
         let result = self.visited.refresh();
         self.report(result);
-        if self.visited.all().is_empty() {
+        let result = self.saved_files.refresh();
+        self.report(result);
+        if self.visited.all().is_empty() && self.saved_files.all().is_empty() {
             self.message
                 .get_or_insert_with(|| "There are no visited pages to forget".into());
         } else {
@@ -201,9 +204,29 @@ impl Viewer {
         }
     }
 
+    /// What there is to forget. The files themselves are not a part of it.
+    pub(super) fn forgettable(&self) -> String {
+        let has_files = !self.saved_files.all().is_empty();
+        match (self.visited.all().len(), has_files) {
+            (0, _) => "the list of files that you have saved".into(),
+            (1, false) => "the page that you have been to".into(),
+            (count, false) => format!("all {count} pages that you have been to"),
+            (1, true) => "the page and the list of saved files".into(),
+            (count, true) => format!("all {count} pages and the list of saved files"),
+        }
+    }
+
     pub(super) fn forget_visits(&mut self) {
+        let has_files = !self.saved_files.all().is_empty();
         let result = self.visited.forget_all();
+        let result = result.and_then(|()| match has_files {
+            true => self.saved_files.forget_all(),
+            false => Ok(()),
+        });
         self.message = Some(match result {
+            Ok(()) if has_files => {
+                "Forgot them. Your bookmarks, tabs and files are still there".into()
+            }
             Ok(()) => "Forgot them. Your bookmarks and tabs are still there".into(),
             Err(message) => message,
         });

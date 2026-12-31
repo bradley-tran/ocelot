@@ -43,6 +43,7 @@ use crate::picker::{Picker, Row, Step};
 use crate::player::Player;
 use crate::prompt::Prompt;
 use crate::refresh::Next;
+use crate::saved::SavedFiles;
 use crate::screen::{Screen, first_shown, fit, shorten, shorten_middle, width};
 use crate::session::Session;
 use crate::settings::{Colors, Settings};
@@ -51,6 +52,7 @@ use crate::terminal::Terminal;
 use crate::visited::Visited;
 use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View, Window};
 use leads::{Hints, Pointer};
+use lists::{List, Listing};
 use mouse::{Place, Press};
 use suggestions::Suggestions;
 use tabs::{Presence, Tab, unseen_loaded};
@@ -164,6 +166,10 @@ pub struct Viewer {
     downloads: Vec<Download>,
     /// The file that was saved last.
     saved_file: Option<PathBuf>,
+    /// The files that are complete.
+    saved_files: SavedFiles,
+    /// Those of which only the start is here, while the user looks at the list of files.
+    starts: Vec<Unfinished>,
     /// Files of which only the start is here.
     shelf: Arc<Shelf>,
     /// Those that the user has not been asked about yet.
@@ -239,13 +245,8 @@ enum Mode {
     Choose(Menu),
     /// Choosing files for the page, or for a frame of it. Shows a list of them instead of the page.
     Files(FrameId, Picker),
-    /// Looking at the bookmarks instead of the page.
-    Bookmarks {
-        /// Only bookmarks with these words are shown.
-        filter: Prompt,
-        /// Position among the ones that are shown.
-        picked: usize,
-    },
+    /// Looking at a list instead of the page.
+    List(Listing),
     /// Answering something that the page wants to know.
     Question {
         /// Where the page is that wants to know.
@@ -428,6 +429,8 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     if settings.as_ref().is_ok_and(|settings| settings.history) {
         let file = files::data_dir().ok().map(|dir| dir.join("history"));
         viewer.visited = Visited::open(file);
+        let file = files::data_dir().ok().map(|dir| dir.join("saved"));
+        viewer.saved_files = SavedFiles::open(file);
     }
     match settings {
         Ok(settings) => (viewer.keys, viewer.palette) = (settings.keys, settings.palette),
@@ -479,7 +482,7 @@ async fn browse(
         let shown = viewer.page();
         let can_listen = page.is_some() && viewer.can_listen();
         let awake = viewer.awake_pages();
-        let can_notice = viewer.can_notice();
+        let (can_notice, sees_files) = (viewer.can_notice(), viewer.sees_files());
         let uploads = viewer.loader.uploads();
         let has_progress = viewer.is_busy()
             || viewer.is_searching_frames()
@@ -530,7 +533,7 @@ async fn browse(
                 viewer.export = None;
                 viewer.message = result.err();
             }
-            result = downloads::finished(&mut viewer.downloads), if can_notice => {
+            result = downloads::finished(&mut viewer.downloads), if can_notice || sees_files => {
                 viewer.saved(result);
             }
             problem = viewer.player.problem(), if can_notice => viewer.message = Some(problem),
@@ -695,6 +698,8 @@ impl Viewer {
             offers: VecDeque::new(),
             downloads: Vec::new(),
             saved_file: None,
+            saved_files: SavedFiles::open(None),
+            starts: Vec::new(),
             shelf: Arc::default(),
             unfinished: VecDeque::new(),
             bookmarks: Bookmarks::open(None),
@@ -756,7 +761,7 @@ impl Viewer {
         match &mut self.mode {
             Mode::Address { prompt, .. }
             | Mode::Find { prompt, .. }
-            | Mode::Bookmarks { filter: prompt, .. }
+            | Mode::List(Listing { filter: prompt, .. })
             | Mode::Edit { prompt, .. }
             | Mode::Login { prompt, .. }
             | Mode::Question {
@@ -791,7 +796,7 @@ impl Viewer {
             Mode::Edit { field, prompt } => self.edit_key(key, field, prompt),
             Mode::Choose(menu) => self.menu_key(key, menu),
             Mode::Files(frame, picker) => self.file_key(key, frame, picker),
-            Mode::Bookmarks { filter, picked } => self.bookmark_key(key, filter, picked),
+            Mode::List(listing) => self.key_in_list(key, listing),
             Mode::Question { frame, text, reply } => self.question_key(key, frame, text, reply),
             Mode::Login {
                 name,
@@ -879,7 +884,9 @@ impl Viewer {
                 self.ask_address(Prompt::new(url.unwrap_or_default()), false);
             }
             Command::Bookmark => self.toggle_bookmark(),
-            Command::Bookmarks => self.show_bookmarks(),
+            Command::Bookmarks => self.show_list(List::Bookmarks),
+            Command::History => self.show_list(List::History),
+            Command::Files => self.show_list(List::Files),
             Command::Forget => self.ask_to_forget(),
             Command::Find => {
                 if let Some(entry) = self.tab.history.get(self.tab.current) {
@@ -1279,44 +1286,6 @@ impl Viewer {
             ),
             Err(message) => message,
         });
-    }
-
-    fn show_bookmarks(&mut self) {
-        if let Err(message) = self.bookmarks.refresh() {
-            self.message = Some(message);
-        } else if self.bookmarks.is_empty() {
-            let press = self.keys.press(Command::Bookmark);
-            self.message = Some(format!(
-                "No bookmarks yet. {press} to save the page you are on"
-            ));
-        } else {
-            self.mode = Mode::Bookmarks {
-                filter: Prompt::default(),
-                picked: 0,
-            };
-        }
-    }
-
-    fn bookmark_key(&mut self, key: KeyEvent, mut filter: Prompt, mut picked: usize) {
-        let shown = self.bookmarks.search(filter.text());
-        let (count, url) = (shown.len(), shown.get(picked).map(|mark| mark.url.clone()));
-        match (key.code, url) {
-            (KeyCode::Esc, _) => return,
-            (KeyCode::Enter, Some(url)) => {
-                return self.open_in(url, key.modifiers.contains(KeyModifiers::ALT));
-            }
-            (KeyCode::Delete, Some(url)) => {
-                let result = self.bookmarks.remove(&url);
-                self.report(result);
-                picked = picked.min(count.saturating_sub(2));
-                if self.bookmarks.is_empty() {
-                    return;
-                }
-            }
-            (KeyCode::Enter | KeyCode::Delete, None) => {}
-            _ => self.list_key(key, &mut filter, &mut picked, count),
-        }
-        self.mode = Mode::Bookmarks { filter, picked };
     }
 
     fn report(&mut self, result: Result<(), String>) {
@@ -2320,11 +2289,7 @@ impl Viewer {
             Confirm::GoOnSaving(start) => return saving::go_on_text(start, cols),
             Confirm::StopSaving => return self.stop_text(cols),
             Confirm::Forget => {
-                let what = match self.visited.all().len() {
-                    1 => "the page".into(),
-                    count => format!("all {count} pages"),
-                };
-                return format!("Forget {what} that you have been to?{KEYS}");
+                return format!("Forget {}?{KEYS}", self.forgettable());
             }
             Confirm::Quit { forgets } => return self.quit_text(*forgets, cols),
         };
@@ -2399,7 +2364,7 @@ impl Viewer {
     fn leave_page(&mut self) {
         self.tab.find = None;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
-            mode @ (Mode::Address { .. } | Mode::Bookmarks { .. } | Mode::Confirm(_)) => {
+            mode @ (Mode::Address { .. } | Mode::List(_) | Mode::Confirm(_)) => {
                 self.mode = mode;
             }
             Mode::Edit { field, prompt } => self.keep_text(field, &prompt),
@@ -2762,7 +2727,7 @@ impl Viewer {
         let mut out = String::from("\x1b[?25l\x1b[0m");
         let entry = self.tab.history.get(self.tab.current);
         let page = self.page();
-        let list = self.bookmark_rows().or_else(|| self.file_rows());
+        let list = self.list_rows().or_else(|| self.file_rows());
         for row in 0..self.rows {
             let _ = write!(out, "\x1b[{};1H", row + 1);
             match (&page, entry) {
@@ -2823,26 +2788,6 @@ impl Viewer {
         self.rows + usize::from(self.has_bar())
     }
 
-    /// The part of the list of bookmarks that is on screen, if the user is looking at it.
-    fn bookmark_rows(&self) -> Option<Vec<String>> {
-        let Mode::Bookmarks { filter, picked } = &self.mode else {
-            return None;
-        };
-        let shown = self.bookmarks.search(filter.text());
-        let titles = title_cols(shown.iter().map(|mark| mark.title.as_str()), self.cols);
-        let first = first_shown(*picked, self.rows);
-        let rows = shown.iter().enumerate().skip(first).take(self.rows);
-        let rows = rows.map(|(index, mark)| {
-            let style = if index == *picked {
-                (self.palette.active.as_str(), "")
-            } else {
-                ("\x1b[0m", "\x1b[2m")
-            };
-            page_row(" ", &mark.title, &mark.url, titles, self.cols, style)
-        });
-        Some(rows.collect())
-    }
-
     /// The part of the list of files that is on screen, if the user is choosing one.
     fn file_rows(&self) -> Option<Vec<String>> {
         let Mode::Files(_, picker) = &self.mode else {
@@ -2866,7 +2811,7 @@ impl Viewer {
         let (Some(find), Some(page)) = (&self.tab.find, self.page()) else {
             return;
         };
-        if let Mode::Bookmarks { .. } | Mode::Files(..) = self.mode {
+        if let Mode::List(_) | Mode::Files(..) = self.mode {
             return;
         }
         let page = page.borrow();
@@ -3031,11 +2976,23 @@ impl Viewer {
                 };
                 (" File: ".into(), &picker.prompt, help)
             }
-            Mode::Bookmarks { filter, .. } => (
-                " Bookmarks: ".into(),
-                filter,
-                "Type to search, Enter to open, Delete to remove, Esc: close ",
-            ),
+            Mode::List(Listing { list, filter, .. }) => {
+                let (label, help) = match list {
+                    List::Bookmarks => (
+                        " Bookmarks: ",
+                        "Type to search, Enter to open, Delete to remove, Esc: close ",
+                    ),
+                    List::History => (
+                        " History: ",
+                        "Type to search, Enter to open, Delete to forget, Esc: close ",
+                    ),
+                    List::Files => (
+                        " Saved files: ",
+                        "Type to search, Enter to open, Delete to remove, Esc: close ",
+                    ),
+                };
+                (label.into(), filter, help)
+            }
             _ => return None,
         };
         // What the user types is more important.
@@ -3148,33 +3105,6 @@ impl Viewer {
     }
 }
 
-/// How many cells a list has for the titles of pages. The rest is for addresses, which are the only thing
-/// that some pages have.
-fn title_cols<'a>(titles: impl Iterator<Item = &'a str>, cols: usize) -> usize {
-    let widest = titles.map(width).max();
-    widest.unwrap_or(0).min(cols.saturating_sub(2) * 3 / 5)
-}
-
-/// A row of a list of pages, with a style for the title and what is different for the address.
-fn page_row(
-    mark: &str,
-    title: &str,
-    url: &Url,
-    titles: usize,
-    cols: usize,
-    (style, faint): (&str, &str),
-) -> String {
-    let space = cols.saturating_sub(2);
-    let address = address::readable(url);
-    let address = address.strip_prefix("https://").unwrap_or(&address);
-    let gap = if titles == 0 { 0 } else { 2 };
-    let title = fit(&icons::shorten(title, titles), titles) + &" ".repeat(gap);
-    let address = fit(address, space.saturating_sub(titles + gap));
-    let edge = (cols - space) / 2;
-    let (mark, end) = (fit(mark, edge), fit("", edge));
-    format!("{style}{mark}{title}{faint}{address}{end}\x1b[0m")
-}
-
 /// Tells the user that the page goes to another one.
 fn next_text(next: &Next) -> Option<String> {
     let address = address::readable(&next.url);
@@ -3232,6 +3162,7 @@ fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
 }
 
 mod leads;
+mod lists;
 mod mouse;
 mod pictures;
 mod saving;

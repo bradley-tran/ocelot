@@ -179,7 +179,7 @@ fn files_never_replace_others() {
     assert_eq!(started, ["a.txt", "a (1).txt", "a (2).txt"]);
     while !all.is_empty() {
         let file = runtime.block_on(finished(&mut all)).unwrap();
-        assert_eq!(fs::read(file).unwrap(), b"content");
+        assert_eq!(fs::read(file.path).unwrap(), b"content");
     }
     assert_eq!(names(&dir.0), ["a (1).txt", "a (2).txt", "a.txt"]);
 
@@ -245,7 +245,7 @@ fn servers_do_not_have_to_wait_for_an_answer() {
         offer.since -= time;
         let mut all = vec![Download::start(offer, &dir.0, &Arc::default()).unwrap()];
         let file = runtime.block_on(finished(&mut all)).unwrap();
-        fs::read_to_string(file).unwrap()
+        fs::read_to_string(file.path).unwrap()
     });
     assert_eq!(saved, ["0", "2"]);
     // The answer to a form cannot be asked for again.
@@ -253,7 +253,7 @@ fn servers_do_not_have_to_wait_for_an_answer() {
     offer.since -= FRESH * 2;
     let mut all = vec![Download::start(offer, &dir.0, &Arc::default()).unwrap()];
     let file = runtime.block_on(finished(&mut all)).unwrap();
-    assert_eq!(file, dir.0.join("b.txt"));
+    assert_eq!(file.path, dir.0.join("b.txt"));
 }
 
 #[test]

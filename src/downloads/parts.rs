@@ -153,6 +153,11 @@ impl Unfinished {
         numbered(&self.name, self.number)
     }
 
+    /// Where it will be.
+    pub fn path(&self) -> PathBuf {
+        self.folder.join(self.name())
+    }
+
     fn part(&self) -> PathBuf {
         part(&self.folder, &self.name, self.number)
     }

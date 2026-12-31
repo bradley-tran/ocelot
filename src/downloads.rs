@@ -19,6 +19,8 @@ use crate::cell_font::{char_width, is_mark};
 use crate::files::KINDS;
 use crate::net::{Body, Response, lock};
 use crate::policy::Gate;
+use crate::saved::SavedFile;
+use crate::visited::now;
 
 mod job;
 pub mod parts;
@@ -111,6 +113,8 @@ async fn in_time<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, 
 /// can be added later.
 pub struct Download {
     pub name: String,
+    /// Where it comes from.
+    pub address: Url,
     progress: Arc<Mutex<Progress>>,
     place: Arc<Place>,
     shelf: Arc<Shelf>,
@@ -204,6 +208,11 @@ impl Download {
         self.progress().size
     }
 
+    /// Where the file will be, unless something else is there by then.
+    pub fn path(&self) -> PathBuf {
+        self.folder().join(&self.name)
+    }
+
     /// The folder of the file.
     pub fn folder(&self) -> &Path {
         &self.place.dir
@@ -232,6 +241,10 @@ struct New {
 impl New {
     fn run(self, mut progress: Progress, body: Option<Body>, shelf: &Arc<Shelf>) -> Download {
         progress.size = self.about.size;
+        // What the user has opened is what they know, and not where that leads to.
+        let origin = self.origin.as_ref();
+        let address = origin.map_or(&self.about.url, |origin| &origin.request.url);
+        let address = address.clone();
         let (place, progress) = (Arc::new(self.place), Arc::new(Mutex::new(progress)));
         let job = Job {
             origin: self.origin,
@@ -243,6 +256,7 @@ impl New {
         };
         Download {
             name: self.name,
+            address,
             progress,
             place,
             shelf: shelf.clone(),
@@ -256,16 +270,22 @@ fn could_not_save(name: &str, error: impl Display) -> String {
 }
 
 /// Waits for the end of any download and takes it out of the list. Tells where the new file is.
-pub async fn finished(all: &mut Vec<Download>) -> Result<PathBuf, Failure> {
+pub async fn finished(all: &mut Vec<Download>) -> Result<SavedFile, Failure> {
     std::future::poll_fn(|cx| {
         for index in 0..all.len() {
             if let Poll::Ready(result) = Pin::new(&mut all[index].task).poll(cx) {
                 let download = all.remove(index);
                 let result = result.unwrap_or_else(|crash| Err(crash.to_string()));
-                return Poll::Ready(result.map_err(|error| Failure {
-                    message: could_not_save(&download.name, error),
-                    start: download.progress().kept.clone().map(Box::new),
-                }));
+                return Poll::Ready(match result {
+                    Ok(path) => {
+                        let size = download.saved();
+                        Ok(SavedFile::new(path, &download.address, size, now()))
+                    }
+                    Err(error) => Err(Failure {
+                        message: could_not_save(&download.name, error),
+                        start: download.progress().kept.clone().map(Box::new),
+                    }),
+                });
             }
         }
         Poll::Pending

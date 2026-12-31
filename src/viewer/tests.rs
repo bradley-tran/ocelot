@@ -815,7 +815,7 @@ fn bookmarks_can_be_removed_in_two_ways() {
     let mut viewer = viewer();
     press(&mut viewer, "mm");
     assert!(viewer.message.as_ref().unwrap().contains("Removed"));
-    assert!(viewer.bookmarks.is_empty());
+    assert!(viewer.bookmarks.search("").is_empty());
     for name in ["x", "y", "z"] {
         let html = format!("<title>Page {name}</title>");
         show(&mut viewer, &format!("https://{name}.test/"), &html);
@@ -842,7 +842,7 @@ fn bookmarks_can_be_removed_in_two_ways() {
     );
     delete(&mut viewer);
     delete(&mut viewer);
-    assert!(viewer.bookmarks.is_empty() && matches!(viewer.mode, Mode::Normal));
+    assert!(viewer.bookmarks.search("").is_empty() && matches!(viewer.mode, Mode::Normal));
     assert_eq!(loading(&viewer), None);
 }
 
@@ -869,7 +869,10 @@ fn long_lists_of_bookmarks_scroll() {
     assert!(rows.iter().all(|row| width(row) <= 80));
     // A page that arrives in the meantime does not get in the way.
     show(&mut viewer, "https://b.test/", "New");
-    assert!(matches!(viewer.mode, Mode::Bookmarks { picked: 12, .. }));
+    assert!(matches!(
+        viewer.mode,
+        Mode::List(Listing { picked: 12, .. })
+    ));
     press(&mut viewer, "\x1b");
     assert_eq!(
         viewer.page().unwrap().borrow().url.as_str(),

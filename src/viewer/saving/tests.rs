@@ -6,7 +6,7 @@ use crate::files::Temp;
 use crate::player::StandIn;
 use crate::tests::serve_with;
 use crate::viewer::frame_tests::{is_quiet, open_plain};
-use crate::viewer::live_tests::Session;
+use crate::viewer::live_tests::{Session, screen};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 const FILE: &str = "0123456789";
@@ -312,6 +312,12 @@ fn the_key_is_only_named_where_it_works() {
     assert!(desk.session.viewer.saved_text(&file).ends_with("/files"));
 }
 
+/// A file that has just been saved.
+fn done(file: &Path) -> SavedFile {
+    let url = Url::parse("https://a.test/").unwrap();
+    SavedFile::new(file.to_owned(), &url, 10, crate::visited::now())
+}
+
 #[test]
 fn long_names_of_saved_files_leave_room_for_the_key() {
     let mut desk = desk(&["a.bin"], true);
@@ -321,7 +327,7 @@ fn long_names_of_saved_files_leave_room_for_the_key() {
     let name = format!("{}.pdf", "long-".repeat(30));
     let file = desk.temp.0.join("files").join(name);
     std::fs::write(&file, FILE).unwrap();
-    desk.session.viewer.saved(Ok(file.clone()));
+    desk.session.viewer.saved(Ok(done(&file)));
     let status = desk.status();
     assert!(
         status.contains("….pdf") || status.contains("g-.pdf in"),
@@ -337,10 +343,54 @@ fn long_names_of_saved_files_leave_room_for_the_key() {
     desk.session
         .until("waiting", |viewer| viewer.saved_part().contains("waiting"));
     assert!(desk.press("S").starts_with("a.bin is not saved yet"));
-    desk.session.viewer.saved(Ok(file));
+    desk.session.viewer.saved(Ok(done(&file)));
     let status = desk.status();
     assert!(
         status.contains("  (S: open it)") && status.contains("↓ 50% (waiting)"),
         "{status}"
     );
+}
+
+#[test]
+fn the_list_of_files_has_those_on_their_way() {
+    let mut desk = desk(&["a.bin", "b.bin"], false);
+    // Ocelot would ask about them.
+    desk.session.viewer.unfinished.clear();
+    desk.session.until("the page", is_quiet);
+    desk.press("l");
+    let shown = screen(&desk.session.viewer);
+    let status = shown.lines().last().unwrap().trim();
+    assert!(status.starts_with("Saved files:"), "{status}");
+    let rows: Vec<_> = shown.lines().filter(|row| row.contains(".bin")).collect();
+    assert_eq!(rows.len(), 2, "{shown}");
+    assert!(rows.iter().all(|row| row.trim().ends_with("50% is here")));
+    // Enter gets the rest, and the list says when it is there.
+    desk.press("\n");
+    desk.session
+        .until("the file", |viewer| viewer.saved_files.all().len() == 1);
+    assert_eq!(desk.files(), ["a.bin", "b.bin.part"]);
+    let viewer = &desk.session.viewer;
+    let shown = screen(viewer);
+    assert!(shown.contains("10 bytes") && shown.contains("50% is here"));
+    let saved = &viewer.saved_files.all()[0];
+    assert!(saved.address.as_ref().unwrap().path() == "/a.bin" && saved.size == 10);
+    // The other one is what follows after the user has deleted it.
+    let guard = desk.session.runtime.enter();
+    let viewer = &mut desk.session.viewer;
+    viewer.message = None;
+    let place = |viewer: &Viewer, name: &str| {
+        let shown = screen(viewer);
+        let mut rows = shown.lines().filter(|row| row.contains(".bin"));
+        rows.position(|row| row.contains(name)).unwrap()
+    };
+    for _ in 0..place(viewer, "b.bin") {
+        viewer.event(Event::Key(KeyCode::Down.into()));
+    }
+    if place(viewer, "b.bin") == 0 {
+        viewer.event(Event::Key(KeyCode::Up.into()));
+    }
+    viewer.event(Event::Key(KeyCode::Delete.into()));
+    drop(guard);
+    assert!(desk.status().starts_with("Deleted the start of b.bin"));
+    assert_eq!(desk.files(), ["a.bin"]);
 }

@@ -365,7 +365,7 @@ fn clicks_open_bookmarks() {
     middle_click(&mut viewer, "Mark 20!");
     middle_click(&mut viewer, "Mark 19!");
     assert_eq!((viewer.others.len(), viewer.place), (2, 0));
-    assert!(matches!(viewer.mode, Mode::Bookmarks { .. }));
+    assert!(matches!(viewer.mode, Mode::List(_)));
     click_with(&mut viewer, MouseButton::Left, KeyModifiers::NONE, first);
     let (url, _) = loading(&viewer).unwrap();
     assert_ne!(url, "https://b.test/29", "the list has moved");

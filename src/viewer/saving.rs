@@ -1,6 +1,7 @@
 //! Saves files for the user, and tells them how far that is.
 
 use super::*;
+use crate::saved::{SavedFile, name_of};
 
 /// Names of files stay recognizable with this many cells.
 pub const SHORTEST_NAME: usize = 12;
@@ -38,11 +39,15 @@ impl Viewer {
     }
 
     /// Tells the user about the end of a download.
-    pub(super) fn saved(&mut self, result: Result<PathBuf, Failure>) {
+    pub(super) fn saved(&mut self, result: Result<SavedFile, Failure>) {
+        let (sees_files, is_saved) = (self.sees_files(), result.is_ok());
         self.message = Some(match result {
             Ok(file) => {
-                let text = self.saved_text(&file);
-                self.saved_file = Some(file);
+                let text = self.saved_text(&file.path);
+                self.saved_file = Some(file.path.clone());
+                if let Err(problem) = self.saved_files.add(file) {
+                    self.unread.get_or_insert(problem);
+                }
                 text
             }
             Err(failure) => {
@@ -50,6 +55,11 @@ impl Viewer {
                 failure.message
             }
         });
+        self.follow_picked_file();
+        if sees_files && is_saved {
+            // The user sees it there.
+            self.message = None;
+        }
     }
 
     fn saved_text(&self, file: &Path) -> String {
@@ -57,13 +67,14 @@ impl Viewer {
         let can_open = matches!(self.mode, Mode::Normal)
             && self.programs.opener().is_ok()
             && external::is_program(file).is_ok_and(|is_program| !is_program);
-        let key = if can_open { "  (S: open it)" } else { "" };
+        let key = self.keys.hint(Command::OpenFile).filter(|_| can_open);
+        let key = key.map_or(String::new(), |key| format!("  ({key}: open it)"));
         /// The position on the page is beside it, and how far other files are.
         const POSITION: usize = 7;
         let beside = POSITION + width(&self.saved_part());
         let space = self
             .cols
-            .saturating_sub(width(" Saved ") + width(key) + beside);
+            .saturating_sub(width(" Saved ") + width(&key) + beside);
         let mut folder = format!(" {}", in_folder(file.parent().unwrap_or(file)));
         if space < SHORTEST_NAME + width(&folder) {
             folder.clear();
@@ -86,6 +97,11 @@ impl Viewer {
             });
             return;
         };
+        self.show_file(file);
+    }
+
+    /// Opens a file in another program, unless that could run it.
+    pub(super) fn show_file(&mut self, file: PathBuf) {
         let name = shorten_middle(&name_of(&file), LONGEST_NAME);
         match external::is_program(&file) {
             Ok(false) => self.export = Some(Box::pin(self.programs.clone().show(file))),
@@ -175,10 +191,6 @@ impl Viewer {
 /// Says where files go, such as `in ~/Downloads`.
 pub fn in_folder(folder: &Path) -> String {
     format!("in {}", shorten_middle(&files::readable(folder), 24))
-}
-
-fn name_of(file: &Path) -> String {
-    file.file_name().unwrap_or_default().display().to_string()
 }
 
 /// Asks whether to add the rest to a file.

@@ -53,6 +53,7 @@ mod reach;
 mod reading;
 mod refresh;
 mod sandbox;
+mod saved;
 mod screen;
 mod script;
 mod session;
@@ -66,6 +67,7 @@ mod suggest;
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod times;
 mod toggles;
 mod unfold;
 mod uploads;

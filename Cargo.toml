@@ -34,8 +34,8 @@ icu_locale_core = { version = "2", default-features = false }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # Blitz decodes images with this crate too, but leaves every format turned off.
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-# Knows the time zones without files, which pages cannot open.
-jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# Knows the time zones without files, which pages cannot open. It also finds out the one of the user.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 kurbo = "0.13"
 parley = { version = "0.14", default-features = false, features = ["std"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }

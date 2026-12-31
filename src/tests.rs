@@ -2196,7 +2196,7 @@ fn files_are_told_apart_from_pages() {
     let mut all =
         vec![crate::downloads::Download::start(*offer, &folder.0, &Default::default()).unwrap()];
     let file = runtime.block_on(crate::downloads::finished(&mut all));
-    let saved = std::fs::read(file.unwrap());
+    let saved = std::fs::read(file.unwrap().path);
     assert_eq!(saved.unwrap(), PACKED);
 }
 

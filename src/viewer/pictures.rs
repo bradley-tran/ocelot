@@ -11,7 +11,7 @@ impl Viewer {
     /// others.
     pub(super) fn hang_pictures(&mut self) -> Hung {
         let mut hung = Hung::default();
-        let hides_page = matches!(self.mode, Mode::Bookmarks { .. } | Mode::Files(..));
+        let hides_page = matches!(self.mode, Mode::List(_) | Mode::Files(..));
         let page = self.page().filter(|_| !hides_page);
         let entry = self.tab.history.get(self.tab.current);
         let (Some(cell), Some(page), Some(entry)) = (self.gallery.cell(), page, entry) else {

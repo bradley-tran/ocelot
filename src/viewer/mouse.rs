@@ -92,7 +92,7 @@ impl Viewer {
     }
 
     pub(super) fn spot_at(&self, Place { row, col }: Place) -> Option<Spot> {
-        if row >= self.rows || matches!(self.mode, Mode::Bookmarks { .. } | Mode::Files(..)) {
+        if row >= self.rows || matches!(self.mode, Mode::List(_) | Mode::Files(..)) {
             return None;
         }
         let row = self.tab.history.get(self.tab.current)?.scroll + row;
@@ -102,7 +102,7 @@ impl Viewer {
 
     fn wheel(&mut self, direction: KeyCode, place: Place) {
         match self.mode {
-            Mode::Choose(_) | Mode::Files(..) | Mode::Bookmarks { .. } => {
+            Mode::Choose(_) | Mode::Files(..) | Mode::List(_) => {
                 for _ in 0..WHEEL {
                     self.key(direction.into());
                 }
@@ -139,8 +139,8 @@ impl Viewer {
             // A menu closes when the user clicks somewhere else, and does nothing more.
             Mode::Choose(menu) => self.click_menu(menu, place),
             Mode::Files(frame, picker) => self.click_file(frame, picker, place),
-            Mode::Bookmarks { filter, picked } if place.row < self.rows => {
-                self.click_bookmark(filter, picked, place, in_tab);
+            Mode::List(listing) if place.row < self.rows => {
+                self.click_list(listing, place, in_tab);
             }
             Mode::Hints(hints) if place.row < self.rows => {
                 let scroll = self.tab.history[self.tab.current].scroll;
@@ -238,20 +238,6 @@ impl Viewer {
             picker.picked = before.0;
         }
         self.file_step(frame, picker, step);
-    }
-
-    fn click_bookmark(&mut self, filter: Prompt, picked: usize, place: Place, in_tab: bool) {
-        let index = first_shown(picked, self.rows) + place.row;
-        let shown = self.bookmarks.search(filter.text());
-        let url = shown.get(index).map(|mark| mark.url.clone());
-        // There is no reason to stay in the list if there is nothing behind it.
-        let stays = in_tab && !self.tab.history.is_empty();
-        match url {
-            Some(url) if !stays => return self.open(url),
-            Some(url) => self.open_tab(Request::get(url), false, None),
-            None => {}
-        }
-        self.mode = Mode::Bookmarks { filter, picked };
     }
 
     fn click_bar(&mut self, col: usize, closes: bool) {

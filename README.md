@@ -45,7 +45,9 @@ cargo run -- news.ycombinator.com
 | `w` | Show this site in light or in [dark colors](#dark-pages), and load the page again | `light` |
 | `m` | Save the page as a bookmark, or remove its bookmark | `bookmark` |
 | `M` | Show the bookmarks | `bookmarks` |
-| `D` | Forget which pages you have been to | `forget` |
+| `h` | Show the [pages that you have been to](#pages-you-have-been-to) | `history` |
+| `l` | Show the [files that you have saved](#files-you-have-saved) | `files` |
+| `D` | Forget which pages you have been to, and which files you have saved | `forget` |
 | `Esc` | Stop loading, stay on a page that wants to go on by itself, end the search, or stop saving files | |
 | `q` | Quit. Your tabs come back the next time | `quit` |
 | `Q` | Quit and forget the tabs | `quit and forget` |
@@ -72,8 +74,8 @@ to move, and press `Enter` to choose.
 While you type an address, Ocelot [suggests pages](#pages-you-have-been-to) that you know. `Enter` still goes
 to what you have typed.
 
-In the bookmarks, type to search titles and addresses, use the arrows to move, press `Enter` to open one
-and `Delete` to remove it.
+In the lists of bookmarks, pages and files, type to search, use the arrows to move, press `Enter` to open one
+and `Delete` to remove it. `Esc` goes back to the page.
 
 To print a page as colored text instead, with `--js` to run its scripts first:
 
@@ -130,8 +132,8 @@ Press `F` instead of `f` to open a link in a tab of its own, while you stay wher
 pick several links from a list and then read one after the other with `J`. As soon as there are two tabs, a
 bar above the status bar shows their names. `…` means that a page is still loading.
 
-`T` asks for an address and opens it in a new tab in front of you. In the address prompt and in the
-bookmarks, `Alt+Enter` does the same. When you close such a tab with `x`, you get back to where you came
+`T` asks for an address and opens it in a new tab in front of you. In the address prompt, the
+bookmarks and the history, `Alt+Enter` does the same. When you close such a tab with `x`, you get back to where you came
 from. `X` brings back up to ten closed tabs, one after the other, each with the pages that you can go back
 to.
 
@@ -181,14 +183,18 @@ bookmark.
 | `Tab` | Put its address into the prompt, so that you can change it. Without a pick, this takes the first one |
 | `Delete` | Forget that you have been to the page |
 
-`D` forgets all pages after a question. Your bookmarks and tabs stay as they are.
+`h` shows all of these pages, with the latest ones first, and when you were there last. Type to search their
+titles and addresses, `Enter` opens a page, `Alt+Enter` opens it in a new tab, and `Delete` forgets it.
+
+`D` forgets all pages after a question, and the list of the [files that you have saved](#files-you-have-saved)
+with them. Your bookmarks, your tabs and the files themselves stay as they are.
 
 For this, Ocelot keeps a list of the last 5000 pages on your computer: their titles and addresses, when you
 were there last, and how often. It leaves out pages with errors, answers to forms, and names and passwords in
 addresses.
 
-If you write `history = off` into the [settings](#settings), Ocelot only remembers pages until you quit. That
-does not delete a list from before, so press `D` first.
+If you write `history = off` into the [settings](#settings), Ocelot only remembers pages and saved files until
+you quit. That does not delete the lists from before, so press `D` first.
 
 ### Searching the web
 
@@ -218,7 +224,7 @@ mouse = off
 # Forgets the tabs when you quit.
 remember = off
 
-# Forgets which pages you have been to when you quit.
+# Forgets which pages you have been to and which files you have saved when you quit.
 history = off
 
 # Asks for light pages even if the terminal is dark. The other way around, this is "dark".
@@ -367,6 +373,19 @@ This needs a server that can send a part of a file, and that says which version 
 cannot, or if the file has changed, Ocelot gets the whole file again. Very small files and answers to forms
 are not kept. The addresses of incomplete files are in `~/.local/share/ocelot/downloads`.
 
+### Files you have saved
+
+`l` shows your files: first those that are on their way and how far they are, then the incomplete ones, and then
+the last 500 that you have saved, with the latest ones first. You can search for their names, folders and servers.
+
+| File | `Enter` | `Delete` |
+|---|---|---|
+| On its way | | Stops saving it, and deletes what is there |
+| Incomplete | Gets the rest | Deletes what is there |
+| Complete | Opens it in another program, as `S` does | Takes it off the list. The file itself stays |
+
+Files that you have moved or deleted since are faint, and say `gone`.
+
 ### Videos and sounds
 
 A video shows its preview picture and `▶ Video`, and a sound `▶ Audio`. Press `v` to play what is on screen
@@ -508,6 +527,7 @@ you can read them, and you can delete them at any time while Ocelot is not runni
 | `bookmarks` | Your bookmarks, one per line: the address, a space and the title |
 | `cookies.json` | Logins and other cookies |
 | `history` | The pages that you have been to, one per line: when you were there last in seconds since 1970, how often, the address and the title |
+| `saved` | The files that you have saved, one per line: when that was in seconds since 1970, the size in bytes, where it came from, and where it is |
 | `databases/` | The databases of each site (IndexedDB), up to 100 MB per site, and a `secret` that locks up the keys in them |
 | `light-sites` | The sites that are light although others are dark, one per line |
 | `script-sites` | The sites where scripts are on, one per line |

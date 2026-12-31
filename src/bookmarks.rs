@@ -37,10 +37,6 @@ impl Bookmarks {
         Ok(())
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.all.is_empty()
-    }
-
     /// The bookmarks that have all of these words in their title or address, newest first.
     pub fn search(&self, words: &str) -> Vec<&Bookmark> {
         let all = self.all.iter().rev();
@@ -138,7 +134,7 @@ mod tests {
     #[test]
     fn bookmarks_can_be_added_found_and_removed() {
         let mut marks = Bookmarks::open(None);
-        assert!(marks.is_empty());
+        assert!(marks.search("").is_empty());
         assert_eq!(marks.toggle(&url("https://a.test/"), "Hà Nội"), Ok(true));
         let title = " The \n Rust\x1b[2J Book ";
         assert_eq!(
@@ -156,7 +152,7 @@ mod tests {
         assert_eq!(marks.toggle(&url("https://b.test/book#one"), ""), Ok(false));
         assert_eq!(found(&marks, ""), [a]);
         marks.remove(&url("https://a.test/")).unwrap();
-        assert!(marks.is_empty());
+        assert!(marks.search("").is_empty());
     }
 
     #[test]

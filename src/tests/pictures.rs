@@ -189,6 +189,18 @@ fn icon_fonts_do_not_show_the_names_of_icons() {
     assert_eq!(lines(link, 30), [" Books"]);
 }
 
+#[test]
+fn edges_to_drag_have_no_names() {
+    let edge = |cursor: &str| {
+        let html = format!(
+            "<a href=x title=Resize style='display: block; width: 8px; height: 96px; cursor: {cursor}'></a>"
+        );
+        lines(&html, 30).concat().trim().to_owned()
+    };
+    assert_eq!(edge("pointer"), "Resize");
+    assert_eq!(edge("ew-resize"), "");
+}
+
 /// Answers with a picture in a format that only another process can decode, or with a page.
 fn serve_corners(page: &'static str) -> (Url, Receiver<String>) {
     serve_with(move |request| {

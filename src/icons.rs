@@ -1,6 +1,7 @@
 //! Names for links and buttons that are only an icon.
 
 use blitz_dom::{BaseDocument, Node, NodeData, text};
+use style::values::specified::ui::CursorKind;
 
 use crate::cell_font::char_width;
 use crate::dom::{attr, is_described, shown_inside, tag};
@@ -88,6 +89,16 @@ fn is_wide_letter(text: &str) -> bool {
     matches!(letters.next(), Some('\u{ff01}'..='\u{ff5e}')) && letters.next().is_none()
 }
 
+/// Whether something is there to be dragged until what is beside it has the right size.
+fn is_edge(node: &Node) -> bool {
+    use CursorKind as Kind;
+    let cursor = (node.primary_styles()).map(|style| style.get_inherited_ui().cursor.keyword);
+    matches!(
+        cursor,
+        Some(Kind::ColResize | Kind::RowResize | Kind::EwResize | Kind::NsResize)
+    )
+}
+
 /// What a page calls a link or button for people who cannot see its icon. Gives nothing if the page
 /// has no name for it, or if it only repeats something beside it.
 pub fn name(doc: &BaseDocument, icon: &Node) -> Option<String> {
@@ -101,7 +112,7 @@ pub fn name(doc: &BaseDocument, icon: &Node) -> Option<String> {
         "summary" => true,
         _ => false,
     };
-    if is_extra {
+    if is_extra || is_edge(icon) {
         return None;
     }
     let mut words = String::new();

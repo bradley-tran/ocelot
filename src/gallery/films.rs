@@ -372,6 +372,7 @@ mod tests {
         size: (4, 3),
         is_lively: false,
         is_dark: false,
+        light: None,
         film: Some(5),
     };
     const CELL: (u16, u16) = (2, 5);

@@ -906,6 +906,30 @@ fn clear_parts_are_dark_on_dark_pages_unless_the_picture_is() {
 }
 
 #[test]
+fn dark_icons_become_light_on_dark_pages() {
+    let icon = |rest: &str| {
+        format!(
+            "<p>Text<div style='margin: 0; width: 80px; background: {rest}'>\
+            <svg style='display: block' width=80 height=64><path fill=currentColor d='M0 0h4v64h-4zM8 0h4v64h-4z'/></svg></div>"
+        )
+    };
+    let colors = |rest: &str| {
+        let mut show = Show::new();
+        show.session.viewer.is_dark = true;
+        show.go(&serve_page(&icon(rest), &picture(8, 16)));
+        let screen = show.see();
+        [1, 6].map(|x| screen.get_pixel(x, 40).0[0])
+    };
+    let [shape, ground] = colors("#fff");
+    assert!(shape > 200 && ground < 60, "{shape} on {ground}");
+    // It stays dark if what is behind it does not change, or if it has other colors as well.
+    let [shape, ground] = colors("rgb(200, 90, 90)");
+    assert!(shape < 10 && ground == 200, "{shape} on {ground}");
+    let [shape, ground] = colors("#fff; color: #c22");
+    assert!(shape == 204 && ground < 60, "{shape} on {ground}");
+}
+
+#[test]
 fn pages_choose_pictures_with_enough_pixels() {
     let body = "<img width=80 srcset='/picture?small 40w, /picture?middle 80w, /picture?large 160w' sizes=80px>";
     let source = picture(80, 32);

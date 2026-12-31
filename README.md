@@ -372,9 +372,9 @@ If your terminal has a dark background, Ocelot tells pages that you prefer dark 
 that. To decide this yourself, write `colors = dark` or `colors = light` into the [settings](#settings).
 
 Ocelot gives all other pages dark colors itself. Light backgrounds become dark, and the texts on them light. What is
-dark already or has a strong color stays as it is, and so do pictures. A canvas counts as one as soon as a script has
-drawn on it. A dark logo that one can see through keeps a light area behind it, because it would disappear otherwise.
-If pictures consist of blocks, all such logos do.
+dark already or has a strong color stays as it is, and so do pictures. Dark icons become light, if they are vectors. A
+canvas counts as one as soon as a script has drawn on it. A dark logo that one can see through keeps a light area
+behind it, because it would disappear otherwise. If pictures consist of blocks, all such logos do.
 
 If a site looks wrong like that, press `w`. Ocelot remembers this for the whole site, and tells it that you prefer light
 pages.

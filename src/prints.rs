@@ -37,6 +37,8 @@ pub struct Print {
     pub is_lively: bool,
     /// Whether a part of it could not be seen on a dark ground, because it is dark itself.
     pub is_dark: bool,
+    /// The key of the same picture in light colors, if it is an icon that can have those.
+    pub light: Option<u64>,
     /// Stands for its file if the picture can move.
     pub film: Option<u64>,
 }
@@ -100,6 +102,8 @@ pub struct Original {
     /// Stands for its content.
     content: u64,
     pub is_dark: bool,
+    /// Whether it is just a dark shape, which can have a light color as well. Photos cannot.
+    pub is_silhouette: bool,
     /// Whether it stands still although its file has several frames.
     is_still: bool,
 }
@@ -116,6 +120,7 @@ impl Original {
             source,
             content,
             is_dark,
+            is_silhouette: false,
             is_still: false,
         }
     }
@@ -127,6 +132,13 @@ impl Original {
             is_still: true,
             ..Self::new(source, drawn, !drawn.is_opaque())
         }
+    }
+
+    /// Finds out whether it is a vector that only has a dark shape in the area `part` of what was drawn.
+    pub fn of_shape(mut self, drawn: &Picture<'_>, part: Rect, filter: &Filter) -> Self {
+        let is_vector = matches!(self.source, Source::Vector(_));
+        self.is_silhouette = is_vector && drawn.is_silhouette(part, filter);
+        self
     }
 
     /// How large it is, in its own coordinates.

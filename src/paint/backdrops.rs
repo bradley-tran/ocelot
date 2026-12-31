@@ -442,8 +442,9 @@ impl<'a> Painter<'a> {
             Some(ImageData::Raster(image)) => Some(Source::Raster(image.clone())),
             _ => svg.map(|svg| Source::Vector(svg.clone())),
         };
+        let all = Rect::new(0.0, 0.0, picture.width as f64, picture.height as f64);
         let original = (source.filter(|_| self.ground.has_prints))
-            .map(|source| Original::behind(source, &picture));
+            .map(|source| Original::behind(source, &picture).of_shape(&picture, all, &self.filter));
         for whole in layer.places(place) {
             let shown = whole.intersect(place);
             let drawn = svg.map_or(whole, |svg| area_of(svg, whole));

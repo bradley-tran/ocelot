@@ -1,5 +1,6 @@
 //! What the property `filter` does to the colors of an element, such as a logo that is white on a dark bar.
 
+use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -11,6 +12,9 @@ use style::values::generics::transform::Scale;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use crate::grid::Rgb;
+
+/// How much red, green and blue count for how light a color is.
+const LIGHT: [f32; 3] = [0.213, 0.715, 0.072];
 
 /// A change of a color: what each part of the new one gets from the old one, and what is added to all of them.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -40,10 +44,26 @@ impl Step {
         step
     }
 
+    /// Makes other colors of all, such as blue of yellow. They stay as light as they are.
+    fn hue(angle: f32) -> Self {
+        const ACROSS: [[f32; 3]; 3] = [
+            [-0.213, -0.715, 0.928],
+            [0.143, 0.140, -0.283],
+            [-0.787, 0.715, 0.072],
+        ];
+        let (sin, cos) = angle.sin_cos();
+        let mut step = Self::towards([LIGHT; 3], 1.0 - cos);
+        for (row, across) in step.parts.iter_mut().zip(ACROSS) {
+            for (part, across) in row.iter_mut().zip(across) {
+                *part += across * sin;
+            }
+        }
+        step
+    }
+
     fn of(kind: &Kind) -> Option<Self> {
         // The numbers are those of the specification.
         const GRAY: [f32; 3] = [0.2126, 0.7152, 0.0722];
-        const LIGHT: [f32; 3] = [0.213, 0.715, 0.072];
         const SEPIA: [[f32; 3]; 3] = [
             [0.393, 0.769, 0.189],
             [0.349, 0.686, 0.168],
@@ -56,21 +76,7 @@ impl Step {
             Kind::Grayscale(amount) => Self::towards([GRAY; 3], amount.0),
             Kind::Sepia(amount) => Self::towards(SEPIA, amount.0),
             Kind::Saturate(factor) => Self::towards([LIGHT; 3], 1.0 - factor.0),
-            Kind::HueRotate(angle) => {
-                const ACROSS: [[f32; 3]; 3] = [
-                    [-0.213, -0.715, 0.928],
-                    [0.143, 0.140, -0.283],
-                    [-0.787, 0.715, 0.072],
-                ];
-                let (sin, cos) = angle.radians().sin_cos();
-                let mut step = Self::towards([LIGHT; 3], 1.0 - cos);
-                for (row, across) in step.parts.iter_mut().zip(ACROSS) {
-                    for (part, across) in row.iter_mut().zip(across) {
-                        *part += across * sin;
-                    }
-                }
-                step
-            }
+            Kind::HueRotate(angle) => Self::hue(angle.radians()),
             // How much one can see of something is not about its colors. The others need more than a color.
             Kind::Opacity(_) | Kind::Blur(_) | Kind::DropShadow(_) | Kind::Url(_) => return None,
         };
@@ -110,6 +116,17 @@ impl Filter {
         steps.extend(self.steps.iter().flat_map(|steps| steps.iter()));
         Self {
             steps: Some(steps.into()),
+        }
+    }
+
+    /// Makes dark colors light after everything else. They stay the same kind of color, such as blue.
+    pub fn turned(&self) -> Self {
+        // Black becomes as light as the texts on pages that are made dark.
+        const MOST: f32 = 0.93;
+        let steps = self.steps.iter().flat_map(|steps| steps.iter().copied());
+        let turn = [Step::even(1.0 - 2.0 * MOST, MOST), Step::hue(PI)];
+        Self {
+            steps: Some(steps.chain(turn).collect()),
         }
     }
 

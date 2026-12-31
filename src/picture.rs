@@ -280,8 +280,17 @@ impl<'a> Picture<'a> {
 
     /// Whether a part of it would disappear on a dark ground, because one can see through what is around that.
     pub fn is_dark(&self, part: Rect, filter: &Filter) -> bool {
-        /// How much of what one can see of it has to be dark.
-        const LEAST: f32 = 0.05;
+        self.darkness(part, filter) > 0.05
+    }
+
+    /// Whether all that one can see of it is dark, as in most icons.
+    pub fn is_silhouette(&self, part: Rect, filter: &Filter) -> bool {
+        self.darkness(part, filter) > 0.95
+    }
+
+    /// How much of what one can see of it would disappear on a dark ground, from 0 to 1. Nothing of it does if one
+    /// cannot see through it anywhere.
+    fn darkness(&self, part: Rect, filter: &Filter) -> f32 {
         let size = Size::new(part.width() / PARTS as f64, part.height() / PARTS as f64);
         let places = (0..PARTS).flat_map(|row| (0..PARTS).map(move |col| (col, row)));
         let (mut dark, mut all) = (0.0, 0.0);
@@ -296,7 +305,11 @@ impl<'a> Picture<'a> {
             }
         }
         let is_opaque = all > (PARTS * PARTS) as f32 * (1.0 - LEAST_ALPHA);
-        !is_opaque && dark > all * LEAST
+        if is_opaque || all == 0.0 {
+            0.0
+        } else {
+            dark / all
+        }
     }
 
     /// The colors in an area, with red, green and blue already multiplied by alpha.

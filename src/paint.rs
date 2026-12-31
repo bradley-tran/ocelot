@@ -2522,7 +2522,9 @@ impl<'a> Painter<'a> {
     /// What the terminal needs to draw a picture itself, if it can do that. `part` is what the page shows of it.
     fn original(&self, source: Source, picture: &Picture<'_>, part: Rect) -> Option<Original> {
         let is_dark = || picture.is_dark(part, &self.filter);
-        (self.ground.has_prints).then(|| Original::new(source, picture, is_dark()))
+        (self.ground.has_prints).then(|| {
+            Original::new(source, picture, is_dark()).of_shape(picture, part, &self.filter)
+        })
     }
 
     /// Notes that the terminal can draw a picture itself, and gives its place in the list of those.
@@ -2535,6 +2537,12 @@ impl<'a> Painter<'a> {
         let cuts = self.grid.cuts(corner);
         // The terminal cannot cut off anything while a picture moves.
         let film = original.film(size).filter(|_| cuts.is_empty());
+        let light = original.is_silhouette.then(|| {
+            let turned = self.filter.turned();
+            let (key, negative) = Negative::new(original, part, size, &turned, cuts.clone());
+            self.negatives.keep(key, negative);
+            key
+        });
         let (key, negative) = Negative::new(original, part, size, &self.filter, cuts);
         self.negatives.keep(key, negative);
         self.prints.push(Print {
@@ -2543,6 +2551,7 @@ impl<'a> Painter<'a> {
             size,
             is_lively: self.scripted.is_some() && original.is_drawn(),
             is_dark: original.is_dark,
+            light,
             film,
         });
         Some(self.prints.len() as Id - 1)

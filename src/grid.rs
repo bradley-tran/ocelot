@@ -1527,6 +1527,29 @@ impl Grid {
         }
     }
 
+    /// The pictures whose clear parts all have something behind them that changes when the page is made dark, with no
+    /// text in front of them.
+    pub fn prints_on_light(&self) -> HashSet<Id> {
+        let (mut on_light, mut others) = (HashSet::new(), HashSet::new());
+        for look in self
+            .rows
+            .iter()
+            .flat_map(|row| &row.runs)
+            .map(|run| run.look)
+        {
+            let Some(Sharp { print, under, .. }) = look.sharp else {
+                continue;
+            };
+            if look.piece.is_some() || under.is_some_and(|under| darkened(under) == under) {
+                others.insert(print);
+            } else if under.is_some() {
+                on_light.insert(print);
+            }
+        }
+        on_light.retain(|print| !others.contains(print));
+        on_light
+    }
+
     /// Gives a light page dark colors. Pictures stay as they are, and so does the text on them. `is_dark` tells
     /// which pictures need a light ground.
     pub fn darken(&mut self, is_dark: impl Fn(Id) -> bool) {

@@ -544,6 +544,7 @@ mod tests {
         size: (4, 3),
         is_lively: false,
         is_dark: false,
+        light: None,
         film: None,
     };
 

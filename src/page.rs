@@ -1424,6 +1424,14 @@ impl Page {
         self.is_darkened = Some(is_light);
         if is_light {
             let Painting { grid, prints, .. } = &mut self.painting;
+            // Icons can become light, like texts.
+            for id in grid.prints_on_light() {
+                if let Some(print) = prints.get_mut(id as usize)
+                    && let Some(light) = print.light
+                {
+                    (print.key, print.is_dark) = (light, false);
+                }
+            }
             grid.darken(|print| prints.get(print as usize).is_none_or(|it| it.is_dark));
         }
     }

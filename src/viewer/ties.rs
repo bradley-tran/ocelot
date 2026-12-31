@@ -251,7 +251,8 @@ impl Viewer {
                 _ => {}
             },
             Some(News::Crashed) => {
-                tab.note = Some("This page has stopped working. Press r to load it again".into());
+                let press = self.keys.press(Command::Reload);
+                tab.note = Some(format!("{STOPPED}. {press} to load it again"));
             }
             Some(News::File(offer)) => self.offers.push_back(offer),
             _ => {}

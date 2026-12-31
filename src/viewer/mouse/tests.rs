@@ -314,23 +314,33 @@ fn the_status_bar_does_what_it_says() {
 }
 
 #[test]
-fn keys_are_found_by_their_names() {
-    let key = |col| key_at("f:pick  J K:switch  Tab:type", "  ", col);
-    let letter = |c| Some(KeyCode::Char(c));
-    assert_eq!([0, 5].map(key), [letter('f'); 2]);
-    assert_eq!([6, 7, 28, 90].map(key), [None; 4]);
-    assert_eq!(
-        [8, 9, 10, 17].map(key),
-        [letter('J'), letter('J'), letter('K'), letter('J')]
-    );
-    assert_eq!([20, 27].map(key), [Some(KeyCode::Tab); 2]);
+fn the_keys_of_the_user_are_in_the_status_bar() {
+    let mut viewer = viewer();
+    viewer.event(Event::Resize(130, 10));
+    show(&mut viewer, "https://a.test/", "<a href=/a>Link</a>");
+    for (key, command) in [("ctrl-g", "pick"), ("f", "find"), ("q", "none")] {
+        viewer.keys.set(key, command).unwrap();
+    }
+    viewer.message = None;
+    find(&viewer, "Ctrl-g:pick  F:in tab");
+    let keys = viewer.frame();
+    assert!(keys.contains("/:find") && !keys.contains("quit"));
+    click(&mut viewer, "g:pick");
+    assert!(matches!(viewer.mode, Mode::Hints(_)));
+    press(&mut viewer, "\x1bf");
+    assert!(matches!(viewer.mode, Mode::Find { .. }));
+    press(&mut viewer, "\x1bqm");
+    assert!(viewer.message.unwrap().contains("Press M to see all"));
+}
+
+#[test]
+fn help_is_found_in_the_status_bar() {
     assert_eq!(
         help_in("Sure (n: no)?  (y: yes, n: no)  "),
         Some((16, "y: yes, n: no"))
     );
     // This does not fit on the screen.
     assert_eq!(help_in("Sure?  (y: ye"), Some((8, "y: ye")));
-    assert_eq!(key_at("a page: title", ", ", 0), None);
 }
 
 #[test]

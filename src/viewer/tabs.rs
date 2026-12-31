@@ -585,8 +585,7 @@ async fn complete(
                 }
             }
             Some(News::Crashed) => {
-                page.problem =
-                    Some("This page has stopped working. Press r to load it again".into());
+                page.problem = Some(STOPPED.into());
                 return None;
             }
             _ => {}
@@ -618,8 +617,15 @@ impl Viewer {
         // Problems are more important, and the user sees the tabs anyway.
         if self.message.is_none() && self.unread.is_none() {
             self.message = Some(match count {
-                1 => "This page is from last time. Press o to go to another one".into(),
-                _ => format!("{count} tabs are from last time. Q quits and forgets them"),
+                1 => {
+                    let press = self.keys.press(Command::Open);
+                    format!("This page is from last time. {press} to go to another one")
+                }
+                _ => {
+                    let key = self.keys.hint(Command::QuitAndForget);
+                    let key = key.map(|key| format!(". {key} quits and forgets them"));
+                    format!("{count} tabs are from last time{}", key.unwrap_or_default())
+                }
             });
         }
     }
@@ -732,7 +738,10 @@ impl Viewer {
     pub(super) fn switch_tab(&mut self, place: usize) {
         if place >= self.count() {
             self.message = Some(match self.count() {
-                1 => "There are no other tabs. Press F to open a link in one".into(),
+                1 => {
+                    let press = self.keys.press(Command::PickInTab);
+                    format!("There are no other tabs. {press} to open a link in one")
+                }
                 count => format!("There are only {count} tabs"),
             });
         } else if place != self.place {
@@ -803,7 +812,8 @@ impl Viewer {
     /// Closes the current tab. The user gets to where they have come from, or else to the next one.
     pub(super) fn close_tab(&mut self) {
         if self.others.is_empty() {
-            self.message = Some("This is the only tab. Press q to quit".into());
+            let press = self.keys.press(Command::Quit);
+            self.message = Some(format!("This is the only tab. {press} to quit"));
             return;
         }
         self.cut_ties(self.tab.id);

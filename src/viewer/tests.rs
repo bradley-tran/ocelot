@@ -625,7 +625,8 @@ fn problems_are_reported_beside_the_page() {
 fn marked(viewer: &Viewer) -> Vec<String> {
     let frame = viewer.frame();
     let mut all = Vec::new();
-    for (style, star) in [(FOUND, ""), (FOUND_CURRENT, "*")] {
+    let palette = &viewer.palette;
+    for (style, star) in [(&palette.found, ""), (&palette.current, "*")] {
         for part in frame.split(style).skip(1) {
             all.push(star.to_owned() + part.split('\x1b').next().unwrap());
         }
@@ -774,7 +775,11 @@ fn bookmarks_lead_back_to_a_page() {
     let all = [" Hà Nội  http://b.test/", " One     a.test/one"];
     assert_eq!(rows(&viewer, 2), all);
     assert_eq!(rows(&viewer, 9)[2..], [""; 7]);
-    assert!(viewer.frame().contains(&format!("{ACTIVE} Hà Nội")));
+    assert!(
+        viewer
+            .frame()
+            .contains(&format!("{} Hà Nội", viewer.palette.active))
+    );
     press(&mut viewer, "one");
     assert_eq!(rows(&viewer, 2), [" One  a.test/one", ""]);
     press(&mut viewer, "\n");
@@ -830,7 +835,11 @@ fn bookmarks_can_be_removed_in_two_ways() {
         [" Page z  z.test/", " Page y  y.test/", ""]
     );
     // The one before it is next.
-    assert!(viewer.frame().contains(&format!("{ACTIVE} Page y")));
+    assert!(
+        viewer
+            .frame()
+            .contains(&format!("{} Page y", viewer.palette.active))
+    );
     delete(&mut viewer);
     delete(&mut viewer);
     assert!(viewer.bookmarks.is_empty() && matches!(viewer.mode, Mode::Normal));
@@ -958,11 +967,19 @@ fn files_can_be_put_in_forms() {
     press_key(&mut viewer, KeyCode::Backspace);
     press_key(&mut viewer, KeyCode::Backspace);
     press_key(&mut viewer, KeyCode::Down);
-    assert!(viewer.frame().contains(&format!("{ACTIVE}   a.png")));
+    assert!(
+        viewer
+            .frame()
+            .contains(&format!("{}   a.png", viewer.palette.active))
+    );
     press_key(&mut viewer, KeyCode::Up);
     press_key(&mut viewer, KeyCode::Tab);
     assert_eq!(rows(&viewer, 1), ["   notes.txt      3 bytes"]);
-    assert!(viewer.frame().contains(&format!("{ACTIVE}   notes.txt")));
+    assert!(
+        viewer
+            .frame()
+            .contains(&format!("{}   notes.txt", viewer.palette.active))
+    );
     press(&mut viewer, "no\n");
     assert_eq!(rows(&viewer, 2), ["notes.txt", " Go"]);
     assert!(status(&viewer).contains("Chosen: notes.txt"));

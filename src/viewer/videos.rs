@@ -147,7 +147,8 @@ impl Viewer {
         let state = page.and_then(|page| page.borrow_mut().live_state(frame));
         let is_touched = state.is_some_and(|(is_touched, _)| is_touched);
         if is_touched && self.message.is_none() && matches!(self.mode, Mode::Normal) {
-            self.message = Some("Press v to play this in mpv".into());
+            let press = self.keys.press(Command::Play);
+            self.message = Some(format!("{press} to play this in mpv"));
         }
     }
 }

@@ -31,11 +31,13 @@ use crate::forms::{self, Choice, Control};
 use crate::gallery::{Gallery, Hung};
 use crate::grid::{Id, Spot};
 use crate::icons;
+use crate::keys::{Command, Keys};
 use crate::labels::{self, Label};
 use crate::net::lock;
 use crate::page::frames::{Element, FrameId, FramePlace, Goal, News};
 use crate::page::{Allow, Caller, Loader, Manner, Page, PictureFile, Visit};
 use crate::paint::{Action, Area};
+use crate::palette::Palette;
 use crate::picker::{Picker, Row, Step};
 use crate::player::Player;
 use crate::prompt::Prompt;
@@ -53,21 +55,49 @@ use suggestions::Suggestions;
 use tabs::{Presence, Tab, unseen_loaded};
 use ties::awake_news;
 
-const KEYS: &str = "f:pick  F:in tab  Tab:type  /:find  o:open  s:scripts  H:back  q:quit";
+/// What the status bar says about keys.
+type KeyList = &'static [(&'static [Command], &'static str)];
+
+const KEYS: KeyList = &[
+    (&[Command::Pick], "pick"),
+    (&[Command::PickInTab], "in tab"),
+    (&[Command::NextField], "type"),
+    (&[Command::Find], "find"),
+    (&[Command::Open], "open"),
+    (&[Command::Scripts], "scripts"),
+    (&[Command::Back], "back"),
+    (&[Command::Quit], "quit"),
+];
 /// The same if there are several tabs.
-const TAB_KEYS: &str = "f:pick  F:in tab  J K:switch  x:close  /:find  o:open  H:back  q:quit";
+const TAB_KEYS: KeyList = &[
+    (&[Command::Pick], "pick"),
+    (&[Command::PickInTab], "in tab"),
+    (&[Command::NextTab, Command::PreviousTab], "switch"),
+    (&[Command::CloseTab], "close"),
+    (&[Command::Find], "find"),
+    (&[Command::Open], "open"),
+    (&[Command::Back], "back"),
+    (&[Command::Quit], "quit"),
+];
 /// The same while the user sees only the article of a page.
-const ARTICLE_KEYS: &str = "a:whole page  f:pick  F:in tab  /:find  o:open  H:back  q:quit";
+const ARTICLE_KEYS: KeyList = &[
+    (&[Command::Article], "whole page"),
+    (&[Command::Pick], "pick"),
+    (&[Command::PickInTab], "in tab"),
+    (&[Command::Find], "find"),
+    (&[Command::Open], "open"),
+    (&[Command::Back], "back"),
+    (&[Command::Quit], "quit"),
+];
 /// The same for a picture that the user has opened by itself.
-const PICTURE_KEYS: &str = "y:save  i:image viewer  H:back  q:quit";
-/// Black on light yellow, for the field or menu that the user is working in.
-const ACTIVE: &str = "\x1b[0;38;2;0;0;0;48;2;255;240;170m";
-/// Black on gray, for the rest of a menu.
-const MENU: &str = "\x1b[0;38;2;0;0;0;48;2;215;215;215m";
-/// Black on yellow, for text that the user searches for.
-const FOUND: &str = "\x1b[0;38;2;0;0;0;48;2;255;225;90m";
-/// Black on orange, for the one that the user has got to.
-const FOUND_CURRENT: &str = "\x1b[0;38;2;0;0;0;48;2;255;150;40m";
+const PICTURE_KEYS: KeyList = &[
+    (&[Command::SavePicture], "save"),
+    (&[Command::Image], "image viewer"),
+    (&[Command::Back], "back"),
+    (&[Command::Quit], "quit"),
+];
+/// What the user reads when the process of a page has ended.
+const STOPPED: &str = "This page has stopped working";
 /// How long a page waits for images before it is shown without them.
 const IMAGE_PATIENCE: Duration = Duration::from_millis(500);
 /// How often a page is laid out again while images arrive.
@@ -157,6 +187,8 @@ pub struct Viewer {
     patience: Option<Duration>,
     /// Whether the user prefers dark pages.
     is_dark: bool,
+    keys: Keys,
+    palette: Palette,
     /// The pictures that the terminal draws itself.
     gallery: Gallery,
     cols: usize,
@@ -287,7 +319,7 @@ struct Status {
     left: String,
     right: String,
     /// The names of keys on the right, and where they start.
-    keys: (usize, &'static str),
+    keys: (usize, String),
 }
 
 impl Menu {
@@ -386,7 +418,10 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
         let file = files::data_dir().ok().map(|dir| dir.join("history"));
         viewer.visited = Visited::open(file);
     }
-    viewer.unread = settings.err();
+    match settings {
+        Ok(settings) => (viewer.keys, viewer.palette) = (settings.keys, settings.palette),
+        Err(message) => viewer.unread = Some(message),
+    }
     viewer.start(url);
     let result = browse(&mut viewer, &screen, &mut events).await;
     // There may be nobody left to tell.
@@ -660,6 +695,8 @@ impl Viewer {
             questions: 0,
             patience: None,
             is_dark: false,
+            keys: Keys::default(),
+            palette: Palette::default(),
             gallery: Gallery::default(),
             cols: 0,
             height: 0,
@@ -750,22 +787,7 @@ impl Viewer {
     }
 
     fn normal_key(&mut self, key: KeyEvent) -> Flow {
-        let page = self.rows.saturating_sub(2).max(1) as isize;
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('q') if !control => {
-                self.remember();
-                if !self.is_busy() && self.lost_with_tabs().is_none() {
-                    return Flow::Quit;
-                }
-                self.mode = Mode::Confirm(Confirm::Quit { forgets: false });
-            }
-            KeyCode::Char('Q') if !self.is_busy() && self.others.is_empty() => {
-                self.session.forget();
-                return Flow::Quit;
-            }
-            KeyCode::Char('Q') => self.mode = Mode::Confirm(Confirm::Quit { forgets: true }),
             KeyCode::Esc if self.tab.loading.is_some() || self.export.is_some() => {
                 (self.tab.loading, self.export) = (None, None);
                 self.drop_empty_tab();
@@ -780,35 +802,58 @@ impl Viewer {
                 self.mode = Mode::Confirm(Confirm::StopSaving);
             }
             KeyCode::Esc => self.tab.find = None,
-            KeyCode::Char('j') | KeyCode::Down => self.scroll_by(1),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll_by(-1),
-            KeyCode::Char('d') => self.scroll_by(self.rows as isize / 2),
-            KeyCode::Char('u') => self.scroll_by(self.rows as isize / -2),
-            KeyCode::Char(' ') | KeyCode::PageDown => self.scroll_by(page),
-            KeyCode::Char('b') | KeyCode::PageUp => self.scroll_by(-page),
-            KeyCode::Char('a') if !control => self.toggle_article(),
-            KeyCode::Char('g') | KeyCode::Home => self.scroll_to(0),
-            KeyCode::Char('G') | KeyCode::End => self.scroll_to(usize::MAX),
-            KeyCode::Char('H') | KeyCode::Backspace => self.go(-1),
-            KeyCode::Char('L') => self.go(1),
-            KeyCode::Left if alt => self.go(-1),
-            KeyCode::Right if alt => self.go(1),
-            KeyCode::Char('r') if !control => self.reload(Reuse::Allowed),
-            KeyCode::Char('R') => self.reload(Reuse::Renewed),
-            KeyCode::Char('s') if !control => self.toggle(Switch::Scripts),
-            KeyCode::Char('t') if !control => self.toggle(Switch::Trackers),
-            KeyCode::Char('w') if !control && self.is_dark => self.toggle(Switch::Light),
-            KeyCode::Char('w') if !control => {
+            KeyCode::Char(number @ '1'..='9') => self.switch_tab(number as usize - '1' as usize),
+            _ => {
+                if let Some(command) = self.keys.command(key) {
+                    return self.command(command);
+                }
+            }
+        }
+        Flow::Continue
+    }
+
+    /// Does what the user wants while they look at a page.
+    fn command(&mut self, command: Command) -> Flow {
+        let page = self.rows.saturating_sub(2).max(1) as isize;
+        match command {
+            Command::Quit => {
+                self.remember();
+                if !self.is_busy() && self.lost_with_tabs().is_none() {
+                    return Flow::Quit;
+                }
+                self.mode = Mode::Confirm(Confirm::Quit { forgets: false });
+            }
+            Command::QuitAndForget if !self.is_busy() && self.others.is_empty() => {
+                self.session.forget();
+                return Flow::Quit;
+            }
+            Command::QuitAndForget => self.mode = Mode::Confirm(Confirm::Quit { forgets: true }),
+            Command::LineDown => self.scroll_by(1),
+            Command::LineUp => self.scroll_by(-1),
+            Command::HalfDown => self.scroll_by(self.rows as isize / 2),
+            Command::HalfUp => self.scroll_by(self.rows as isize / -2),
+            Command::ScreenDown => self.scroll_by(page),
+            Command::ScreenUp => self.scroll_by(-page),
+            Command::Article => self.toggle_article(),
+            Command::Top => self.scroll_to(0),
+            Command::Bottom => self.scroll_to(usize::MAX),
+            Command::Back => self.go(-1),
+            Command::Forward => self.go(1),
+            Command::Reload => self.reload(Reuse::Allowed),
+            Command::ReloadAll => self.reload(Reuse::Renewed),
+            Command::Scripts => self.toggle(Switch::Scripts),
+            Command::Trackers => self.toggle(Switch::Trackers),
+            Command::Light if self.is_dark => self.toggle(Switch::Light),
+            Command::Light => {
                 self.message = Some("Pages are light everywhere. Settings can change that".into());
             }
-            KeyCode::Char('o') => self.ask_address(Prompt::default(), false),
-            KeyCode::Char('T') => self.ask_address(Prompt::default(), true),
-            KeyCode::Char('J') => self.step_tab(false),
-            KeyCode::Char('K') => self.step_tab(true),
-            KeyCode::Char(number @ '1'..='9') => self.switch_tab(number as usize - '1' as usize),
-            KeyCode::Char('x') if !control => self.close_tab(),
-            KeyCode::Char('X') => self.reopen_tab(),
-            KeyCode::Char('O') => {
+            Command::Open => self.ask_address(Prompt::default(), false),
+            Command::OpenInTab => self.ask_address(Prompt::default(), true),
+            Command::NextTab => self.step_tab(false),
+            Command::PreviousTab => self.step_tab(true),
+            Command::CloseTab => self.close_tab(),
+            Command::ReopenTab => self.reopen_tab(),
+            Command::EditAddress => {
                 let url = self
                     .tab
                     .history
@@ -816,10 +861,10 @@ impl Viewer {
                     .map(|entry| address::editable(&entry.url));
                 self.ask_address(Prompt::new(url.unwrap_or_default()), false);
             }
-            KeyCode::Char('m') if !control => self.toggle_bookmark(),
-            KeyCode::Char('M') => self.show_bookmarks(),
-            KeyCode::Char('D') => self.ask_to_forget(),
-            KeyCode::Char('/') => {
+            Command::Bookmark => self.toggle_bookmark(),
+            Command::Bookmarks => self.show_bookmarks(),
+            Command::Forget => self.ask_to_forget(),
+            Command::Find => {
                 if let Some(entry) = self.tab.history.get(self.tab.current) {
                     self.mode = Mode::Find {
                         prompt: Prompt::default(),
@@ -829,23 +874,22 @@ impl Viewer {
                     self.load_all_frames();
                 }
             }
-            KeyCode::Char('n') if !control => self.find_next(false),
-            KeyCode::Char('N') => self.find_next(true),
-            KeyCode::Char('f') => self.show_hints(Hint::Action),
-            KeyCode::Char('F') => self.show_hints(Hint::Tab),
-            KeyCode::Char('c') => match self.tab.history.get(self.tab.current) {
+            Command::FindNext => self.find_next(false),
+            Command::FindPrevious => self.find_next(true),
+            Command::Pick => self.show_hints(Hint::Action),
+            Command::PickInTab => self.show_hints(Hint::Tab),
+            Command::CopyAddress => match self.tab.history.get(self.tab.current) {
                 Some(entry) => self.copy(entry.url.to_string()),
                 None => self.message = Some("There is no page to copy the address of".into()),
             },
-            KeyCode::Char('C') => self.show_hints(Hint::Copy),
-            KeyCode::Char('i') if self.picture(|_| ()).is_some() => self.export_picture(),
-            KeyCode::Char('i') => self.show_hints(Hint::Image),
-            KeyCode::Char('v') if !control => self.play_here(),
-            KeyCode::Char('y') if !control => self.save_picture(),
-            KeyCode::Char('S') => self.open_saved_file(),
-            KeyCode::Tab => self.next_field(None, false),
-            KeyCode::BackTab => self.next_field(None, true),
-            _ => {}
+            Command::CopyLink => self.show_hints(Hint::Copy),
+            Command::Image if self.picture(|_| ()).is_some() => self.export_picture(),
+            Command::Image => self.show_hints(Hint::Image),
+            Command::Play => self.play_here(),
+            Command::SavePicture => self.save_picture(),
+            Command::OpenFile => self.open_saved_file(),
+            Command::NextField => self.next_field(None, false),
+            Command::PreviousField => self.next_field(None, true),
         }
         Flow::Continue
     }
@@ -1208,8 +1252,14 @@ impl Viewer {
         };
         let result = self.bookmarks.toggle(&entry.url, &page.borrow().title);
         self.message = Some(match result {
-            Ok(true) => "Saved as a bookmark. Press M to see all of them".into(),
-            Ok(false) => "Removed the bookmark. Press m to have it back".into(),
+            Ok(true) => format!(
+                "Saved as a bookmark. {} to see all of them",
+                self.keys.press(Command::Bookmarks)
+            ),
+            Ok(false) => format!(
+                "Removed the bookmark. {} to have it back",
+                self.keys.press(Command::Bookmark)
+            ),
             Err(message) => message,
         });
     }
@@ -1218,7 +1268,10 @@ impl Viewer {
         if let Err(message) = self.bookmarks.refresh() {
             self.message = Some(message);
         } else if self.bookmarks.is_empty() {
-            self.message = Some("No bookmarks yet. Press m to save the page you are on".into());
+            let press = self.keys.press(Command::Bookmark);
+            self.message = Some(format!(
+                "No bookmarks yet. {press} to save the page you are on"
+            ));
         } else {
             self.mode = Mode::Bookmarks {
                 filter: Prompt::default(),
@@ -1304,7 +1357,8 @@ impl Viewer {
     fn find_next(&mut self, back: bool) {
         if self.tab.find.is_none() {
             if self.last_find.is_empty() {
-                self.message = Some("Press / to search for text on this page".into());
+                let press = self.keys.press(Command::Find);
+                self.message = Some(format!("{press} to search for text on this page"));
                 return;
             }
             self.start_find(self.last_find.clone());
@@ -1901,8 +1955,7 @@ impl Viewer {
             Some(News::File(offer)) => self.offer_from_page(offer),
             Some(News::Failed(message)) => self.message = Some(message),
             Some(News::Crashed) => {
-                self.message =
-                    Some("This page has stopped working. Press r to load it again".into());
+                self.message = Some(self.advice_to_reload(STOPPED));
             }
             Some(News::Arrived | News::Next(_)) | None => self.scroll_by(0),
         }
@@ -2301,10 +2354,19 @@ impl Viewer {
         self.fit_page();
     }
 
+    fn advice_to_reload(&self, problem: &str) -> String {
+        format!(
+            "{problem}. {} to load it again",
+            self.keys.press(Command::Reload)
+        )
+    }
+
     /// What the user should know about a page that has loaded.
     fn about(&self, page: &Page) -> Option<String> {
         let problem = page.problem.clone();
-        if let Some(problem) = problem.or_else(|| self.loader.problem()) {
+        if problem.as_deref() == Some(STOPPED) {
+            Some(self.advice_to_reload(STOPPED))
+        } else if let Some(problem) = problem.or_else(|| self.loader.problem()) {
             Some(problem)
         } else if page.needs_scripts() || page.with_scripts.is_some() {
             // What a site has for browsers without scripts can be a poor copy.
@@ -2314,7 +2376,8 @@ impl Viewer {
                 "For browsers without scripts"
             };
             let site = site_name(page.with_scripts.as_ref().unwrap_or(&page.url));
-            Some(format!("{about}. Press s to turn them on for {site}"))
+            let press = self.keys.press(Command::Scripts);
+            Some(format!("{about}. {press} to turn them on for {site}"))
         } else {
             None
         }
@@ -2629,7 +2692,8 @@ impl Viewer {
         if let (Mode::Hints(hints), Some(entry)) = (&self.mode, entry) {
             for (index, label) in hints.shown() {
                 let is_picked = hints.picked == Some(index);
-                label.write(&mut out, &hints.typed, is_picked, entry.scroll);
+                let style = self.palette.label(is_picked, label.is_second);
+                label.write(&mut out, &hints.typed, &style, entry.scroll);
             }
         }
         let field_cursor = self.write_active(&mut out);
@@ -2677,7 +2741,7 @@ impl Viewer {
         let rows = shown.iter().enumerate().skip(first).take(self.rows);
         let rows = rows.map(|(index, mark)| {
             let style = if index == *picked {
-                (ACTIVE, "")
+                (self.palette.active.as_str(), "")
             } else {
                 ("\x1b[0m", "\x1b[2m")
             };
@@ -2695,7 +2759,7 @@ impl Viewer {
             let style = match row {
                 Row {
                     is_picked: true, ..
-                } => ACTIVE,
+                } => &self.palette.active,
                 Row { is_faint: true, .. } => "\x1b[0;2m",
                 Row { .. } => "\x1b[0m",
             };
@@ -2716,7 +2780,10 @@ impl Viewer {
         let top = self.tab.history[self.tab.current].scroll;
         for (index, found) in find.found.iter().enumerate() {
             let is_current = find.current == Some(index);
-            let style = if is_current { FOUND_CURRENT } else { FOUND };
+            let style = match is_current {
+                true => &self.palette.current,
+                false => &self.palette.found,
+            };
             for (row, cols) in &found.parts {
                 if (top..top + self.rows).contains(row) {
                     let text = page.painting.grid.text_in(*row, cols.clone());
@@ -2748,7 +2815,12 @@ impl Viewer {
                 };
                 for index in 0..rows.len() {
                     let text = view.lines.get(index).map_or("", String::as_str);
-                    line(row + index, area.cols.start, ACTIVE, &fit(text, cols));
+                    line(
+                        row + index,
+                        area.cols.start,
+                        &self.palette.active,
+                        &fit(text, cols),
+                    );
                 }
                 let (cursor_row, cursor_col) = view.cursor;
                 Some((row + cursor_row, area.cols.start + cursor_col))
@@ -2765,7 +2837,10 @@ impl Viewer {
                     } else {
                         ' '
                     };
-                    let style = if index == menu.picked { ACTIVE } else { MENU };
+                    let style = match index == menu.picked {
+                        true => &self.palette.active,
+                        false => &self.palette.menu,
+                    };
                     let text = fit(&format!("{mark} {}", choice.label), list.cols.len());
                     line(row, list.cols.start, style, &text);
                 }
@@ -2902,7 +2977,10 @@ impl Viewer {
         let has_room = pointed.is_none() && self.message.is_none();
         let has_keys =
             self.cols >= enough && has_room && !is_asking && !matches!(self.mode, Mode::Hints(_));
-        let keys = if has_keys { keys } else { "" };
+        let keys = match has_keys {
+            true => self.keys.list(keys),
+            false => String::new(),
+        };
         if has_keys {
             right.insert_str(0, &format!("  {keys} "));
         }
@@ -2935,7 +3013,9 @@ impl Viewer {
             }
             .into()
         } else if self.awaits_article() {
-            "Looking for the article  (a to stop)".into()
+            let key = self.keys.hint(Command::Article);
+            let key = key.map(|key| format!("  ({key} to stop)"));
+            "Looking for the article".to_owned() + &key.unwrap_or_default()
         } else if self.leaves_article() {
             "Going back to the whole page".into()
         } else if let Some(entry) = entry {
@@ -2950,7 +3030,10 @@ impl Viewer {
                 format!("{title}  {address}")
             }
         } else {
-            "Press o to open an address, or q to quit".into()
+            let quit = self.keys.hint(Command::Quit);
+            let quit = quit.map(|key| format!(", or {key} to quit"));
+            let open = self.keys.press(Command::Open);
+            format!("{open} to open an address{}", quit.unwrap_or_default())
         };
         Status {
             left: fit(&format!(" {left}"), space),

@@ -3,6 +3,7 @@
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 use super::*;
+use crate::keys::key_at;
 
 /// How far a step of the wheel scrolls. Terminals do the same for programs that do not use the mouse.
 const WHEEL: usize = 3;
@@ -275,7 +276,7 @@ impl Viewer {
         }
         let status = self.status();
         if let Some(col) = col.checked_sub(status.keys.0)
-            && let Some(key) = key_at(status.keys.1, "  ", col)
+            && let Some(key) = key_at(&status.keys.1, "  ", col)
         {
             self.leave_mode();
             return self.key(key.into());
@@ -287,7 +288,7 @@ impl Viewer {
             return self.key(key.into());
         }
         if self.message.take().is_none() && matches!(self.mode, Mode::Normal) {
-            return self.key(KeyCode::Char('O').into());
+            return self.command(Command::EditAddress);
         }
         Flow::Continue
     }
@@ -300,30 +301,6 @@ fn help_in(text: &str) -> Option<(usize, &str)> {
     let help = &text[start..];
     let end = help.find(')').unwrap_or(help.len());
     Some((width(&text[..start]), &help[..end]))
-}
-
-/// The key that a list like `f:pick  H:back` names at a place.
-fn key_at(list: &str, separator: &str, col: usize) -> Option<KeyCode> {
-    let mut start = 0;
-    let item = list.split(separator).find_map(|item| {
-        let place = col.checked_sub(start)?;
-        start += width(item) + separator.len();
-        (place < width(item)).then_some((item, place))
-    });
-    let (item, place) = item?;
-    let end = item.find(':').or_else(|| item.find(" to "))?;
-    let mut letters = item[..end].chars();
-    match &item[..end] {
-        "Esc" => Some(KeyCode::Esc),
-        "Enter" => Some(KeyCode::Enter),
-        "Tab" => Some(KeyCode::Tab),
-        "J K" if place == 2 => Some(KeyCode::Char('K')),
-        "J K" => Some(KeyCode::Char('J')),
-        _ => letters
-            .next()
-            .filter(|_| letters.next().is_none())
-            .map(KeyCode::Char),
-    }
 }
 
 #[cfg(test)]

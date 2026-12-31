@@ -22,7 +22,7 @@ pub struct Label {
     /// Where the label is, which can be next to the spot.
     col: usize,
     /// Whether it needs another color than the one before it.
-    is_second: bool,
+    pub is_second: bool,
 }
 
 impl Label {
@@ -32,15 +32,10 @@ impl Label {
     }
 
     /// Draws the label. What the user has typed of it already is faint.
-    pub fn write(&self, out: &mut String, typed: &str, is_picked: bool, scroll: usize) {
-        let color = match self.is_second {
-            _ if is_picked => 45,
-            true => 46,
-            false => 43,
-        };
+    pub fn write(&self, out: &mut String, typed: &str, style: &str, scroll: usize) {
         let _ = write!(
             out,
-            "\x1b[{};{}H\x1b[0;1;30;{color}m\x1b[2m{}\x1b[22;1m{}\x1b[0m",
+            "\x1b[{};{}H{style}\x1b[2m{}\x1b[22;1m{}\x1b[0m",
             self.spot.row - scroll + 1,
             self.col + 1,
             typed.to_ascii_uppercase(),
@@ -224,7 +219,7 @@ mod tests {
         assert!(labels[5..].iter().all(|label| label.col <= 8));
 
         let mut out = String::new();
-        labels[1].write(&mut out, "s", false, 2);
+        labels[1].write(&mut out, "s", "\x1b[0;1;30;46m", 2);
         assert!(
             out.starts_with("\x1b[2;3H") && out.contains(";46m"),
             "{out:?}"

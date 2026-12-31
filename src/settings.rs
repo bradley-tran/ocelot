@@ -7,6 +7,8 @@ use url::Url;
 use url::form_urlencoded::byte_serialize;
 
 use crate::files;
+use crate::keys::Keys;
+use crate::palette::Palette;
 
 /// Needs scripts. Its page for browsers without them has asked for proof that Ocelot is no robot.
 const SEARCH: &str = "https://duckduckgo.com/?q=%s";
@@ -33,6 +35,8 @@ pub struct Settings {
     pub colors: Colors,
     /// Whether the terminal draws pictures itself if it can. If not, they consist of blocks everywhere.
     pub sharp_pictures: bool,
+    pub keys: Keys,
+    pub palette: Palette,
 }
 
 impl Settings {
@@ -56,13 +60,24 @@ impl Settings {
             history: true,
             colors: Colors::Terminal,
             sharp_pictures: true,
+            keys: Keys::default(),
+            palette: Palette::default(),
         };
         for (index, line) in content.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let explain = |problem| format!("{problem} in line {}", index + 1);
+            let explain = |problem: &str| format!("{problem} in line {}", index + 1);
+            // The key can be an equals sign itself.
+            if let Some((key, command)) = line
+                .strip_prefix("key ")
+                .and_then(|rest| rest.rsplit_once('='))
+            {
+                let result = settings.keys.set(key.trim(), command.trim());
+                result.map_err(|problem| explain(&problem))?;
+                continue;
+            }
             let (name, value) = line
                 .split_once('=')
                 .ok_or_else(|| explain("there is no ="))?;
@@ -81,6 +96,10 @@ impl Settings {
                 ("colors", "light") => settings.colors = Colors::Light,
                 ("colors", "dark") => settings.colors = Colors::Dark,
                 ("colors", _) => return Err(explain("colors can be terminal, light or dark")),
+                (name, color) if let Some(name) = name.strip_prefix("color ") => {
+                    let result = settings.palette.set(name.trim(), color);
+                    result.map_err(|problem| explain(&problem))?;
+                }
                 ("pictures", "sharp") => settings.sharp_pictures = true,
                 ("pictures", "blocks") => settings.sharp_pictures = false,
                 ("pictures", _) => return Err(explain("pictures can be sharp or blocks")),
@@ -109,6 +128,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::{Command, Key};
 
     fn search(content: &str, words: &str) -> Result<String, String> {
         let url = Settings::parse(content)?.search_for(words)?;
@@ -194,6 +214,30 @@ mod tests {
         assert_eq!(are_sharp("pictures = blocks\npictures = sharp"), Ok(true));
         let problem = "pictures can be sharp or blocks in line 1".to_owned();
         assert_eq!(are_sharp("pictures = off"), Err(problem));
+    }
+
+    #[test]
+    fn people_can_choose_their_own_keys_and_colors() {
+        let content = "key ctrl-x = close tab\nkey = = open\nkey q=none\ncolor menu = #000000";
+        let settings = Settings::parse(content).unwrap();
+        let hint = |command| settings.keys.hint(command).map(|key| key.to_string());
+        assert_eq!(hint(Command::Quit), None);
+        let press = |name| settings.keys.command(Key::parse(name).unwrap().into());
+        assert_eq!(press("="), Some(Command::Open));
+        assert_eq!(press("ctrl-x"), Some(Command::CloseTab));
+        assert_ne!(settings.palette, Palette::default());
+        for (content, problem) in [
+            ("key ctrl-x = dance", "no key can do \"dance\" in line 1"),
+            ("\nkey esc = quit", "Esc always does the same in line 2"),
+            ("key x", "there is no = in line 1"),
+            ("color menu = red", "a color looks like #ffcc00 in line 1"),
+            (
+                "color sky = #0000ff",
+                "the color can be active, menu, found, current or label in line 1",
+            ),
+        ] {
+            assert_eq!(Settings::parse(content), Err(problem.into()));
+        }
     }
 
     #[test]

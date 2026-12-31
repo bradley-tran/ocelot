@@ -86,7 +86,9 @@ impl Viewer {
             (KeyCode::Delete, Some(page)) => {
                 let url = page.url.clone();
                 if page.is_bookmark {
-                    self.message = Some("Its bookmark is still there. Press M to remove it".into());
+                    let press = self.keys.press(Command::Bookmarks);
+                    self.message =
+                        Some(format!("Its bookmark is still there. {press} to remove it"));
                 }
                 let result = self.visited.forget(url.as_str());
                 self.report(result);
@@ -150,9 +152,9 @@ impl Viewer {
         let shown = suggestions.found.iter().enumerate().skip(first);
         for (row, (index, page)) in rows.zip(shown) {
             let style = if suggestions.picked == Some(index) {
-                (ACTIVE, "")
+                (self.palette.active.as_str(), "")
             } else {
-                (MENU, FAINT)
+                (self.palette.menu.as_str(), FAINT)
             };
             let mark = if page.is_bookmark { "★" } else { " " };
             let text = page_row(mark, &page.title, &page.url, titles, self.cols, style);

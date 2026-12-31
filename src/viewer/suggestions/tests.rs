@@ -82,7 +82,10 @@ fn the_user_can_pick_a_suggestion() {
     let expected = ["/cow", "/cat", "/cat/two", "", "/cat/two", "/cat"];
     assert_eq!(all.map(Option::unwrap_or_default), expected);
     let marked = viewer.frame();
-    assert!(marked.contains(&format!("{ACTIVE} The cat ")), "{marked:?}");
+    assert!(
+        marked.contains(&format!("{} The cat ", viewer.palette.active)),
+        "{marked:?}"
+    );
     key(&mut viewer, KeyCode::Enter);
     assert_eq!(loading(&viewer), Some(("https://b.test/cat", Target::New)));
 

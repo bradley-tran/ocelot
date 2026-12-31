@@ -14,41 +14,41 @@ on the sites where you turn it on, which so far only works on Linux.
 cargo run -- news.ycombinator.com
 ```
 
-| Key | Action |
-|---|---|
-| `j` `k`, arrows | Scroll by a line |
-| `d` `u` | Scroll by half a screen |
-| `space` `b` | Scroll by a screen |
-| `g` `G` | Go to the top or bottom |
-| `/` | Search for text on the page |
-| `n` `N` | Go to the next or previous place that has the text |
-| `a` | Show [only the article](#reading-view) of the page, or the whole page again |
-| `f` | Label the links, fields and buttons on screen, then type a label to pick one |
-| `Tab` | Type in the next text field |
-| `i` | Label the images on screen, then type a label to open one in another program |
-| `v` | Play the video or sound on screen in `mpv`. If there are several, type a label |
-| `c` | Copy the address of the page |
-| `C` | Label the links and videos, then type a label to copy the address of one |
-| `y` | Save the picture that you have opened by itself |
-| `S` | Open the file that you have saved last in another program |
-| `H` `L` | Go back or forward |
-| `F` | Label the links, then type a label to open one in a new tab behind the page |
-| `T` | Open an address or search the web in a new tab |
-| `J` `K` | Go to the next or previous tab |
-| `1` to `9` | Go to the tab with this number |
-| `x` `X` | Close the tab, or bring back the one that you closed last |
-| `o` `O` | Open an address or search the web, or edit the current address |
-| `r` | Load the page again |
-| `R` | Load the page and all of its files again, without reusing any |
-| `s` | Turn scripts on or off for this site, and load the page again |
-| `t` | Allow or block ads and trackers on this site, and load the page again |
-| `w` | Show this site in light or in [dark colors](#dark-pages), and load the page again |
-| `m` | Save the page as a bookmark, or remove its bookmark |
-| `M` | Show the bookmarks |
-| `D` | Forget which pages you have been to |
-| `Esc` | Stop loading, stay on a page that wants to go on by itself, end the search, or stop saving files |
-| `q` | Quit. Your tabs come back the next time |
-| `Q` | Quit and forget the tabs |
+| Key | Action | [Name in the settings](#your-own-keys-and-colors) |
+|---|---|---|
+| `j` `k`, arrows | Scroll by a line | `line down`, `line up` |
+| `d` `u` | Scroll by half a screen | `half screen down`, `half screen up` |
+| `space` `b` | Scroll by a screen | `screen down`, `screen up` |
+| `g` `G` | Go to the top or bottom | `top`, `bottom` |
+| `/` | Search for text on the page | `find` |
+| `n` `N` | Go to the next or previous place that has the text | `find next`, `find previous` |
+| `a` | Show [only the article](#reading-view) of the page, or the whole page again | `article` |
+| `f` | Label the links, fields and buttons on screen, then type a label to pick one | `pick` |
+| `Tab` | Type in the next text field, or with `Shift` in the one before | `next field`, `previous field` |
+| `i` | Label the images on screen, then type a label to open one in another program | `image` |
+| `v` | Play the video or sound on screen in `mpv`. If there are several, type a label | `play` |
+| `c` | Copy the address of the page | `copy address` |
+| `C` | Label the links and videos, then type a label to copy the address of one | `copy link` |
+| `y` | Save the picture that you have opened by itself | `save picture` |
+| `S` | Open the file that you have saved last in another program | `open file` |
+| `H` `L` | Go back or forward | `back`, `forward` |
+| `F` | Label the links, then type a label to open one in a new tab behind the page | `pick in tab` |
+| `T` | Open an address or search the web in a new tab | `open in tab` |
+| `J` `K` | Go to the next or previous tab | `next tab`, `previous tab` |
+| `1` to `9` | Go to the tab with this number | |
+| `x` `X` | Close the tab, or bring back the one that you closed last | `close tab`, `reopen tab` |
+| `o` `O` | Open an address or search the web, or edit the current address | `open`, `edit address` |
+| `r` | Load the page again | `reload` |
+| `R` | Load the page and all of its files again, without reusing any | `reload all` |
+| `s` | Turn scripts on or off for this site, and load the page again | `scripts` |
+| `t` | Allow or block ads and trackers on this site, and load the page again | `trackers` |
+| `w` | Show this site in light or in [dark colors](#dark-pages), and load the page again | `light` |
+| `m` | Save the page as a bookmark, or remove its bookmark | `bookmark` |
+| `M` | Show the bookmarks | `bookmarks` |
+| `D` | Forget which pages you have been to | `forget` |
+| `Esc` | Stop loading, stay on a page that wants to go on by itself, end the search, or stop saving files | |
+| `q` | Quit. Your tabs come back the next time | `quit` |
+| `Q` | Quit and forget the tabs | `quit and forget` |
 
 A search starts while you type. `Enter` keeps it, and `Esc` goes back to where you were. Capital letters
 make no difference, and accents only count if you type them: `ha noi` finds `Hà Nội`, but `hà` does not
@@ -229,6 +229,42 @@ pictures = blocks
 ```
 
 Another search engine is used at once. The rest changes the next time you start Ocelot.
+
+### Your own keys and colors
+
+Any key can do something else. Write it into the [settings](#settings) with the name of what it should do, from the
+[table above](#usage):
+
+```
+# Ctrl-x closes the tab as well, and x does nothing anymore.
+key ctrl-x = close tab
+key x = none
+
+# The field or menu that you are working in, and the labels.
+color active = #a6e3a1
+color label = #f9e2af
+```
+
+The other keys for the same thing stay unless you change them, too. Ocelot names your keys in its messages, in the
+status bar and in `ocelot --help`.
+
+- Capital letters are keys of their own: `X` is not `x`.
+- These keys have names: `space`, `tab`, `shift-tab`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`,
+  `home`, `end`, `pageup`, `pagedown` and `f1` to `f12`.
+- `ctrl-` and `alt-` can stand before all of them. Some terminals do not tell all of these apart, such as `ctrl-i`
+  and `tab`.
+- `Esc`, `Enter`, `1` to `9` and `Ctrl-c` always do the same.
+- What you type into fields and menus stays as it is. This is only about the keys for looking at a page.
+
+These colors can change. The text on them becomes black or white, whichever is easier to read:
+
+| Name | Where |
+|---|---|
+| `active` | The field or menu that you are working in |
+| `menu` | The rest of a menu |
+| `found` | The text that you search for |
+| `current` | The place with this text that you have got to |
+| `label` | The labels for picking something |
 
 ### Dark pages
 

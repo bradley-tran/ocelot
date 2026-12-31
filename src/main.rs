@@ -27,6 +27,7 @@ mod grid;
 mod hiding;
 mod html;
 mod icons;
+mod keys;
 mod labels;
 mod late;
 mod layer;
@@ -36,6 +37,7 @@ mod net;
 mod overlays;
 mod page;
 mod paint;
+mod palette;
 mod peers;
 mod picker;
 mod picture;
@@ -96,7 +98,9 @@ const ARTICLE_COLS: usize = 80;
 /// How many rows a page believes to be on screen when it is printed.
 const PAGE_ROWS: usize = 40;
 
-const USAGE: &str = "\
+/// What `--help` says before and after the list of keys.
+const USAGE: [&str; 2] = [
+    "\
 Usage: ocelot [URL or file]
        ocelot --dump [OPTIONS] <URL or file>
 
@@ -104,37 +108,8 @@ Browses the web in the terminal. Without an address, it starts with the tabs fro
 With --dump, prints one page as colored text instead.
 
 Keys:
-  j k, arrows        Scroll by a line
-  d u, space b       Scroll by half a screen, or by a screen
-  g G                Go to the top or bottom
-  /                  Search for text on the page
-  n N                Go to the next or previous place that has the text
-  a                  Show only the article of the page, or the whole page again
-  f                  Label the links, fields and buttons on screen, then type a label to pick one
-  Tab                Type in the next text field
-  i                  Label the images on screen, then type a label to open one in another program
-  v                  Play the video or sound on screen in mpv. If there are several, type a label
-  c                  Copy the address of the page
-  C                  Label the links and videos, then type a label to copy the address of one
-  y                  Save the picture that you have opened by itself
-  S                  Open the file that you have saved last in another program
-  H L                Go back or forward
-  F                  Label the links, then type a label to open one in a new tab behind the page
-  T                  Open an address or search the web in a new tab
-  J K                Go to the next or previous tab
-  1 to 9             Go to the tab with this number
-  x X                Close the tab, or bring back the one that you closed last
-  o O                Open an address or search the web, or edit the current address
-  r R                Load the page again, or load everything again without reusing any files
-  s                  Turn scripts on or off for this site, and load the page again
-  t                  Allow or block ads and trackers on this site, and load the page again
-  w                  Show this site in light or dark colors, and load the page again
-  m                  Save the page as a bookmark, or remove its bookmark
-  M                  Show the bookmarks: type to search, Enter to open, Delete to remove
-  D                  Forget which pages you have been to
-  Esc                Stop loading or going on, end the search, or stop saving files
-  q Q                Quit. The tabs come back the next time, but Q forgets them
-
+",
+    "
 While there are labels:
   Tab, arrows        Go from one label to the next, and see where it leads
   Enter              Pick the label that you have gone to
@@ -165,7 +140,16 @@ Options for --dump:
   --cols <N>   Page width in columns (default: the terminal's width, or 120)
   --color      Print colors even if the output is not a terminal
   --js         Run the page's scripts
-  --stats      Report requests, timings, layout problems and what scripts log on stderr";
+  --stats      Report requests, timings, layout problems and what scripts log on stderr",
+];
+
+/// Everything about how to use Ocelot, with the keys that the user has chosen.
+fn usage() -> String {
+    let file = files::config_dir().ok().map(|dir| dir.join("settings"));
+    let keys = settings::Settings::read(file.as_deref()).map(|settings| settings.keys);
+    let [before, after] = USAGE;
+    format!("{before}{}{after}", keys.unwrap_or_default().help())
+}
 
 struct Args {
     url: Option<Url>,
@@ -186,7 +170,7 @@ fn main() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(Some(args)) => args,
         Ok(None) => {
-            println!("{USAGE}");
+            println!("{}", usage());
             return ExitCode::SUCCESS;
         }
         Err(message) => {
@@ -249,12 +233,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
                     .filter(|cols| (1..=1000).contains(cols))
                     .ok_or("--cols needs a number from 1 to 1000")?;
             }
-            _ if arg.starts_with('-') || parsed.url.is_some() => return Err(USAGE.into()),
+            _ if arg.starts_with('-') || parsed.url.is_some() => return Err(usage()),
             _ => parsed.url = Some(address::parse(&arg)?),
         }
     }
     if parsed.dump && parsed.url.is_none() {
-        return Err(USAGE.into());
+        return Err(usage());
     }
     if !parsed.dump && !(is_terminal && std::io::stdin().is_terminal()) {
         return Err("Ocelot needs a terminal. Use --dump to print a page instead.".into());
@@ -285,7 +269,7 @@ fn printed(args: &Args) -> Manner {
 
 fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
     let manner = printed(&args);
-    let url = args.url.ok_or(USAGE)?;
+    let url = args.url.ok_or_else(usage)?;
     let start = Instant::now();
     let loader = page::Loader::open(args.stats)?;
     let load = async {

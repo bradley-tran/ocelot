@@ -54,8 +54,8 @@ struct Look {
 pub struct Sharp {
     /// Its place on that list.
     pub print: Id,
-    /// What can be seen where the picture is clear.
-    pub under: Rgb,
+    /// What can be seen where the picture is clear. Nothing if it is not clear anywhere in the cell.
+    pub under: Option<Rgb>,
 }
 
 impl Look {
@@ -494,10 +494,7 @@ impl Grid {
     /// Makes a cell belong to a picture, whether that is on the list or not.
     #[cfg(test)]
     pub fn refer_to_print(&mut self, print: Id) {
-        let sharp = Sharp {
-            print,
-            under: [0; 3],
-        };
+        let sharp = Sharp { print, under: None };
         self.change(0..1, 0..1, |look| look.sharp = Some(sharp));
     }
 
@@ -1102,7 +1099,7 @@ impl Grid {
                 if let Some(seat) = seat(print, col) {
                     let style = Style {
                         fg: seat.color(),
-                        bg: under,
+                        bg: under.unwrap_or(look.style.bg),
                         ..self.blank.style
                     };
                     set_style(out, style);
@@ -1142,8 +1139,9 @@ impl Grid {
         }
     }
 
-    /// Gives a light page dark colors. Pictures stay as they are, and so does the text on them.
-    pub fn darken(&mut self) {
+    /// Gives a light page dark colors. Pictures stay as they are, and so does the text on them. `is_dark` tells
+    /// which pictures need a light ground.
+    pub fn darken(&mut self, is_dark: impl Fn(Id) -> bool) {
         // Most pages only have a few colors.
         let mut known = FxHashMap::default();
         let mut darken = |style: &mut Style, are_blocks: bool| {
@@ -1159,7 +1157,15 @@ impl Grid {
         for row in &mut self.rows {
             let runs = std::mem::take(&mut row.runs);
             let mut start = 0;
-            for Run { end, look } in runs {
+            for Run { end, mut look } in runs {
+                if let Some(Sharp {
+                    print,
+                    under: Some(under),
+                }) = &mut look.sharp
+                    && !is_dark(*print)
+                {
+                    *under = darkened(*under);
+                }
                 let cols = std::mem::replace(&mut start, end as usize)..end as usize;
                 if look.behind.makes_room() {
                     row.add_run(cols, self.blank, look);

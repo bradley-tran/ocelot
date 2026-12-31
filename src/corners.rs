@@ -1,5 +1,6 @@
 //! Finds out what the round corners of a box leave of its cells.
 
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use kurbo::{Rect, Size};
@@ -17,7 +18,7 @@ const LEAST_CUT: f64 = 0.25;
 const LINES: usize = 8;
 
 /// A box with round corners, at the cells in which it is drawn.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Corners {
     cols: Range<i64>,
     rows: Range<i64>,
@@ -131,6 +132,57 @@ impl Corners {
         (share, col + 1)
     }
 
+    /// The same corners as seen from another cell.
+    pub fn seen_from(&self, (col, row): (i64, i64)) -> Self {
+        let shift = |range: &Range<i64>, by: i64| range.start - by..range.end - by;
+        Self {
+            cols: shift(&self.cols, col),
+            rows: shift(&self.rows, row),
+            whole: shift(&self.whole, row),
+            ..self.clone()
+        }
+    }
+
+    /// Lets the pixels of a picture fade that are outside of the box. They are those in the given columns and rows
+    /// of pixels from the cell where the columns and rows of the corners start to count. `cell` is the size of a
+    /// cell in pixels.
+    pub fn trim(
+        &self,
+        colors: &mut [[f32; 4]],
+        cols: &Range<u32>,
+        rows: &Range<u32>,
+        cell: (u16, u16),
+    ) {
+        /// In how many lines a pixel is measured.
+        const LINES: usize = 4;
+        let cell = Size::new(cell.0.into(), cell.1.into());
+        // How large a pixel is in the box.
+        let pixel = Size::new(self.cell.width / cell.width, self.cell.height / cell.height);
+        let left = self.cols.start as f64 * self.cell.width;
+        let top = self.rows.start as f64 * self.cell.height;
+        for (y, colors) in rows.clone().zip(colors.chunks_mut(cols.len().max(1))) {
+            if !self.cuts_in((f64::from(y) / cell.height) as i64) {
+                continue;
+            }
+            let lines: [_; LINES] = std::array::from_fn(|line| {
+                let part = (line as f64 + 0.5) / LINES as f64;
+                let (from_left, from_right) = self.cuts((f64::from(y) + part) * pixel.height - top);
+                (from_left, self.size.width - from_right)
+            });
+            for (x, color) in cols.clone().zip(colors) {
+                let start = f64::from(x) * pixel.width - left;
+                let end = start + pixel.width;
+                let shares = lines
+                    .iter()
+                    .map(|(from, to)| (end.min(*to) - start.max(*from)).max(0.0));
+                let share = shares.sum::<f64>() / LINES as f64 / pixel.width;
+                if share < 1.0 {
+                    *color = color.map(|part| part * share as f32);
+                }
+            }
+        }
+    }
+
     /// Whether something can be missing in a row.
     pub fn cuts_in(&self, row: i64) -> bool {
         self.rows.contains(&row) && !self.whole.contains(&row)
@@ -151,6 +203,16 @@ impl Corners {
             cut(top_left, y).max(cut(bottom_left, below)),
             cut(top_right, y).max(cut(bottom_right, below)),
         )
+    }
+}
+
+impl Hash for Corners {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (&self.cols, &self.rows).hash(state);
+        let sizes = [self.cell, self.size].into_iter().chain(self.radii);
+        for Size { width, height } in sizes {
+            (width.to_bits(), height.to_bits()).hash(state);
+        }
     }
 }
 

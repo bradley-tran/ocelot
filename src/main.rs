@@ -278,7 +278,7 @@ fn printed(args: &Args) -> Manner {
         // Without colors, they would only be odd characters around the text.
         has_backdrops: args.color,
         is_dark: false,
-        has_prints: false,
+        density: None,
         darkens: false,
     }
 }

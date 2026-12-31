@@ -236,8 +236,8 @@ If your terminal has a dark background, Ocelot tells pages that you prefer dark 
 that. To decide this yourself, write `colors = dark` or `colors = light` into the [settings](#settings).
 
 Ocelot gives all other pages dark colors itself. Light backgrounds become dark, and the texts on them light. What is
-dark already or has a strong color stays as it is, and so do pictures. A logo that one can see through keeps a light
-area behind it, because a black one would disappear.
+dark already or has a strong color stays as it is, and so do pictures. A dark logo that one can see through keeps a light
+area behind it, because it would disappear otherwise. If pictures consist of blocks, all such logos do.
 
 If a site looks wrong like that, press `w`. Ocelot remembers this for the whole site, and tells it that you prefer light
 pages.
@@ -617,7 +617,7 @@ equations are missing, because Ocelot writes the equations itself.
 If a page has more than 200,000 cells with gradients and such pictures, the later ones only change from row to row.
 
 If a page offers a picture in several sizes, Ocelot loads the smallest one that has enough detail for your
-terminal. When you open the picture, you get the largest. Many pages have a script that loads their pictures when
+terminal. Where pictures have all of their pixels, that is a larger one. When you open the picture, you get the largest. Many pages have a script that loads their pictures when
 you come near them. Ocelot also finds most of these pictures if scripts are off.
 
 Some servers send pictures in the AVIF format to every browser, even if it does not ask for them. Ocelot

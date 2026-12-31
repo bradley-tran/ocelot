@@ -13,6 +13,7 @@ use resvg::tiny_skia::{Pixmap, Transform};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::corners::Corners;
 use crate::drawing::Drawings;
 use crate::filters::Filter;
 use crate::picture::{LEAST_ALPHA, Picture};
@@ -33,6 +34,8 @@ pub struct Print {
     pub size: (u32, u32),
     /// Whether scripts could change it all the time, as games and growing charts do.
     pub is_lively: bool,
+    /// Whether a part of it could not be seen on a dark ground, because it is dark itself.
+    pub is_dark: bool,
 }
 
 impl Print {
@@ -125,6 +128,8 @@ pub struct Negative {
     /// How many columns and rows that takes.
     size: (u32, u32),
     filter: Filter,
+    /// The round corners that cut something off, with columns and rows of the picture.
+    corners: Vec<Corners>,
     /// What [`Source::content`] says about it.
     content: u64,
 }
@@ -137,6 +142,7 @@ impl Negative {
         part: Rect,
         size: (u32, u32),
         filter: &Filter,
+        corners: Vec<Corners>,
     ) -> (u64, Self) {
         // The numbers that this gives are the same in all processes.
         let mut hasher = DefaultHasher::new();
@@ -148,11 +154,13 @@ impl Negative {
             .hash(&mut hasher);
         size.hash(&mut hasher);
         filter.hash(&mut hasher);
+        corners.hash(&mut hasher);
         let negative = Self {
             source,
             part,
             size,
             filter: filter.clone(),
+            corners,
             content,
         };
         (hasher.finish(), negative)
@@ -175,11 +183,11 @@ impl Negative {
             f64::from(self.size.0) * f64::from(width),
             f64::from(self.size.1) * f64::from(height),
         );
-        let colors = match &self.source {
+        let mut colors = match &self.source {
             Source::Raster(image) => {
-                Picture::from_raster(image).pixels(self.part, whole, cols, rows)
+                Picture::from_raster(image).pixels(self.part, whole, &cols, &rows)
             }
-            Source::Vector(svg) => self.draw(svg, whole, cols, rows)?,
+            Source::Vector(svg) => self.draw(svg, whole, &cols, &rows)?,
             Source::Canvas(node, _) => {
                 let drawing = drawings?.get(node)?.borrow();
                 let picture = Picture::from_drawing(drawing.picture()?);
@@ -187,9 +195,12 @@ impl Negative {
                 if picture.digest() != self.content {
                     return None;
                 }
-                picture.pixels(self.part, whole, cols, rows)
+                picture.pixels(self.part, whole, &cols, &rows)
             }
         };
+        for corners in &self.corners {
+            corners.trim(&mut colors, &cols, &rows, tile.cell);
+        }
         let bytes = colors.into_iter().flat_map(|color| {
             let [[r, g, b, alpha]] = self.filter.blocks([color]);
             let opaque = |part: f32| match alpha {
@@ -211,8 +222,8 @@ impl Negative {
         &self,
         svg: &SvgImageData,
         whole: Size,
-        cols: Range<u32>,
-        rows: Range<u32>,
+        cols: &Range<u32>,
+        rows: &Range<u32>,
     ) -> Option<Vec<[f32; 4]>> {
         let mut pixmap = Pixmap::new(cols.len() as u32, rows.len() as u32)?;
         let (across, down) = (

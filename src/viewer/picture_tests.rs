@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::mpsc::Receiver;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -224,6 +225,11 @@ impl Show {
 }
 
 fn serve_page(body: &str, picture: &RgbaImage) -> Url {
+    serve_and_tell(body, picture).0
+}
+
+/// Also tells what was asked for.
+fn serve_and_tell(body: &str, picture: &RgbaImage) -> (Url, Receiver<String>) {
     let mut png = Cursor::new(Vec::new());
     picture.write_to(&mut png, ImageFormat::Png).unwrap();
     let png = [
@@ -239,7 +245,7 @@ fn serve_page(body: &str, picture: &RgbaImage) -> Url {
         true => png.clone(),
         false => html.clone().into_bytes(),
     };
-    serve_with(answer).0
+    serve_with(answer)
 }
 
 /// A picture where all pixels near each other are different.
@@ -521,4 +527,81 @@ fn canvases_are_sharp_when_they_stand_still() {
             .contains("done")
     });
     assert_shows(&show.see(), &expected(12), (0, 0), 0..4);
+}
+
+#[test]
+fn round_corners_cut_off_pixels() {
+    let source = picture(160, 160);
+    let round = "border-radius: 50%";
+    let plain = format!("<img src=/picture style='{round}'>");
+    let inside = format!(
+        "<div style='{round}; overflow: hidden; width: 160px; height: 160px'><img src=/picture></div>"
+    );
+    for body in [plain, inside] {
+        let mut show = Show::of(&format!("<body bgcolor=#204060>{body}"), &source);
+        let screen = show.see();
+        let mut counts = [0; 3];
+        for (x, y, color) in source.enumerate_pixels() {
+            let (dx, dy) = (f64::from(x) - 79.5, f64::from(y) - 79.5);
+            let seen = screen.get_pixel(x, y);
+            match dx.hypot(dy) {
+                ..79.2 => assert_eq!(seen, color, "{body}: {x}, {y}"),
+                // Cells without anything of the picture are ordinary ones.
+                80.8.. => {
+                    assert!([[0x20, 0x40, 0x60], NOTHING].contains(&[seen[0], seen[1], seen[2]]))
+                }
+                _ => counts[0] += 1,
+            }
+            counts[1] += u32::from(seen.0[..3] == NOTHING);
+            counts[2] += u32::from(seen.0[..3] == [0x20, 0x40, 0x60]);
+        }
+        assert!(
+            counts[0] < 1200 && counts[1] > 0 && counts[2] > 500,
+            "{counts:?}"
+        );
+    }
+}
+
+#[test]
+fn clear_parts_are_dark_on_dark_pages_unless_the_picture_is() {
+    let logo = |color: [u8; 3]| {
+        RgbaImage::from_fn(80, 64, |x, _| {
+            let [r, g, b] = color;
+            Rgba([r, g, b, if x % 8 < 4 { 255 } else { 0 }])
+        })
+    };
+    for (color, is_dark_behind) in [([200, 40, 40], true), ([20, 20, 30], false)] {
+        let mut show = Show::new();
+        show.session.viewer.is_dark = true;
+        show.go(&serve_page("<p>Text<img src=/picture>", &logo(color)));
+        let screen = show.see();
+        assert_eq!(screen.get_pixel(1, 20).0[..3], color);
+        let [behind, ..] = screen.get_pixel(5, 20).0;
+        assert_eq!(behind < 60, is_dark_behind, "{color:?}: {behind}");
+        assert!(behind < 60 || behind == 255);
+    }
+}
+
+#[test]
+fn pages_choose_pictures_with_enough_pixels() {
+    let body = "<img width=80 srcset='/picture?small 40w, /picture?middle 80w, /picture?large 160w' sizes=80px>";
+    let source = picture(80, 32);
+    for (cell, expected) in [
+        (None, "small"),
+        (Some((8, 16)), "middle"),
+        (Some((12, 26)), "large"),
+    ] {
+        let mut show = Show::new();
+        match cell {
+            Some(cell) => show.session.viewer.gallery.open_with(cell),
+            None => show.session.viewer.gallery = Gallery::default(),
+        }
+        let (url, requests) = serve_and_tell(body, &source);
+        show.go(&url);
+        let asked: Vec<_> = requests
+            .try_iter()
+            .filter(|it| it.contains("/picture"))
+            .collect();
+        assert!(asked.len() == 1 && asked[0].contains(expected), "{asked:?}");
+    }
 }

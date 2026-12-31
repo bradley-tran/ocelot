@@ -445,7 +445,7 @@ impl Frame {
             color: self.opening.background,
             is_dark: self.opening.is_dark,
             has_backdrops: manner.has_backdrops,
-            has_prints: manner.has_prints,
+            has_prints: manner.density.is_some(),
         };
         self.arrived = None;
         self.loading = Some(Box::pin(order.clone().load(manner, ground)));
@@ -1016,7 +1016,7 @@ impl Page {
                 .iter_mut()
                 .filter_map(|it| it.notice.as_mut());
             for notice in notices.filter(|notice| notice.grid.lightness() > 0.5) {
-                notice.grid.darken();
+                notice.grid.darken(|_| false);
             }
         }
         let nodes: Vec<_> = self.painting.openings.iter().map(|it| it.node).collect();

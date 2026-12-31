@@ -130,7 +130,6 @@ fn move_away(color: Rgb, from: Rgb, least: f32) -> Rgb {
     steps.find(is_enough).unwrap_or(end)
 }
 
-/// How different two colors are for the eye, from 1 to 21.
 /// Backgrounds that are lighter than this are for dark texts, from 0 to 1.
 const LIGHT: f32 = 0.72;
 /// What black and white become when a page is made dark. Pure ones would be too strong for longer texts.
@@ -148,6 +147,12 @@ pub fn darkened(under: Rgb) -> Rgb {
     } else {
         under
     }
+}
+
+/// Whether nobody could make out a color on a page that is made dark.
+pub fn fades_in_the_dark(color: Rgb) -> bool {
+    const LEAST: f32 = 1.8;
+    contrast(color, darkened(WHITE)) < LEAST
 }
 
 /// The same for a text, or a line, and what is behind it. The text can be read as well as before.
@@ -216,6 +221,7 @@ fn from_lab([lightness, a, b]: [f32; 3]) -> Option<Rgb> {
     })
 }
 
+/// How different two colors are for the eye, from 1 to 21.
 fn contrast(a: Rgb, b: Rgb) -> f32 {
     let (a, b) = (brightness(a), brightness(b));
     (a / b).max(b / a)

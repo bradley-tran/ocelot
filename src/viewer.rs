@@ -1742,7 +1742,7 @@ impl Viewer {
             has_backdrops: true,
             is_dark: self.is_dark,
             darkens: self.is_dark,
-            has_prints: self.gallery.cell().is_some(),
+            density: self.gallery.density(),
         }
     }
 

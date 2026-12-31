@@ -101,9 +101,10 @@ pub fn run(
     let shared = Rc::new(Shared::new(base, charset, Some(PATIENCE), outbox, inbox));
     let resources = Arc::new(Resources(shared.outbox.clone()));
     let (doc, formulas) = page::guarded(|| {
+        let viewport = page::viewport_in(start.cols, start.rows, start.is_dark);
         let mut doc = page::parse_live(
             &start.markup,
-            page::viewport_in(start.cols, start.rows, start.is_dark),
+            page::Pane::new(viewport, start.density),
             Some(start.url.clone()),
             Some(resources),
             &start.hiding,
@@ -116,7 +117,7 @@ pub fn run(
         color: start.background,
         is_dark: start.is_ground_dark,
         has_backdrops: start.has_backdrops,
-        has_prints: start.has_prints,
+        has_prints: start.density.is_some(),
     };
     let is_framed = start.framing.is_some();
     let stage = Rc::new(Stage::new(

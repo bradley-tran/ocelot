@@ -1206,7 +1206,8 @@ impl Page {
         let is_light = self.painting.grid.lightness() >= least;
         self.is_darkened = Some(is_light);
         if is_light {
-            self.painting.grid.darken();
+            let Painting { grid, prints, .. } = &mut self.painting;
+            grid.darken(|print| prints.get(print as usize).is_none_or(|it| it.is_dark));
         }
     }
 
@@ -1557,8 +1558,8 @@ pub struct Manner {
     pub is_dark: bool,
     /// Whether to give dark colors to those that have none.
     pub darkens: bool,
-    /// Whether the terminal can draw pictures itself.
-    pub has_prints: bool,
+    /// How many pixels there are for one of the page, if the terminal can draw pictures itself.
+    pub density: Option<f32>,
 }
 
 impl Manner {
@@ -1856,7 +1857,7 @@ impl Loader {
             let ties = html.ties;
             let world = World::new(self.clone(), html.asker.clone(), manner, None);
             let ground = Ground {
-                has_prints: manner.has_prints,
+                has_prints: manner.density.is_some(),
                 ..Ground::white(manner.cols, manner.has_backdrops)
             };
             let started = self.start(html, manner, ground, is_on, None, &mut trail);
@@ -1979,6 +1980,7 @@ impl Loader {
             hiding: manner.hiding(html.hiding.clone()),
             has_pictures: manner.has_pictures,
             is_dark: manner.is_dark,
+            density: manner.density,
             asker: html.asker.clone(),
             session: self.session.clone(),
             ground,
@@ -2078,7 +2080,8 @@ impl Loader {
         let workshop = Workshop::open(move || {
             let resources: Arc<dyn NetProvider> = Arc::new(resources);
             let viewport = viewport_in(cols, rows, manner.is_dark);
-            let doc = parse_still(&markup, viewport, base, Some(resources), &hiding);
+            let pane = Pane::new(viewport, manner.density);
+            let doc = parse_still(&markup, pane, base, Some(resources), &hiding);
             let mut sheet = Sheet::new(doc, ground, arrived, manner.has_pictures);
             sheet.aim(part.as_deref());
             sheet
@@ -2517,16 +2520,39 @@ const NO_PICTURES: &str = "
 static NO_NOSCRIPT: LazyLock<UserAgentStylesheet> =
     LazyLock::new(|| UserAgentStylesheet::parse("noscript { display: none !important }"));
 
-/// How many pixels of a picture there should be for one of the page. A cell shows few of them, and
-/// smaller pictures arrive sooner.
+/// How many pixels of a picture there should be for one of the page, if it is drawn with blocks. A cell shows few
+/// of them, and smaller pictures arrive sooner.
 const IMAGE_DENSITY: f32 = 0.5;
+
+/// What a page is laid out for.
+pub struct Pane {
+    viewport: Viewport,
+    /// How many pixels of a picture there should be for one of the page.
+    density: f32,
+}
+
+impl Pane {
+    /// Takes the density of a terminal that can draw pictures itself.
+    pub fn new(viewport: Viewport, density: Option<f32>) -> Self {
+        Self {
+            viewport,
+            density: density.unwrap_or(IMAGE_DENSITY),
+        }
+    }
+}
+
+impl From<Viewport> for Pane {
+    fn from(viewport: Viewport) -> Self {
+        Self::new(viewport, None)
+    }
+}
 
 /// Builds a document that still has to be laid out with one of its `resolve` methods. Takes a
 /// stylesheet that hides ads.
 fn parse(
     markup: &Markup,
     runs_scripts: bool,
-    viewport: Viewport,
+    pane: Pane,
     base_url: Option<String>,
     net_provider: Option<Arc<dyn NetProvider>>,
     hiding: &str,
@@ -2541,7 +2567,7 @@ fn parse(
         symbol: icons::symbol,
     });
     let config = DocumentConfig {
-        viewport: Some(viewport),
+        viewport: Some(pane.viewport),
         base_url,
         ua_stylesheets: vec![
             UserAgentStylesheet::default_sheet(),
@@ -2554,7 +2580,7 @@ fn parse(
         // What is in frames are pages of their own, see `page/frames.rs`.
         subdocument_depth: usize::MAX,
         svg_zoom: Some(vector::zoom),
-        image_density: Some(IMAGE_DENSITY),
+        image_density: Some(pane.density),
         style_threading: StyleThreading::Parallel,
         ..Default::default()
     };
@@ -2588,12 +2614,12 @@ fn color_scheme(doc: &BaseDocument) -> Option<UserAgentStylesheet> {
 /// Builds the document of a page that runs scripts.
 pub fn parse_live(
     markup: &Markup,
-    viewport: Viewport,
+    pane: impl Into<Pane>,
     base_url: Option<String>,
     net_provider: Option<Arc<dyn NetProvider>>,
     hiding: &str,
 ) -> BaseDocument {
-    let mut doc = parse(markup, true, viewport, base_url, net_provider, hiding);
+    let mut doc = parse(markup, true, pane.into(), base_url, net_provider, hiding);
     doc.add_user_agent_stylesheet(NO_NOSCRIPT.clone());
     doc
 }
@@ -2601,12 +2627,12 @@ pub fn parse_live(
 /// The same for a page that runs no scripts, which cannot draw the formulas in its text.
 pub fn parse_still(
     markup: &Markup,
-    viewport: Viewport,
+    pane: impl Into<Pane>,
     base_url: Option<String>,
     net_provider: Option<Arc<dyn NetProvider>>,
     hiding: &str,
 ) -> BaseDocument {
-    let mut doc = parse(markup, false, viewport, base_url, net_provider, hiding);
+    let mut doc = parse(markup, false, pane.into(), base_url, net_provider, hiding);
     flatten(&mut doc);
     formulas::write_in_text(&mut doc);
     late::show(&mut doc);

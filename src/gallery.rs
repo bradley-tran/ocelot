@@ -11,6 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rustc_hash::FxHashMap;
 
+use crate::cell_font::{CELL_H, CELL_W};
 use crate::grid::{Id, Rgb};
 use crate::page::PageId;
 use crate::prints::{Print, Tile};
@@ -239,6 +240,15 @@ impl Gallery {
         self.cell
     }
 
+    /// How many pixels of the terminal there are for one of a page.
+    pub fn density(&self) -> Option<f32> {
+        // Pictures with more pixels only take longer to arrive.
+        const MOST: f64 = 2.0;
+        let (width, height) = self.cell?;
+        let density = (f64::from(width) / CELL_W).max(f64::from(height) / CELL_H);
+        Some(density.clamp(1.0, MOST) as f32)
+    }
+
     /// Starts to look for what is on screen.
     pub fn start_round(&mut self) {
         self.round += 1;
@@ -426,6 +436,7 @@ mod tests {
         corner: (0, 0),
         size: (4, 3),
         is_lively: false,
+        is_dark: false,
     };
 
     fn tile(key: u64) -> Tile {

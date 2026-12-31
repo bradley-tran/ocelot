@@ -145,6 +145,8 @@ pub struct Source {
     pub has_pictures: bool,
     /// Whether the user prefers dark pages.
     pub is_dark: bool,
+    /// How many pixels there are for one of the page, if the terminal can draw pictures itself.
+    pub density: Option<f32>,
     /// The page as others know it.
     pub asker: Asker,
     /// What the pages of the tab have stored.
@@ -165,6 +167,7 @@ impl Live {
             hiding,
             has_pictures,
             is_dark,
+            density,
             asker,
             session,
             ground,
@@ -202,7 +205,7 @@ impl Live {
             is_ground_dark: ground.is_dark,
             is_dark,
             has_backdrops: ground.has_backdrops,
-            has_prints: ground.has_prints,
+            density,
             framing,
             opener,
         };

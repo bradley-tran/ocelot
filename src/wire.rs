@@ -297,8 +297,8 @@ pub struct Start {
     pub is_dark: bool,
     /// Whether to show the pictures that the page has behind its texts.
     pub has_backdrops: bool,
-    /// Whether to say which pictures the terminal can draw itself.
-    pub has_prints: bool,
+    /// How many pixels there are for one of the page, if the terminal can draw pictures itself.
+    pub density: Option<f32>,
     /// Nothing if the page has the whole window for itself.
     pub framing: Option<Framing>,
     /// Nothing if no script has opened the window.

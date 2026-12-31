@@ -12,7 +12,7 @@ use kurbo::{Point, Rect, Size, Vec2};
 use resvg::tiny_skia::{Pixmap, Transform};
 use rustc_hash::FxHasher;
 
-use crate::colors::Behind;
+use crate::colors::{Behind, fades_in_the_dark};
 use crate::filters::Filter;
 use crate::grid::{Grid, Id, Rgb, Sharp};
 use crate::layer::Color4;
@@ -155,8 +155,8 @@ impl<'a> Picture<'a> {
         &self,
         part: Rect,
         whole: Size,
-        cols: Range<u32>,
-        rows: Range<u32>,
+        cols: &Range<u32>,
+        rows: &Range<u32>,
     ) -> Vec<[f32; 4]> {
         let across = Spread::new(part.x0, part.width() / whole.width, cols, self.width);
         let down = Spread::new(part.y0, part.height() / whole.height, rows, self.height);
@@ -232,6 +232,27 @@ impl<'a> Picture<'a> {
                 && is_near(b, mean[2])
                 && is_near(alpha * 255.0, mean[3] * 255.0)
         })
+    }
+
+    /// Whether a part of it would disappear on a dark ground, because one can see through what is around that.
+    pub fn is_dark(&self, part: Rect, filter: &Filter) -> bool {
+        /// How much of what one can see of it has to be dark.
+        const LEAST: f32 = 0.05;
+        let size = Size::new(part.width() / PARTS as f64, part.height() / PARTS as f64);
+        let places = (0..PARTS).flat_map(|row| (0..PARTS).map(move |col| (col, row)));
+        let (mut dark, mut all) = (0.0, 0.0);
+        for (col, row) in places {
+            let away = Vec2::new(col as f64 * size.width, row as f64 * size.height);
+            let color = self.average(Rect::from_origin_size(part.origin() + away, size));
+            let [[r, g, b, alpha]] = filter.blocks([color]);
+            if alpha > LEAST_ALPHA {
+                all += alpha;
+                let color = [r, g, b].map(|part| (part / alpha).round() as u8);
+                dark += if fades_in_the_dark(color) { alpha } else { 0.0 };
+            }
+        }
+        let is_opaque = all > (PARTS * PARTS) as f32 * (1.0 - LEAST_ALPHA);
+        !is_opaque && dark > all * LEAST
     }
 
     /// The colors in an area, with red, green and blue already multiplied by alpha.
@@ -380,7 +401,7 @@ impl<'a> Picture<'a> {
                     look == Look::Full && (is_opaque || under.iter().all(|it| *it == under[0]));
                 let sharp = print.filter(|_| can_be_sharp).map(|print| Sharp {
                     print,
-                    under: under[0].map(|part| part.round() as u8),
+                    under: (!is_opaque).then(|| under[0].map(|part| part.round() as u8)),
                 });
                 let blocks = over(&blocks, &under);
                 let (c, fg, bg) = match look {
@@ -420,10 +441,10 @@ struct Spread(Vec<(usize, Vec<f32>)>);
 
 impl Spread {
     /// The new pixels are `step` old ones apart, and the first of all starts at `start`. There are `limit` old ones.
-    fn new(start: f64, step: f64, places: Range<u32>, limit: usize) -> Self {
+    fn new(start: f64, step: f64, places: &Range<u32>, limit: usize) -> Self {
         // Smaller pictures use all pixels, and larger ones have no edges between them.
         let reach = step.max(1.0);
-        let spread = places.map(|place| {
+        let spread = places.clone().map(|place| {
             let middle = start + (f64::from(place) + 0.5) * step;
             let first = ((middle - reach).max(0.0) as usize).min(limit.saturating_sub(1));
             let end =

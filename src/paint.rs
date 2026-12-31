@@ -2136,13 +2136,18 @@ impl<'a> Painter<'a> {
         let size = (count(&cols)?, count(&rows)?);
         let part = part_of(source.size(), whole, shown);
         let is_lively = self.scripted.is_some() && !matches!(source, Source::Raster(_));
-        let (key, negative) = Negative::new(source, picture, part, size, &self.filter);
+        let corner = (cols.start, rows.start);
+        let corners = self.grid.corners(corner);
+        let is_dark = picture.is_dark(picture.placement(whole, shown, cells).source, &self.filter);
+        let filter = &self.filter;
+        let (key, negative) = Negative::new(source, picture, part, size, filter, corners);
         self.negatives.keep(key, negative);
         self.prints.push(Print {
             key,
-            corner: (cols.start, rows.start),
+            corner,
             size,
             is_lively,
+            is_dark,
         });
         Some(self.prints.len() as Id - 1)
     }

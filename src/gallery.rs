@@ -591,6 +591,7 @@ mod tests {
         is_lively: false,
         is_dark: false,
         light: None,
+        is_sheet: false,
         film: None,
         is_screen: false,
     };

@@ -48,6 +48,7 @@ use crate::film::{Made, Recipe, Reel};
 use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::formulas;
+use crate::grid::InTheDark;
 use crate::html;
 use crate::icons;
 use crate::late;
@@ -1470,7 +1471,17 @@ impl Page {
                     (print.key, print.is_dark) = (light, false);
                 }
             }
-            grid.darken(|print| prints.get(print as usize).is_none_or(|it| it.is_dark));
+            // Drawings on light sheets are part of the page.
+            for print in prints.iter_mut().filter(|print| print.is_sheet) {
+                if let Some(light) = print.light {
+                    (print.key, print.is_dark) = (light, false);
+                }
+            }
+            grid.darken(|print| match prints.get(print as usize) {
+                Some(print) if print.is_sheet => InTheDark::Turns,
+                Some(print) if !print.is_dark => InTheDark::Fits,
+                _ => InTheDark::NeedsLight,
+            });
         }
     }
 

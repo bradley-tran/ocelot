@@ -930,6 +930,38 @@ fn dark_icons_become_light_on_dark_pages() {
 }
 
 #[test]
+fn drawings_on_light_sheets_become_dark_with_their_page() {
+    let colors = |ground: &str, more: &str| {
+        let body = format!(
+            "<p>Text</p><canvas id=c width=160 height=128></canvas><script>const pen = c.getContext('2d');
+            {ground}; pen.fillRect(16, 0, 2, 128); pen.fillStyle = '#c00'; pen.fillRect(80, 16, 16, 16); {more}</script>"
+        );
+        let mut show = Show::new();
+        show.session.viewer.is_dark = true;
+        let url = serve_page(&body, &picture(8, 16));
+        let sites = &show.session.viewer.loader.scripts.sites;
+        lock(sites).set(&url, true).unwrap();
+        show.go(&url);
+        let screen = show.see();
+        [5, 17, 88].map(|x| {
+            let [r, g, b, _] = screen.get_pixel(x, 40).0;
+            [r, g, b]
+        })
+    };
+    let paper = "pen.fillStyle = '#fff'; pen.fillRect(0, 0, 160, 128); pen.fillStyle = '#000'";
+    // Many have nothing behind their lines.
+    for ground in [paper, ""] {
+        let [sheet, line, red] = colors(ground, "");
+        assert!(sheet[0] < 60 && line == [237; 3], "{sheet:?} {line:?}");
+        assert!(red[0] > 200 && red[1] < 60 && red[2] < 60, "{red:?}");
+    }
+    // This one is as uneven as a photo.
+    let photo = "for (let i = 0; i < 4000; i++) { pen.fillStyle = `rgb(${i * 7 % 256}, ${i * 31 % 256}, ${i * 3 % 256})`;\
+                 pen.fillRect(100 + i % 50, 40 + (i / 50 | 0), 1, 1); }";
+    assert_eq!(colors(paper, photo), [[255; 3], [0; 3], [204, 0, 0]],);
+}
+
+#[test]
 fn pages_choose_pictures_with_enough_pixels() {
     let body = "<img width=80 srcset='/picture?small 40w, /picture?middle 80w, /picture?large 160w' sizes=80px>";
     let source = picture(80, 32);

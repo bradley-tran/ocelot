@@ -1,7 +1,7 @@
 //! Tests of what scripts draw.
 
 use super::*;
-use crate::grid::Rgb;
+use crate::grid::{InTheDark, Rgb};
 use crate::wire::{Kind, Purpose};
 
 /// A canvas that is 20 cells wide and 6 cells high, in the top left corner of the page.
@@ -51,21 +51,27 @@ fn canvases_follow_the_standard() {
 }
 
 #[test]
-fn empty_sheets_become_dark_like_the_page() {
+fn light_sheets_become_dark_like_the_page() {
     let mut page = drawn(
         "pen.fillStyle = 'white'; pen.fillRect(0, 0, 160, 96); pen.fillStyle = 'black'; pen.fillText('word', 8, 40)",
-        "pen.fillStyle = 'red'; pen.fillRect(80, 48, 80, 48)",
+        "pen.fillStyle = 'black'; pen.fillRect(0, 80, 160, 16); pen.fillStyle = '#c00'; pen.fillRect(80, 48, 80, 32)",
     );
     let corner = |page: &Running| {
         let mut grid = page.view().painting.grid.clone();
-        grid.darken(|_| false);
+        grid.darken(|_| InTheDark::Fits);
         grid.background(2, 1)
     };
     assert_eq!(corner(&page), [30; 3]);
     assert!(canvas(&page).iter().any(|line| line.contains("word")));
-    // A picture keeps its colors.
+    // What is dark becomes light, and colors stay what they are.
     page.click("more");
-    assert_eq!(corner(&page), [255; 3]);
+    assert_eq!(corner(&page), [30; 3]);
+    assert!(canvas(&page).iter().any(|line| line.contains("word")));
+    let mut grid = page.view().painting.grid.clone();
+    grid.darken(|_| InTheDark::Fits);
+    let [r, g, b] = grid.background(15, 3);
+    assert!(r > 200 && g < 60 && b < 60, "{:?}", [r, g, b]);
+    assert_eq!(grid.background(2, 5), [237; 3]);
 }
 
 #[test]

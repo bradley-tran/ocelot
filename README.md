@@ -376,8 +376,12 @@ that. To decide this yourself, write `colors = dark` or `colors = light` into th
 
 Ocelot gives all other pages dark colors itself. Light backgrounds become dark, and the texts on them light. What is
 dark already or has a strong color stays as it is, and so do pictures. Dark icons become light, if they are vectors. A
-canvas counts as one as soon as a script has drawn on it. A dark logo that one can see through keeps a light area
-behind it, because it would disappear otherwise. If pictures consist of blocks, all such logos do.
+dark logo that one can see through keeps a light area behind it, because it would disappear otherwise. If pictures
+consist of blocks, all such logos do.
+
+What a script draws on a light canvas, such as a chart or a sketch, becomes dark as a whole. Black lines are light then,
+and strong colors stay almost the same. A canvas with a photo or with many colors keeps all of them, and so does a QR
+code, because many phones could not read it otherwise.
 
 If a site looks wrong like that, press `w`. Ocelot remembers this for the whole site, and tells it that you prefer light
 pages.

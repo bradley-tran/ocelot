@@ -213,7 +213,7 @@ impl Grid {
 
 /// Whether a cell has a picture that one can still recognize behind something see-through.
 pub(super) fn shines_through(look: &Look) -> bool {
-    matches!(look.behind, Behind::Picture | Behind::Veil)
+    matches!(look.behind, Behind::Picture | Behind::Sheet | Behind::Veil)
 }
 
 /// What can be seen in a cell.
@@ -311,7 +311,12 @@ impl<'a> Seen<'a> {
             (' ', pattern) if is_on_picture => {
                 style.fg = mix(style.bg, below.style.fg);
                 style.bg = mix(style.bg, below.style.bg);
-                look.behind = Behind::Veil;
+                // A sheet can still become dark behind it.
+                if below.behind != Behind::Sheet {
+                    look.behind = Behind::Veil;
+                } else {
+                    look.behind = Behind::Sheet;
+                }
                 (pattern, look)
             }
             (pattern, ' ') => {

@@ -63,6 +63,7 @@ mod select;
 mod session;
 mod settings;
 mod shapes;
+mod sheets;
 mod sliders;
 mod slots;
 mod sockets;

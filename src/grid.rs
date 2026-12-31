@@ -13,7 +13,10 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::cell_font::{char_width, is_layout_control, is_private_use};
-use crate::colors::{Behind, darkened, darkened_text, fades_on, is_dark, is_readable, plain_on};
+use crate::colors::{
+    Behind, darkened, darkened_text, fades_on, is_dark, is_readable, plain_on, text_on,
+};
+use crate::filters::Filter;
 use crate::gallery::Seat;
 use crate::picture::blocks_of;
 use crate::prints::{Print, Tile};
@@ -459,6 +462,17 @@ impl Row {
     }
 }
 
+/// What becomes of a picture on a page that is made dark.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum InTheDark {
+    /// It can be seen on a dark ground.
+    Fits,
+    /// A part of it could not be seen there.
+    NeedsLight,
+    /// It is on a light sheet, which becomes dark with everything on it.
+    Turns,
+}
+
 /// A cell on its own, which is easier to move around than a part of a [`Row`].
 #[derive(Clone)]
 struct Cell {
@@ -893,7 +907,7 @@ impl Grid {
             let is_open = |col: usize| {
                 let is_open = |look: &Look| match look.behind {
                     Behind::Emblem | Behind::Veil => true,
-                    Behind::Picture => false,
+                    Behind::Picture | Behind::Sheet => false,
                     Behind::Color | Behind::Shades | Behind::Missing => look.image.is_none(),
                 };
                 row.look(col).is_some_and(is_open) && !row.is_text(col)
@@ -1574,9 +1588,9 @@ impl Grid {
         on_light
     }
 
-    /// Gives a light page dark colors. Pictures stay as they are, and so does the text on them. `is_dark` tells
-    /// which pictures need a light ground.
-    pub fn darken(&mut self, is_dark: impl Fn(Id) -> bool) {
+    /// Gives a light page dark colors. Pictures stay as they are, and so does the text on them, except for those on
+    /// light sheets. `state` tells what becomes of a picture.
+    pub fn darken(&mut self, state: impl Fn(Id) -> InTheDark) {
         // Most pages only have a few colors.
         let mut known = FxHashMap::default();
         let mut darken = |style: &mut Style, are_blocks: bool| {
@@ -1589,18 +1603,36 @@ impl Grid {
             (style.fg, style.bg) = *new;
         };
         darken(&mut self.blank.style, false);
+        // The terminal does the same to its own picture of a sheet.
+        let sheet = Filter::default().turned();
         for row in &mut self.rows {
             let runs = std::mem::take(&mut row.runs);
             let mut start = 0;
             for Run { end, mut look } in runs {
                 let cols = std::mem::replace(&mut start, end as usize)..end as usize;
+                let is_sheet = look.behind == Behind::Sheet;
+                let turns = |sharp: Sharp| state(sharp.print) == InTheDark::Turns;
+                if is_sheet || look.sharp.is_some_and(turns) {
+                    if let Some(sharp) = &mut look.sharp {
+                        sharp.under = sharp.under.map(darkened);
+                        sharp.wash = sharp.wash.with_color(|color| sheet.rgb(color));
+                    }
+                    let Style { fg, bg, .. } = look.style;
+                    look.style.bg = sheet.rgb(bg);
+                    look.style.fg = match look.piece {
+                        Some(_) => text_on(fg, bg, look.style.bg),
+                        None => sheet.rgb(fg),
+                    };
+                    row.add_run(cols, self.blank, look);
+                    continue;
+                }
                 let is_on_picture = look.behind.makes_room();
                 let mut keeps_ground = false;
                 if let Some(sharp) = &mut look.sharp {
                     // A text on a picture keeps its color, which can need the ground that it is for.
                     let is_text = is_on_picture && look.piece.is_some();
                     let fades = |under| fades_on(look.style.fg, under, darkened(under));
-                    keeps_ground = is_dark(sharp.print)
+                    keeps_ground = state(sharp.print) == InTheDark::NeedsLight
                         || sharp.under.is_none_or(|under| is_text && fades(under));
                     if !keeps_ground {
                         sharp.under = sharp.under.map(darkened);

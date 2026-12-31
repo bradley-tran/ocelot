@@ -2362,7 +2362,7 @@ impl<'a> Painter<'a> {
                 _ => None,
             };
             if let Some((picture, source)) = picture {
-                self.image_with(&picture, source, &texts, whole, shown, clip);
+                self.image_with(&picture, source, &texts, (whole, shown, clip), false);
                 self.texts(node, texts, shown.intersect(clip), computed);
             } else {
                 self.fill(shown.intersect(clip), IMAGE_COLOR);
@@ -2504,27 +2504,31 @@ impl<'a> Painter<'a> {
     }
 
     /// Draws a picture with room for the texts that belong to it. It fills the area `whole`, but only a part
-    /// of that is shown.
+    /// of that is shown. `is_sheet` tells whether it can become dark with the page.
     fn image_with(
         &mut self,
         picture: &Picture<'_>,
         source: Source,
         texts: &[Placed<'_>],
-        whole: Rect,
-        shown: Rect,
-        clip: Rect,
+        (whole, shown, clip): (Rect, Rect, Rect),
+        is_sheet: bool,
     ) {
         let spots = texts.iter().flat_map(|text| &text.cells);
         let behind: FxHashSet<_> = spots.flat_map(Spot::cells).collect();
         let (cols, rows) = cells(shown.intersect(clip));
         let part = picture.placement(whole, shown, cells).source;
-        let original = self.original(source, picture, part);
+        let mut original = self.original(source, picture, part);
+        if let Some(original) = &mut original {
+            original.is_sheet = is_sheet;
+        }
         let print = original.and_then(|original| self.print(&original, whole, shown));
         self.picture(picture, whole, shown, print, |(col, row)| {
             if !cols.contains(&col) || !rows.contains(&row) {
                 Look::Hidden
             } else if behind.contains(&(col, row)) {
                 Look::Behind
+            } else if is_sheet {
+                Look::Sheet
             } else {
                 Look::Full
             }
@@ -2549,7 +2553,8 @@ impl<'a> Painter<'a> {
         let cuts = self.grid.cuts(corner);
         // The terminal cannot cut off anything while a picture moves.
         let film = original.film(size).filter(|_| cuts.is_empty());
-        let light = original.is_silhouette.then(|| {
+        let can_turn = original.is_silhouette || original.is_sheet;
+        let light = can_turn.then(|| {
             let turned = self.filter.turned();
             let (key, negative) = Negative::new(original, part, size, &turned, cuts.clone());
             self.negatives.keep(key, negative);
@@ -2564,6 +2569,7 @@ impl<'a> Painter<'a> {
             is_lively: self.scripted.is_some() && original.is_drawn(),
             is_dark: original.is_dark,
             light,
+            is_sheet: original.is_sheet,
             film,
             is_screen: false,
         });
@@ -2618,9 +2624,18 @@ impl<'a> Painter<'a> {
             self.grid
                 .fill(visible_cols.clone(), visible_rows.clone(), color);
         } else if let Some(picture) = drawing.picture() {
+            // If it is not the same everywhere, only a sheet with a color of its own is one.
+            let mut places = visible_rows
+                .clone()
+                .flat_map(|row| visible_cols.clone().map(move |col| (col, row)));
+            let ground = self.grid.background(visible_cols.start, visible_rows.start);
+            let is_even = places.all(|(col, row)| self.grid.background(col, row) == ground);
+            let ground = if is_even { ground } else { [0; 3] };
+            let is_sheet = self.filter.is_empty() && drawing.is_sheet(ground);
             let picture = Picture::from_drawing(picture);
             let source = Source::Canvas(node.id, natural);
-            self.image_with(&picture, source, &texts, whole, shown, clip);
+            let places = (whole, shown, clip);
+            self.image_with(&picture, source, &texts, places, is_sheet);
         }
         self.texts(node, texts, shown.intersect(clip), computed);
         if let Some(action) = self.action_of(node) {

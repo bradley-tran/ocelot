@@ -13,7 +13,9 @@ use kurbo::{Point, Rect, Size, Vec2};
 use resvg::tiny_skia::{Color, Pixmap};
 
 use crate::cell_font::{CELL_H, CELL_W, char_width};
+use crate::grid::Rgb;
 use crate::screen::width;
+use crate::sheets::is_sheet;
 
 /// How many texts a drawing keeps. Nobody could read more of them.
 const MOST_LABELS: usize = 3_000;
@@ -73,6 +75,8 @@ pub struct Drawing {
     pub scale: Cell<Option<Vec2>>,
     /// The rows of the page where it was last shown.
     pub rows: Cell<Option<(i64, i64)>>,
+    /// Whether it was a light sheet when it was last shown, see `sheets.rs`.
+    was_sheet: Cell<bool>,
     memory: Memory,
 }
 
@@ -128,6 +132,7 @@ impl Drawing {
             is_new: true,
             scale: Cell::new(None),
             rows: Cell::new(None),
+            was_sheet: Cell::new(false),
             memory,
         }
     }
@@ -156,6 +161,14 @@ impl Drawing {
 
     pub fn picture(&self) -> Option<&Pixmap> {
         self.picture.as_ref().map(|(picture, _)| picture)
+    }
+
+    /// Whether this is a light sheet with something on it, which can become dark. `ground` is what is behind it.
+    pub fn is_sheet(&self, ground: Rgb) -> bool {
+        let picture = self.picture();
+        let is_sheet = picture.is_some_and(|it| is_sheet(it, ground, self.was_sheet.get()));
+        self.was_sheet.set(is_sheet);
+        is_sheet
     }
 
     /// The color of an empty sheet, which is all that there is to see. Such a drawing is no picture yet.

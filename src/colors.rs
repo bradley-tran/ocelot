@@ -29,6 +29,8 @@ pub enum Behind {
     /// A picture that is not shown.
     Missing,
     Picture,
+    /// A picture on a light ground, such as a chart. It becomes dark when the page does, see `sheets.rs`.
+    Sheet,
     /// A small picture, such as a logo. Words say more than what can be seen of it.
     Emblem,
     /// A color that lets through a picture behind it.
@@ -43,7 +45,7 @@ impl Behind {
             Self::Missing if contrast(text, under) >= LEAST_WITHOUT_PICTURE => (text, under),
             Self::Missing => (plain_on(under), under),
             // Lines of the same text would have different colors if the text changed here.
-            Self::Picture | Self::Emblem | Self::Veil => {
+            Self::Picture | Self::Sheet | Self::Emblem | Self::Veil => {
                 (text, move_away(under, text, LEAST_ON_PICTURE))
             }
         }
@@ -59,7 +61,7 @@ impl Behind {
     }
 
     pub fn is_picture(self) -> bool {
-        matches!(self, Self::Picture | Self::Emblem)
+        matches!(self, Self::Picture | Self::Sheet | Self::Emblem)
     }
 
     /// Whether the colors can be different in each cell although they belong together.
@@ -183,8 +185,13 @@ pub fn darkened_text(text: Rgb, under: Rgb) -> (Rgb, Rgb) {
     if new == under {
         return (text, under);
     }
+    (text_on(text, under, new), new)
+}
+
+/// The color of a text if what is behind it changes from `under` to `new`. It can be read as well as before.
+pub fn text_on(text: Rgb, under: Rgb, new: Rgb) -> Rgb {
     let least = contrast(text, under).min(LEAST_FOR_TEXTS);
-    (move_away(turned(text), new, least), new)
+    move_away(turned(text), new, least)
 }
 
 /// Makes a dark color light and the other way around. It stays the same kind of color, such as blue.

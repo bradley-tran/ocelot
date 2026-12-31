@@ -117,6 +117,8 @@ pub enum Look {
     /// One color for a text that goes over it.
     Behind,
     Full,
+    /// The same, for a light sheet that can become dark, see `sheets.rs`.
+    Sheet,
     /// The page has it behind its texts. It only hides something if it is opaque enough, or never.
     Backdrop {
         hides: bool,
@@ -554,6 +556,9 @@ impl<'a> Picture<'a> {
                     Look::Backdrop {
                         is_emblem: true, ..
                     } => Behind::Emblem,
+                    Look::Sheet => Behind::Sheet,
+                    // One can see the sheet through what is over it.
+                    _ if !is_opaque && grid.behind(col, row).0 == Behind::Sheet => Behind::Sheet,
                     _ => Behind::Picture,
                 };
                 grid.put_picture((col, row), c, [fg, bg], behind, hides, sharp);

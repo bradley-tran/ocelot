@@ -37,8 +37,11 @@ pub struct Print {
     pub is_lively: bool,
     /// Whether a part of it could not be seen on a dark ground, because it is dark itself.
     pub is_dark: bool,
-    /// The key of the same picture in light colors, if it is an icon that can have those.
+    /// The key of the same picture with light and dark the other way around, if it is an icon or a sheet that can have
+    /// that.
     pub light: Option<u64>,
+    /// Whether it is on a light sheet, which becomes dark with the page.
+    pub is_sheet: bool,
     /// Stands for its file if the picture can move.
     pub film: Option<u64>,
     /// Whether this is where the video goes that plays. The page does not know its pixels.
@@ -55,6 +58,7 @@ impl Print {
             is_lively: false,
             is_dark: true,
             light: None,
+            is_sheet: false,
             film: None,
             is_screen: true,
         }
@@ -122,6 +126,8 @@ pub struct Original {
     pub is_dark: bool,
     /// Whether it is just a dark shape, which can have a light color as well. Photos cannot.
     pub is_silhouette: bool,
+    /// Whether it is a light sheet that can become dark, see `sheets.rs`.
+    pub is_sheet: bool,
     /// Whether it stands still although its file has several frames.
     is_still: bool,
 }
@@ -139,6 +145,7 @@ impl Original {
             content,
             is_dark,
             is_silhouette: false,
+            is_sheet: false,
             is_still: false,
         }
     }

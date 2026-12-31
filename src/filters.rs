@@ -1,6 +1,5 @@
 //! What the property `filter` does to the colors of an element, such as a logo that is white on a dark bar.
 
-use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -91,10 +90,32 @@ impl Step {
     }
 }
 
+/// The color for a dark page of something that was made for a light one. White becomes as dark as these pages, and black
+/// as light as their texts. Strong colors do not change much, or they would no longer be those that a text beside it
+/// talks about: a dark red would be pink.
+fn turned(color: [f32; 3]) -> [f32; 3] {
+    const MOST: f32 = 0.93;
+    const LEAST: f32 = 30.0 / 255.0;
+    /// How much of the change is left for the strongest colors.
+    const STRONG: f32 = 0.2;
+    let light: f32 = color
+        .iter()
+        .zip(LIGHT)
+        .map(|(part, share)| part * share)
+        .sum();
+    let [r, g, b] = color;
+    let strength = r.max(g).max(b) - r.min(g).min(b);
+    let change = MOST + (LEAST - MOST) * light - light;
+    let change = change * (1.0 - (1.0 - STRONG) * strength);
+    color.map(|part| (part + change).clamp(0.0, 1.0))
+}
+
 /// All that happens to the colors of something, also by the elements around it. Most have nothing of that.
 #[derive(Clone, Default)]
 pub struct Filter {
     steps: Option<Arc<[Step]>>,
+    /// Whether light and dark are the other way around in the end.
+    is_turned: bool,
 }
 
 impl Hash for Filter {
@@ -102,10 +123,16 @@ impl Hash for Filter {
         for Step { parts, more } in self.steps.iter().flat_map(|steps| steps.iter()) {
             (parts.map(|part| part.map(f32::to_bits)), more.to_bits()).hash(state);
         }
+        self.is_turned.hash(state);
     }
 }
 
 impl Filter {
+    /// Whether nothing happens to them.
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_none() && !self.is_turned
+    }
+
     /// What an element does to its colors, before those around it do what this one says.
     pub fn within(&self, style: &ComputedValues) -> Self {
         let own = style.get_effects().filter.0.iter();
@@ -116,23 +143,25 @@ impl Filter {
         steps.extend(self.steps.iter().flat_map(|steps| steps.iter()));
         Self {
             steps: Some(steps.into()),
+            is_turned: self.is_turned,
         }
     }
 
-    /// Makes dark colors light after everything else. They stay the same kind of color, such as blue.
+    /// Makes dark colors light and light ones dark, after everything else. See [`turned`].
     pub fn turned(&self) -> Self {
-        // Black becomes as light as the texts on pages that are made dark.
-        const MOST: f32 = 0.93;
-        let steps = self.steps.iter().flat_map(|steps| steps.iter().copied());
-        let turn = [Step::even(1.0 - 2.0 * MOST, MOST), Step::hue(PI)];
         Self {
-            steps: Some(steps.chain(turn).collect()),
+            is_turned: true,
+            ..self.clone()
         }
     }
 
     pub fn color(&self, [r, g, b, alpha]: [f32; 4]) -> [f32; 4] {
         let steps = self.steps.iter().flat_map(|steps| steps.iter());
         let [r, g, b] = steps.fold([r, g, b], |color, step| step.apply(color));
+        let [r, g, b] = match self.is_turned {
+            true => turned([r, g, b]),
+            false => [r, g, b],
+        };
         [r, g, b, alpha]
     }
 
@@ -144,7 +173,7 @@ impl Filter {
 
     /// The same for the blocks of a picture, whose red, green and blue are multiplied by alpha.
     pub fn blocks<const N: usize>(&self, blocks: [[f32; 4]; N]) -> [[f32; 4]; N] {
-        if self.steps.is_none() {
+        if self.is_empty() {
             return blocks;
         }
         blocks.map(|[r, g, b, alpha]| {
@@ -193,4 +222,28 @@ fn is_shrunk(style: &ComputedValues) -> bool {
         Change::Matrix(matrix) => matrix.a * matrix.d == matrix.b * matrix.c,
         _ => false,
     }) || matches!(own.scale, Scale::Scale(across, down, _) if is_nothing(across, down))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strong_colors_stay_when_light_and_dark_change_places() {
+        let filter = Filter::default();
+        assert!(filter.is_empty() && !filter.turned().is_empty());
+        let turned = |color: Rgb| filter.turned().rgb(color);
+        assert_eq!([turned([255; 3]), turned([0; 3])], [[30; 3], [237; 3]]);
+        // What fills a part of a chart is still the same kind of color.
+        let [r, g, b] = turned([204, 0, 0]);
+        assert!(r > 200 && g < 60 && b < 60, "{:?}", [r, g, b]);
+        let [r, g, b] = turned([0, 0, 255]);
+        assert!(r < 60 && g < 60 && b > 240, "{:?}", [r, g, b]);
+        // A pale color behind something becomes a dark one.
+        let [r, g, b] = turned([204, 229, 255]);
+        assert!(r < g && g < b && b < 130, "{:?}", [r, g, b]);
+        // The other way around, it can be seen on a dark page.
+        let [r, g, b] = turned([0, 0, 100]);
+        assert!(r > 80 && g > 80 && b > 180, "{:?}", [r, g, b]);
+    }
 }

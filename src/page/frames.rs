@@ -33,7 +33,7 @@ use crate::colors;
 use crate::downloads::Offer;
 use crate::film::Reel;
 use crate::forms::{self, Control};
-use crate::grid::{Grid, Piece, Style};
+use crate::grid::{Grid, InTheDark, Piece, Style};
 use crate::live;
 use crate::net::{Jar, Response, decode_data, essence};
 use crate::paint::{Action, Area, Content, Field, Ground, Opening, Painting};
@@ -1032,7 +1032,7 @@ impl Page {
                 .iter_mut()
                 .filter_map(|it| it.notice.as_mut());
             for notice in notices.filter(|notice| notice.grid.lightness() > 0.5) {
-                notice.grid.darken(|_| false);
+                notice.grid.darken(|_| InTheDark::Fits);
             }
         }
         let nodes: Vec<_> = self.painting.openings.iter().map(|it| it.node).collect();

@@ -142,8 +142,9 @@ If you would rather see them as they are, press `W`. The box on screen gets the 
 and `>` scroll it sideways, like a touchpad does for the box under the mouse. If several boxes are too wide, each gets a
 label, and you type the one of the box that you want.
 
-`…` at the edge of the box means that a line goes on there. Searching, selecting text and labels only find what you see of
-it. The box stays like this until you press `W` again or leave the page. What is in frames always wraps.
+`…` at the edge of the box means that a line goes on there. A search also finds what is out of sight there, and scrolls the
+box to it. Selecting text and labels only know what you see. The box stays like this until you press `W` again or leave the
+page. What is in frames always wraps.
 
 ### Selecting text
 

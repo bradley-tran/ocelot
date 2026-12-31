@@ -46,7 +46,7 @@ use crate::prints::{Negative, Negatives, Original, Print, Source};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
 use crate::shapes::{Cut, Rest, Shape};
-use crate::sliders::{MOST_SLIDERS, Slider, last_col};
+use crate::sliders::{MOST_SLIDERS, Slider, WideText};
 use crate::toggles::{Toggle, Toggles};
 use crate::unfold::{Unfolded, place, reach};
 use crate::vector;
@@ -61,6 +61,7 @@ mod pieces;
 mod shadows;
 mod stage;
 mod turned;
+mod wide;
 
 use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, area_of, color_behind, letter_color};
 pub use backdrops::{has_mask, has_picture};
@@ -127,6 +128,8 @@ pub struct Painting {
     pub panes: Vec<Pane>,
     /// The boxes that can have their original width, see `sliders.rs`.
     pub sliders: Vec<Slider>,
+    /// All that is in those of them that are wider than what can be seen of them.
+    pub wide_texts: Vec<WideText>,
     /// How many rows belong to the page itself, if there are any of these areas.
     pub page_rows: Option<usize>,
     /// What the user sees of it.
@@ -222,6 +225,7 @@ impl Painting {
             negatives: Negatives::default(),
             panes: Vec::new(),
             sliders: Vec::new(),
+            wide_texts: Vec::new(),
             page_rows: None,
             view: View::default(),
             laid: None,
@@ -392,6 +396,11 @@ impl Painting {
                 let Area { cols, rows } = &slider.area;
                 slider.is_valid() && fits(cols, self.grid.cols) && fits(rows, height)
             })
+            && self.wide_texts.len() <= self.sliders.len()
+            && self.wide_texts.iter().all(|text| {
+                let Area { cols, rows } = &text.area;
+                text.is_valid() && fits(cols, self.grid.cols) && fits(rows, height)
+            })
             && self.grid.has_prints(self.prints.len())
             && self.prints.iter().all(Print::is_valid)
             && self.openings.len() <= MOST_OPENINGS
@@ -555,54 +564,8 @@ pub fn paint(
     unfolded: &Unfolded,
     ground: Ground,
 ) -> Painting {
-    let mut painter = Painter {
-        doc,
-        entered,
-        scripted,
-        unfolded,
-        ground,
-        grid: Grid::new(ground.cols, 0, ground.color),
-        canvas: None,
-        shades: 0,
-        backed: FxHashSet::default(),
-        drawn: Drawn::default(),
-        emblems: Vec::new(),
-        inks: FxHashMap::default(),
-        openings: Vec::new(),
-        prints: Vec::new(),
-        negatives: Negatives::default(),
-        markers: Vec::new(),
-        actions: Vec::new(),
-        action_nodes: FxHashMap::default(),
-        images: Vec::new(),
-        described: None,
-        fields: Vec::new(),
-        media: HashMap::new(),
-        media_names: Vec::new(),
-        boxes: Vec::new(),
-        toggles: Toggles::default(),
-        shown: FxHashSet::default(),
-        anchors: HashMap::new(),
-        anchored: FxHashSet::default(),
-        rows: Vec::new(),
-        is_label: false,
-        is_lifted: false,
-        turn: None,
-        filter: Filter::default(),
-        opacity: 1.0,
-        groups: Vec::new(),
-        shell: None,
-        piece: Piece::default(),
-        owners: Vec::new(),
-        is_copy: false,
-        lines: None,
-        beside: None,
-        panes: Vec::new(),
-        sliders: Vec::new(),
-        pane: None,
-        stage: Stage::new(doc, ground.playing),
-    };
-    let mut page_rows = 0;
+    let mut painter = Painter::new(doc, entered, scripted, unfolded, ground);
+    let (mut page_rows, mut wide_texts) = (0, Vec::new());
     if let Some(root) = doc.try_root_element() {
         let rows = (drawn_height(doc, &unfolded.lifts) / CELL_H)
             .ceil()
@@ -623,6 +586,7 @@ pub fn paint(
         painter.grid.draw_lines();
         let numbers = in_reading_order(doc, &painter.owners);
         painter.grid.number_pieces(&numbers);
+        wide_texts = painter.wide_texts();
     }
     Painting {
         grid: painter.grid,
@@ -639,6 +603,7 @@ pub fn paint(
         page_rows: (!painter.panes.is_empty()).then_some(page_rows),
         panes: painter.panes,
         sliders: painter.sliders,
+        wide_texts,
         view: View::default(),
         laid: None,
         parts: Vec::new(),
@@ -1078,6 +1043,10 @@ struct Painter<'a> {
     /// Whether it is a copy of something else on the page.
     is_copy: bool,
     sliders: Vec<Slider>,
+    /// Where the box starts that contains each of these.
+    origins: Vec<Point>,
+    /// The box of which all is drawn that is in it, also what is out of sight at its sides.
+    opened: Option<NodeId>,
     /// The text whose boxes are being drawn, if it has any.
     lines: Option<Rc<Lines>>,
     /// The text that what is being drawn is a part of, such as the button in a sentence.
@@ -1126,6 +1095,64 @@ struct ListMarker {
 }
 
 impl<'a> Painter<'a> {
+    fn new(
+        doc: &'a BaseDocument,
+        entered: &'a Entered,
+        scripted: Option<Scripted<'a>>,
+        unfolded: &'a Unfolded,
+        ground: Ground,
+    ) -> Self {
+        Self {
+            doc,
+            entered,
+            scripted,
+            unfolded,
+            ground,
+            grid: Grid::new(ground.cols, 0, ground.color),
+            canvas: None,
+            shades: 0,
+            backed: FxHashSet::default(),
+            drawn: Drawn::default(),
+            emblems: Vec::new(),
+            inks: FxHashMap::default(),
+            openings: Vec::new(),
+            prints: Vec::new(),
+            negatives: Negatives::default(),
+            markers: Vec::new(),
+            actions: Vec::new(),
+            action_nodes: FxHashMap::default(),
+            images: Vec::new(),
+            described: None,
+            fields: Vec::new(),
+            media: HashMap::new(),
+            media_names: Vec::new(),
+            boxes: Vec::new(),
+            toggles: Toggles::default(),
+            shown: FxHashSet::default(),
+            anchors: HashMap::new(),
+            anchored: FxHashSet::default(),
+            rows: Vec::new(),
+            is_label: false,
+            is_lifted: false,
+            turn: None,
+            filter: Filter::default(),
+            opacity: 1.0,
+            groups: Vec::new(),
+            shell: None,
+            piece: Piece::default(),
+            owners: Vec::new(),
+            is_copy: false,
+            lines: None,
+            beside: None,
+            panes: Vec::new(),
+            sliders: Vec::new(),
+            origins: Vec::new(),
+            opened: None,
+            pane: None,
+            stage: Stage::new(doc, ground.playing),
+        }
+    }
+
     /// `origin` is where the box that contains this element starts, in page pixels.
     fn element(&mut self, node: &Node, origin: Point, clip: Rect) {
         let Some(element) = node.element_data() else {
@@ -1151,6 +1178,7 @@ impl<'a> Painter<'a> {
         }
 
         let layout = node.unrounded_layout();
+        let around = origin;
         let flat = flat_box(node, origin);
         self.turn = self.turn_of(node, flat);
         let upright = upright_box(self.doc, node, origin);
@@ -1252,19 +1280,26 @@ impl<'a> Painter<'a> {
             || is_picture(node)
             || is_frame(node)
             || is_media(node);
-        let clip = clip_inside(self.doc, node, &style, border_box, clip);
-        self.slider(node, border_box, clip);
-        let is_pane = self.unfolded.panes.contains(&node.id);
-        if !is_shown_alone && !is_pane && cuts_overflow(&style) && !is_page(self.doc, node) {
+        let is_opened = self.opened == Some(node.id);
+        let clip = match is_opened {
+            true => clip,
+            false => clip_inside(self.doc, node, &style, border_box, clip),
+        };
+        self.slider(node, around, border_box, clip);
+        // There is no room for areas below a box that is drawn alone.
+        let is_pane = self.opened.is_none() && self.unfolded.panes.contains(&node.id);
+        let cuts_overflow = cuts_overflow(&style) && !is_opened;
+        if !is_shown_alone && !is_pane && cuts_overflow && !is_page(self.doc, node) {
             self.start_cut(corners);
         }
-        let clip = match cuts_overflow(&style) {
+        let clip = match cuts_overflow {
             true => clip.intersect(room),
             false => clip,
         };
         let pane = is_pane.then(|| self.open_pane(node, border_box, clip));
         let (scrolled, inside) = match pane.flatten() {
             Some((shift, inside)) => (flat.origin() + shift, inside),
+            None if is_opened => (flat.origin(), clip),
             None => (origin_inside(node, flat), clip),
         };
         let content = scrolled
@@ -1342,7 +1377,10 @@ impl<'a> Painter<'a> {
                 start += self.shift_of_label(&text.layout, &text.text, start, inside);
             }
             let lines = self.text(&text.layout, &text.text, start, node.id, inside);
-            self.elide(node, &style, &text.layout, &lines, border_box, inside);
+            // A box that scrolls sideways gets dots of its own, where the user can still scroll.
+            if self.unfolded.slider(node.id) != Some(true) {
+                self.elide(node, &style, &text.layout, &lines, border_box, inside);
+            }
             self.lines = Some(lines.clone());
             (text, start, lines)
         });
@@ -1419,38 +1457,14 @@ impl<'a> Painter<'a> {
         Some((Vec2::new(-node.scroll_offset().x, shift), inside))
     }
 
-    /// Notes where a box is that can have its original width.
-    fn slider(&mut self, node: &Node, border_box: Rect, clip: Rect) {
-        let Some(is_wide) = self.unfolded.slider(node.id) else {
-            return;
-        };
-        if self.is_copy || self.turn.is_some() || self.sliders.len() >= MOST_SLIDERS {
-            return;
-        }
-        let border = node.unrounded_layout().border;
-        let (cols, rows) = cells(Rect {
-            x0: border_box.x0 + f64::from(border.left),
-            x1: border_box.x1 - f64::from(border.right),
-            ..border_box
-        });
-        if let Some(area) = self.visible_cells(cols, rows, clip) {
-            let last = if is_wide { last_col(node) } else { 0 };
-            let col = (node.scroll_offset().x / CELL_W).round().max(0.0) as usize;
-            self.sliders.push(Slider {
-                node: node.id,
-                area,
-                is_wide,
-                col: col.min(last),
-                last,
-            });
-        }
-    }
-
     /// Makes room below everything else for a box that stays in sight. What is behind it stays as it is, because it
     /// can be seen once the box has moved. Tells where the box starts that contains it then, and where it can be
     /// seen.
     fn open_pin(&mut self, node: &Node, origin: Point, clip: Rect) -> Option<(Point, Rect)> {
         let stuck = *self.unfolded.pins.get(&node.id)?;
+        if self.opened.is_some() {
+            return None;
+        }
         let place = border_box(node, origin);
         let (cols, rows) = cells(place);
         let area = self.visible_cells(cols, rows.clone(), clip)?;

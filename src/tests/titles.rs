@@ -88,10 +88,10 @@ fn fields_formulas_and_vector_pictures_have_no_large_letters() {
 fn a_title_is_found_and_copied_once() {
     let html = "<h1 style='margin:0'>One two <a href=/>three</a></h1><p style='margin:0'>two";
     let grid = page_with_titles(html, 14).painting.grid;
-    let found = PageText::new(&grid).find("two three");
+    let found = PageText::of(&grid).find("two three");
     let parts: Vec<_> = found.into_iter().map(|found| found.parts).collect();
     assert_eq!(parts, [[(0, 8..14), (1, 8..14), (2, 0..10), (3, 0..10)]]);
-    assert_eq!(PageText::new(&grid).find("two").len(), 2);
+    assert_eq!(PageText::of(&grid).find("two").len(), 2);
 
     let reading = Reading::new(&grid);
     let all = 0..reading.nearest((4, 2), None).unwrap() + 1;
@@ -112,7 +112,7 @@ fn the_first_letter_of_a_paragraph_can_be_large() {
     let html = "<p style='margin:0'><span style='font-size:48px'>D</span>ropped <b>cap</b>";
     assert_eq!(rows(html, 30), ["D", "D ropped cap"]);
     let grid = page_with_titles(html, 30).painting.grid;
-    let found = PageText::new(&grid).find("dropped cap");
+    let found = PageText::of(&grid).find("dropped cap");
     assert_eq!(found[0].parts, [(0, 0..2), (1, 0..12)]);
     let reading = Reading::new(&grid);
     let end = reading.nearest((1, 11), None).unwrap();

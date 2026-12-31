@@ -191,9 +191,9 @@ fn only_parts_of_a_line_have_ends() {
 fn words_beside_a_frame_can_be_found() {
     let grid = page("press <i style='padding: 0'>the</i> <u style='padding: 0 3px'>key</u> now");
     assert_eq!(rows(&grid)[1], "press▕the▌key▐now");
-    let text = PageText::new(&grid);
+    let text = PageText::of(&grid);
     assert_eq!(text.find("press the key now").len(), 1);
     assert_eq!(text.find("pressthe").len(), 0);
-    let text = PageText::new(&page("x<b style='padding: 0'>code</b>y"));
+    let text = PageText::of(&page("x<b style='padding: 0'>code</b>y"));
     assert_eq!(text.find("xcodey").len(), 1);
 }

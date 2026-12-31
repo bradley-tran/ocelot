@@ -259,7 +259,7 @@ enum Mode {
     Find {
         prompt: Prompt,
         /// Where the page and its areas were before.
-        start: (usize, Places),
+        start: Start,
     },
     /// Moving a cursor over the page to select text.
     Select,
@@ -307,6 +307,15 @@ enum Confirm {
         /// Whether to forget the tabs.
         forgets: bool,
     },
+}
+
+/// Where everything was on the page before the user has typed what to search for.
+#[derive(Clone)]
+struct Start {
+    row: usize,
+    places: Places,
+    /// How far the boxes have scrolled sideways that have their original width.
+    slides: Vec<(blitz_dom::NodeId, usize)>,
 }
 
 /// A search on the current page.
@@ -970,12 +979,10 @@ impl Viewer {
             Command::Files => self.show_list(List::Files),
             Command::Forget => self.ask_to_forget(),
             Command::Find => {
-                if let Some(entry) = self.tab.history.get(self.tab.current) {
-                    let page = entry.page.as_ref();
-                    let places = page.map(|page| Places::of(&page.borrow()));
+                if let Some(start) = self.start_of_find() {
                     self.mode = Mode::Find {
                         prompt: Prompt::default(),
-                        start: (entry.scroll, places.unwrap_or_default()),
+                        start,
                     };
                     self.tab.find = None;
                     self.load_all_frames();
@@ -1391,10 +1398,23 @@ impl Viewer {
         }
     }
 
-    fn find_key(&mut self, key: KeyEvent, mut prompt: Prompt, start: (usize, Places)) {
+    /// Where everything is now, unless there is no page.
+    fn start_of_find(&self) -> Option<Start> {
+        let entry = self.tab.history.get(self.tab.current)?;
+        let page = entry.page.as_ref().map(|page| page.borrow());
+        let page = page.as_deref();
+        Some(Start {
+            row: entry.scroll,
+            places: page.map(Places::of).unwrap_or_default(),
+            slides: page.map_or(Vec::new(), |page| page.painting.slides()),
+        })
+    }
+
+    fn find_key(&mut self, key: KeyEvent, mut prompt: Prompt, start: Start) {
         match key.code {
             KeyCode::Esc => {
                 self.tab.find = None;
+                self.slide_back(&start.slides);
                 self.go_back_to(&start);
             }
             KeyCode::Enter => self.keep_found(),
@@ -1429,11 +1449,11 @@ impl Viewer {
     }
 
     /// Scrolls the page and its areas to where they were.
-    fn go_back_to(&mut self, (row, places): &(usize, Places)) {
+    fn go_back_to(&mut self, start: &Start) {
         if let Some(page) = self.page() {
-            places.restore(&mut page.borrow_mut());
+            start.places.restore(&mut page.borrow_mut());
         }
-        self.scroll_to(*row);
+        self.scroll_to(start.row);
     }
 
     /// Goes to the next place that has what the user has searched for, or to the previous one.
@@ -1528,18 +1548,18 @@ impl Viewer {
         };
         // A search that has just started can have the letters from the one before it.
         let page_text = find.page_text.take().filter(|_| find.drawing == 0);
-        let page_text = page_text.unwrap_or_else(|| PageText::new(page.painting.whole()));
+        let page_text = page_text.unwrap_or_else(|| PageText::new(&page.painting));
         let found = page_text.find(&find.text);
         if matches!(self.mode, Mode::Find { .. }) {
             find.page_text = Some(page_text);
         }
         if found.len() != find.found.len() {
             // Stay near the one that the user has got to.
-            let row = find.current.map(|current| find.found[current].row());
-            let row = row.map(|row| row.saturating_add_signed(moved));
-            find.current = row.and_then(|row| {
-                let all = found.iter().enumerate();
-                let nearest = all.min_by_key(|(_, found)| found.row().abs_diff(row));
+            let start = find.current.map(|current| find.found[current].start());
+            find.current = start.and_then(|(row, col)| {
+                let row = row.saturating_add_signed(moved);
+                let all = found.iter().map(Found::start).enumerate();
+                let nearest = all.min_by_key(|(_, it)| (it.0.abs_diff(row), it.1.abs_diff(col)));
                 nearest.map(|(index, _)| index)
             });
         }
@@ -1576,7 +1596,11 @@ impl Viewer {
             }
         };
         find.current = Some(next);
+        let beside = find.found[next].beside.clone();
         drop(page);
+        if let Some(beside) = beside {
+            self.slide_to(&beside);
+        }
         self.show_found();
     }
 
@@ -2990,8 +3014,9 @@ impl Viewer {
         let page = self.page();
         let page = page.as_ref().map(|page| page.borrow());
         let mut add = |(row, cols): (usize, Range<usize>), color| {
-            // It may be out of sight in its area, or have something else over it.
-            let seen = page.as_ref().and_then(|page| {
+            // It may be out of sight in its area or box, or have something else over it.
+            let seen = page.as_ref().filter(|_| !cols.is_empty());
+            let seen = seen.and_then(|page| {
                 let (at, cols) = page.painting.seen(row, cols)?;
                 (page.painting.source(at, cols.start) == row).then_some((at, cols))
             });

@@ -488,6 +488,27 @@ fn impossible_boxes_with_another_width_are_refused() {
         change(&mut painting);
         assert!(!painting.is_valid(), "{index}");
     }
+
+    let originals = Originals::from([(paint().sliders[0].node, 3)]);
+    let lifts = Lifts::default();
+    let unfolded = Unfolded::with_panes(&mut doc, &FrameRows::new(), lifts, &originals, true);
+    let paint = || paint::paint(&doc, &Default::default(), None, &unfolded, ground);
+    assert!(paint().is_valid() && paint().wide_texts.len() == 1);
+    let changes: &[fn(&mut Painting)] = &[
+        |it| it.wide_texts[0].area.cols.end = COLS + 1,
+        |it| it.wide_texts[0].area.rows.end = usize::MAX,
+        |it| it.wide_texts[0].area.rows.start = usize::MAX,
+        |it| it.wide_texts[0].col = usize::MAX,
+        |it| it.wide_texts[0].grid = it.grid.clone(),
+        |it| it.wide_texts[0].grid.cols = 100_000,
+        |it| it.wide_texts[0].grid.smuggle("\x1b[2J"),
+        |it| it.wide_texts = vec![it.wide_texts[0].clone(); 2],
+    ];
+    for (index, change) in changes.iter().enumerate() {
+        let mut painting = paint();
+        change(&mut painting);
+        assert!(!painting.is_valid(), "wide text {index}");
+    }
 }
 
 #[test]

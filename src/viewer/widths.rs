@@ -4,6 +4,7 @@ use blitz_dom::NodeId;
 
 use super::mouse::Place;
 use super::*;
+use crate::find::Beside;
 use crate::sliders::Slider;
 
 /// How many columns the wheel scrolls at once. Touchpads turn it often.
@@ -113,11 +114,44 @@ impl Viewer {
 
     fn slide_by(&mut self, slider: &Slider, cols: isize) {
         let col = slider.col.saturating_add_signed(cols).min(slider.last);
-        let Some(page) = self.page().filter(|_| col != slider.col) else {
-            return;
+        self.slide_back(&[(slider.node, col)]);
+    }
+
+    /// Scrolls boxes sideways until each of them has this many columns out of sight at its left.
+    pub(super) fn slide_back(&mut self, slides: &[(NodeId, usize)]) {
+        let Some(page) = self.page() else { return };
+        let now = page.borrow().painting.slides();
+        let has_moved = |(node, col): &&(NodeId, usize)| {
+            let mut now = now.iter();
+            now.any(|(other, now)| other == node && now != col)
         };
-        page.borrow_mut().slide(slider.node, col);
-        self.show_refit(self.patience);
+        let moved: Vec<_> = slides.iter().filter(has_moved).collect();
+        for (node, col) in &moved {
+            page.borrow_mut().slide(*node, *col);
+        }
+        if !moved.is_empty() {
+            self.show_refit(self.patience);
+        }
+    }
+
+    /// Scrolls a box sideways until something that the user has searched for can be seen.
+    pub(super) fn slide_to(&mut self, beside: &Beside) {
+        let Some(page) = self.page() else { return };
+        let col = {
+            let page = page.borrow();
+            let mut sliders = page.painting.sliders.iter();
+            let slider = sliders.find(|slider| slider.node == beside.node);
+            slider.map(|slider| {
+                let width = slider.area.cols.len();
+                // What is around it helps to understand it, above all the start of its line.
+                let room = width.saturating_sub(beside.cols.len());
+                let before = room.min(width * 2 / 3);
+                beside.cols.start.saturating_sub(before).min(slider.last)
+            })
+        };
+        if let Some(col) = col {
+            self.slide_back(&[(beside.node, col)]);
+        }
     }
 
     /// Scrolls the box under the mouse sideways, if it has its original width.

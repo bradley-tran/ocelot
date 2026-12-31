@@ -2007,14 +2007,14 @@ fn backgrounds_stay_behind_their_own_text() {
             let grid = render(&format!("<style>{style}</style>{paragraphs}"), 40);
             let what = format!("{display} {padding}:\n{}", grid.to_text());
             assert_eq!(
-                crate::find::PageText::new(&grid)
+                crate::find::PageText::of(&grid)
                     .find("epsilon zeta eta")
                     .len(),
                 80,
                 "{what}"
             );
             for word in ["delta", "iota"] {
-                let found = crate::find::PageText::new(&grid).find(word);
+                let found = crate::find::PageText::of(&grid).find(word);
                 assert_eq!(found.len(), 80, "{what}");
                 for (row, cols) in found.iter().flat_map(|found| &found.parts) {
                     let color = grid.background(cols.start as i64, *row as i64);
@@ -2036,7 +2036,7 @@ fn assert_even(designs: &[(usize, &str, &str, &str, &str)]) {
                  {before}{}{after}",
                 item.repeat(30)
             );
-            let found = crate::find::PageText::new(&render(&html, 60)).find("item");
+            let found = crate::find::PageText::of(&render(&html, 60)).find("item");
             let starts: Vec<_> = found.iter().map(|found| found.parts[0].0).collect();
             let steps: Vec<_> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
             assert_eq!(steps, [*rows; 29], "{above}px, {style} {item}");

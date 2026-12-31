@@ -4,11 +4,13 @@
 //! of the box, and scrolls sideways like in other browsers. This is only so until the user leaves the page.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use blitz_dom::{Node, NodeId};
 use serde::{Deserialize, Serialize};
 
 use crate::cell_font::CELL_W;
+use crate::grid::Grid;
 use crate::paint::{Area, Painting, text_place};
 
 /// A page can have this many of these boxes. The others are only shown as they are.
@@ -44,6 +46,32 @@ impl Slider {
     }
 }
 
+/// All that is in a box that has its original width, also what is out of sight at its sides. Only the search reads it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WideText {
+    #[serde(with = "crate::dom::id")]
+    pub node: NodeId,
+    /// The cells of the drawing that show a part of it.
+    pub area: Area,
+    /// How many of its columns are out of sight at the left.
+    pub col: usize,
+    /// All of its columns, and the rows of the area.
+    pub grid: Grid,
+}
+
+impl WideText {
+    pub fn is_valid(&self) -> bool {
+        self.grid.is_valid()
+            && self.col <= u32::MAX as usize
+            && self.grid.height() <= self.area.rows.len()
+    }
+
+    /// Which of its columns can be seen.
+    pub fn seen(&self) -> Range<usize> {
+        self.col..self.col + self.area.cols.len()
+    }
+}
+
 /// How many columns a box can scroll to the right. The last one may only be needed in part.
 pub fn last_col(node: &Node) -> usize {
     let layout = node.unrounded_layout();
@@ -61,5 +89,11 @@ impl Painting {
         for slider in self.sliders.iter_mut().filter(|it| it.node == node) {
             slider.col = col.min(slider.last);
         }
+    }
+
+    /// The boxes that have their original width, and how far each of them has scrolled.
+    pub fn slides(&self) -> Vec<(NodeId, usize)> {
+        let wide = self.sliders.iter().filter(|slider| slider.is_wide);
+        wide.map(|slider| (slider.node, slider.col)).collect()
     }
 }

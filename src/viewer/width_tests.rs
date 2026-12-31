@@ -239,3 +239,176 @@ fn lines_of_tables_have_no_dots() {
         assert!(row.contains("abcdefghijkl"), "{rows:?}");
     }
 }
+
+/// The text on screen that the search has got to.
+fn current(viewer: &Viewer) -> Option<String> {
+    let find = viewer.tab.find.as_ref()?;
+    let found = &find.found[find.current?];
+    let page = viewer.page()?;
+    let page = page.borrow();
+    let parts = found.parts.iter().map(|(row, cols)| {
+        let (row, cols) = page.painting.seen(*row, cols.clone()).unwrap_or_default();
+        page.painting.grid.text_in(row, cols)
+    });
+    assert_eq!(found.beside, None);
+    Some(parts.collect::<Vec<_>>().join("|"))
+}
+
+#[test]
+fn the_search_knows_all_that_is_in_a_wide_box() {
+    for style in ["overflow-x: auto; padding: 0 16px; border: 1px solid", ""] {
+        let html = format!(
+            "<p>9ABCD before<pre style='margin: 0 40px; {style}'>{}\n8abc 9abcd</pre><p>9abcd after",
+            code()
+        );
+        let mut viewer = show(&html);
+        press(&mut viewer, "W");
+        let before = seen(&viewer);
+        assert!(!before.iter().any(|row| row.contains("9abcdefgh")));
+
+        press(&mut viewer, "/9abcd");
+        assert_eq!(viewer.tab.find.as_ref().unwrap().found.len(), 4, "{style}");
+        assert_eq!(current(&viewer).unwrap(), "9ABCD");
+        assert_eq!(seen(&viewer), before);
+        // Only what can be seen has a color.
+        let marked = viewer.marked();
+        assert_eq!(marked.len(), 3);
+        press_key(&mut viewer, KeyCode::Enter);
+        press(&mut viewer, "n");
+        assert_eq!(current(&viewer).unwrap(), "9abcd");
+        let moved = seen(&viewer);
+        assert!(moved[1].contains("9abcdefgh"), "{moved:?}");
+        // The next one is at the start of its line, and the box goes back to it.
+        press(&mut viewer, "n");
+        assert_eq!(current(&viewer).unwrap(), "9abcd");
+        assert_eq!(seen(&viewer), before, "{style}");
+        press(&mut viewer, "n");
+        assert!(seen(&viewer)[3].starts_with("9abcd after"));
+        assert_eq!(viewer.tab.find.as_ref().unwrap().current, Some(3));
+        press(&mut viewer, "NN");
+        assert_eq!(viewer.tab.find.as_ref().unwrap().current, Some(1));
+        assert_eq!(seen(&viewer), moved);
+        // The user can still look at something else.
+        press(&mut viewer, "<<");
+        assert_eq!(seen(&viewer), before);
+        press(&mut viewer, "n");
+        assert_eq!(viewer.tab.find.as_ref().unwrap().current, Some(2));
+    }
+}
+
+#[test]
+fn a_search_that_the_user_ends_leaves_wide_boxes_where_they_were() {
+    let html = format!("<pre>{}</pre><p>text", code());
+    let mut viewer = show(&html);
+    press(&mut viewer, "W");
+    let before = seen(&viewer);
+    press(&mut viewer, "/9abc");
+    assert!(seen(&viewer)[0].starts_with('…'));
+    press_key(&mut viewer, KeyCode::Esc);
+    assert_eq!(seen(&viewer), before);
+    // Wrapped again, nothing is out of sight.
+    press(&mut viewer, "W/9abc");
+    assert_eq!(current(&viewer).unwrap(), "9abc");
+    assert!(
+        viewer
+            .page()
+            .unwrap()
+            .borrow()
+            .painting
+            .wide_texts
+            .is_empty()
+    );
+}
+
+#[test]
+fn wide_boxes_are_searched_in_areas_and_on_pages_with_scripts() {
+    let html = format!(
+        "<style>* {{ margin: 0 }}</style><div style='height: 100vh; overflow: auto'>{}<pre style='overflow-x: auto' id=box>{}</pre>{}<p id=out>start</p></div>\
+         <script>box.onscroll = () => out.textContent = `at ${{box.scrollLeft}}`</script>",
+        lines("before", 5),
+        code(),
+        lines("after", 30)
+    );
+    let mut session = live(Box::leak(html.into_boxed_str()));
+    session.until("the page", |viewer| screen(viewer).contains("before 1"));
+    press(&mut session.viewer, "W");
+    session.until("the box", |viewer| {
+        screen(viewer).contains("7abcdefgh") && !screen(viewer).contains("8abcdefgh")
+    });
+    press(&mut session.viewer, "jjjjjjjjjj/9abcdef");
+    press_key(&mut session.viewer, KeyCode::Enter);
+    session.until("the text", |viewer| screen(viewer).contains("9abcdefgh"));
+    assert_eq!(current(&session.viewer).unwrap(), "9abcdef");
+    press(&mut session.viewer, "/at 1");
+    session.until("the event", |viewer| screen(viewer).contains("at 16"));
+}
+
+/// Whatever a box shows is at the same place in what the search reads.
+#[test]
+fn the_search_reads_what_wide_boxes_show() {
+    let code = || code().repeat(3);
+    let cells = |tag: &str, more: &str| -> String {
+        let cells = (0..14).map(|cell| format!("<{tag}{more}>name {cell} abc def</{tag}>"));
+        cells.collect()
+    };
+    let table = format!(
+        "<tr>{}<tr>{}<tr><td colspan=3>one<td><button>press</button>",
+        cells("th", " style='white-space: nowrap'"),
+        cells("td", " style='max-width: 80px'")
+    );
+    let pages = [
+        format!("<pre>{0}\n\n  {0}</pre>", code()),
+        format!(
+            "<pre style='padding: 16px 24px; border: 2px solid; margin: 20px 37px'>{}</pre>",
+            code()
+        ),
+        format!(
+            "<pre style='overflow: auto; text-overflow: ellipsis; border-radius: 8px'><code>a <b>{}</b>\nb</code></pre>",
+            code()
+        ),
+        format!("<table>{table}</table>"),
+        format!("<table style='border-collapse: collapse' border=1>{table}</table>"),
+        format!("<div style='overflow: auto; margin-left: 11px'><table>{table}</table></div>"),
+        format!(
+            "<div style='overflow: auto; white-space: nowrap'>{} <i style='position: absolute'>x</i> {0}</div>",
+            code()
+        ),
+        format!(
+            "<div style='display: flex'><p style='flex: none'>menu<pre style='overflow: auto; flex: 1; min-width: 0'>{}</pre></div>",
+            code()
+        ),
+        format!(
+            "<div style='height: 64px; overflow: auto'><pre>{}</pre>{}</div>",
+            code(),
+            lines("a", 9)
+        ),
+    ];
+    for html in pages {
+        let mut viewer = show(&html);
+        press(&mut viewer, "W");
+        let mut cols = Vec::new();
+        for step in ["", ">", ">", ">", ">", "<", "<"] {
+            press(&mut viewer, step);
+            let page = viewer.page().unwrap();
+            let page = page.borrow();
+            let [text] = &page.painting.wide_texts[..] else {
+                panic!("{html}");
+            };
+            assert!(text.is_valid());
+            cols.push(text.col);
+            for row in text.area.rows.clone() {
+                // The search does not need the lines around boxes, and letters at the edges can be cut off.
+                let letters = |text: String| {
+                    let text = text.replace(|c: char| !c.is_ascii(), " ");
+                    text[1..text.len() - 1].to_owned()
+                };
+                let shown = page.painting.whole().text_in(row, text.area.cols.clone());
+                let read = text.grid.text_in(row - text.area.rows.start, text.seen());
+                let (shown, read) = (letters(shown), letters(read));
+                assert_eq!(shown, read, "{html}\nrow {row}, {}", text.col);
+            }
+        }
+        cols.dedup();
+        assert!(cols.len() > 3, "{html} {cols:?}");
+    }
+}

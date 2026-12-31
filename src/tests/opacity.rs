@@ -544,3 +544,29 @@ fn videos_in_faint_elements_say_what_they_are() {
         grid.to_text()
     );
 }
+
+#[test]
+fn what_is_shrunk_to_nothing_is_not_shown() {
+    let shows = |style: &str| {
+        page(&format!("<p style='{style}'>word</p>text"))
+            .to_text()
+            .contains("word")
+    };
+    for style in [
+        "transform: scale(0)",
+        "transform: translateX(8px) scaleY(0)",
+        "transform: matrix(0, 0, 0, 0, 0, 0)",
+        "scale: 0",
+        "display: inline-block; transform: scale(0)",
+    ] {
+        assert!(!shows(style), "{style}");
+    }
+    for style in [
+        "transform: scale(.5)",
+        "transform: none",
+        "scale: 1",
+        "display: inline; transform: scale(0)",
+    ] {
+        assert!(shows(style), "{style}");
+    }
+}

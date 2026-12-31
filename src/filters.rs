@@ -3,8 +3,12 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use blitz_dom::CopyStyleGetters;
 use style::properties::ComputedValues;
 use style::values::computed::effects::Filter as Kind;
+use style::values::computed::transform::TransformOperation;
+use style::values::generics::transform::Scale;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use crate::grid::Rgb;
 
@@ -139,10 +143,37 @@ impl Filter {
 
 /// How much one can see of an element, without what is around it.
 pub fn opacity_of(style: &ComputedValues) -> f32 {
+    if is_shrunk(style) {
+        return 0.0;
+    }
     let effects = style.get_effects();
     let filters = effects.filter.0.iter().map(|kind| match kind {
         Kind::Opacity(amount) => amount.0,
         _ => 1.0,
     });
     effects.opacity * filters.product::<f32>()
+}
+
+/// Whether a page makes an element so small that nothing is left of it, such as a menu that grows when it opens.
+fn is_shrunk(style: &ComputedValues) -> bool {
+    use TransformOperation as Change;
+    let (own, layout) = (style.get_box(), style.clone_display());
+    if own.transform.0.is_empty() && own.scale == Scale::None {
+        return false;
+    }
+    // Words in a line cannot be changed like that, and neither can what has no box.
+    let is_flow = layout.inside() == DisplayInside::Flow;
+    if layout.is_contents() || (layout.outside() == DisplayOutside::Inline && is_flow) {
+        return false;
+    }
+    let is_nothing = |across: f32, down: f32| across == 0.0 || down == 0.0;
+    let mut changes = own.transform.0.iter();
+    changes.any(|change| match change {
+        Change::Scale(across, down) | Change::Scale3D(across, down, _) => {
+            is_nothing(*across, *down)
+        }
+        Change::ScaleX(length) | Change::ScaleY(length) => *length == 0.0,
+        Change::Matrix(matrix) => matrix.a * matrix.d == matrix.b * matrix.c,
+        _ => false,
+    }) || matches!(own.scale, Scale::Scale(across, down, _) if is_nothing(across, down))
 }

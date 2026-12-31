@@ -779,7 +779,8 @@ Pages can make an element see-through, such as a dark layer in front of a photo,
 the next slide of a show. Ocelot draws all of it first, and then mixes it with what is behind it. If the element is at
 most half opaque, the text behind it stays readable, except in the rows in which it has text itself. Its own texts get
 fainter too, but only so far that you can still read them. One that cannot be seen at all is left out, also if it is
-only a part of a line. Pictures stay recognizable behind a see-through color.
+only a part of a line, and so is one that a page has shrunk to nothing (`scale(0)`). Pictures stay recognizable behind
+a see-through color.
 
 Color filters (`filter`) work for texts, boxes and pictures: a logo that is made white for a dark bar, a gray photo, or
 a page that turns its colors around for a dark design. A blur and the shadows of a filter are not drawn, and neither

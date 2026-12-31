@@ -264,6 +264,20 @@ impl<'a> Picture<'a> {
         })
     }
 
+    /// Whether one cannot see through any part of it.
+    pub fn is_opaque(&self) -> bool {
+        let size = Size::new(
+            self.width as f64 / PARTS as f64,
+            self.height as f64 / PARTS as f64,
+        );
+        let mut places = (0..PARTS).flat_map(|row| (0..PARTS).map(move |col| (col, row)));
+        places.all(|(col, row)| {
+            let corner = Point::new(col as f64 * size.width, row as f64 * size.height);
+            let [.., alpha] = self.average(Rect::from_origin_size(corner, size));
+            alpha > 1.0 - LEAST_ALPHA
+        })
+    }
+
     /// Whether a part of it would disappear on a dark ground, because one can see through what is around that.
     pub fn is_dark(&self, part: Rect, filter: &Filter) -> bool {
         /// How much of what one can see of it has to be dark.

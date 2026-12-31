@@ -671,7 +671,7 @@ to stand still until you press `v`, write `motion = off` into the settings.
 
 A picture stands still if the page has a text or a color over it, cuts off its corners, or has it in the background. The
 same goes for one with more than 500 frames, with more than 64 MB of pixels that change, or with more than 256 columns or
-rows. In other terminals, all of them stand still.
+rows. If those on screen need more than 256 MB together, the last ones stand still. In other terminals, all of them do.
 
 In other terminals, images are drawn with block characters, six blocks to a cell, so they work without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws

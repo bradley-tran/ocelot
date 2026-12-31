@@ -313,6 +313,21 @@ fn texts_keep_their_ground_on_dark_pages() {
         screen.get_pixel(9, 1)
     );
     assert_like(&screen, &source, (7..13, 0..6));
+    // The same goes for the corners of a picture in the background, also where there is no text.
+    let style = "background: url(/picture); width: 160px; height: 96px; border-radius: 48px";
+    let card = format!("<div style='{style}'></div>");
+    let screen = on_dark(&card, &source);
+    for (x, y) in [(9, 9), (150, 9), (9, 86), (20, 5)] {
+        let [r, ..] = screen.get_pixel(x, y).0;
+        assert!(r < 60, "{x}, {y}: {r}");
+    }
+    assert_like(&screen, &source, (7..13, 0..6));
+    // What one can see through was made for a light page.
+    let screen = on_dark(
+        "<div style='background: url(/picture); height: 96px'></div>",
+        &logo,
+    );
+    assert!(screen.get_pixel(5, 40).0[0] > 200);
 }
 
 #[test]

@@ -120,11 +120,12 @@ impl Original {
         }
     }
 
-    /// The same for a picture behind something else on the page. What is around it is what it was made for.
+    /// The same for a picture behind something else on the page. If one can see through it, what is around it is
+    /// what it was made for.
     pub fn behind(source: Source, drawn: &Picture<'_>) -> Self {
         Self {
             is_still: true,
-            ..Self::new(source, drawn, true)
+            ..Self::new(source, drawn, !drawn.is_opaque())
         }
     }
 

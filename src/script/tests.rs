@@ -325,6 +325,58 @@ impl Running {
     }
 }
 
+#[test]
+fn pages_say_what_they_wait_for() {
+    let mut page = Running::with_files(
+        "<p id=clock class=same>0</p><button onclick='go()'>go</button><script>
+            const go = () => {
+                fetch('/held.json');
+                setInterval(() => { clock.className = 'same'; clock.textContent++ }, 50);
+            };
+        </script>",
+        &[],
+    );
+    let button = page.find("go");
+    page.tell(ToPage::Click(button));
+    while !page.text().contains('9') {
+        page.next();
+    }
+    page.tell(ToPage::Explain);
+    let waits = loop {
+        let waits = page.said.iter().find_map(|said| match said {
+            FromPage::Waits(waits) => Some(waits.clone()),
+            _ => None,
+        });
+        match waits {
+            Some(waits) => break waits,
+            None => page.next(),
+        }
+    };
+    assert_eq!(waits[0], "https://a.test/held.json");
+    let change = "the text of <p>#clock changed, ";
+    assert!(waits[1].starts_with(change), "{waits:?}");
+    // The class is what it was before.
+    assert!(
+        waits[2].starts_with("a timer that goes off in "),
+        "{waits:?}"
+    );
+}
+
+#[test]
+fn changes_that_never_stop_do_not_keep_a_page_busy() {
+    let mut page = Running::start(
+        "<p id=bar>|</p><p id=out>start</p><button onclick='go()'>go</button><script>
+            const step = () => bar.textContent = bar.textContent.length < 40 ? bar.textContent + '|' : '|';
+            setInterval(step, 30);
+            const go = () => setTimeout(() => out.textContent = 'clicked', 900);
+        </script>",
+    );
+    assert!(page.text().contains("start"));
+    // What the user does still has an effect, and there is time for that.
+    page.click("go");
+    assert!(page.text().contains("clicked"));
+}
+
 /// Runs scripts that log something, and gives what they logged.
 fn logged(html: &str) -> Vec<String> {
     let running = Running::start(html);

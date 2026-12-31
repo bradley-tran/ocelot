@@ -59,7 +59,16 @@ pub struct Outbox {
 enum Waiting {
     Resource(Box<dyn NetHandler>, String),
     Module(String),
-    Script,
+    /// A script, which has asked for this address.
+    Script(String),
+}
+
+impl Waiting {
+    fn url(&self) -> &str {
+        match self {
+            Self::Resource(_, url) | Self::Module(url) | Self::Script(url) => url,
+        }
+    }
 }
 
 /// What an answer was for.
@@ -360,11 +369,25 @@ impl Shared {
 
     /// Whether scripts wait for answers. One that has a longer break may never end.
     pub fn is_waiting(&self) -> bool {
-        const BREAK: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 3_000 });
+        const BREAK: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1_500 });
         let is_coming = |arriving: &Arriving| arriving.last.elapsed() < BREAK;
         !lock(&self.outbox.waiting).is_empty()
             || self.arriving.borrow().values().any(is_coming)
             || self.calculator.is_busy()
+    }
+
+    /// The addresses that the answers have to come from, and what else scripts wait for.
+    pub fn waits(&self) -> Vec<String> {
+        let waiting = lock(&self.outbox.waiting);
+        let mut waits: Vec<_> = waiting.values().map(|it| it.url().to_owned()).collect();
+        waits.sort_unstable();
+        let parts = self.arriving.borrow();
+        let parts = parts.values().filter(|it| !it.is_let_go);
+        waits.extend(parts.map(|_| "the rest of an answer".to_owned()));
+        if self.calculator.is_busy() {
+            waits.push("a calculation".into());
+        }
+        waits
     }
 
     /// Notes down that more of an answer is here. Says whether a script still wants it.
@@ -435,7 +458,7 @@ impl Shared {
             }
         };
         match waiting {
-            Waiting::Script => {
+            Waiting::Script(_) => {
                 if result.as_ref().is_ok_and(|answer| !answer.is_whole) {
                     let arriving = Arriving {
                         unread: 0,
@@ -1079,7 +1102,7 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
         "fetch",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             let wanted = wanted(&ctx, args.0)?;
-            Ok::<_, Error>(it.outbox.fetch(Waiting::Script, wanted))
+            Ok::<_, Error>(it.outbox.fetch(Waiting::Script(wanted.url.clone()), wanted))
         })?,
     )?;
     let it = shared.clone();
@@ -1157,7 +1180,7 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
         "fetch_now",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             let wanted = wanted(&ctx, args.0)?;
-            let id = it.outbox.fetch(Waiting::Script, wanted);
+            let id = it.outbox.fetch(Waiting::Script(wanted.url.clone()), wanted);
             let result = it.wait(|message| match message {
                 ToPage::Answer { id: other, result } if other == id => Ok(result),
                 other => Err(other),

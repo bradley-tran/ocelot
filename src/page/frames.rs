@@ -1706,6 +1706,29 @@ impl Page {
         }
     }
 
+    /// The pages on this one that can say what they are waiting for, with the numbers of their frames. It is one of them.
+    pub fn parts(&self) -> Vec<(FrameId, &Url)> {
+        let inner = self.frames.pages().flat_map(|(frame, page)| {
+            let parts = page.parts().into_iter();
+            parts.map(|(it, url)| (if it == 0 { frame.id } else { it }, url))
+        });
+        std::iter::once((0, &self.url)).chain(inner).collect()
+    }
+
+    /// The addresses of what has not arrived for its frames.
+    pub fn frames_on_their_way(&self) -> Vec<&Url> {
+        let frames = self.frames.list.iter();
+        let shown = frames.filter(|frame| !frame.is_hidden);
+        let urls = shown.flat_map(|frame| {
+            let inner = frame
+                .page
+                .iter()
+                .flat_map(|page| page.frames_on_their_way());
+            frame.on_its_way().into_iter().chain(inner)
+        });
+        urls.collect()
+    }
+
     /// Whether nothing will change anymore unless the user does something, as far as one can know.
     pub fn is_finished(&self) -> bool {
         let mut shown = self.frames.list.iter().filter(|frame| !frame.is_hidden);

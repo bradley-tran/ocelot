@@ -160,6 +160,16 @@ fn drawings_that_never_stop_do_not_keep_a_page_busy() {
         </script>"
     ));
     assert!(page.text().contains("after"));
+    // While a long page is drawn, the next step of the animation is due.
+    let words = "<p>some <b>words</b> in <i>a line</i> of text".repeat(8000);
+    let page = Running::start(&format!(
+        "{CANVAS}<script>
+            let x = 0;
+            const step = () => {{ x = (x + 1) % 160; pen.fillRect(x, 0, 9, 9); requestAnimationFrame(step); }};
+            step();
+        </script>{words}<p>after"
+    ));
+    assert!(page.text().contains("after"));
 }
 
 #[test]

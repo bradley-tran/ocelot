@@ -4,6 +4,7 @@
 mod canvas;
 mod crew;
 mod crypto;
+mod diary;
 mod document;
 mod engine;
 mod excerpt;
@@ -38,6 +39,7 @@ use crate::page;
 use crate::paint::Ground;
 use crate::wire::{self, Focus, FromPage, Stored, ToPage, View, Window};
 use crew::{Crew, Facts, News, PAGE};
+use diary::Diary;
 use document::{Document, Files, Motion, text_field};
 use engine::{Engine, Limits, Outbox, Resources, Shared, nothing};
 use news::Rest;
@@ -65,9 +67,13 @@ const START_PATIENCE: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_millis(100);
 /// The same if it has timers that keep going off.
 const QUIET_WITH_TIMERS: Duration = Duration::from_millis(800);
+/// Timers that go off later than this do not count for that.
+const SOON: Duration = Duration::from_millis(400);
 /// Charts often grow for a moment, which is worth waiting for. What goes on for longer than this never
 /// ends.
 const ANIMATION: Duration = Duration::from_secs(3);
+/// The same for everything else that a page changes by itself, while nothing new arrives. Its scripts can be slow.
+const ENDLESS: Duration = Duration::from_secs(5);
 
 /// Runs a page until Ocelot closes it.
 pub fn run(
@@ -158,8 +164,10 @@ pub fn run(
         view_pause: VIEW_PAUSE,
         last_frame: Instant::now(),
         last_change: Instant::now(),
+        changing_since: Instant::now(),
         last_drawing: Instant::now(),
         animated_since: Instant::now(),
+        diary: Diary::new(start.shows_log),
     }
     .run()
 }
@@ -194,10 +202,13 @@ struct Running {
     view_pause: Duration,
     last_frame: Instant,
     last_change: Instant,
+    /// When the page has begun to change without a break and without anything from outside.
+    changing_since: Instant,
     /// When a canvas has changed.
     last_drawing: Instant,
     /// The same for the first of the changes that have followed each other without a break.
     animated_since: Instant,
+    diary: Diary,
 }
 
 fn one<T: for<'js> IntoJs<'js>>(
@@ -266,12 +277,15 @@ impl Running {
         match &news {
             News::Crew(_) | News::Ocelot(ToPage::Answer { .. } | ToPage::More { .. }) => {
                 self.last_change = Instant::now();
+                self.changing_since = Instant::now();
+                self.diary.note(|| "an answer arrived".into());
             }
             News::Ocelot(ToPage::Sent { .. }) => {
                 self.is_urgent = true;
                 self.was_settled = false;
             }
             News::Ocelot(message) if message.is_input() => {
+                self.changing_since = Instant::now();
                 self.handled = self.handled.wrapping_add(1);
                 let mut page = self.stage.page.borrow_mut();
                 // Ocelot waits for a view that says so, even if nothing else is new.
@@ -283,6 +297,8 @@ impl Running {
             News::Ocelot(message) if message.is_from_frames() => {
                 self.heard = self.heard.wrapping_add(1);
                 self.last_change = Instant::now();
+                self.changing_since = Instant::now();
+                self.diary.note(|| "a frame said something".into());
             }
             News::Ocelot(_) => {}
         }
@@ -320,6 +336,10 @@ impl Running {
                 let mut page = self.stage.page.borrow_mut();
                 page.reads = is_wanted;
                 page.has_changed = true;
+            }
+            ToPage::Explain => {
+                self.shared.outbox.send(&FromPage::Waits(self.waits()));
+                return;
             }
             ToPage::Develop(tile) => {
                 let page = self.stage.page.borrow();
@@ -514,7 +534,13 @@ impl Running {
         }
         let has_changed = self.stage.page.borrow().has_changed;
         if has_changed {
+            if self.last_change.elapsed() > QUIET_WITH_TIMERS {
+                self.changing_since = Instant::now();
+            }
             self.last_change = Instant::now();
+            if let Some(change) = self.stage.page.borrow_mut().change() {
+                self.diary.note(|| change);
+            }
             let is_watching = self.engine.call::<_, bool>("isWatching", nothing);
             if is_watching == Some(true) {
                 self.stage.wants_frame.set(true);
@@ -548,10 +574,32 @@ impl Running {
         if self.stage.progress.get() < Progress::Loaded || is_waiting {
             return false;
         }
+        if self.changing_since.elapsed() >= ENDLESS {
+            return true;
+        }
         let next = self.engine.next_timer().unwrap_or(Duration::MAX);
-        let is_busy = self.stage.wants_frame.get() || next < Duration::from_millis(400);
+        let is_busy = self.stage.wants_frame.get() || next < SOON;
         let quiet = if is_busy { QUIET_WITH_TIMERS } else { QUIET };
         self.last_change.elapsed() >= quiet
+    }
+
+    /// Everything that keeps the page from coming to rest.
+    fn waits(&self) -> Vec<String> {
+        let mut waits = self.shared.waits();
+        if self.stage.progress.get() < Progress::Loaded {
+            waits.push("scripts and styles that belong to its start".into());
+        }
+        if self.shared.outbox.crew.is_busy() {
+            waits.push("a worker".into());
+        }
+        waits.extend(self.diary.sum_up());
+        if self.stage.wants_frame.get() {
+            waits.push("an animation".into());
+        }
+        if let Some(wait) = self.engine.next_timer().filter(|wait| *wait < SOON) {
+            waits.push(format!("a timer that goes off in {} ms", wait.as_millis()));
+        }
+        waits
     }
 
     /// Looks at what scripts have done to canvases.
@@ -566,6 +614,7 @@ impl Running {
         self.last_drawing = now;
         if self.animated_since.elapsed() < ANIMATION {
             self.last_change = now;
+            self.diary.note(|| "a canvas changed".into());
         }
     }
 
@@ -583,14 +632,23 @@ impl Running {
             self.shared.outbox.send(&FromPage::Refresh(refresh.clone()));
         }
         self.notice_drawings();
-        if !self.stage.page.borrow().is_new() {
-            if !self.was_settled && self.is_settled() {
-                self.was_settled = true;
-                self.shared.outbox.send(&FromPage::Settled(self.heard));
-            }
+        let (is_new, has_changed) = {
+            let page = self.stage.page.borrow();
+            (page.is_new(), page.has_changed)
+        };
+        // Something that moves all the time is always new.
+        let is_endless = match has_changed {
+            true => self.changing_since.elapsed() >= ENDLESS,
+            false => self.animated_since.elapsed() >= ANIMATION,
+        };
+        if !self.was_settled && (!is_new || is_endless) && self.is_settled() {
+            self.was_settled = true;
+            self.shared.outbox.send(&FromPage::Settled(self.heard));
+        }
+        if !is_new {
             return Ok(());
         }
-        self.was_settled = false;
+        self.was_settled &= is_endless;
         let is_due = if self.has_view {
             self.is_urgent || self.last_view.elapsed() >= self.view_pause
         } else {

@@ -97,6 +97,11 @@ cargo run -- --dump --article en.wikipedia.org/wiki/Margay > margay.txt
 The text is at most 80 columns wide. It has the captions of pictures but not the pictures, and Ocelot only
 downloads those if the page's scripts run. If it finds no article, it says so and prints the whole page.
 
+With `--js`, Ocelot prints the page once it has come to rest. Some pages never do, such as those with a clock or a moving
+picture, so it does not wait for changes that go on for more than 5 seconds while nothing new arrives. After 25 seconds it
+prints what is there. `--stats` then says what the page was still waiting for: an answer from a server, a timer, or an
+element that kept changing.
+
 ### Mouse
 
 | Mouse | Action |

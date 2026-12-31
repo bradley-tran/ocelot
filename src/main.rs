@@ -161,7 +161,8 @@ Options for --dump:
   --cols <N>   Page width in columns (default: the terminal's width, or 120)
   --color      Print colors even if the output is not a terminal
   --js         Run the page's scripts
-  --stats      Report requests, timings, layout problems and what scripts log on stderr",
+  --stats      Report requests, timings, layout problems and what scripts log on stderr. If a page
+               does not finish in time, this also says what it is still waiting for",
 ];
 
 /// Everything about how to use Ocelot, with the keys that the user has chosen.
@@ -332,6 +333,9 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
                 },
                 () = &mut limit => {
                     eprintln!("ocelot: the page was not finished yet");
+                    if args.stats {
+                        explain(&mut page).await;
+                    }
                     if page.is_stale() {
                         let cols = page.painting.grid.cols;
                         page.refit(cols, PAGE_ROWS, 0)?;
@@ -379,6 +383,38 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
 fn goes_on(page: &Page) -> Option<Request> {
     page.next.as_ref().filter(|next| !next.is_same)?;
     page.next_request()
+}
+
+/// Tells people who write pages what a page and those in its frames are waiting for.
+async fn explain(page: &mut Page) {
+    /// A page that takes longer to answer is running a script.
+    const PATIENCE: Duration = Duration::from_secs(1);
+    for url in page.frames_on_their_way() {
+        eprintln!("waits for the page of a frame, {}", readable(url));
+    }
+    let parts = page.parts().into_iter();
+    let mut parts: Vec<_> = parts.map(|(frame, url)| (frame, readable(url))).collect();
+    for (frame, _) in &parts {
+        page.tell(*frame, ToPage::Explain);
+    }
+    let mut limit = pin!(sleep(PATIENCE));
+    while !parts.is_empty() {
+        let (frame, news) = tokio::select! {
+            news = poll_fn(|cx| page.poll_news(cx)) => news,
+            () = &mut limit => break,
+        };
+        if let Some(News::Message(FromPage::Waits(waits))) = page.take_news(frame, news)
+            && let Some(index) = parts.iter().position(|(part, _)| *part == frame)
+        {
+            let (_, url) = parts.swap_remove(index);
+            for wait in waits {
+                eprintln!("{url} waits: {wait}");
+            }
+        }
+    }
+    for (_, url) in parts {
+        eprintln!("{url} did not say what it waits for");
+    }
 }
 
 /// Waits until a page and everything in its frames has stopped changing. Gives a request if it goes to

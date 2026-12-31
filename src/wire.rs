@@ -94,6 +94,8 @@ pub enum ToPage {
     },
     /// The last [`View`] was used, so the page may send another one.
     Seen,
+    /// Wants to know what the page is waiting for, as a [`FromPage::Waits`].
+    Explain,
     /// Whether the user wants to see only the article of the page.
     Read(bool),
     /// Wants to have the pixels of a part of a picture, as a [`FromPage::Developed`].
@@ -477,6 +479,8 @@ pub enum FromPage {
     },
     /// Something went wrong in a script. Only people who write pages want to know.
     Report(String),
+    /// Everything that keeps the page from coming to rest.
+    Waits(Vec<String>),
 }
 
 impl FromPage {

@@ -119,6 +119,8 @@ pub struct Document {
     height: Option<f64>,
     /// Whether anything but the drawings has changed since the page was last drawn.
     pub has_changed: bool,
+    /// What has changed since the diary last asked. Often that is something about an element.
+    changed: Option<(Option<NodeId>, String)>,
     /// Which row of the last drawing is at the top of the screen.
     row: usize,
     /// Which part of the page is on screen, in pixels.
@@ -184,6 +186,7 @@ impl Document {
             motions: Vec::new(),
             height: None,
             has_changed: true,
+            changed: None,
             row: 0,
             scroll: 0.0,
             has_scrolled: false,
@@ -220,8 +223,33 @@ impl Document {
     }
 
     pub fn touch(&mut self) {
+        self.touch_at(None, "something else");
+    }
+
+    /// The same after something has happened to an element, for example. What that was is only for people.
+    pub fn touch_at(&mut self, node: Option<NodeId>, what: &str) {
         (self.is_stale, self.has_changed) = (true, true);
         self.height = None;
+        self.changed = Some((node, what.to_owned()));
+    }
+
+    /// What has changed since this was last asked, if anything has.
+    pub fn change(&mut self) -> Option<String> {
+        let (node, what) = self.changed.take()?;
+        let Some(node) = node else {
+            return Some(format!("{what} changed"));
+        };
+        let mut nodes = std::iter::successors(self.doc.get_node(node), |node| {
+            self.doc.get_node(node.parent?)
+        });
+        let element = nodes.find(|node| node.is_element());
+        let name = element.map_or("something".into(), |node| {
+            let id = attr(node, "id").map(|id| format!("#{id}"));
+            let class = || attr(node, "class").map(|class| format!(".{}", class.trim()));
+            let more = id.or_else(class).unwrap_or_default();
+            format!("<{}>{}", tag(node), more.replace(char::is_whitespace, "."))
+        });
+        Some(format!("{what} of {name} changed"))
     }
 
     /// Notes that something has been entered, which most styles do not depend on.
@@ -904,7 +932,7 @@ impl Document {
             self.loose.remove(node);
         }
         if shows {
-            self.touch();
+            self.touch_at(Some(parent.0), "the content");
             // Blitz reads the state of new boxes from their attributes.
             let checks = std::mem::take(&mut self.checks);
             for (id, checked) in checks {
@@ -919,7 +947,8 @@ impl Document {
 
     fn remove(&mut self, id: NodeId) {
         if self.is_shown(id) {
-            self.touch();
+            let parent = self.doc.get_node(id).and_then(|node| node.parent);
+            self.touch_at(parent, "the content");
             self.note_move(NodeId::default(), &[id]);
         }
         if self.doc.get_node(id).is_some() {
@@ -948,7 +977,7 @@ impl Document {
             }
         }
         if self.is_shown(id.0) {
-            self.touch();
+            self.touch_at(Some(id.0), "the text");
             let parent = self.doc.get_node(id.0).and_then(|node| node.parent);
             self.note_move(id.0, &[]);
             self.note_move(parent.unwrap_or_default(), &[]);
@@ -986,7 +1015,7 @@ impl Document {
             drop(mutator);
         }
         if self.is_shown(id.0) {
-            self.touch();
+            self.touch_at(Some(id.0), "the content");
             self.note_move(id.0, &[id.0]);
         }
     }
@@ -1048,18 +1077,22 @@ impl Document {
     fn set_attr(&mut self, id: Id, attr: &str, value: &str) {
         let Some(node) = self.node(id) else { return };
         let is_box = tag(node) == "input" && attr == "checked";
+        let is_same = crate::dom::attr(node, attr) == Some(value);
         let name = find_attr(node, attr).map_or_else(|| attr_name(attr), |old| old.name.clone());
         self.doc.mutate().set_attribute(id.0, name, value);
         if is_box {
             forms::set_checked(&mut self.doc, id.0, true);
         }
-        self.note_attr(id.0, attr);
+        // Some scripts do this all the time.
+        if !is_same || is_box {
+            self.note_attr(id.0, attr);
+        }
     }
 
     /// Notes that an attribute has changed.
     fn note_attr(&mut self, id: NodeId, name: &str) {
         if self.is_shown(id) {
-            self.touch();
+            self.touch_at(Some(id), name);
             let node = self.doc.get_node(id);
             let matters = node.is_some_and(|node| states::matters_as_attr(node, name));
             self.is_settled &= !matters;

@@ -29,23 +29,23 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
         };
         make_stylesheet = |it| StyleSheet(it.doc.make_shared_stylesheet(""));
         replace_stylesheet = |it, sheet: StyleSheet, css: Text| {
-            it.touch();
+            it.touch_at(None, "a stylesheet");
             it.doc.replace_stylesheet(&sheet.0, &css.0);
         };
         // Gives the page or a shadow tree stylesheets without an element.
         adopt = |it, tree: Id, sheets: Vec<StyleSheet>| {
             let sheets = sheets.into_iter().map(|sheet| sheet.0).collect();
             it.doc.set_adopted_stylesheets(tree.0, sheets);
-            it.touch();
+            it.touch_at(None, "a stylesheet");
         };
         is_stylesheet_off = |_it, sheet: StyleSheet| sheet.0.0.disabled();
         turn_stylesheet = |it, sheet: StyleSheet, is_off: bool| {
-            it.touch();
+            it.touch_at(None, "a stylesheet");
             it.doc.set_stylesheet_disabled(&sheet.0, is_off);
         };
         stylesheet_media = |it, sheet: StyleSheet| it.doc.stylesheet_media(&sheet.0);
         set_stylesheet_media = |it, sheet: StyleSheet, media: Text| {
-            it.touch();
+            it.touch_at(None, "a stylesheet");
             it.doc.change_stylesheet_media(&sheet.0, &media.0);
         };
 
@@ -64,19 +64,19 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             it.doc.stylesheet_rule_css_text(&sheet.0, &path)
         };
         insert_rule = |it, sheet: StyleSheet, path: Vec<usize>, rule: Text, index: usize| {
-            it.touch();
+            it.touch_at(None, "a stylesheet");
             problem(it.doc.stylesheet_insert_rule(&sheet.0, &path, &rule.0, index))
         };
         delete_rule = |it, sheet: StyleSheet, path: Vec<usize>, index: usize| {
-            it.touch();
+            it.touch_at(None, "a stylesheet");
             problem(it.doc.stylesheet_delete_rule(&sheet.0, &path, index))
         };
         set_rule_selector = |it, sheet: StyleSheet, path: Vec<usize>, selector: Text| {
-            it.touch();
+            it.touch_at(None, "a stylesheet");
             problem(it.doc.stylesheet_rule_set_selector_text(&sheet.0, &path, &selector.0))
         };
         set_rule_media = |it, sheet: StyleSheet, path: Vec<usize>, media: Text| {
-            it.touch();
+            it.touch_at(None, "a stylesheet");
             problem(it.doc.stylesheet_rule_set_media(&sheet.0, &path, &media.0))
         };
 
@@ -84,7 +84,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             it.doc.stylesheet_rule_style_css_text(&sheet.0, &path)
         };
         set_rule_styles = |it, sheet: StyleSheet, path: Vec<usize>, css: Text| {
-            it.touch();
+            it.touch_at(None, "a stylesheet");
             problem(it.doc.stylesheet_rule_style_set_css_text(&sheet.0, &path, &css.0))
         };
         rule_style_names = |it, sheet: StyleSheet, path: Vec<usize>| {
@@ -99,7 +99,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             style.is_some_and(|(_, is_important)| is_important)
         };
         set_rule_style = |it, sheet: StyleSheet, path: Vec<usize>, name: Text, value: Text, is_important: bool| {
-            it.touch();
+            it.touch_at(None, "a stylesheet");
             let (sheet, doc) = (&sheet.0, &mut it.doc);
             problem(doc.stylesheet_rule_style_set_property(sheet, &path, &name.0, &value.0, is_important))
         };

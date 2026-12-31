@@ -9,6 +9,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::{Host, Url};
 
+use crate::proxy;
+
 /// The reason why a request did not go to the user's own network.
 #[derive(Debug)]
 pub struct OwnNetwork;
@@ -88,7 +90,8 @@ impl Resolve for Internet {
         Box::pin(async move {
             let host = name.as_str();
             let found = tokio::net::lookup_host((host, 0)).await?;
-            let is_proxy = is_proxy(host);
+            // Pages cannot ask for these names, so everything there is the proxy.
+            let is_proxy = host == "localhost" || proxy::is_at_name(host);
             let found: Vec<SocketAddr> = found
                 .filter(|address| is_proxy || !is_local_ip(address.ip()))
                 .collect();
@@ -98,25 +101,6 @@ impl Resolve for Internet {
             Ok(Box::new(found.into_iter()) as Addrs)
         })
     }
-}
-
-/// Whether the user has set up a proxy there, which everything has to go through.
-fn is_proxy(host: &str) -> bool {
-    const VARIABLES: [&str; 3] = ["http_proxy", "https_proxy", "all_proxy"];
-    // Pages cannot ask for this name, so it can only be one.
-    host == "localhost"
-        || VARIABLES
-            .iter()
-            .flat_map(|name| [std::env::var(name), std::env::var(name.to_uppercase())])
-            .flatten()
-            .any(|proxy| leads_to(&proxy, host))
-}
-
-/// Whether the address of a proxy, which can lack its first part, has this host.
-fn leads_to(proxy: &str, host: &str) -> bool {
-    let start = if proxy.contains("://") { "" } else { "http://" };
-    let proxy = Url::parse(&format!("{start}{proxy}"));
-    proxy.is_ok_and(|proxy| proxy.host_str() == Some(host))
 }
 
 #[cfg(test)]
@@ -130,19 +114,6 @@ mod tests {
         let look_up = |name: &str| runtime.block_on(Internet.resolve(name.parse().unwrap()));
         assert!(look_up("ip6-localhost").is_err());
         assert!(look_up("localhost").is_ok());
-    }
-
-    #[test]
-    fn proxies_are_recognized() {
-        for proxy in [
-            "http://proxy.lan:3128",
-            "proxy.lan:3128",
-            "socks5://me:x@proxy.lan",
-        ] {
-            assert!(leads_to(proxy, "proxy.lan"), "{proxy}");
-            assert!(!leads_to(proxy, "router.lan"), "{proxy}");
-        }
-        assert!(!leads_to("", "proxy.lan"));
     }
 
     #[test]

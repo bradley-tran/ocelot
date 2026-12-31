@@ -14,6 +14,8 @@ use crate::external::Programs;
 #[cfg(test)]
 use crate::files::Temp;
 use crate::net::USER_AGENT;
+use crate::proxy;
+use crate::reach::is_local;
 use crate::screen::shorten_middle;
 use crate::storage::site_name;
 
@@ -69,7 +71,14 @@ impl Player {
             // It could take over the whole screen here.
             return Err("Playing videos needs a desktop with windows".into());
         }
+        let proxy = match is_local(&video.url) {
+            true => None,
+            false => proxy::for_player()?,
+        };
         let mut command = Command::new(program);
+        if let Some(proxy) = proxy {
+            command.arg(format!("--http-proxy={proxy}"));
+        }
         // The window is also there for sounds, so that the user can stop them.
         command.args(["--no-terminal", "--force-window=immediate"]);
         if video.is_page {

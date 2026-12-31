@@ -25,6 +25,7 @@ use crate::files;
 use crate::forms::referer;
 use crate::logins::{Demand, Logins, remove_login};
 use crate::policy::Ties;
+use crate::proxy;
 use crate::reach::{Internet, OwnNetwork, is_local, is_local_ip};
 use crate::storage::site_name;
 use crate::uploads::{Sent, Uploads};
@@ -221,9 +222,13 @@ pub fn http() -> reqwest::ClientBuilder {
     /// Answers that no script reads take up to 2 MB of this each. When it is used up, everything else
     /// from the same server has to wait too.
     const WINDOW: u32 = 64 << 20;
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .http2_initial_connection_window_size(WINDOW)
+        .http2_initial_connection_window_size(WINDOW);
+    match proxy::chosen() {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder,
+    }
 }
 
 impl Client {
@@ -512,8 +517,12 @@ pub fn add_part(body: &mut Vec<u8>, part: &[u8]) -> Result<(), String> {
 
 /// Whether a server is in the user's own network.
 pub fn comes_from_near(response: &reqwest::Response) -> bool {
-    let address = response.remote_addr();
-    address.is_some_and(|address| is_local_ip(address.ip()))
+    match response.remote_addr() {
+        // Many proxies are on the user's own computer, but what comes from them is not.
+        Some(address) if proxy::is_at(address) => is_local(response.url()),
+        Some(address) => is_local_ip(address.ip()),
+        None => false,
+    }
 }
 
 /// Where a server sends the request on to, if it does.

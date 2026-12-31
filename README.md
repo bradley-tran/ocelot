@@ -226,6 +226,9 @@ colors = light
 
 # Draws pictures with blocks even if the terminal can do better.
 pictures = blocks
+
+# Everything goes through this proxy.
+proxy = socks5h://127.0.0.1:9050
 ```
 
 Another search engine is used at once. The rest changes the next time you start Ocelot.
@@ -265,6 +268,21 @@ These colors can change. The text on them becomes black or white, whichever is e
 | `found` | The text that you search for |
 | `current` | The place with this text that you have got to |
 | `label` | The labels for picking something |
+
+### Proxies
+
+Ocelot uses the proxies that programs find in `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy`. The proxy in the
+[settings](#settings) counts more than these. It can start with `http://`, `https://`, `socks5h://`, `socks5://`,
+`socks4a://` or `socks4://`, and have a login, such as `http://name:password@proxy.example:3128`.
+
+- With `socks5h` and `socks4a`, the proxy looks up the names of servers, and nobody else learns them. Proxies with
+  `http` always do that.
+- With `socks5` and `socks4`, Ocelot looks up the names itself. Only then can it notice that a name on the internet leads
+  into your own network. Otherwise, you have to trust the proxy not to go there.
+- Your own computer is never behind the proxy: `localhost` and `127.0.0.1` are asked directly.
+- If the line in the settings has a mistake, Ocelot does not start, because it would go around your proxy otherwise.
+- `mpv` only knows proxies with `http`. If you have another one, Ocelot does not play videos, or their servers would
+  see where you are.
 
 ### Dark pages
 

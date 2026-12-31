@@ -24,6 +24,7 @@ use crate::net::{
     self, Client, Jar, MAX_BODY, MAX_REDIRECTS, add_part, cause, comes_from_near, essence, lock,
     loses_body, redirect_target, sending_time,
 };
+use crate::proxy;
 use crate::reach::{OwnNetwork, is_local};
 use crate::sockets::Handshake;
 use crate::storage::site_name;
@@ -994,7 +995,9 @@ impl<'a> Trip<'a> {
         if !matches!(self.url.scheme(), "http" | "https") {
             return Err(format!("pages cannot use {}: addresses", self.url.scheme()));
         }
-        if !self.asker.is_local && is_local(&self.url) {
+        let host = self.url.host_str().unwrap_or_default();
+        let is_proxy = proxy::is_at_name(host) && self.asker.page.host_str() != Some(host);
+        if !self.asker.is_local && (is_local(&self.url) || is_proxy) {
             return Err("pages on the internet cannot reach your own network".into());
         }
         Ok(())

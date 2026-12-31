@@ -47,6 +47,7 @@ mod policy;
 mod ports;
 mod prints;
 mod prompt;
+mod proxy;
 mod raised;
 mod reach;
 mod reading;
@@ -179,6 +180,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(message) = go_through_proxy() {
+        eprintln!("ocelot: {message}");
+        return ExitCode::FAILURE;
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -204,6 +209,15 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Uses the proxy from the settings. Without knowing it, it is better not to ask any server for anything.
+fn go_through_proxy() -> Result<(), String> {
+    let file = files::config_dir().ok().map(|dir| dir.join("settings"));
+    if let Some(proxy) = settings::Settings::proxy(file.as_deref())? {
+        proxy::choose(proxy);
+    }
+    Ok(())
 }
 
 /// Gives nothing if the user asked for help.

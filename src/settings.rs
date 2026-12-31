@@ -3,12 +3,14 @@
 
 use std::path::Path;
 
+use reqwest::Proxy;
 use url::Url;
 use url::form_urlencoded::byte_serialize;
 
 use crate::files;
 use crate::keys::Keys;
 use crate::palette::Palette;
+use crate::proxy;
 
 /// Needs scripts. Its page for browsers without them has asked for proof that Ocelot is no robot.
 const SEARCH: &str = "https://duckduckgo.com/?q=%s";
@@ -42,6 +44,18 @@ pub struct Settings {
 impl Settings {
     /// Gives the usual settings if there is no such file.
     pub fn read(file: Option<&Path>) -> Result<Self, String> {
+        Self::look_into(file, Self::parse)
+    }
+
+    /// Only the proxy, which other mistakes in the file do not change.
+    pub fn proxy(file: Option<&Path>) -> Result<Option<(Url, Proxy)>, String> {
+        Self::look_into(file, Self::parse_proxy)
+    }
+
+    fn look_into<T>(
+        file: Option<&Path>,
+        parse: impl Fn(&str) -> Result<T, String>,
+    ) -> Result<T, String> {
         let content = file.map(files::read).transpose();
         let explain = |error| match file {
             Some(file) => format!("{}: {error}", files::readable(file)),
@@ -49,7 +63,22 @@ impl Settings {
         };
         let content = content.map_err(explain)?.flatten().unwrap_or_default();
         let content = String::from_utf8(content).map_err(|_| explain("not text".into()))?;
-        Self::parse(&content).map_err(explain)
+        parse(&content).map_err(explain)
+    }
+
+    fn parse_proxy(content: &str) -> Result<Option<(Url, Proxy)>, String> {
+        let mut found = None;
+        for (index, line) in content.lines().enumerate() {
+            let explain = |problem: &str| format!("{problem} in line {}", index + 1);
+            let Some(rest) = line.trim().strip_prefix("proxy") else {
+                continue;
+            };
+            let address = rest.trim_start().strip_prefix('=');
+            let address = address.ok_or_else(|| explain("there is no ="))?;
+            let proxy = proxy::parse(address.trim()).map_err(|problem| explain(&problem))?;
+            found = Some(proxy);
+        }
+        Ok(found)
     }
 
     fn parse(content: &str) -> Result<Self, String> {
@@ -99,6 +128,10 @@ impl Settings {
                 (name, color) if let Some(name) = name.strip_prefix("color ") => {
                     let result = settings.palette.set(name.trim(), color);
                     result.map_err(|problem| explain(&problem))?;
+                }
+                // This is for the start, when nothing has been asked for yet.
+                ("proxy", address) => {
+                    proxy::parse(address).map_err(|problem| explain(&problem))?;
                 }
                 ("pictures", "sharp") => settings.sharp_pictures = true,
                 ("pictures", "blocks") => settings.sharp_pictures = false,
@@ -237,6 +270,31 @@ mod tests {
             ),
         ] {
             assert_eq!(Settings::parse(content), Err(problem.into()));
+        }
+    }
+
+    #[test]
+    fn nothing_goes_around_a_proxy_by_mistake() {
+        let find = |content: &str| {
+            let found = Settings::parse_proxy(content)?;
+            Ok::<_, String>(found.map(|(url, _)| url.to_string()))
+        };
+        assert_eq!(find("mouse = off\n# proxy = x"), Ok(None));
+        let address = "socks5h://127.0.0.1:9050";
+        let expected = Ok(Some(address.to_owned()));
+        // Mistakes in other lines make no difference.
+        assert_eq!(find(&format!("mouse = of\n proxy={address}")), expected);
+        assert!(Settings::parse(&format!("proxy = {address}")).is_ok());
+        for content in [
+            "\nproxy = 127.0.0.1:9050",
+            "\nproxy socks5h://a",
+            "\nproxy =",
+        ] {
+            assert!(
+                find(content).unwrap_err().ends_with("in line 2"),
+                "{content}"
+            );
+            assert!(Settings::parse(content).is_err(), "{content}");
         }
     }
 

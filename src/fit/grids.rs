@@ -1,7 +1,7 @@
 //! Tables that pages build from the boxes of a grid.
 
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
-use style::values::computed::GridLine;
+use style::values::computed::{GridAutoFlow, GridLine};
 use taffy::DetailedLayoutInfo;
 
 use super::tables::share_out;
@@ -70,5 +70,41 @@ pub fn split(doc: &BaseDocument, grid: &Node, room: f64) -> Option<Vec<(NodeId, 
         }
         styles.push((cell.id, style));
     }
+    Some(styles)
+}
+
+/// Puts cards that go on to the right into rows with as many of them as there is room for. Gives what has to be added
+/// to the styles of the grid and the cards, or nothing if it is another kind of grid.
+pub fn wrap(doc: &BaseDocument, grid: &Node, room: f64) -> Option<Vec<(NodeId, String)>> {
+    let DetailedLayoutInfo::Grid(info) = &grid.element_data()?.detailed_layout_info else {
+        return None;
+    };
+    let columns = &info.columns.positions;
+    let flow = grid.primary_styles()?.get_position().grid_auto_flow;
+    if !flow.contains(GridAutoFlow::COLUMN) || info.rows.positions.len() != 1 {
+        return None;
+    }
+    let widths = columns.iter().map(|at| f64::from(at.end - at.start));
+    let widest = widths.fold(1.0, f64::max);
+    let gaps = columns
+        .windows(2)
+        .map(|pair| f64::from(pair[1].start - pair[0].end));
+    let gap = gaps.fold(0.0, f64::max);
+    let count = ((room + gap) / (widest + gap)).floor() as usize;
+    if count < 2 || columns.len() < 2 {
+        return None;
+    }
+    let mut styles = vec![(
+        grid.id,
+        format!(
+            "grid-template: none / repeat({count}, minmax(0, 1fr)) !important;
+            grid-auto-flow: row !important; grid-auto-rows: auto !important"
+        ),
+    )];
+    let cards = grid.layout_children.borrow();
+    let cards = cards.iter().flatten().filter_map(|id| doc.get_node(*id));
+    let cards = cards.filter(|card| card.is_element() && !card.is_anonymous());
+    let style = "grid-area: auto !important; min-width: 0 !important; max-width: 100% !important";
+    styles.extend(cards.map(|card| (card.id, style.to_owned())));
     Some(styles)
 }

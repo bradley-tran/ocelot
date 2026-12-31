@@ -79,7 +79,7 @@ fn rows_of_boxes_go_on_below() {
         assert_eq!(page, ["one    two", "three  four", "end"], "{css}, {card}");
     }
     let grid = "#a { display: grid; grid-auto-flow: column; overflow: auto }";
-    let below = ["one", "two", "three", "four", "end"];
+    let below = ["one     two", "three   four", "end"];
     assert_eq!(wide(grid, &cards(""), 16), below);
     // Boxes without a place of their own around them do not matter.
     let around = cards("grid-row: 1").replace("<div id=a>", "<div id=a><section>");
@@ -537,4 +537,16 @@ fn bars_make_room_for_the_rows_in_them() {
             .expect(text)
     };
     assert!(row("item 8") < row("below"), "{page:?}");
+}
+
+#[test]
+fn rows_of_cards_go_on_below_with_as_many_as_there_is_room_for() {
+    let cards: String = (1..=5).map(|n| format!("<div>card {n}</div>")).collect();
+    let css = "section { display: grid; grid-auto-flow: column; grid-auto-columns: 80px; gap: 0 8px; overflow-x: auto }";
+    let page = wide(css, &format!("<section>{cards}</section>"), 24);
+    let rows: Vec<_> = page.iter().filter(|row| !row.is_empty()).collect();
+    assert_eq!(
+        rows,
+        ["card 1       card 2", "card 3       card 4", "card 5"]
+    );
 }

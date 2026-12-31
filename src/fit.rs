@@ -565,19 +565,21 @@ impl<'a> Round<'a> {
         }
     }
 
-    /// Splits a grid into parts below each other if it is a table. Tells whether it is one.
+    /// Splits a grid into parts below each other if it is a table or a row of cards. Tells whether it is one.
     fn split_grid(&mut self, grid: &Node, room: f64) -> bool {
         let is_split = |marks: Option<&Marks>| marks.is_some_and(|it| !it.style.is_empty());
         if is_split(self.before.get(&grid.id)) || is_split(self.next.get(&grid.id)) {
             return true;
         }
-        let styles = grids::split(self.doc, grid, room).unwrap_or_default();
-        let is_table = !styles.is_empty();
+        let styles = grids::split(self.doc, grid, room);
+        let styles = styles.or_else(|| grids::wrap(self.doc, grid, room));
+        let styles = styles.unwrap_or_default();
+        let is_split = !styles.is_empty();
         for (id, style) in styles {
             self.add(id, 0);
             self.next.entry(id).or_default().style = style;
         }
-        is_table
+        is_split
     }
 
     /// How a box gets narrower that sticks out by itself. First it can be as wide as what it is in,

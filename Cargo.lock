@@ -1867,6 +1867,7 @@ dependencies = [
  "rustc-hash",
  "seccompiler",
  "serde",
+ "serde_json",
  "stylo",
  "stylo_dom",
  "stylo_static_prefs",

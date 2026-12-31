@@ -1,7 +1,43 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Stands in for mpv in tests. Writes down what it is told to play beside the link that it was started
 # with, and ends as the file `code` there says.
+#
+# If Ocelot shows the video itself, it also writes down what it hears after that, until Ocelot wants it
+# to end. The file `act` can have it do something else before that.
 here=${0%/*}
 printf '%s\n' "$@" > "$here/told.part"
 mv "$here/told.part" "$here/told"
 [ ! -f "$here/code" ] || exit "$(cat "$here/code")"
+
+for argument; do
+    case $argument in --input-ipc-client=fd://*) control=${argument##*/} ;; esac
+done
+[ "$control" ] || exit 0
+
+# Tells Ocelot about something: its place in the list, and what it is now.
+say() {
+    printf '{"event":"property-change","id":%s,"name":"-","data":%s}\n' "$1" "$2" >&"$control"
+}
+
+# Writes the command that shows some shared memory: its name, and the width and height.
+command() {
+    printf '\033_Ga=T,t=s,f=24,s=%s,v=%s,C=1,q=2,m=1;%s\033\\' "$2" "$3" "$(printf '/%s' "$1" | base64 -w 0)"
+}
+
+# Shows a black frame with this width and height, like mpv does it.
+frame() {
+    head -c "$(($1 * $2 * 3))" /dev/zero > "/dev/shm/mpv-kitty-$$"
+    command "mpv-kitty-$$" "$1" "$2"
+}
+
+# Waits until Ocelot has said something, and writes down everything up to there.
+hear() {
+    while IFS= read -r line <&"$control"; do
+        printf '%s\n' "$line" >> "$here/heard"
+        case $line in *"$1"*) return ;; esac
+    done
+    exit 0
+}
+
+[ ! -f "$here/act" ] || . "$here/act"
+hear 'nothing says this'

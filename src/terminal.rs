@@ -5,10 +5,15 @@
 
 use crate::colors::is_dark;
 use crate::grid::Rgb;
+use crate::player;
 
 /// Asks for the color of the background, for the name of the terminal, and then for something that all
 /// terminals answer.
 const QUESTIONS: &[u8] = b"\x1b]11;?\x1b\\\x1b[>q\x1b[c";
+/// Asks Kitty to have a look at a pixel in shared memory. That only works on the same computer, and if it knows how to
+/// change frames without keeping them. After that comes the last question again.
+const VIDEO_QUESTION: (&str, &str) = ("\x1b_Gi=1,a=q,N=1,t=s,f=24,s=1,v=1;", "\x1b\\\x1b[c");
+const VIDEO_ANSWER: &[u8] = b"\x1b_Gi=1;OK\x1b\\";
 /// The first version of Kitty where letters can stand for the parts of a picture.
 const LEAST_KITTY: (u32, u32) = (0, 28);
 /// The first one that can draw letters over several cells.
@@ -21,12 +26,17 @@ pub struct Terminal {
     background: Option<Rgb>,
     /// The version of Kitty, if it is that.
     kitty: Option<(u32, u32)>,
+    /// Whether it can show the frames that mpv makes.
+    shows_videos: bool,
 }
 
 impl Terminal {
     /// Waits for the answers, but not for long. The terminal has to be in raw mode.
     pub fn ask() -> Self {
-        Self::parse(&answers(QUESTIONS))
+        let mut this = Self::parse(&answers(QUESTIONS));
+        // Others could show this question to the user.
+        this.shows_videos = this.draws_pictures() && can_share_frames();
+        this
     }
 
     pub fn is_dark(&self) -> bool {
@@ -37,6 +47,12 @@ impl Terminal {
     /// know everything about them.
     pub fn draws_pictures(&self) -> bool {
         self.kitty.is_some_and(|version| version >= LEAST_KITTY)
+    }
+
+    /// Whether videos can be on the page. This does not work if the terminal is on another computer.
+    #[allow(dead_code)] // Pages do not use this yet.
+    pub fn shows_videos(&self) -> bool {
+        self.shows_videos
     }
 
     /// Whether it can draw letters that are two rows high.
@@ -51,6 +67,7 @@ impl Terminal {
         Self {
             background: background.filter_map(color).next_back(),
             kitty: commands().find_map(kitty_version),
+            shows_videos: false,
         }
     }
 }
@@ -90,6 +107,16 @@ pub fn cell_size() -> Option<(u16, u16)> {
 fn is_complete(answers: &[u8]) -> bool {
     let start = answers.windows(3).rposition(|part| part == b"\x1b[?");
     start.is_some_and(|start| answers[start..].contains(&b'c'))
+}
+
+fn can_share_frames() -> bool {
+    let Some(pixel) = player::share(&[0; 3]) else {
+        return false;
+    };
+    let (start, end) = VIDEO_QUESTION;
+    let question = format!("{start}{}{end}", pixel.code());
+    let answers = answers(question.as_bytes());
+    (answers.windows(VIDEO_ANSWER.len())).any(|part| part == VIDEO_ANSWER)
 }
 
 #[cfg(target_os = "linux")]

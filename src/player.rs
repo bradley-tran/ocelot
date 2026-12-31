@@ -1,8 +1,20 @@
-//! Plays videos and sounds in mpv, which has everything that a terminal lacks for them.
+//! Plays videos and sounds in mpv, which has everything that a terminal lacks for them. It opens a window for that, or
+//! it only makes the frames and Ocelot shows them, see `inside.rs`.
+#![cfg_attr(not(test), allow(dead_code))] // Pages do not use all of this yet.
 
+#[cfg(target_os = "linux")]
+mod inside;
+#[cfg(not(target_os = "linux"))]
+#[path = "player/nowhere.rs"]
+mod inside;
+
+use std::ffi::OsString;
 #[cfg(test)]
 use std::fs;
+use std::io;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
@@ -19,9 +31,13 @@ use crate::reach::is_local;
 use crate::screen::shorten_middle;
 use crate::storage::site_name;
 
+pub use inside::{Inside, share};
+
 const PROGRAM: &str = "mpv";
 /// With this, mpv can get the videos of many sites that only their own scripts know how to find.
 const FINDER: &str = "yt-dlp";
+/// Sites have videos in some heights only. With less than this, there may be none at all.
+const LEAST_HEIGHT: u16 = 360;
 
 /// What mpv should play.
 #[derive(Clone, PartialEq, Debug)]
@@ -39,6 +55,73 @@ impl Video {
         const LONGEST: usize = 40;
         let name = name_in(&self.url).unwrap_or_else(|| site_name(&self.url));
         shorten_middle(&name, LONGEST)
+    }
+
+    /// What to say if this cannot be played.
+    pub fn problem(&self) -> String {
+        if self.is_page {
+            format!("{PROGRAM} found nothing to play on this page")
+        } else {
+            format!("{PROGRAM} could not play {}", self.name())
+        }
+    }
+}
+
+/// Writes to the terminal, from any thread.
+pub type Out = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// How many pixels the picture of a video has, across and down.
+pub type Size = (u16, u16);
+
+/// What mpv says about something that it plays for Ocelot.
+#[derive(Clone, PartialEq, Debug)]
+pub struct State {
+    /// How far it is, in seconds. Nothing until it has started.
+    pub time: Option<f64>,
+    /// How long all of it takes, if that is known.
+    pub length: Option<f64>,
+    pub is_paused: bool,
+    /// Whether it has to wait for the server.
+    pub is_waiting: bool,
+    pub is_over: bool,
+    /// In percent.
+    pub volume: f64,
+    pub is_muted: bool,
+    /// Whether there is anything to hear. One can only know that after it has started.
+    pub has_sound: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            time: None,
+            length: None,
+            is_paused: false,
+            is_waiting: false,
+            is_over: false,
+            volume: 100.0,
+            is_muted: false,
+            has_sound: true,
+        }
+    }
+}
+
+/// Why something does not play any longer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum End {
+    /// The user has closed it, or something has stopped it.
+    Closed,
+    /// It could not be played.
+    Failed,
+}
+
+impl End {
+    /// Reads what mpv has said when it ended.
+    fn of(code: Option<i32>) -> Self {
+        match code {
+            Some(1 | 2) => Self::Failed,
+            _ => Self::Closed,
+        }
     }
 }
 
@@ -63,57 +146,50 @@ impl Player {
 
     /// Opens a window that plays something. It stays when Ocelot quits.
     pub fn play(&self, video: &Video) -> Result<(), String> {
-        let program = self
-            .programs
-            .find(PROGRAM)
-            .ok_or("Playing videos needs mpv")?;
+        let program = self.program()?;
         if !self.programs.has_desktop {
             // It could take over the whole screen here.
             return Err("Playing videos needs a desktop with windows".into());
         }
-        let proxy = match is_local(&video.url) {
-            true => None,
-            false => proxy::for_player()?,
-        };
         let mut command = Command::new(program);
-        if let Some(proxy) = proxy {
-            command.arg(format!("--http-proxy={proxy}"));
-        }
-        // The window is also there for sounds, so that the user can stop them.
-        command.args(["--no-terminal", "--force-window=immediate"]);
-        if video.is_page {
-            command.arg("--").arg(format!("ytdl://{}", video.url));
-        } else {
-            command.arg(format!("--user-agent={USER_AGENT}"));
-            if let Some(referer) = &video.referer {
-                command.arg(format!("--referrer={referer}"));
-            }
-            command.arg("--").arg(video.url.as_str());
-        }
         command
+            // The window is also there for sounds, so that the user can stop them.
+            .args(["--no-terminal", "--force-window=immediate"])
+            .args(source(video)?)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("Could not run {PROGRAM}: {error}"))?;
-        let problem = if video.is_page {
-            format!("{PROGRAM} found nothing to play on this page")
-        } else {
-            format!("{PROGRAM} could not play {}", video.name())
-        };
+        let mut child = command.spawn().map_err(cannot_run)?;
+        let problem = video.problem();
         let problems = self.problems.0.clone();
         std::thread::spawn(move || {
-            // Others say that the user has closed it, or that something has stopped it.
-            const FAILED: [i32; 2] = [1, 2];
             let code = child.wait().ok().and_then(|status| status.code());
-            if code.is_some_and(|code| FAILED.contains(&code)) {
+            if End::of(code) == End::Failed {
                 let _ = problems.send(problem);
             }
         });
         Ok(())
+    }
+
+    /// Plays something without a window, until what this gives is dropped. The frames have this size.
+    pub fn play_inside(&self, video: &Video, size: Size, out: Out) -> Result<Inside, String> {
+        let program = self.program()?;
+        let mut arguments = Vec::new();
+        if video.is_page {
+            // More than this could not be seen, but would have to be loaded.
+            let most = format!("[height<=?{}]", size.1.max(LEAST_HEIGHT));
+            let format = format!("bestvideo{most}+bestaudio/best{most}/best");
+            arguments.push(format!("--ytdl-format={format}").into());
+        }
+        arguments.extend(source(video)?);
+        Inside::start(&program, arguments, size, out).map_err(cannot_run)
+    }
+
+    fn program(&self) -> Result<PathBuf, String> {
+        let program = self.programs.find(PROGRAM);
+        program.ok_or_else(|| "Playing videos needs mpv".into())
     }
 
     /// Waits until something could not be played.
@@ -123,6 +199,29 @@ impl Player {
             None => std::future::pending().await,
         }
     }
+}
+
+fn cannot_run(error: io::Error) -> String {
+    format!("Could not run {PROGRAM}: {error}")
+}
+
+/// The arguments that say what to play, and how to get it. Nothing can come after these.
+fn source(video: &Video) -> Result<Vec<OsString>, String> {
+    let proxy = match is_local(&video.url) {
+        true => None,
+        false => proxy::for_player()?,
+    };
+    let mut arguments = Vec::new();
+    arguments.extend(proxy.map(|proxy| format!("--http-proxy={proxy}")));
+    if video.is_page {
+        arguments.extend(["--".into(), format!("ytdl://{}", video.url)]);
+    } else {
+        arguments.push(format!("--user-agent={USER_AGENT}"));
+        let referer = video.referer.as_ref();
+        arguments.extend(referer.map(|referer| format!("--referrer={referer}")));
+        arguments.extend(["--".into(), video.url.to_string()]);
+    }
+    Ok(arguments.into_iter().map(OsString::from).collect())
 }
 
 /// A player that only writes down what it is told to play.
@@ -160,6 +259,11 @@ impl StandIn {
         fs::write(self.dir.0.join("code"), code.to_string()).unwrap();
     }
 
+    /// Makes it do something, with the words that it knows.
+    pub fn act(&self, script: &str) {
+        fs::write(self.dir.0.join("act"), script).unwrap();
+    }
+
     /// Waits until it has been started, and gives its arguments.
     pub fn told(&self) -> Vec<String> {
         let file = self.dir.0.join("told");
@@ -171,6 +275,19 @@ impl StandIn {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("nothing was played");
+    }
+
+    /// Waits until Ocelot has told it to do something while it plays.
+    pub fn hears(&self, wanted: &str) {
+        let mut heard = String::new();
+        for _ in 0..500 {
+            heard = fs::read_to_string(self.dir.0.join("heard")).unwrap_or_default();
+            if heard.contains(wanted) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{wanted} is not in {heard}");
     }
 
     /// What it has been told to play.

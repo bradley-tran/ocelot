@@ -49,6 +49,8 @@ resvg = { version = "0.51", default-features = false, features = ["text"] }
 rquickjs = { version = "0.15", default-features = false, features = ["std", "loader"] }
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
+# How mpv talks to other programs.
+serde_json = "1"
 stylo = "0.26"
 stylo_dom = "0.26"
 stylo_static_prefs = "0.26"

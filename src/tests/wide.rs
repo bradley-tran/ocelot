@@ -524,3 +524,17 @@ fn rows_do_not_grow_with_what_is_as_tall_as_they_are() {
     assert!(page.iter().any(|line| line.contains("four and more")));
     assert_eq!(page.last().unwrap(), "end");
 }
+
+#[test]
+fn bars_make_room_for_the_rows_in_them() {
+    let items: String = (1..9).map(|n| format!("<a>item {n}</a>")).collect();
+    let css = "nav { display: flex; height: 48px; align-items: center } div { overflow-x: auto; display: flex; gap: 8px }
+        a { flex: none }";
+    let page = wide(css, &format!("<nav><div>{items}</div></nav><p>below"), 24);
+    let row = |text: &str| {
+        page.iter()
+            .position(|line| line.contains(text))
+            .expect(text)
+    };
+    assert!(row("item 8") < row("below"), "{page:?}");
+}

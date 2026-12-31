@@ -875,7 +875,7 @@ pub fn place(doc: &BaseDocument, node: &Node) -> Rect {
 }
 
 /// The height that styles have to ask for to make a box this tall.
-fn height_in_style(node: &Node, height: f64) -> f64 {
+pub fn height_in_style(node: &Node, height: f64) -> f64 {
     let is_whole = node
         .primary_styles()
         .is_some_and(|style| style.clone_box_sizing() == BoxSizing::BorderBox);

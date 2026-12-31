@@ -13,7 +13,7 @@ use kurbo::{Point, Rect};
 use rustc_hash::FxHashMap;
 use style::computed_values::flex_direction::T as FlexDirection;
 use style::properties::ComputedValues;
-use style::values::computed::Size;
+use style::values::computed::{MaxSize, Size};
 use style::values::specified::FlexWrap;
 use style::values::specified::box_::{DisplayInside, Overflow};
 
@@ -24,7 +24,7 @@ use crate::page::lay_out;
 use crate::paint::{Sight, border_box, is_page, look, measure};
 use crate::sliders::{Originals, last_col};
 use crate::slots;
-use crate::unfold::reach;
+use crate::unfold::{height_in_style, reach};
 
 /// Says what has changed about an element, in one word for each of [`WORDS`]. The styles in `page.rs`
 /// use it.
@@ -173,8 +173,72 @@ impl Fitted {
             }
             lay_out(doc);
         }
+        if !this.places.is_empty() {
+            this.make_room(doc);
+        }
         this.slide(doc, originals);
         this
+    }
+
+    /// Lets boxes grow that have a height of their own, such as bars with a menu, if what is in them now takes more
+    /// rows and does not fit anymore.
+    fn make_room(&mut self, doc: &mut BaseDocument) {
+        for _ in 0..MAX_ROUNDS {
+            let mut known = HashSet::new();
+            let mut small = Vec::new();
+            for id in self.marks.keys() {
+                let outer = |node: &&Node| doc.get_node(node.containing_block()?);
+                let mut boxes = std::iter::successors(doc.get_node(*id), outer).peekable();
+                while let Some(inner) = boxes.next()
+                    && let Some(outer) = boxes.peek()
+                    && !is_page(doc, outer)
+                    && known.insert((inner.id, outer.id))
+                {
+                    if self.sticks_out(inner, outer) {
+                        let height = outer.unrounded_layout().size.height;
+                        small.push((outer.id, height_in_style(outer, height.into())));
+                    }
+                }
+            }
+            if small.is_empty() {
+                break;
+            }
+            for (id, height) in small {
+                let mut marks = self.marks.get(&id).cloned().unwrap_or_default();
+                marks.style.push_str(&format!(
+                    "; height: auto !important; max-height: none !important; min-height: {height}px !important"
+                ));
+                self.set(doc, id, marks);
+            }
+            lay_out(doc);
+        }
+    }
+
+    /// Whether something was in a box before anything has changed, and is not now, because the box cannot grow.
+    fn sticks_out(&self, inner: &Node, outer: &Node) -> bool {
+        const LITTLE: f64 = CELL_H / 2.0;
+        let is_fixed = outer.primary_styles().is_some_and(|style| {
+            let position = style.get_position();
+            let has_height = matches!(position.height, Size::LengthPercentage(_))
+                || matches!(position.max_height, MaxSize::LengthPercentage(_));
+            // Areas open later, or scroll by themselves.
+            has_height
+                && !matches!(
+                    style.get_box().overflow_y,
+                    Overflow::Auto | Overflow::Scroll
+                )
+        });
+        let is_out = |inner: Rect, height: f64| inner.y0 < -LITTLE || inner.y1 > height + LITTLE;
+        let was_inside = || {
+            let (inner, outer) = (self.places.get(&inner.id)?, self.places.get(&outer.id)?);
+            Some(!is_out(*inner - outer.origin().to_vec2(), outer.height()))
+        };
+        let height = f64::from(outer.unrounded_layout().size.height);
+        is_fixed
+            && !inner.is_out_of_flow()
+            && !tables::is_part(outer)
+            && is_out(border_box(inner, Point::ZERO), height)
+            && was_inside() == Some(true)
     }
 
     /// Scrolls the boxes sideways that have their original width.
@@ -306,34 +370,39 @@ impl Fitted {
         round.mark_components();
         let mut next = round.next;
         next.retain(|id, marks| self.marks.get(id) != Some(marks) && *marks != Marks::default());
-        for (id, marks) in &next {
-            let words = WORDS.iter().filter(|(mark, _)| marks.words & mark != 0);
-            let words: Vec<_> = words.map(|(_, word)| *word).collect();
-            doc.mutate().set_attribute(*id, name(FIT), &words.join(" "));
-            if let Some(parts) = &marks.parts {
-                let mut numbers = format!("{} {} {CELL_H}", parts.lead, parts.columns);
-                for width in &parts.widths {
-                    numbers.push_str(&format!(" {width:.1}"));
-                }
-                doc.mutate().set_attribute(*id, name(PARTS), &numbers);
-            }
-            let mut style = marks.style.clone();
-            if marks.words & ROOM != 0 {
-                style.push_str(&format!("; max-width: {}px !important", marks.room));
-            }
-            if !style.is_empty() {
-                let own = doc.get_node(*id).and_then(|node| attr(node, "style"));
-                let own = self
-                    .styles
-                    .entry(*id)
-                    .or_insert_with(|| own.map(String::from));
-                let style = format!("{}; {style}", own.as_deref().unwrap_or_default());
-                doc.mutate().set_attribute(*id, name("style"), &style);
-            }
-        }
         let has_changed = !next.is_empty();
-        self.marks.extend(next);
+        for (id, marks) in next {
+            self.set(doc, id, marks);
+        }
         has_changed
+    }
+
+    /// Changes an element as its marks say.
+    fn set(&mut self, doc: &mut BaseDocument, id: NodeId, marks: Marks) {
+        let words = WORDS.iter().filter(|(mark, _)| marks.words & mark != 0);
+        let words: Vec<_> = words.map(|(_, word)| *word).collect();
+        doc.mutate().set_attribute(id, name(FIT), &words.join(" "));
+        if let Some(parts) = &marks.parts {
+            let mut numbers = format!("{} {} {CELL_H}", parts.lead, parts.columns);
+            for width in &parts.widths {
+                numbers.push_str(&format!(" {width:.1}"));
+            }
+            doc.mutate().set_attribute(id, name(PARTS), &numbers);
+        }
+        let mut style = marks.style.clone();
+        if marks.words & ROOM != 0 {
+            style.push_str(&format!("; max-width: {}px !important", marks.room));
+        }
+        if !style.is_empty() {
+            let own = doc.get_node(id).and_then(|node| attr(node, "style"));
+            let own = self
+                .styles
+                .entry(id)
+                .or_insert_with(|| own.map(String::from));
+            let style = format!("{}; {style}", own.as_deref().unwrap_or_default());
+            doc.mutate().set_attribute(id, name("style"), &style);
+        }
+        self.marks.insert(id, marks);
     }
 
     pub fn is_empty(&self) -> bool {

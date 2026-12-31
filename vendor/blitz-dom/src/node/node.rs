@@ -1881,7 +1881,7 @@ impl Node {
     }
 
     /// Whether this node can act as an [`offset_parent`](Self::offset_parent): a positioned
-    /// element, or one of the elements that always qualify (`body`, `td`, `th`).
+    /// element, or one of the elements that always qualify (`body`, `table`, `td`, `th`).
     pub(crate) fn is_offset_parent(&self) -> bool {
         let Some(styles) = self.primary_styles() else {
             return false;
@@ -1890,6 +1890,7 @@ impl Node {
             return true;
         }
         self.data.is_element_with_tag_name(&local_name!("body"))
+            || self.data.is_element_with_tag_name(&local_name!("table"))
             || self.data.is_element_with_tag_name(&local_name!("td"))
             || self.data.is_element_with_tag_name(&local_name!("th"))
     }

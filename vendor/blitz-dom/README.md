@@ -36,6 +36,10 @@ What is different from the original:
 - Rows that are not in a table get one around them. In the original, the cells of a table with
   `display: block` did not line up. `wrap_rows_in_tables` in `src/layout/construct.rs` makes the tables,
   and `default_sheet` in `src/stylo/user_agent.rs` has their style.
+- Scripts can ask where the rows, the columns and the groups of them are in a table. `place_bands` in
+  `src/layout/table.rs` notes that after the layout. In the original, they were all at the corner of the page and had
+  no size, so pages that wait until a row is on the screen never filled it. A `<table>` is also the `offsetParent` of
+  what is in it, as in other browsers.
 - `ColumnCursor` in `src/layout/table.rs` counts the rows of a cell with `rowspan` right. In the original,
   the rows after the first one could be in the wrong columns.
 - `Parts` in `src/layout/table.rs` puts a table that is too wide into parts below each other, like on
@@ -191,7 +195,7 @@ copy with the same changes, unless it does this itself. These tests fail without
 `tables_have_lines`, `pictures_are_cut_into_borders`, `scripts_can_change_the_picture_of_a_border`,
 `pages_can_offer_several_versions_of_a_picture`, `scripts_can_insert_pictures_with_styles`, most of those in
 `src/tests/inserted.rs` and `src/tests/counters.rs`,
-`updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
+`rows_of_tables_have_places`, `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
 `changed_containers_have_the_styles_of_new_ones`, the tests in `src/tests/containers.rs` and
 `src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, `src/script/tests/rules.rs`,
 `src/script/tests/selectors.rs` and `src/tests/selectors.rs`, and

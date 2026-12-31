@@ -425,10 +425,12 @@ const viewObservers = new Set();
 class IntersectionObserver {
   constructor(callback, options = {}) {
     const thresholds = [options.threshold ?? 0].flat().map(Number).sort((a, b) => a - b);
-    const sides = String(options.rootMargin || "0px").trim().split(/\s+/);
-    const [top, right = top, bottom = top, left = right] = sides;
-    hide(this, { [STATE]: { callback, targets: new Map(), records: [], sides: [top, right, bottom, left] } });
-    Object.assign(this, { root: options.root ?? null, rootMargin: [top, right, bottom, left].join(" "), scrollMargin: "0px 0px 0px 0px", thresholds });
+    const [sides, scrollSides] = [options.rootMargin, options.scrollMargin].map((margin) => {
+      const [top, right = top, bottom = top, left = right] = String(margin || "0px").trim().split(/\s+/);
+      return [top, right, bottom, left];
+    });
+    hide(this, { [STATE]: { callback, targets: new Map(), records: [], sides, scrollSides } });
+    Object.assign(this, { root: options.root ?? null, rootMargin: sides.join(" "), scrollMargin: scrollSides.join(" "), thresholds });
   }
   observe(target) {
     if (!isNode(target) || target[KIND] !== 1) throw new TypeError("This is not an element");
@@ -443,9 +445,12 @@ class IntersectionObserver {
 const checkViews = () => {
   const { innerWidth, innerHeight } = g;
   for (const observer of viewObservers) {
-    const { callback, targets, sides, records } = observer[STATE], { root } = observer;
-    const area = isNode(root) && root[KIND] === 1 ? root.getBoundingClientRect() : new DOMRect(0, 0, innerWidth, innerHeight);
-    const margins = sides.map((side, index) => (parseFloat(side) || 0) * (side.endsWith("%") ? (index % 2 ? area.width : area.height) / 100 : 1));
+    const { callback, targets, sides, scrollSides, records } = observer[STATE], { root } = observer;
+    const isArea = isNode(root) && root[KIND] === 1;
+    const area = isArea ? root.getBoundingClientRect() : new DOMRect(0, 0, innerWidth, innerHeight);
+    const sizeOf = (side, index) => (parseFloat(side) || 0) * (side.endsWith("%") ? (index % 2 ? area.width : area.height) / 100 : 1);
+    // The second kind of margin is only for areas that scroll, and not for the window.
+    const margins = sides.map((side, index) => sizeOf(side, index) + (isArea ? sizeOf(scrollSides[index], index) : 0));
     // Things that come up only a little later look better if they are ready before the user gets
     // there, because a terminal moves by many lines at once.
     const early = margins[2] < 0 ? 0 : innerHeight;

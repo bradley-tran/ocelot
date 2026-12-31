@@ -1862,6 +1862,56 @@ fn tables_do_not_grow_with_every_drawing() {
 }
 
 #[test]
+fn rows_of_tables_have_places() {
+    let page = Running::start(
+        "<style>* { margin: 0; padding: 0 } table { border-spacing: 8px } td { height: 16px; width: 80px }</style>
+        <div id=box style='position: relative; padding-top: 32px; height: 160px; overflow: auto'>
+            <table id=t><caption>Cats</caption><colgroup><col id=c1><col id=c2></colgroup>
+                <thead id=h><tr id=r0><td>Name<td>Size</thead>
+                <tbody id=b><tr id=r1><td rowspan=2>Margay<td>4 kg<tr id=r2><td>9 lb<tr id=r3 style='display: none'><td>Gone</tbody>
+            </table><div style='height: 800px'></div>
+            <table><tbody><tr id=far><td>Ocelot</table>
+        </div>
+        <script>
+            const say = () => {
+                for (const el of [t, h, r0, b, r1, r2, r3, c1, c2]) {
+                    const { x, y, width, height } = el.getBoundingClientRect();
+                    console.log(el.id, x, y, width, height);
+                }
+                console.log(r2.offsetTop, r2.offsetHeight, r2.offsetParent === t, t.offsetTop, r2.cells[0].offsetParent === t);
+            };
+            say();
+            r1.cells[1].style.height = '48px'; console.log(r2.getBoundingClientRect().y);
+            for (const scrollMargin of ['0px', '900px']) {
+                const seen = new IntersectionObserver((all) => all.forEach((e) => console.log(e.target.id, e.isIntersecting)), { root: box, scrollMargin, rootMargin: '0px 0px -1px' });
+                console.log(seen.scrollMargin); seen.observe(r2); seen.observe(far);
+            }
+        </script>",
+    );
+    // The caption has 16 pixels, and there are 8 around every cell.
+    let expected = [
+        "t 0 32 184 96",
+        "h 8 56 168 16",
+        "r0 8 56 168 16",
+        "b 8 80 168 40",
+        "r1 8 80 168 16",
+        "r2 8 104 168 16",
+        "r3 0 0 0 0",
+        "c1 8 56 80 64",
+        "c2 96 56 80 64",
+        "72 16 true 32 true",
+        "136",
+        "0px 0px 0px 0px",
+        "900px 900px 900px 900px",
+        "r2 true",
+        "far false",
+        "r2 true",
+        "far true",
+    ];
+    assert_eq!(page.log, expected.map(|line| format!("log: {line}")));
+}
+
+#[test]
 fn scripts_learn_what_is_on_screen() {
     let mut page = Running::start(
         "<p id=a>Top</p><div style='height: 3000px'></div><p id=b>Bottom</p>

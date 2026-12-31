@@ -1,5 +1,5 @@
 use blitz_traits::node_id::NodeId;
-use std::{range, sync::Arc};
+use std::{collections::HashMap, range, sync::Arc};
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::values::computed::table::CaptionSide;
@@ -175,6 +175,106 @@ pub struct TableRow {
     /// specified length `height`. Such rows do not receive excess table height when there
     /// are unconstrained rows to receive it instead.
     pub is_constrained: bool,
+    /// Whether the row was added for cells that are not in one. Its node is then the first of them.
+    is_anonymous: bool,
+}
+
+impl TableContext {
+    /// The rows, columns, and groups of them, with the tracks of the grid that each one takes up.
+    /// Those in more than one part of a table that is split are there more than once.
+    fn bands(&self) -> impl Iterator<Item = (NodeId, Band)> + '_ {
+        let rows = self.rows.iter().enumerate();
+        let rows = rows.flat_map(|(index, row)| {
+            let own = (!row.is_anonymous).then_some(row.node_id);
+            let nodes = own.into_iter().chain(row.group);
+            nodes.map(move |node| (node, Band::Row(index)))
+        });
+        let columns = self.columns.iter().enumerate();
+        let columns = columns.flat_map(|(index, column)| {
+            let nodes = std::iter::once(column.node_id).chain(column.group);
+            nodes.map(move |node| (node, Band::Column(index)))
+        });
+        rows.chain(columns)
+    }
+
+    /// The elements that [`place_bands`] gives a place in the table.
+    pub(crate) fn band_nodes(&self) -> Vec<NodeId> {
+        let mut nodes: Vec<_> = self.bands().map(|(node, _)| node).collect();
+        nodes.dedup();
+        nodes
+    }
+}
+
+/// A row or a column of the grid of a table, by its index.
+#[derive(Debug, Clone, Copy)]
+enum Band {
+    Row(usize),
+    Column(usize),
+}
+
+/// Notes where the rows and columns of a table are, for scripts that ask for it. They take no part in the
+/// layout, so nothing else gives them a place.
+fn place_bands(
+    doc: &mut LayoutPassState<'_>,
+    ctx: &TableContext,
+    table: NodeId,
+    captions_above: f32,
+) {
+    let grid = ctx.computed_grid_info.borrow();
+    let Some(grid) = &*grid else {
+        return;
+    };
+    let whole = |tracks: &[taffy::Line<f32>]| {
+        Some(taffy::Line {
+            start: tracks.first()?.start,
+            end: tracks.last()?.end,
+        })
+    };
+    let (columns, rows) = (&grid.columns.positions, &grid.rows.positions);
+    let (Some(width), Some(height)) = (whole(columns), whole(rows)) else {
+        return;
+    };
+    let mut places: Vec<(NodeId, taffy::Rect<f32>)> = Vec::new();
+    let mut known: HashMap<NodeId, usize> = HashMap::new();
+    for (node, band) in ctx.bands() {
+        let (x, y) = match band {
+            Band::Row(index) => (Some(&width), rows.get(index)),
+            Band::Column(index) => (columns.get(index), Some(&height)),
+        };
+        let (Some(x), Some(y)) = (x, y) else {
+            continue;
+        };
+        let place = *known.entry(node).or_insert_with(|| {
+            let place = taffy::Rect {
+                left: x.start,
+                right: x.end,
+                top: y.start,
+                bottom: y.end,
+            };
+            places.push((node, place));
+            places.len() - 1
+        });
+        let place = &mut places[place].1;
+        place.left = place.left.min(x.start);
+        place.right = place.right.max(x.end);
+        place.top = place.top.min(y.start);
+        place.bottom = place.bottom.max(y.end);
+    }
+    for (node, place) in places {
+        let node = &mut doc.nodes[node];
+        node.layout_parent.set(Some(table));
+        *node.unrounded_layout_mut() = taffy::Layout {
+            location: taffy::Point {
+                x: place.left,
+                y: place.top + captions_above,
+            },
+            size: taffy::Size {
+                width: place.right - place.left,
+                height: place.bottom - place.top,
+            },
+            ..taffy::Layout::new()
+        };
+    }
 }
 
 /// The used width of one border side: border widths are not adjusted for
@@ -608,6 +708,7 @@ impl Parts {
                     group: None,
                     height: Some(self.gap),
                     is_constrained: true,
+                    is_anonymous: true,
                 });
             }
             let mut lines = Vec::with_capacity(all_rows.len() + 1);
@@ -906,6 +1007,7 @@ fn collect_table_cells(
                 group: None,
                 height,
                 is_constrained: height.is_some(),
+                is_anonymous: false,
             });
 
             let children = std::mem::take(&mut doc.nodes[node_id].children);
@@ -1101,6 +1203,7 @@ fn start_anonymous_row(
         group: None,
         height: None,
         is_constrained: false,
+        is_anonymous: true,
     });
 }
 
@@ -1114,8 +1217,13 @@ pub(crate) fn compute_table_layout(
 ) -> (LayoutOutput, f32) {
     let mut table = TableTreeWrapper { doc, ctx };
     let ctx = Arc::clone(&table.ctx);
+    let is_final = inputs.run_mode == RunMode::PerformLayout;
     if ctx.captions.is_empty() {
-        return (compute_grid_layout(&mut table, node_id, inputs), 0.0);
+        let output = compute_grid_layout(&mut table, node_id, inputs);
+        if is_final {
+            place_bands(table.doc, &ctx, crate::dom_node_id(node_id), 0.0);
+        }
+        return (output, 0.0);
     }
 
     let margins: Vec<taffy::Rect<f32>> = ctx
@@ -1217,9 +1325,10 @@ pub(crate) fn compute_table_layout(
     for baseline in [&mut baselines.first, &mut baselines.last] {
         *baseline = baseline.map(|baseline| baseline + above);
     }
-    if inputs.run_mode != RunMode::PerformLayout {
+    if !is_final {
         return (output, above);
     }
+    place_bands(table.doc, &ctx, crate::dom_node_id(node_id), above);
 
     output
         .oof_candidates

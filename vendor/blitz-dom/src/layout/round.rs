@@ -8,7 +8,7 @@ use taffy::{NodeId, RoundTree as _, TraversePartialTree as _};
 use super::LayoutPassState;
 use crate::node::Node;
 #[cfg(not(feature = "writing-mode"))]
-use crate::node::NodeFlags;
+use crate::node::{NodeFlags, SpecialElementData};
 
 pub(crate) struct RoundedNodeLayout {
     pub layout: Layout,
@@ -153,6 +153,12 @@ impl LayoutPassState<'_> {
                     self.round_layout_inner(child, rounded.pos, rounded.rounded_device_pos, scale);
             }
         }
+        for band in self.table_bands(node_id) {
+            let unrounded = self.get_unrounded_layout(band);
+            let rounded =
+                round_node_layout(unrounded, rounded.pos, rounded.rounded_device_pos, scale);
+            self.set_final_layout(band, &rounded.layout);
+        }
         for index in 0..self.hoisted_child_count(node_id) {
             let child = self.get_hoisted_child_id(node_id, index);
             has_changed |=
@@ -163,5 +169,17 @@ impl LayoutPassState<'_> {
             flags.insert(NodeFlags::HAS_NEW_PLACES);
         }
         has_changed
+    }
+
+    /// The rows and columns of a table, which are not among its children in the layout.
+    fn table_bands(&self, node_id: NodeId) -> Vec<NodeId> {
+        let element = self.node_from_id(node_id).element_data();
+        match element.map(|element| &element.special_data) {
+            Some(SpecialElementData::TableRoot(table)) => {
+                let nodes = table.band_nodes().into_iter();
+                nodes.map(crate::taffy_node_id).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 }

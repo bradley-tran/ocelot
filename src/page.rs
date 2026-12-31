@@ -477,6 +477,9 @@ table[ocelot-fit~="wide"] {
 [ocelot-fit~="item"]:not([ocelot-fit~="room"]) {
     max-width: 100% !important;
 }
+[ocelot-fit~="tall"] {
+    height: auto !important;
+}
 [ocelot-fit~="table"] {
     width: auto !important;
     min-width: 0 !important;

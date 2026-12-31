@@ -511,3 +511,16 @@ fn columns_get_the_part_of_a_table_that_they_ask_for() {
     );
     assert_eq!(rows, [format!("onetwo{}three", " ".repeat(30))]);
 }
+
+#[test]
+fn rows_do_not_grow_with_what_is_as_tall_as_they_are() {
+    let items: String = ["one", "two", "three", "four"]
+        .map(|name| format!("<a>{name} and more</a>"))
+        .concat();
+    let css = "nav { display: flex; overflow-x: auto } div { display: flex; flex: 1 }
+        a { flex: none; padding: 8px 16px 8px 0; height: 100% }";
+    let page = wide(css, &format!("<nav><div>{items}</div></nav>end"), 30);
+    assert!(page.len() < 10, "{page:?}");
+    assert!(page.iter().any(|line| line.contains("four and more")));
+    assert_eq!(page.last().unwrap(), "end");
+}

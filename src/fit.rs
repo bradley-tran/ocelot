@@ -13,6 +13,7 @@ use kurbo::{Point, Rect};
 use rustc_hash::FxHashMap;
 use style::computed_values::flex_direction::T as FlexDirection;
 use style::properties::ComputedValues;
+use style::values::computed::Size;
 use style::values::specified::FlexWrap;
 use style::values::specified::box_::{DisplayInside, Overflow};
 
@@ -28,7 +29,7 @@ use crate::unfold::reach;
 /// Says what has changed about an element, in one word for each of [`WORDS`]. The styles in `page.rs`
 /// use it.
 const FIT: &str = "ocelot-fit";
-const WORDS: [(u16, &str); 12] = [
+const WORDS: [(u16, &str); 13] = [
     (TEXT, "text"),
     (NARROW, "narrow"),
     (ROW, "row"),
@@ -41,6 +42,7 @@ const WORDS: [(u16, &str); 12] = [
     (START, "start"),
     (ROOM, "room"),
     (WIDE, "wide"),
+    (TALL, "tall"),
 ];
 /// Its lines wrap.
 const TEXT: u16 = 1;
@@ -66,6 +68,8 @@ const START: u16 = 1 << 9;
 const ROOM: u16 = 1 << 10;
 /// Something that the user wants in its original width, although the page does not let it scroll sideways.
 const WIDE: u16 = 1 << 11;
+/// Something in a [`ROW`] that was as tall as all of it. It would never fit now that there are others below it.
+const TALL: u16 = 1 << 12;
 
 /// Tells the table layout to put a table into parts below each other, like on paper. Its numbers are
 /// how many columns at the start all of the parts have, how many others there are in each part, the
@@ -613,7 +617,9 @@ impl<'a> Round<'a> {
                 };
                 if words != 0 {
                     for item in node.layout_children.borrow().iter().flatten() {
-                        self.add(*item, ITEM);
+                        let is_tall =
+                            words & ROW != 0 && self.doc.get_node(*item).is_some_and(is_as_tall);
+                        self.add(*item, if is_tall { ITEM | TALL } else { ITEM });
                     }
                 }
             }
@@ -638,6 +644,14 @@ fn direction_change(style: &ComputedValues) -> u16 {
         DisplayInside::Grid => GRID,
         _ => 0,
     }
+}
+
+/// Whether the height of a box depends on what it is in. Pictures could become much larger without that.
+fn is_as_tall(node: &Node) -> bool {
+    let style = node.primary_styles().filter(|_| !is_picture(node));
+    style.is_some_and(|style| {
+ matches!(&style.get_position().height, Size::LengthPercentage(height) if height.0.has_percentage())
+})
 }
 
 /// Whether something scrolls sideways if it is too wide.

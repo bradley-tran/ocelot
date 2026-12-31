@@ -14,6 +14,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::drawing::Drawings;
+use crate::film::{self, Recipe, Reel, can_be_made};
 use crate::filters::Filter;
 use crate::picture::{LEAST_ALPHA, Picture};
 use crate::shapes::Cut;
@@ -36,13 +37,16 @@ pub struct Print {
     pub is_lively: bool,
     /// Whether a part of it could not be seen on a dark ground, because it is dark itself.
     pub is_dark: bool,
+    /// Stands for its file if the picture can move.
+    pub film: Option<u64>,
 }
 
 impl Print {
     /// Whether the process of a page may say this.
     pub fn is_valid(&self) -> bool {
         let is_near = |place: i64| place.unsigned_abs() <= u64::from(u32::MAX);
-        is_near(self.corner.0) && is_near(self.corner.1)
+        let is_small = self.size.0 <= film::LARGEST && self.size.1 <= film::LARGEST;
+        is_near(self.corner.0) && is_near(self.corner.1) && (self.film.is_none() || is_small)
     }
 
     /// The column and row of the picture that is in a cell of the grid.
@@ -96,6 +100,8 @@ pub struct Original {
     /// Stands for its content.
     content: u64,
     pub is_dark: bool,
+    /// Whether it stands still although its file has several frames.
+    is_still: bool,
 }
 
 impl Original {
@@ -110,12 +116,31 @@ impl Original {
             source,
             content,
             is_dark,
+            is_still: false,
+        }
+    }
+
+    /// The same for a picture behind something else on the page. What is around it is what it was made for.
+    pub fn behind(source: Source, drawn: &Picture<'_>) -> Self {
+        Self {
+            is_still: true,
+            ..Self::new(source, drawn, true)
         }
     }
 
     /// How large it is, in its own coordinates.
     pub fn size(&self) -> Size {
         self.source.size()
+    }
+
+    /// Stands for its file if that has several frames, and if all of them can be shown in so many columns and rows.
+    pub fn film(&self, size: (u32, u32)) -> Option<u64> {
+        match &self.source {
+            Source::Raster(image) if !self.is_still && can_be_made(image, size) => {
+                Some(self.content)
+            }
+            _ => None,
+        }
     }
 
     /// Whether scripts can change it.
@@ -198,8 +223,7 @@ impl Negative {
     fn develop(&self, tile: Tile, drawings: Option<&Drawings>) -> Option<Vec<u8>> {
         let (cols, rows) = tile.cells(self.size);
         let (width, height) = tile.cell;
-        let is_real = |side: u16| (1..=LARGEST_CELL).contains(&side);
-        if cols.is_empty() || rows.is_empty() || !is_real(width) || !is_real(height) {
+        if cols.is_empty() || rows.is_empty() || !is_real(tile.cell) {
             return None;
         }
         let pixels = |cells: Range<u32>, cell: u16| {
@@ -229,20 +253,22 @@ impl Negative {
         for cut in &self.cuts {
             cut.trim(&mut colors, &cols, &rows, tile.cell);
         }
-        let bytes = colors.into_iter().flat_map(|color| {
-            let [[r, g, b, alpha]] = self.filter.blocks([color]);
-            let opaque = |part: f32| match alpha {
-                ..LEAST_ALPHA => 0,
-                _ => (part / alpha).round() as u8,
-            };
-            [
-                opaque(r),
-                opaque(g),
-                opaque(b),
-                (alpha * 255.0).round() as u8,
-            ]
-        });
-        Some(bytes.collect())
+        Some(to_bytes(colors, &self.filter))
+    }
+
+    /// What is needed to work out how it moves.
+    fn recipe(&self, cell: (u16, u16)) -> Option<Recipe> {
+        let Source::Raster(image) = &self.source else {
+            return None;
+        };
+        let is_plain = self.cuts.is_empty() && is_real(cell);
+        is_plain.then(|| Recipe {
+            image: image.clone(),
+            part: self.part,
+            size: self.size,
+            filter: self.filter.clone(),
+            cell,
+        })
     }
 
     /// Draws a part of a vector image, if all of it has the size `whole`.
@@ -276,6 +302,29 @@ impl Negative {
     }
 }
 
+fn is_real((width, height): (u16, u16)) -> bool {
+    let is_real = |side: u16| (1..=LARGEST_CELL).contains(&side);
+    is_real(width) && is_real(height)
+}
+
+/// Four bytes for each color. Red, green and blue are not multiplied by alpha anymore.
+pub fn to_bytes(colors: Vec<[f32; 4]>, filter: &Filter) -> Vec<u8> {
+    let bytes = colors.into_iter().flat_map(|color| {
+        let [[r, g, b, alpha]] = filter.blocks([color]);
+        let opaque = |part: f32| match alpha {
+            ..LEAST_ALPHA => 0,
+            _ => (part / alpha).round() as u8,
+        };
+        [
+            opaque(r),
+            opaque(g),
+            opaque(b),
+            (alpha * 255.0).round() as u8,
+        ]
+    });
+    bytes.collect()
+}
+
 /// What a page has kept of the pictures in its last drawing.
 #[derive(Default)]
 pub struct Negatives(FxHashMap<u64, Negative>);
@@ -291,5 +340,10 @@ impl Negatives {
         let negative = self.0.get(&tile.key);
         let pixels = negative.and_then(|negative| negative.develop(tile, drawings));
         pixels.unwrap_or_default()
+    }
+
+    /// What is needed to make a film.
+    pub fn recipe(&self, reel: Reel) -> Option<Recipe> {
+        self.0.get(&reel.key)?.recipe(reel.cell)
     }
 }

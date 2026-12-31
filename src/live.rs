@@ -527,9 +527,7 @@ impl Office {
                         // The user only wanted everything new while the page was loading.
                         lock(&self.asker).reuse = Reuse::Allowed;
                     }
-                    if matches!(&message, FromPage::View(view) if !view.painting.is_valid())
-                        || viewer.blocking_send(message).is_err()
-                    {
+                    if !message.is_valid() || viewer.blocking_send(message).is_err() {
                         return;
                     }
                 }

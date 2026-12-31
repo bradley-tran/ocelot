@@ -44,6 +44,7 @@ use crate::dom::{attr, flatten, inside, plain_text, tag};
 use crate::downloads::{self, Offer, Origin};
 use crate::external;
 use crate::files;
+use crate::film::{Made, Recipe, Reel};
 use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::formulas;
@@ -69,7 +70,7 @@ use crate::wire::{
     Extent, FileWish, Framing, FromPage, Kind, Opener, Reuse, ToPage, Upload, View, Window,
 };
 use frames::{FrameId, Frames, World, next_id};
-use workshop::{Answer, Workshop, wait_for};
+use workshop::{Answer, Workshop, aside, wait_for};
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The user waits this long at most for the article of a page that goes on loading.
@@ -582,6 +583,33 @@ struct Still {
     redraw: Option<Redraw>,
     /// The parts of pictures that are being worked out.
     tiles: Vec<(Tile, Answer<Vec<u8>>)>,
+    /// The same for whole pictures that move.
+    films: Vec<(Reel, Making)>,
+}
+
+/// A film that is on its way.
+enum Making {
+    /// First comes what it is made from.
+    Recipe(Answer<Option<Recipe>>),
+    Film(Answer<Made>),
+}
+
+impl Making {
+    fn poll(&mut self, cx: &mut Context) -> Poll<Made> {
+        if let Self::Recipe(answer) = self {
+            let Some(recipe) = ready!(Pin::new(answer).poll(cx)).ok().flatten() else {
+                return Poll::Ready(Made::Gone);
+            };
+            *self = Self::Film(aside(move |is_wanted| recipe.make(is_wanted)));
+        }
+        match self {
+            Self::Film(answer) => {
+                let made = Pin::new(answer).poll(cx);
+                made.map(|made| made.unwrap_or(Made::Nothing))
+            }
+            Self::Recipe(_) => Poll::Pending,
+        }
+    }
 }
 
 /// What a page without scripts is laid out for.
@@ -649,12 +677,25 @@ impl Still {
         self.tiles.push((tile, answer));
     }
 
-    fn poll_tiles(&mut self, cx: &mut Context) -> Poll<FromPage> {
+    /// Has all frames of a picture worked out. The page can be laid out again in the meantime.
+    fn film(&mut self, reel: Reel) {
+        let answer = self.workshop.ask(move |sheet| sheet.negatives.recipe(reel));
+        self.films.push((reel, Making::Recipe(answer)));
+    }
+
+    fn poll_pictures(&mut self, cx: &mut Context) -> Poll<FromPage> {
         for (index, (tile, answer)) in self.tiles.iter_mut().enumerate() {
             if let Poll::Ready(pixels) = Pin::new(answer).poll(cx) {
                 let (tile, pixels) = (*tile, pixels.unwrap_or_default());
                 self.tiles.remove(index);
                 return Poll::Ready(FromPage::Developed { tile, pixels });
+            }
+        }
+        for (index, (reel, making)) in self.films.iter_mut().enumerate() {
+            if let Poll::Ready(made) = making.poll(cx) {
+                let reel = *reel;
+                self.films.remove(index);
+                return Poll::Ready(FromPage::Filmed { reel, made });
             }
         }
         Poll::Pending
@@ -842,6 +883,7 @@ impl Page {
                 rows: FrameRows::default(),
                 redraw: None,
                 tiles: Vec::new(),
+                films: Vec::new(),
             })),
             has_view: true,
             is_settled: true,

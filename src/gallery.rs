@@ -197,6 +197,8 @@ pub fn clear_behind_texts() -> String {
 #[derive(Default)]
 pub struct Hung {
     ids: FxHashMap<(Id, (u32, u32)), u32>,
+    /// The pictures that the terminal has as a whole, with all of their frames.
+    films: FxHashMap<Id, u32>,
     cell: (u16, u16),
 }
 
@@ -205,6 +207,7 @@ impl Hung {
     pub fn new(cell: (u16, u16)) -> Self {
         Self {
             ids: FxHashMap::default(),
+            films: FxHashMap::default(),
             cell,
         }
     }
@@ -214,8 +217,17 @@ impl Hung {
         self.ids.insert((print, tile), id);
     }
 
+    /// Notes that the terminal has all frames of a picture.
+    pub fn add_film(&mut self, print: Id, id: u32) {
+        self.films.insert(print, id);
+    }
+
     /// What to write for a column and row of a picture, if the terminal has it.
     pub fn seat(&self, print: Id, (col, row): (u32, u32)) -> Option<Seat> {
+        if let Some(id) = self.films.get(&print) {
+            let (id, cell) = (*id, self.cell);
+            return Some(Seat { id, col, row, cell });
+        }
         let (cols, rows) = crate::prints::TILE;
         let id = *self.ids.get(&(print, (col / cols, row / rows)))?;
         Some(Seat {
@@ -226,6 +238,11 @@ impl Hung {
         })
     }
 }
+
+mod films;
+
+use films::Films;
+pub use films::Mover;
 
 /// What has become of a tile.
 enum State {
@@ -256,7 +273,8 @@ pub struct Gallery {
     /// How wide and high a cell is in pixels. Nothing if the terminal does not draw pictures.
     cell: Option<(u16, u16)>,
     tiles: FxHashMap<Name, State>,
-    /// How many bytes the terminal has.
+    films: Films,
+    /// How many bytes of tiles the terminal has.
     weight: usize,
     last_id: u32,
     /// Counts how often something was shown.
@@ -312,6 +330,7 @@ impl Gallery {
                 State::Fresh { .. } | State::Missing { .. } => false,
             });
         }
+        self.tidy_films();
     }
 
     /// The number of a tile of a picture that is on screen, if the terminal has it. If the page has to be asked for
@@ -412,10 +431,12 @@ impl Gallery {
         }
         let (cols, rows) = name.1.cells(size);
         washes.color(&mut pixels, (cols.len(), rows.len()), name.1.cell);
-        // The color of a cell has room for 24 bits, and zero is no picture.
-        self.last_id = self.last_id % 0xFF_FFFF + 1;
-        let id = self.last_id;
-        self.send(id, name.1, size, &pixels);
+        let id = self.next_id();
+        let (width, height) = name.1.cell;
+        let (cols, rows) = (cols.len(), rows.len());
+        let (width, height) = (cols * usize::from(width), rows * usize::from(height));
+        let keys = format!("a=T,U=1,q=2,f=32,i={id},s={width},v={height},c={cols},r={rows}");
+        self.send(&keys, "", &pixels);
         self.weight += weight;
         let seen = self.round;
         self.tiles.insert(name, State::Here { id, weight, seen });
@@ -450,23 +471,23 @@ impl Gallery {
         }
     }
 
-    /// Writes the commands that give a picture to the terminal. They ask it not to answer.
-    fn send(&mut self, id: u32, tile: Tile, size: (u32, u32), pixels: &[u8]) {
-        let (cols, rows) = tile.cells(size);
-        let (cols, rows) = (cols.len(), rows.len());
-        let (width, height) = tile.cell;
-        let (width, height) = (cols * usize::from(width), rows * usize::from(height));
+    /// A number for a new picture. The color of a cell has room for 24 bits, and zero is no picture.
+    fn next_id(&mut self) -> u32 {
+        self.last_id = self.last_id % 0xFF_FFFF + 1;
+        self.last_id
+    }
+
+    /// Writes the commands that give pixels to the terminal. Only the first one has the `keys`, but each has those
+    /// in `every`. They ask it not to answer.
+    fn send(&mut self, keys: &str, every: &str, pixels: &[u8]) {
         let text = BASE64.encode(pixels);
         let mut start = 0;
         while start < text.len() {
             let end = (start + CHUNK).min(text.len());
             let more = u8::from(end < text.len());
-            self.news.push_str("\x1b_G");
+            let _ = write!(self.news, "\x1b_G{every}");
             if start == 0 {
-                let _ = write!(
-                    self.news,
-                    "a=T,U=1,q=2,f=32,i={id},s={width},v={height},c={cols},r={rows},"
-                );
+                let _ = write!(self.news, "{keys},");
             }
             let _ = write!(self.news, "m={more};{}\x1b\\", &text[start..end]);
             start = end;
@@ -487,7 +508,7 @@ impl Gallery {
     #[cfg(test)]
     pub fn is_waiting(&self) -> bool {
         let mut states = self.tiles.values();
-        states.any(|state| matches!(state, State::Asked { .. }))
+        states.any(|state| matches!(state, State::Asked { .. })) || self.films.are_waiting()
     }
 
     /// Has the terminal forget everything.
@@ -497,6 +518,7 @@ impl Gallery {
             self.forget(name);
         }
         self.tiles.clear();
+        self.forget_films();
         self.take_news()
     }
 }
@@ -522,6 +544,7 @@ mod tests {
         size: (4, 3),
         is_lively: false,
         is_dark: false,
+        film: None,
     };
 
     fn tile(key: u64) -> Tile {

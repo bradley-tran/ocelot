@@ -27,6 +27,7 @@ use crate::charset::Charset;
 use crate::dom::{DRAWN, around, attr, inside, tag};
 use crate::drawing::{Drawings, Memory, scale_in};
 use crate::faults::{self, Group};
+use crate::film::{Recipe, Reel};
 use crate::fixes::Fixes;
 use crate::forms::{self, Control, Entered, Entry};
 use crate::formulas::{self, Drafts, TextWriter};
@@ -444,6 +445,11 @@ impl Document {
     /// The pixels of a part of a picture that the page has shown.
     pub fn develop(&self, tile: Tile) -> Vec<u8> {
         self.negatives.develop(tile, Some(&self.drawings))
+    }
+
+    /// What is needed to work out how a picture moves that the page has shown.
+    pub fn recipe(&self, reel: Reel) -> Option<Recipe> {
+        self.negatives.recipe(reel)
     }
 
     /// Finds the boxes that stay at their place in the window.

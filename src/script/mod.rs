@@ -323,6 +323,11 @@ impl Running {
                 self.shared.outbox.send(&answer);
                 return;
             }
+            ToPage::Film(reel) => {
+                let recipe = self.stage.page.borrow().recipe(reel);
+                self.shared.outbox.crew.film(reel, recipe);
+                return;
+            }
             ToPage::Scroll(row) => {
                 let moved = self.stage.page.borrow_mut().follow(row);
                 if let Some((areas, has_page)) = moved {

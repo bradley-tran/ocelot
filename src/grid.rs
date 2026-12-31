@@ -1006,6 +1006,20 @@ impl Grid {
         washes
     }
 
+    /// Whether nothing lies over a picture of the terminal wherever one can see it.
+    pub fn is_bare(&self, id: Id, print: &Print) -> bool {
+        let range = |start: i64, count: u32| start..start + i64::from(count);
+        let (left, top) = print.corner;
+        let (cols, rows) = self.inside(range(left, print.size.0), range(top, print.size.1));
+        let mut looks = self.rows[rows]
+            .iter()
+            .flat_map(|row| row.runs(cols.clone()));
+        looks.all(|(_, look)| match look.sharp {
+            Some(sharp) if sharp.print == id => look.piece.is_none() && sharp.wash.is_clear(),
+            _ => true,
+        })
+    }
+
     /// Puts black or white over the pictures of the terminal in some cells, as much as a text of this color needs
     /// there. All cells get the same, or it would look like a chessboard.
     pub fn veil(&mut self, cols: Range<i64>, rows: Range<i64>, text: [f32; 4]) {
@@ -1064,6 +1078,28 @@ impl Grid {
                     bg,
                     ..blank.style
                 };
+            });
+        }
+    }
+
+    /// Has the terminal draw a part of a picture in a cell where that is clear until it moves. If there is
+    /// something in the cell, that stays.
+    pub fn reserve(&mut self, (col, row): (i64, i64), print: Id) {
+        let Some(blocks) = self.blocks(col, row) else {
+            return;
+        };
+        let is_even = blocks.iter().all(|it| *it == blocks[0]);
+        if let Some((col, row)) = self.index(col, row).filter(|_| is_even) {
+            let blank = self.blank;
+            let under = Some(blocks[0].map(|part| part.round() as u8));
+            self.row_mut(row).change(col..col + 1, blank, |look| {
+                if look.piece.is_none() && look.sharp.is_none() {
+                    look.sharp = Some(Sharp {
+                        print,
+                        under,
+                        wash: Wash::default(),
+                    });
+                }
             });
         }
     }

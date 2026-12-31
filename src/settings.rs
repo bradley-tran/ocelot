@@ -39,6 +39,8 @@ pub struct Settings {
     pub sharp_pictures: bool,
     /// Whether titles have large letters if the terminal can draw them.
     pub large_titles: bool,
+    /// Whether pictures with several frames move by themselves.
+    pub motion: bool,
     pub keys: Keys,
     pub palette: Palette,
 }
@@ -92,6 +94,7 @@ impl Settings {
             colors: Colors::Terminal,
             sharp_pictures: true,
             large_titles: true,
+            motion: true,
             keys: Keys::default(),
             palette: Palette::default(),
         };
@@ -142,6 +145,9 @@ impl Settings {
                 ("titles", "large") => settings.large_titles = true,
                 ("titles", "small") => settings.large_titles = false,
                 ("titles", _) => return Err(explain("titles can be large or small")),
+                ("motion", "on") => settings.motion = true,
+                ("motion", "off") => settings.motion = false,
+                ("motion", _) => return Err(explain("motion can be on or off")),
                 _ => return Err(explain("there is no such setting")),
             }
             if settings.search_for("x").is_err() || !settings.search.contains("%s") {
@@ -263,6 +269,16 @@ mod tests {
         assert_eq!(are_large("titles = small\ntitles = large"), Ok(true));
         let problem = "titles can be large or small in line 1".to_owned();
         assert_eq!(are_large("titles = 2"), Err(problem));
+    }
+
+    #[test]
+    fn pictures_can_stand_still() {
+        let may_move = |content| Settings::parse(content).map(|it| it.motion);
+        assert_eq!(may_move(""), Ok(true));
+        assert_eq!(may_move("motion = off"), Ok(false));
+        assert_eq!(may_move("motion = off\nmotion = on"), Ok(true));
+        let problem = "motion can be on or off in line 1".to_owned();
+        assert_eq!(may_move("motion = slow"), Err(problem));
     }
 
     #[test]

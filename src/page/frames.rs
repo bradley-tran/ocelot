@@ -30,6 +30,7 @@ use crate::cell_font::char_width;
 use crate::charset;
 use crate::colors;
 use crate::downloads::Offer;
+use crate::film::Reel;
 use crate::forms::{self, Control};
 use crate::grid::{Grid, Piece, Style};
 use crate::live;
@@ -1061,6 +1062,15 @@ impl Page {
         }
     }
 
+    /// The same for all frames of a picture that moves. The answer comes as [`FromPage::Filmed`].
+    pub fn film(&mut self, frame: FrameId, reel: Reel) {
+        match self.part_mut(frame).map(|page| &mut page.source) {
+            Some(Source::Still(still)) => still.film(reel),
+            Some(Source::Live(live)) => live.tell(ToPage::Film(reel)),
+            None => {}
+        }
+    }
+
     /// Whether the user has just used the page in a frame, and how much of what they have done its
     /// scripts have been told of. Nothing if it has none.
     pub fn live_state(&mut self, frame: FrameId) -> Option<(bool, u32)> {
@@ -1151,7 +1161,7 @@ impl Page {
                 let message = live.poll_message(cx);
                 message.map(|message| message.map_or(News::Crashed, News::Message))
             }
-            Source::Still(still) => still.poll_tiles(cx).map(News::Message),
+            Source::Still(still) => still.poll_pictures(cx).map(News::Message),
         }
     }
 

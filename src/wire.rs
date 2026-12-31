@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::Secret;
+use crate::film::{Made, Reel};
 use crate::grid::Rgb;
 use crate::page::Markup;
 use crate::paint::Painting;
@@ -97,6 +98,8 @@ pub enum ToPage {
     Read(bool),
     /// Wants to have the pixels of a part of a picture, as a [`FromPage::Developed`].
     Develop(Tile),
+    /// Wants to have all frames of a picture that moves, as a [`FromPage::Filmed`].
+    Film(Reel),
     /// The user has scrolled, so that this row is the first one on screen.
     Scroll(usize),
     Click(#[serde(with = "crate::dom::id")] NodeId),
@@ -438,8 +441,24 @@ pub enum FromPage {
         #[serde(with = "bytes")]
         pixels: Vec<u8>,
     },
+    /// The frames that the page was asked for.
+    Filmed {
+        reel: Reel,
+        made: Made,
+    },
     /// Something went wrong in a script. Only people who write pages want to know.
     Report(String),
+}
+
+impl FromPage {
+    /// Whether Ocelot can use this. The process of a page could send anything.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::View(view) => view.painting.is_valid(),
+            Self::Filmed { made, .. } => made.is_valid(),
+            _ => true,
+        }
+    }
 }
 
 /// What the page looks like now.
@@ -712,7 +731,7 @@ pub struct Open {
 }
 
 /// Bytes as one piece, because sending them one by one is slow.
-mod bytes {
+pub mod bytes {
     use serde::de::{Deserializer, Visitor};
     use serde::ser::Serializer;
 

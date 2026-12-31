@@ -244,6 +244,7 @@ impl Viewer {
                 FromPage::Developed { tile, pixels } => {
                     self.take_pixels(&page, frame, tile, pixels);
                 }
+                FromPage::Filmed { reel, made } => self.take_film(&page, frame, reel, made),
                 FromPage::Close(window) => self.close_window(id, frame, &window),
                 FromPage::View(_) | FromPage::Ask { .. } | FromPage::Say(_) => {
                     page.borrow_mut().hold(frame, message);

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use super::engine::{Inbox, Outbox};
 use super::worker;
 use crate::crypto::{Answer, Secret};
+use crate::film::{Made, Recipe, Reel};
+use crate::page::guarded;
 use crate::wire::{self, Broadcast, FromPage, MAX_SENT, More, PortMessage, SocketNews, ToPage};
 
 /// The number of the page's own thread. Those of workers are never used again.
@@ -194,6 +196,19 @@ impl Crew {
         if wire::write(&mut *lock(&self.out), message).is_err() {
             self.close();
         }
+    }
+
+    /// Works out how a picture moves and sends that, while the scripts of the page go on.
+    pub fn film(self: &Arc<Self>, reel: Reel, recipe: Option<Recipe>) {
+        let crew = self.clone();
+        let work = move || {
+            let is_wanted = || !crew.is_closed.load(Ordering::Relaxed);
+            let made = recipe.map_or(Ok(Made::Gone), |recipe| guarded(|| recipe.make(is_wanted)));
+            let made = made.unwrap_or(Made::Nothing);
+            crew.send(&FromPage::Filmed { reel, made });
+        };
+        // Without room for another thread, the picture stands still.
+        let _ = thread::Builder::new().spawn(work);
     }
 
     /// Ends all threads.

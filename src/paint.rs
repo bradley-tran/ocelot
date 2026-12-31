@@ -2222,6 +2222,8 @@ impl<'a> Painter<'a> {
         let part = part_of(original.size(), whole, shown);
         let corner = (cols.start, rows.start);
         let cuts = self.grid.cuts(corner);
+        // The terminal cannot cut off anything while a picture moves.
+        let film = original.film(size).filter(|_| cuts.is_empty());
         let (key, negative) = Negative::new(original, part, size, &self.filter, cuts);
         self.negatives.keep(key, negative);
         self.prints.push(Print {
@@ -2230,6 +2232,7 @@ impl<'a> Painter<'a> {
             size,
             is_lively: self.scripted.is_some() && original.is_drawn(),
             is_dark: original.is_dark,
+            film,
         });
         Some(self.prints.len() as Id - 1)
     }
@@ -2245,6 +2248,8 @@ impl<'a> Painter<'a> {
         look: impl Fn((i64, i64)) -> Look,
     ) {
         let place = picture.placement(whole, shown, cells);
+        let moves = |print: Id| self.prints[print as usize].film.is_some();
+        let print = print.map(|print| (print, moves(print)));
         picture.draw(&mut self.grid, &place, &self.filter, print, |col, row| {
             look((col, row))
         });

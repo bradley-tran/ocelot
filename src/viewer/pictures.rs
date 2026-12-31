@@ -1,9 +1,10 @@
 //! Brings the pictures on screen to a terminal that can draw them.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::*;
-use crate::gallery::Hung;
+use crate::film::{Made, Reel};
+use crate::gallery::{Hung, Mover};
 use crate::prints::{TILE, Tile};
 
 impl Viewer {
@@ -18,14 +19,30 @@ impl Viewer {
         };
         let mut hung = Hung::new(cell);
         self.gallery.start_round();
-        let mut wanted = Vec::new();
+        let (mut wanted, mut wanted_films) = (Vec::new(), Vec::new());
         let mut page = page.borrow_mut();
         let mut seen = FxHashSet::default();
         let rows = entry.scroll..entry.scroll + self.rows;
+        let mut films = FxHashMap::default();
         for (col, row, id) in page.painting.grid.sharp_cells(rows) {
             let Some((frame, print)) = page.painting.print(id) else {
                 continue;
             };
+            // As long as a film is not there, one sees its first frame.
+            let film = films.entry(id).or_insert_with(|| {
+                let (part, mover) = page.mover(id, cell)?;
+                let mut is_wanted = false;
+                let (size, drawing) = (print.size, part.drawings);
+                let film = self.gallery.find_film(mover, size, drawing, &mut is_wanted);
+                if is_wanted {
+                    wanted_films.push((frame, mover.reel()));
+                }
+                film
+            });
+            if let Some(number) = *film {
+                hung.add_film(id, number);
+                continue;
+            }
             let Some((col, row)) = print.place(col, row) else {
                 continue;
             };
@@ -59,7 +76,23 @@ impl Viewer {
         for (frame, tile) in wanted {
             page.develop(frame, tile);
         }
+        for (frame, reel) in wanted_films {
+            page.film(frame, reel);
+        }
         hung
+    }
+
+    /// Gives the terminal all frames of a picture that a page has worked out.
+    pub(super) fn take_film(
+        &mut self,
+        page: &Rc<RefCell<Page>>,
+        frame: FrameId,
+        reel: Reel,
+        made: Made,
+    ) {
+        if let Some(part) = page.borrow().part(frame) {
+            self.gallery.take_film((part.id, reel), made, part.drawings);
+        }
     }
 
     /// Gives the terminal the pixels of a picture that a page has worked out.
@@ -73,5 +106,17 @@ impl Viewer {
         if let Some(part) = page.borrow().part(frame) {
             self.gallery.take((part.id, tile), pixels, part.drawings);
         }
+    }
+}
+
+impl Page {
+    /// A picture on the page that can move, and the part of the page that it is in. A picture stands still where
+    /// something lies over it, because the terminal only has a whole one for that.
+    pub(super) fn mover(&self, print: Id, cell: (u16, u16)) -> Option<(&Self, Mover)> {
+        let (frame, found) = self.painting.print(print)?;
+        let part = self.part(frame)?;
+        let mover = Mover::of(part.id, found, cell)?;
+        let is_bare = self.painting.grid.is_bare(print, found);
+        is_bare.then_some((part, mover))
     }
 }

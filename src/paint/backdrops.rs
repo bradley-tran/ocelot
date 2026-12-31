@@ -442,9 +442,8 @@ impl<'a> Painter<'a> {
             Some(ImageData::Raster(image)) => Some(Source::Raster(image.clone())),
             _ => svg.map(|svg| Source::Vector(svg.clone())),
         };
-        // What is around it on the page is what it was made for.
         let original = (source.filter(|_| self.ground.has_prints))
-            .map(|source| Original::new(source, &picture, true));
+            .map(|source| Original::behind(source, &picture));
         for whole in layer.places(place) {
             let shown = whole.intersect(place);
             let drawn = svg.map_or(whole, |svg| area_of(svg, whole));

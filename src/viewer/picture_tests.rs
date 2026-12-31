@@ -2,11 +2,12 @@
 //! pictures.
 
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::sync::mpsc::Receiver;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use flate2::read::ZlibDecoder;
 use image::{ImageFormat, Rgba, RgbaImage};
 use tokio::runtime::Runtime;
 
@@ -23,15 +24,21 @@ pub const NOTHING: [u8; 3] = [1, 2, 3];
 
 /// Knows what Ocelot needs of Kitty, and only that.
 #[derive(Default)]
-struct Kitty {
+pub struct Kitty {
     pictures: HashMap<u32, Shown>,
-    /// The picture that is on its way, and its base64 letters until now.
-    coming: Option<(Shown, String)>,
+    /// What is on its way: the keys of its first command, and its base64 letters until now.
+    coming: Option<(HashMap<String, String>, String)>,
 }
 
 struct Shown {
-    id: u32,
-    pixels: RgbaImage,
+    /// All of its frames, and how long each of them takes. Most only have one.
+    frames: Vec<(RgbaImage, u32)>,
+    /// Whether it has more frames, or will get them soon. Only these are packed.
+    is_film: bool,
+    /// The frame that one sees now.
+    at: usize,
+    /// How often it starts again after it has begun to move, which can be never. Nothing if it stands still.
+    turns: Option<u32>,
     cols: usize,
     rows: usize,
 }
@@ -44,40 +51,132 @@ impl Kitty {
             let keys: HashMap<_, _> = keys
                 .split(',')
                 .map(|it| it.split_once('=').unwrap())
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
                 .collect();
-            let number = |key: &str| keys[key].parse::<u32>().unwrap();
-            if keys.get("a") == Some(&"d") {
-                assert_eq!((keys["d"], keys["q"]), ("I", "2"));
-                assert!(self.pictures.remove(&number("i")).is_some());
+            let action = keys.get("a").map(String::as_str);
+            if let Some("d" | "a") = action {
+                assert!(self.coming.is_none() && text.is_empty() && keys["q"] == "2");
+                match action {
+                    Some("d") => {
+                        assert_eq!(keys["d"], "I");
+                        let id = keys["i"].parse().unwrap();
+                        assert!(self.pictures.remove(&id).is_some());
+                    }
+                    _ => self.control(&keys),
+                }
                 continue;
             }
-            if keys.contains_key("a") {
-                assert!(self.coming.is_none());
-                assert_eq!(
-                    [keys["a"], keys["U"], keys["q"], keys["f"]],
-                    ["T", "1", "2", "32"]
-                );
-                let shown = Shown {
-                    id: number("i"),
-                    pixels: RgbaImage::new(number("s"), number("v")),
-                    cols: number("c") as usize,
-                    rows: number("r") as usize,
-                };
-                self.coming = Some((shown, String::new()));
-            }
+            // Each part of a frame has to say that it is one.
+            let is_frame = action == Some("f");
             assert!(text.len() <= 4096 && text.len().is_multiple_of(4));
-            self.coming.as_mut().unwrap().1.push_str(text);
+            match &mut self.coming {
+                None => self.coming = Some((keys.clone(), text.to_owned())),
+                Some((first, letters)) => {
+                    assert_eq!(first["a"] == "f", is_frame);
+                    assert_eq!(keys.len(), 1 + usize::from(is_frame));
+                    letters.push_str(text);
+                }
+            }
             if keys["m"] == "0" {
-                let (mut shown, text) = self.coming.take().unwrap();
-                let (width, height) = shown.pixels.dimensions();
-                let bytes = BASE64.decode(text).unwrap();
-                shown.pixels = RgbaImage::from_raw(width, height, bytes).unwrap();
-                assert_eq!(shown.pixels.len(), (width * height * 4) as usize);
-                assert!(self.pictures.insert(shown.id, shown).is_none());
+                let (keys, text) = self.coming.take().unwrap();
+                self.take(&keys, &text);
             }
         }
-        let weight: usize = self.pictures.values().map(|it| it.pixels.len()).sum();
-        assert!(weight <= MOST);
+        for (is_film, most) in [(false, MOST), (true, 1 << 20)] {
+            let pictures = self.pictures.values();
+            let pictures = pictures.filter(|it| it.is_film == is_film);
+            // The changes in the frames are smaller, but not counted here.
+            let weight: usize = pictures.map(|it| it.frames[0].0.len()).sum();
+            assert!(weight <= most);
+        }
+    }
+
+    /// Has a picture move or stand still.
+    fn control(&mut self, keys: &HashMap<String, String>) {
+        let number = |key: &str| keys.get(key).map(|it| it.parse::<u32>().unwrap());
+        let shown = self.pictures.get_mut(&number("i").unwrap()).unwrap();
+        if let Some(millis) = number("z") {
+            shown.frames[number("r").unwrap() as usize - 1].1 = millis;
+        }
+        if let Some(frame) = number("c") {
+            shown.at = frame as usize - 1;
+        }
+        match number("s") {
+            Some(1) => shown.turns = None,
+            Some(3) => {
+                assert!(shown.frames.iter().all(|(_, millis)| *millis > 0));
+                shown.turns = Some(match number("v").unwrap() {
+                    0 => panic!("this does nothing"),
+                    1 => u32::MAX,
+                    count => count - 2,
+                });
+            }
+            other => assert_eq!(other, None),
+        }
+    }
+
+    /// Takes the pixels of a new picture or of another frame.
+    fn take(&mut self, keys: &HashMap<String, String>, text: &str) {
+        let number = |key: &str| keys[key].parse::<u32>().unwrap();
+        assert_eq!([&keys["q"], &keys["f"]], ["2", "32"]);
+        let mut bytes = BASE64.decode(text).unwrap();
+        if let Some(packed) = keys.get("o") {
+            assert_eq!(packed, "z");
+            let mut unpacked = Vec::new();
+            ZlibDecoder::new(&bytes[..])
+                .read_to_end(&mut unpacked)
+                .unwrap();
+            bytes = unpacked;
+        }
+        let (id, width, height) = (number("i"), number("s"), number("v"));
+        assert_eq!(bytes.len(), (width * height * 4) as usize);
+        let pixels = RgbaImage::from_raw(width, height, bytes).unwrap();
+        if keys["a"] == "f" {
+            assert_eq!(keys["X"], "1");
+            let shown = self.pictures.get_mut(&id).unwrap();
+            // The rest is as in the frame before.
+            assert_eq!(number("c") as usize, shown.frames.len());
+            let mut frame = shown.frames.last().unwrap().0.clone();
+            for (x, y, color) in pixels.enumerate_pixels() {
+                frame.put_pixel(number("x") + x, number("y") + y, *color);
+            }
+            shown.frames.push((frame, number("z")));
+            return;
+        }
+        assert_eq!([&keys["a"], &keys["U"]], ["T", "1"]);
+        let shown = Shown {
+            frames: vec![(pixels, 0)],
+            is_film: keys.contains_key("o"),
+            at: 0,
+            turns: None,
+            cols: number("c") as usize,
+            rows: number("r") as usize,
+        };
+        assert!(self.pictures.insert(id, shown).is_none());
+    }
+
+    /// Lets all pictures that move go on by a frame.
+    pub fn tick(&mut self) {
+        for shown in self.pictures.values_mut() {
+            let next = (shown.at + 1) % shown.frames.len();
+            shown.at = match &mut shown.turns {
+                None => shown.at,
+                Some(0) if next == 0 => shown.at,
+                Some(turns) => {
+                    *turns -= u32::from(next == 0);
+                    next
+                }
+            };
+        }
+    }
+
+    /// How many pictures have more than one frame, and how long these take in all.
+    pub fn films(&self) -> (usize, u32) {
+        let films = self.pictures.values().filter(|it| it.is_film);
+        let times = films
+            .clone()
+            .flat_map(|it| it.frames.iter().map(|(_, millis)| millis));
+        (films.count(), times.sum())
     }
 
     /// What one sees of a frame. Only cells with pictures count. Letters do not cover anything here, so that one
@@ -190,10 +289,18 @@ impl Kitty {
     ) {
         let shown = &self.pictures[&id];
         assert!(in_row < shown.rows && in_col < shown.cols);
+        let pixels = &shown.frames[shown.at].0;
+        // Those in the picture can be larger than those on screen.
+        let along = |cell: usize, side: usize, place: usize, count: usize, all: u32| {
+            ((cell * side + place) * all as usize / (count * side)) as u32
+        };
         for y in 0..CELL.1 {
             for x in 0..CELL.0 {
-                let place = [in_col * CELL.0 + x, in_row * CELL.1 + y].map(|it| it as u32);
-                let Rgba([r, g, b, alpha]) = *shown.pixels.get_pixel(place[0], place[1]);
+                let place = [
+                    along(in_col, CELL.0, x, shown.cols, pixels.width()),
+                    along(in_row, CELL.1, y, shown.rows, pixels.height()),
+                ];
+                let Rgba([r, g, b, alpha]) = *pixels.get_pixel(place[0], place[1]);
                 let mix = |over: u8, under: u8| {
                     let alpha = f32::from(alpha) / 255.0;
                     (f32::from(over) * alpha + f32::from(under) * (1.0 - alpha)).round() as u8
@@ -253,7 +360,7 @@ impl Behind {
 /// Uses Ocelot in such a terminal.
 pub struct Show {
     pub session: Session,
-    kitty: Kitty,
+    pub kitty: Kitty,
 }
 
 impl Show {
@@ -316,6 +423,11 @@ impl Show {
         });
     }
 
+    /// Tells the terminal something outside of a frame.
+    pub fn see_news(&mut self, news: &str) {
+        self.kitty.hear(news);
+    }
+
     /// What one sees once everything is there.
     pub fn see(&mut self) -> RgbaImage {
         loop {
@@ -344,17 +456,19 @@ pub fn serve_page(body: &str, picture: &RgbaImage) -> Url {
 fn serve_and_tell(body: &str, picture: &RgbaImage) -> (Url, Receiver<String>) {
     let mut png = Cursor::new(Vec::new());
     picture.write_to(&mut png, ImageFormat::Png).unwrap();
-    let png = [
-        b"200 OK\r\nContent-Type: image/png\r\n\r\n",
-        &png.into_inner()[..],
-    ]
-    .concat();
+    serve_file(body, "png", &png.into_inner())
+}
+
+/// The same with a file in a format that has this name.
+pub fn serve_file(body: &str, format: &str, file: &[u8]) -> (Url, Receiver<String>) {
+    let start = format!("200 OK\r\nContent-Type: image/{format}\r\n\r\n");
+    let file = [start.as_bytes(), file].concat();
     let html = format!(
         "200 OK\r\nContent-Type: text/html\r\n\r\n<!doctype html>\
          <style>* {{ margin: 0 }} img, canvas, iframe {{ display: block; border: 0 }}</style>{body}"
     );
     let answer = move |request: &str| match request.contains("/picture") {
-        true => png.clone(),
+        true => file.clone(),
         false => html.clone().into_bytes(),
     };
     serve_with(answer)

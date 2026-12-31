@@ -54,6 +54,7 @@ mod language;
 /// Integration of taffy and the DOM.
 mod layout;
 mod media;
+mod moving;
 mod mutator;
 mod page_styles;
 mod query_selector;

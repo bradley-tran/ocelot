@@ -27,6 +27,8 @@ What is different from the original:
   the same `z-index` in the same part of the page, so the background of a search form hid the buttons beside it.
 - `ImageHandler::parse` in `src/net.rs` turns photos the way that the camera has noted. The original
   showed many photos from phones sideways.
+- `src/moving.rs` finds out whether a picture file has several frames, and `RasterImageData` then keeps that file. The
+  original only knows the first frame, so Ocelot could not play the others.
 - `overflow_to_pass_on` in `src/resolve.rs` leaves out what a box cuts off when it works out how large the
   boxes around it are. In the original, pages with a code editor were hundreds of thousands of rows long.
 - `resolve_transforms` in `src/resolve.rs` leaves out boxes that stay at one place of the window when it works out how

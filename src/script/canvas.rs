@@ -1020,6 +1020,7 @@ fn picture_of(image: &ImageData) -> Option<Pixmap> {
             width,
             height,
             data,
+            ..
         }) => multiplied(data.as_ref(), *width, *height),
         ImageData::Svg(svg) => vector_picture(svg),
         ImageData::None => None,

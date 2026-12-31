@@ -1875,9 +1875,12 @@ impl BaseDocument {
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
                 self.note_scoped_import();
             }
-            Resource::Image(_kind, width, height, image_data) => {
+            Resource::Image(_kind, width, height, image_data, moving) => {
                 // Create the ImageData and cache it
-                let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
+                let image = ImageData::Raster(RasterImageData {
+                    moving,
+                    ..RasterImageData::new(width, height, image_data)
+                });
                 self.apply_loaded_image(&res.request_url, res.request_id, image);
             }
             #[cfg(feature = "svg")]

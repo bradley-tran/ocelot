@@ -71,6 +71,22 @@ impl<T: 'static> Workshop<T> {
     }
 }
 
+/// Has something done on a thread of its own, because it takes long and needs nothing else. The job can find out
+/// whether somebody still waits for the answer.
+pub fn aside<R: Send + 'static>(
+    job: impl FnOnce(&dyn Fn() -> bool) -> R + Send + 'static,
+) -> Answer<R> {
+    let (sender, answer) = oneshot::channel();
+    let work = move || {
+        if let Ok(result) = guarded(|| job(&|| !sender.is_closed())) {
+            let _ = sender.send(result);
+        }
+    };
+    // Without room for another thread, this looks like a job that has crashed.
+    let _ = thread::Builder::new().spawn(work);
+    Answer(answer)
+}
+
 /// What comes of a job, unless that crashes.
 pub struct Answer<R>(oneshot::Receiver<R>);
 
@@ -144,6 +160,25 @@ mod tests {
         assert!(wait_for(&mut answer, Some(Duration::from_millis(5))).is_none());
         drop(guard);
         assert_eq!(answer.wait(), Ok(vec![1, 2]));
+    }
+
+    #[test]
+    fn other_threads_learn_that_nobody_waits() {
+        let answer = aside(|is_wanted| is_wanted());
+        assert_eq!(answer.wait(), Ok(true));
+        let (sender, end) = mpsc::channel();
+        drop(aside(move |is_wanted| {
+            while is_wanted() {
+                thread::yield_now();
+            }
+            sender.send(()).unwrap();
+        }));
+        assert_eq!(end.recv_timeout(Duration::from_secs(8)), Ok(()));
+        assert!(
+            aside(|_| -> i32 { panic!("expected by this test") })
+                .wait()
+                .is_err()
+        );
     }
 
     #[test]

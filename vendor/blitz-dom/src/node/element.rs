@@ -8,6 +8,7 @@ use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
+use crate::moving::MovingFile;
 use crate::stylo::PresentationalHints;
 use crate::stylo::author_parser_context;
 use style::Atom;
@@ -993,6 +994,8 @@ pub struct RasterImageData {
     pub height: u32,
     /// The raw image data in RGBA8 format
     pub data: Blob<u8>,
+    /// Ocelot: the file that it is from, if that has more frames than this one
+    pub moving: Option<MovingFile>,
 }
 impl RasterImageData {
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
@@ -1000,6 +1003,7 @@ impl RasterImageData {
             width,
             height,
             data: Blob::new(data),
+            moving: None,
         }
     }
 }

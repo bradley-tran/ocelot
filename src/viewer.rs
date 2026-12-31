@@ -426,6 +426,8 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     if terminal.draws_pictures() && !wants_blocks {
         viewer.gallery.open();
     }
+    let wants_rest = settings.as_ref().is_ok_and(|settings| !settings.motion);
+    viewer.gallery.let_move(!wants_rest);
     let wants_small = settings
         .as_ref()
         .is_ok_and(|settings| !settings.large_titles);
@@ -2040,6 +2042,7 @@ impl Viewer {
             }
             FromPage::Post(post) => self.deliver(self.tab.id, frame, post),
             FromPage::Developed { tile, pixels } => self.take_pixels(&page, frame, tile, pixels),
+            FromPage::Filmed { reel, made } => self.take_film(&page, frame, reel, made),
             FromPage::Close(window) => self.close_window(self.tab.id, frame, &window),
             FromPage::Go(steps) => {
                 let target = self.tab.current.checked_add_signed(steps as isize);
@@ -3250,6 +3253,8 @@ mod videos;
 mod article_tests;
 #[cfg(test)]
 mod behind_tests;
+#[cfg(test)]
+mod film_tests;
 #[cfg(test)]
 mod frame_tests;
 #[cfg(test)]

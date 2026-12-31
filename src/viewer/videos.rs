@@ -1,23 +1,40 @@
-//! Lets the user play the videos and sounds of a page in another program.
+//! Lets the user play the videos and sounds of a page in another program, and stop the pictures that move.
 
 use super::*;
+use crate::gallery::Mover;
 use crate::media::{is_media_file, is_media_link};
 use crate::player::Video;
 
+/// Something on screen that the user can play.
+#[derive(Clone)]
+pub(super) enum Playable {
+    Video(Video),
+    /// The terminal plays this one as a part of the page.
+    Picture(Mover),
+}
+
 impl Viewer {
     /// Plays what is on screen, or asks which one if there are several. If there is nothing, this is about
-    /// the rest of the page.
+    /// the rest of the page. Pictures all move or stand still together, unless there is a video too.
     pub(super) fn play_here(&mut self) {
-        let Some(entry) = self.tab.history.get(self.tab.current) else {
-            return;
-        };
-        let found = self.playable(entry.scroll..entry.scroll + self.rows);
+        let mut found = self.playable();
+        let movers = found.iter().filter_map(|(_, it)| match it {
+            Playable::Picture(mover) => Some(*mover),
+            Playable::Video(_) => None,
+        });
+        let movers: Vec<_> = movers.collect();
+        if !movers.is_empty() && movers.len() == found.len() {
+            return self.move_or_stop(&movers);
+        }
         if found.len() > 1 {
             let spots: Vec<_> = found.iter().map(|(spot, _)| *spot).collect();
             self.mode = Mode::Hints(Hints::new(Hint::Video, &spots, self.cols));
             return;
         }
-        let video = found.into_iter().next().map(|(_, video)| video);
+        let video = match found.pop() {
+            Some((_, Playable::Video(video))) => Some(video),
+            _ => None,
+        };
         match video.map_or_else(|| self.playable_elsewhere(), Ok) {
             Ok(video) => self.play(&video),
             Err(message) => self.message = Some(message.into()),
@@ -26,17 +43,39 @@ impl Viewer {
 
     /// Plays the one with a label from [`Self::play_here`]. The page has not changed since then.
     pub(super) fn play_label(&mut self, spot: Spot) {
-        if let Some(video) = self.playable_at(spot) {
-            self.play(&video);
+        match self.playable_at(spot) {
+            Some(Playable::Video(video)) => self.play(&video),
+            Some(Playable::Picture(mover)) => self.move_or_stop(&[mover]),
+            None => {}
         }
     }
 
     /// What there is to play at a label.
-    pub(super) fn playable_at(&self, spot: Spot) -> Option<Video> {
-        let scroll = self.tab.history[self.tab.current].scroll;
-        let found = self.playable(scroll..scroll + self.rows).into_iter();
-        let mut found = found.filter(|(other, _)| *other == spot);
-        found.next().map(|(_, video)| video)
+    pub(super) fn playable_at(&self, spot: Spot) -> Option<Playable> {
+        let mut found = self.playable().into_iter();
+        found.find(|(other, _)| *other == spot).map(|(_, it)| it)
+    }
+
+    /// Whether a picture moves now.
+    pub(super) fn is_moving(&self, mover: Mover) -> bool {
+        self.gallery.is_moving(mover) == Some(true)
+    }
+
+    /// Stops these pictures if any of them moves, or else has all of them move.
+    fn move_or_stop(&mut self, movers: &[Mover]) {
+        let may_move = !movers.iter().any(|mover| self.is_moving(*mover));
+        for mover in movers {
+            self.gallery.set_moving(*mover, may_move);
+        }
+        let press = self.keys.press(Command::Play);
+        self.message = Some(match (may_move, movers.len()) {
+            (true, 1) => "The picture moves".into(),
+            (true, count) => format!("{count} pictures move"),
+            (false, 1) => format!("The picture stands still. {press} to have it move"),
+            (false, count) => {
+                format!("{count} pictures stand still. {press} to have them move")
+            }
+        });
     }
 
     pub(super) fn play_source(&mut self, frame: FrameId, source: &str) {
@@ -55,8 +94,47 @@ impl Viewer {
         });
     }
 
+    /// Everything on screen that the user can play, in reading order. The numbers of the places only say which one
+    /// it is.
+    fn playable(&self) -> Vec<(Spot, Playable)> {
+        let Some(entry) = self.tab.history.get(self.tab.current) else {
+            return Vec::new();
+        };
+        let rows = entry.scroll..entry.scroll + self.rows;
+        let videos = self.videos(rows.clone()).into_iter();
+        let videos = videos.map(|(spot, video)| (spot, Playable::Video(video)));
+        let movers = self.movers(rows).into_iter();
+        let movers = movers.map(|(spot, mover)| (spot, Playable::Picture(mover)));
+        let mut found: Vec<_> = videos.chain(movers).collect();
+        found.sort_by_key(|(spot, _)| (spot.row, spot.col));
+        for (index, (spot, _)) in found.iter_mut().enumerate() {
+            spot.id = index as Id;
+        }
+        found
+    }
+
+    /// The pictures in some rows that can move, each with the first of its cells there. The same file is only there
+    /// once.
+    fn movers(&self, rows: Range<usize>) -> Vec<(Spot, Mover)> {
+        let (Some(page), Some(cell)) = (self.page(), self.gallery.cell()) else {
+            return Vec::new();
+        };
+        let page = page.borrow();
+        let (mut seen, mut files) = (HashSet::new(), HashSet::new());
+        let cells = page.painting.grid.sharp_cells(rows);
+        let first = cells.filter(|(_, _, id)| seen.insert(*id));
+        let movers = first.filter_map(|(col, row, id)| {
+            let (_, mover) = page.mover(id, cell)?;
+            self.gallery.is_moving(mover)?;
+            Some((Spot { id, col, row }, mover))
+        });
+        movers
+            .filter(|(_, mover)| files.insert(mover.file()))
+            .collect()
+    }
+
     /// Everything in some rows that has an address to play, in reading order.
-    fn playable(&self, rows: Range<usize>) -> Vec<(Spot, Video)> {
+    fn videos(&self, rows: Range<usize>) -> Vec<(Spot, Video)> {
         let Some(page) = self.page() else {
             return Vec::new();
         };
@@ -85,9 +163,6 @@ impl Viewer {
         // Many players have a link to the same file.
         let mut seen = HashSet::new();
         found.retain(|(_, video)| seen.insert(video.url.clone()));
-        for (index, (spot, _)) in found.iter_mut().enumerate() {
-            spot.id = index as Id;
-        }
         found
     }
 
@@ -112,7 +187,7 @@ impl Viewer {
             let has_players =
                 players.any(|(_, media)| media.area.is_some() && media.source.is_some());
             let mut all = self
-                .playable(0..page.painting.grid.height())
+                .videos(0..page.painting.grid.height())
                 .into_iter()
                 .map(|(_, video)| video);
             match (all.next(), all.next()) {

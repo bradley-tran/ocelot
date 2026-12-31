@@ -26,7 +26,7 @@ cargo run -- news.ycombinator.com
 | `f` | Label the links, fields and buttons on screen, then type a label to pick one | `pick` |
 | `Tab` | Type in the next text field, or with `Shift` in the one before | `next field`, `previous field` |
 | `i` | Label the images on screen, then type a label to open one in another program | `image` |
-| `v` | Play the video or sound on screen in `mpv`. If there are several, type a label | `play` |
+| `v` | Play the video or sound on screen in `mpv`, or stop the pictures that move. If there are several, type a label | `play` |
 | `c` | Copy the address of the page | `copy address` |
 | `C` | Label the links and videos, then type a label to copy the address of one | `copy link` |
 | `V` | [Select text](#selecting-text) to copy it | `select` |
@@ -265,6 +265,9 @@ pictures = blocks
 
 # Gives titles the size of all other text.
 titles = small
+
+# Has GIFs and other pictures that move stand still until you press v.
+motion = off
 
 # Everything goes through this proxy.
 proxy = socks5h://127.0.0.1:9050
@@ -615,7 +618,7 @@ Very long pages, such as a whole book, take a few seconds to lay out again when 
 terminal gets another size, or when you press `a`. You can go on reading and searching in the meantime, and see
 the page as it was until then.
 
-Nothing moves on a page. An animation that ends is shown the way it ends, so text that would fade in is there
+Only pictures such as GIFs move on a page, and only in Kitty. An animation that ends is shown the way it ends, so text that would fade in is there
 from the start, and scripts that wait for the end go on at once. The same goes for changes that a page wants
 to be gradual, such as a dialog that fades out before it is closed. An animation that never ends, such as a
 ticker, stays at its start. Ocelot also tells pages that you prefer less motion, and many then leave such effects out.
@@ -660,6 +663,15 @@ moment later. The lines of a chart are faint behind its words, because these are
 A picture still consists of blocks where one can see another picture through it, and at the edges of masks. What scripts
 draw consists of blocks as long as it moves. If you like blocks better, write `pictures = blocks` into the
 [settings](#settings).
+
+GIFs move in Kitty, and so do WebP and PNG files with several frames. Ocelot works out the frames once a picture has been
+on screen for a moment, and Kitty then plays them by itself. Press `v` to stop all that are on screen, and again to have
+them go on. If there are videos too, each of them gets a label. A picture that is over starts again. If you want pictures
+to stand still until you press `v`, write `motion = off` into the settings.
+
+A picture stands still if the page has a text or a color over it, cuts off its corners, or has it in the background. The
+same goes for one with more than 500 frames, with more than 64 MB of pixels that change, or with more than 256 columns or
+rows. In other terminals, all of them stand still.
 
 In other terminals, images are drawn with block characters, six blocks to a cell, so they work without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws

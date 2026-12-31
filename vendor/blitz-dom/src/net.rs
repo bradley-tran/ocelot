@@ -26,6 +26,7 @@ use parley::FontContext;
 use url::Url;
 
 use crate::text::FaceDescriptors;
+pub use crate::moving::MovingFile;
 pub use crate::text::FontFaceOverrides;
 use crate::{document::DocumentEvent, util::ImageType};
 
@@ -47,7 +48,7 @@ pub(crate) fn stylesheet_request(mut request: Request) -> Request {
 
 #[derive(Clone, Debug)]
 pub enum Resource {
-    Image(ImageType, u32, u32, Arc<Vec<u8>>),
+    Image(ImageType, u32, u32, Arc<Vec<u8>>, Option<MovingFile>),
     #[cfg(feature = "svg")]
     Svg(ImageType, crate::node::SvgImageData),
     Css(DocumentStyleSheet),
@@ -617,6 +618,7 @@ impl ImageHandler {
                     width,
                     height,
                     Arc::new(raw_rgba8_data),
+                    MovingFile::of(&bytes),
                 ));
             }
             Err(e) => e.to_string(),

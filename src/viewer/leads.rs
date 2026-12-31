@@ -1,6 +1,7 @@
 //! Says in the status bar where a link leads before the user opens it. It is about what the mouse is on, or
 //! the label that the user has gone to.
 
+use super::videos::Playable;
 use super::*;
 use crate::screen::shorten;
 
@@ -116,7 +117,10 @@ impl Viewer {
         };
         let verb = match hints.kind {
             Hint::Copy => "copy",
-            Hint::Video => "play",
+            Hint::Video => match self.playable_at(spot) {
+                Some(Playable::Picture(mover)) if self.is_moving(mover) => "stop",
+                _ => "play",
+            },
             Hint::Action | Hint::Tab | Hint::Image => "open",
         };
         let lead = self.lead(hints.kind, spot);
@@ -196,10 +200,13 @@ impl Viewer {
                 let url = part.resolve_image(source).ok()?;
                 Some(format!("→ {}", destination(&url, None)?))
             }
-            Hint::Video => {
-                let url = self.playable_at(spot)?.url;
-                Some(format!("▶ {}", destination(&url, None)?))
-            }
+            Hint::Video => match self.playable_at(spot)? {
+                Playable::Video(video) => Some(format!("▶ {}", destination(&video.url, None)?)),
+                Playable::Picture(mover) => Some(match self.is_moving(mover) {
+                    true => "A picture that moves".into(),
+                    false => "A picture that can move".into(),
+                }),
+            },
         }
     }
 

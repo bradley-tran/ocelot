@@ -206,6 +206,23 @@ impl<'a> Picture<'a> {
         colors
     }
 
+    /// Which of the pixels that [`Self::pixels`] can give depend on some columns and rows of the picture. All of
+    /// them together have the size `whole`.
+    pub fn touched(
+        &self,
+        part: Rect,
+        whole: (u32, u32),
+        (cols, rows): &(Range<usize>, Range<usize>),
+    ) -> (Range<u32>, Range<u32>) {
+        let along = |start: f64, length: f64, count: u32, limit: usize, old: &Range<usize>| {
+            Spread::new(start, length / f64::from(count), &(0..count), limit).touched(old)
+        };
+        (
+            along(part.x0, part.width(), whole.0, self.width, cols),
+            along(part.y0, part.height(), whole.1, self.height, rows),
+        )
+    }
+
     /// How much memory it needs of its own, in bytes.
     pub fn weight(&self) -> usize {
         match &self.rgba {
@@ -371,15 +388,16 @@ impl<'a> Picture<'a> {
     }
 
     /// Draws the picture over what is in the grid. `look` tells what each cell is for. If it is on the list of
-    /// those that the terminal can draw itself, `print` is its place there.
+    /// those that the terminal can draw itself, `print` is its place there, and whether it can move.
     pub fn draw(
         &self,
         grid: &mut Grid,
         place: &Placement,
         filter: &Filter,
-        print: Option<Id>,
+        print: Option<(Id, bool)>,
         look: impl Fn(i64, i64) -> Look,
     ) {
+        let moves = print.is_some_and(|(_, moves)| moves);
         // Rows outside the grid cost nothing, however tall the picture is.
         let rows = place.rows.start.max(0)..place.rows.end.min(grid.height() as i64);
         let blocks_at = self.blocks_in(place, rows.clone());
@@ -392,6 +410,9 @@ impl<'a> Picture<'a> {
                 let blocks = filter.blocks(blocks_at(col, row));
                 // Pages put clear pictures over text to make a link of it.
                 if blocks.iter().all(|[.., alpha]| *alpha < LEAST_ALPHA) {
+                    if let Some((print, true)) = print {
+                        grid.reserve((col, row), print);
+                    }
                     continue;
                 }
                 let mut hides = false;
@@ -412,9 +433,10 @@ impl<'a> Picture<'a> {
                 // The terminal can only have a single color behind it.
                 let can_be_sharp = is_opaque || under.iter().all(|it| *it == under[0]);
                 let blocks = over(&blocks, &under);
-                let sharp = print.filter(|_| can_be_sharp).map(|print| Sharp {
+                let sharp = print.filter(|_| can_be_sharp).map(|(print, _)| Sharp {
                     print,
-                    under: (!is_opaque).then(|| under[0].map(|part| part.round() as u8)),
+                    // Later frames can be clear where this one is not.
+                    under: (!is_opaque || moves).then(|| under[0].map(|part| part.round() as u8)),
                     wash: match look {
                         Look::Behind => {
                             let [r, g, b] = main_color(&blocks).map(|part| f32::from(part) / 255.0);
@@ -478,7 +500,12 @@ impl Spread {
             } else {
                 weights[0] = 1.0;
             }
-            (first, weights)
+            // The outermost ones often do not count at all.
+            let skipped = weights.iter().take_while(|weight| **weight == 0.0).count();
+            weights.drain(..skipped);
+            let used = weights.iter().rposition(|weight| *weight > 0.0);
+            weights.truncate(used.map_or(1, |last| last + 1));
+            (first + skipped, weights)
         });
         Self(spread.collect())
     }
@@ -488,6 +515,14 @@ impl Spread {
         let start = self.0.iter().map(|(first, _)| *first).min();
         let end = self.0.iter().map(|(first, weights)| first + weights.len());
         start.unwrap_or(0)..end.max().unwrap_or(0)
+    }
+
+    /// The new pixels that any of these old ones count for.
+    fn touched(&self, old: &Range<usize>) -> Range<u32> {
+        let starts = |(first, _): &(usize, Vec<f32>)| *first < old.end;
+        let ends = |(first, weights): &(usize, Vec<f32>)| first + weights.len() <= old.start;
+        let end = self.0.partition_point(starts);
+        (self.0.partition_point(ends).min(end)) as u32..end as u32
     }
 }
 

@@ -887,6 +887,7 @@ fn offer(viewer: &mut Viewer, name: &str) {
         kind: "application/pdf".into(),
         charset: None,
         problem: None,
+        demand: None,
         is_local: false,
         disposition: String::new(),
         refresh: None,

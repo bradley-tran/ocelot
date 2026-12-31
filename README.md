@@ -410,6 +410,20 @@ to load them again.
 Some sites lead you to another page because their scripts are off. The status bar says so, and `s` then
 opens the page that you wanted, with scripts.
 
+### Names and passwords
+
+Some servers ask for a name and a password with HTTP itself, and not on a page. Many routers and test servers do. Ocelot
+asks you for both in the status bar, which names the server and says if others could read what you type, because the
+connection is not encrypted. `Esc` shows what the server has for everyone else.
+
+- Your login goes to this server only, and only for pages that you open there and what they load from the same server.
+  Another port of the same computer is another server. Pictures and scripts never make Ocelot ask.
+- Ocelot forgets it when you quit, and never writes it to a file.
+- An address can have a login in it, such as `https://name:password@example.com`. Ocelot takes it out before it shows or
+  remembers the address.
+- If a form makes the server ask, Ocelot does not send it again by itself. Go back and send it once more.
+- Servers that only take other kinds of logins, such as `Digest`, do not work.
+
 ### Logins in another tab
 
 Many sites let you log in with an account that you have elsewhere. The page for that opens in a new tab. When

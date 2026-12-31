@@ -33,6 +33,7 @@ use crate::grid::{Id, Spot};
 use crate::icons;
 use crate::keys::{Command, Keys};
 use crate::labels::{self, Label};
+use crate::logins::is_private;
 use crate::net::lock;
 use crate::page::frames::{Element, FrameId, FramePlace, Goal, News};
 use crate::page::{Allow, Caller, Loader, Manner, Page, PictureFile, Visit};
@@ -253,6 +254,14 @@ enum Mode {
         /// Nothing if it can only be yes or no.
         reply: Option<Prompt>,
     },
+    /// Logging in to the server of the current page.
+    Login {
+        /// Nothing while this is what the user is typing. After that comes the password.
+        name: Option<String>,
+        prompt: Prompt,
+        /// Whether the server did not accept what they have typed before.
+        is_again: bool,
+    },
     /// Answering something that Ocelot wants to know.
     Confirm(Confirm),
 }
@@ -309,6 +318,8 @@ struct MenuArea {
 struct PromptLine<'a> {
     label: String,
     prompt: &'a Prompt,
+    /// Whether nobody should see what it is.
+    is_masked: bool,
     /// How many cells there are for it.
     space: usize,
     help: String,
@@ -747,6 +758,7 @@ impl Viewer {
             | Mode::Find { prompt, .. }
             | Mode::Bookmarks { filter: prompt, .. }
             | Mode::Edit { prompt, .. }
+            | Mode::Login { prompt, .. }
             | Mode::Question {
                 reply: Some(prompt),
                 ..
@@ -781,6 +793,11 @@ impl Viewer {
             Mode::Files(frame, picker) => self.file_key(key, frame, picker),
             Mode::Bookmarks { filter, picked } => self.bookmark_key(key, filter, picked),
             Mode::Question { frame, text, reply } => self.question_key(key, frame, text, reply),
+            Mode::Login {
+                name,
+                prompt,
+                is_again,
+            } => self.login_key(key, name, prompt, is_again),
             Mode::Confirm(what) => return self.confirm_key(key, what),
         }
         Flow::Continue
@@ -1708,7 +1725,8 @@ impl Viewer {
     }
 
     /// Goes to an address here or in a new tab.
-    fn open_in(&mut self, url: Url, in_tab: bool) {
+    fn open_in(&mut self, mut url: Url, in_tab: bool) {
+        self.loader.logins().take_from(&mut url, true);
         if in_tab {
             self.open_tab(Request::get(url), true, None);
         } else {
@@ -1805,7 +1823,9 @@ impl Viewer {
     }
 
     /// Loads a page for a tab.
-    fn loading(&self, tab: &Tab, request: Request, target: Target, reuse: Reuse) -> Loading {
+    fn loading(&self, tab: &Tab, mut request: Request, target: Target, reuse: Reuse) -> Loading {
+        // Nobody should see a password on the screen.
+        self.loader.logins().take_from(&mut request.url, false);
         let (manner, caller) = (self.manner(reuse), self.caller_of(tab));
         let loader = self.loader.in_tab(&tab.session);
         Loading {
@@ -2165,6 +2185,17 @@ impl Viewer {
             offer.look_for_start(&self.shelf);
             self.mode = Mode::Confirm(Confirm::Save(offer));
         }
+        if let Mode::Normal = self.mode
+            && self.tab.loading.is_none()
+            && let Some(wish) = self.page().and_then(|page| page.borrow_mut().login.take())
+        {
+            self.message = None;
+            self.mode = Mode::Login {
+                name: None,
+                is_again: wish.refused.is_some(),
+                prompt: Prompt::new(wish.refused.unwrap_or_default()),
+            };
+        }
         // These have time, so the user can read everything else first.
         if let Mode::Normal = self.mode
             && self.message.is_none()
@@ -2210,6 +2241,68 @@ impl Viewer {
             }
         }
         Flow::Continue
+    }
+
+    fn login_key(
+        &mut self,
+        key: KeyEvent,
+        name: Option<String>,
+        mut prompt: Prompt,
+        is_again: bool,
+    ) {
+        let name = match (key.code, name) {
+            (KeyCode::Esc, _) => {
+                let problem = self.page().and_then(|page| page.borrow().problem.clone());
+                return self.message = problem;
+            }
+            // The server could not tell where the name ends.
+            (KeyCode::Enter, None) if prompt.text().contains(':') => {
+                self.message = Some("Names cannot have a colon here".into());
+                None
+            }
+            (KeyCode::Enter, None) => {
+                let name = std::mem::take(&mut prompt);
+                Some(name.text().to_owned())
+            }
+            (KeyCode::Enter, Some(name)) => {
+                if let Some(entry) = self.tab.history.get(self.tab.current) {
+                    let logins = self.loader.logins();
+                    logins.set(&entry.url, &name, prompt.text());
+                    self.reload(Reuse::Allowed);
+                }
+                return;
+            }
+            (_, name) => {
+                prompt.key(key);
+                name
+            }
+        };
+        self.mode = Mode::Login {
+            name,
+            prompt,
+            is_again,
+        };
+    }
+
+    /// Whom the user is about to tell something, and what they should know before that.
+    fn login_text(&self, wants_password: bool, is_again: bool) -> (String, &'static str) {
+        let entry = self.tab.history.get(self.tab.current);
+        let url = entry.map(|entry| &entry.url);
+        let host = url.map_or("", |url| &url[Position::BeforeHost..Position::AfterPort]);
+        // The end says whose server it is.
+        let most = (self.cols / 2).max(20);
+        let host = match host.len().checked_sub(most) {
+            Some(start) if start > 0 => format!("…{}", &host[host.ceil_char_boundary(start)..]),
+            _ => host.to_owned(),
+        };
+        let what = if wants_password { "Password" } else { "Name" };
+        let help = match (url.is_some_and(is_private), is_again) {
+            (true, false) => "Enter to log in, Esc: cancel ",
+            (true, true) => "The server did not accept that ",
+            (false, false) => "Not encrypted, so others can read it ",
+            (false, true) => "Not accepted. Not encrypted, so others can read it ",
+        };
+        (format!(" {what} for {host}: "), help)
     }
 
     /// How much of what pages send is on its way, in percent. Nothing if they are not sending.
@@ -2859,7 +2952,10 @@ impl Viewer {
             out.push_str("\x1b[0m");
             return None;
         };
-        let view = line.prompt.view(line.space, 1);
+        let view = match line.is_masked {
+            true => line.prompt.masked().view(line.space, 1),
+            false => line.prompt.view(line.space, 1),
+        };
         let start = width(&line.label);
         out.push_str(&fit(&line.label, start.min(self.cols)));
         out.push_str(&fit(&view.lines[0], line.space));
@@ -2911,6 +3007,14 @@ impl Viewer {
                 let question = fit(&format!(" {text} "), (width(text) + 2).min(self.cols / 2));
                 (question, prompt, "")
             }
+            Mode::Login {
+                name,
+                prompt,
+                is_again,
+            } => {
+                let (label, help) = self.login_text(name.is_some(), *is_again);
+                (label, prompt, help)
+            }
             Mode::Choose(menu) => {
                 let help = if self.takes_several(menu.select) {
                     "Type to search, Enter to add or remove, Esc: done "
@@ -2946,6 +3050,7 @@ impl Viewer {
             help: help.into(),
             label,
             prompt,
+            is_masked: matches!(self.mode, Mode::Login { name: Some(_), .. }),
         })
     }
 
@@ -3143,6 +3248,8 @@ mod frame_tests;
 mod layout_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod login_tests;
 #[cfg(test)]
 mod peer_tests;
 #[cfg(test)]

@@ -12,8 +12,8 @@ use data_url::DataUrl;
 use encoding_rs::WINDOWS_1252;
 use reqwest::cookie::CookieStore as _;
 use reqwest::header::{
-    CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER,
-    REFRESH, SET_COOKIE,
+    AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION,
+    ORIGIN, REFERER, REFRESH, SET_COOKIE,
 };
 use reqwest::{Method, StatusCode, Version, redirect};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -23,6 +23,7 @@ use crate::charset::{self, Charset};
 use crate::downloads::parts::{self, Edition};
 use crate::files;
 use crate::forms::referer;
+use crate::logins::{Demand, Logins, remove_login};
 use crate::policy::Ties;
 use crate::reach::{Internet, OwnNetwork, is_local, is_local_ip};
 use crate::storage::site_name;
@@ -64,6 +65,7 @@ pub struct Client {
     /// connection that stays open.
     lasting: OnceLock<Connections>,
     jar: Jar,
+    pub logins: Logins,
     hosts: Mutex<HashMap<String, Host>>,
     pub line: Arc<Line>,
     pub uploads: Arc<Uploads>,
@@ -103,6 +105,8 @@ pub struct Response {
     pub charset: Option<Charset>,
     /// The status if the server reported a problem. The body then explains it.
     pub problem: Option<StatusCode>,
+    /// Set if the user has to log in first.
+    pub demand: Option<Demand>,
     /// Whether it comes from the user's own computer or network.
     pub is_local: bool,
     /// What the server says about saving it, such as `attachment; filename=a.pdf`.
@@ -132,6 +136,7 @@ impl Response {
             charset: charset::of_type(kind),
             is_local: comes_from_near(&response),
             problem: (!status.is_success()).then_some(status),
+            demand: None,
             disposition: disposition.map(any_text).unwrap_or_default(),
             refresh: refresh.map(any_text),
             ties: ties.map_or(Ties::Any, |ties| Ties::parse(&any_text(ties))),
@@ -228,6 +233,7 @@ impl Client {
             raw: OnceLock::new(),
             lasting: OnceLock::new(),
             jar,
+            logins: Logins::default(),
             hosts: Mutex::default(),
             line: Arc::default(),
             uploads: Arc::default(),
@@ -244,6 +250,7 @@ impl Client {
             kind: essence(kind),
             charset: charset::of_type(kind),
             problem: None,
+            demand: None,
             is_local: true,
             disposition: String::new(),
             refresh: None,
@@ -305,6 +312,10 @@ impl Client {
             if let Some(cookies) = self.jar.cookies(&url) {
                 request.headers_mut().insert(COOKIE, cookies);
             }
+            let login = self.logins.header(&url);
+            if let Some(login) = &login {
+                request.headers_mut().insert(AUTHORIZATION, login.clone());
+            }
             let sending = body
                 .clone()
                 .map(|body| self.uploads.body(body, Sent::default()));
@@ -335,7 +346,16 @@ impl Client {
                 url = target;
                 continue;
             }
-            return Ok(Response::new(url, response));
+            let demand = if status == StatusCode::UNAUTHORIZED {
+                let headers = response.headers();
+                self.logins.refuse(&url, login.as_ref(), headers)
+            } else {
+                None
+            };
+            return Ok(Response {
+                demand,
+                ..Response::new(url, response)
+            });
         }
         Err("the server sends the request in circles".into())
     }
@@ -509,7 +529,9 @@ pub fn redirect_target(
         return Ok(None);
     };
     let target = String::from_utf8_lossy(target.as_bytes());
-    let target = from.join(&target).map_err(|error| error.to_string())?;
+    let mut target = from.join(&target).map_err(|error| error.to_string())?;
+    // Only the user can log in somewhere.
+    remove_login(&mut target);
     if !matches!(target.scheme(), "http" | "https") {
         return Err("the server sends the request to something that is not a server".into());
     }

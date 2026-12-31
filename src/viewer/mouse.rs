@@ -266,11 +266,11 @@ impl Viewer {
     /// The names of keys in the status bar do what the keys do. The rest of it is the address.
     fn click_status(&mut self, col: usize) -> Flow {
         if let Some(line) = self.prompt_line() {
-            let (start, space) = (width(&line.label), line.space);
+            let (start, space, is_masked) = (width(&line.label), line.space, line.is_masked);
             if let Some(col) = col.checked_sub(start).filter(|col| *col < space)
                 && let Some(prompt) = self.prompt()
             {
-                prompt.point((space, 1), (0, col), false);
+                prompt.point((space, 1), (0, col), is_masked);
             }
             return Flow::Continue;
         }

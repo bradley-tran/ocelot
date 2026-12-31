@@ -51,6 +51,7 @@ use crate::html;
 use crate::icons;
 use crate::late;
 use crate::live::{self, Live, Scripts};
+use crate::logins::{Demand, Logins};
 use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time};
 use crate::overlays::{Lifts, Overlays};
 use crate::paint::{self, Field, Ground, Painting, Start};
@@ -511,6 +512,8 @@ pub struct Page {
     pub title: String,
     /// What the server said if this page explains why it could not do what was asked.
     pub problem: Option<String>,
+    /// Set if the user can log in to see more.
+    pub login: Option<Wish>,
     pub painting: Painting,
     /// How often the page has been drawn.
     pub drawings: usize,
@@ -806,6 +809,7 @@ impl Page {
             charset: UTF_8,
             title: opened.title,
             problem: None,
+            login: None,
             painting: opened.painting,
             drawings: 1,
             picture: None,
@@ -846,6 +850,7 @@ impl Page {
             charset: UTF_8,
             title: String::new(),
             problem: None,
+            login: None,
             painting: Painting::empty(cols),
             drawings: 1,
             picture: None,
@@ -1539,6 +1544,13 @@ pub enum Allow {
     All,
 }
 
+/// What the user should know before they log in.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Wish {
+    /// The name that they have given last if the server did not accept it with its password.
+    pub refused: Option<String>,
+}
+
 /// How to show a page.
 #[derive(Clone, Copy)]
 pub struct Manner {
@@ -1623,6 +1635,7 @@ enum Sent {
 struct Html {
     markup: Markup,
     problem: Option<String>,
+    login: Option<Wish>,
     asker: Asker,
     /// The stylesheet that hides ads.
     hiding: String,
@@ -1687,6 +1700,11 @@ impl Loader {
     /// The large requests that pages are sending.
     pub fn uploads(&self) -> Arc<Uploads> {
         self.gate.client.uploads.clone()
+    }
+
+    /// What the user has typed for servers that want a name and a password.
+    pub fn logins(&self) -> &Logins {
+        &self.gate.client.logins
     }
 
     /// Uses the user's own cookies and everything else that Ocelot remembers.
@@ -1879,6 +1897,7 @@ impl Loader {
     }
 
     async fn load_html(&self, mut request: Request, reuse: Reuse) -> Result<Loaded, String> {
+        self.logins().take_from(&mut request.url, false);
         let url = request.url.clone();
         request.headers.insert(ACCEPT, ACCEPT_PAGE);
         if reuse != Reuse::Allowed {
@@ -2038,7 +2057,7 @@ impl Loader {
         live.keep(early);
         let mut page = Page::live(url, live, manner.cols);
         page.charset = charset;
-        page.problem = html.problem;
+        (page.problem, page.login) = (html.problem, html.login);
         Ok(Started::Page(Box::new(page)))
     }
 
@@ -2053,6 +2072,7 @@ impl Loader {
         let Html {
             markup,
             problem,
+            login,
             asker,
             hiding,
             mut picture,
@@ -2112,6 +2132,7 @@ impl Loader {
             if counts.started() == started || out_of_time {
                 let mut page = Page::still_on(workshop, url, rows).await?;
                 (page.problem, page.charset, page.picture) = (problem, charset, picture);
+                page.login = login;
                 if let Source::Still(still) = &mut page.source {
                     still.used = used;
                 }
@@ -2368,6 +2389,7 @@ fn picture_page(
     Html {
         markup: text.into(),
         problem: None,
+        login: None,
         asker: Asker::new(response.url, response.is_local, reuse),
         hiding: String::new(),
         picture: Some(PictureFile {
@@ -2385,10 +2407,24 @@ fn picture_page(
 fn read_answer(url: &Url, response: Response, bytes: &[u8], reuse: Reuse) -> Result<Html, String> {
     // A server that reports a problem usually sends a page that explains it.
     let problem = response.problem;
-    let problem = problem.map(|status| format!("The server answered {status}"));
+    let mut problem = problem.map(|status| format!("The server answered {status}"));
+    let mut login = None;
+    match &response.demand {
+        Some(Demand::Password { refused }) => {
+            let refused = refused.clone();
+            login = Some(Wish { refused });
+        }
+        Some(Demand::Other(kind)) => {
+            let known = problem.unwrap_or_default();
+            problem = Some(format!("{known}. Ocelot cannot log in with {kind}"));
+        }
+        None => {}
+    }
     let is_missing = problem.is_some() && is_blank(bytes);
     let markup = to_markup(&response, bytes).filter(|_| !is_missing);
-    let markup = markup.ok_or_else(|| match &problem {
+    // The user can only log in if there is a page to do that on.
+    let empty = || login.as_ref().map(|_| Markup::from(String::new()));
+    let markup = markup.or_else(empty).ok_or_else(|| match &problem {
         Some(problem) => format!("Could not load {}. {problem}", readable(url)),
         None => not_a_page(url),
     })?;
@@ -2401,6 +2437,7 @@ fn read_answer(url: &Url, response: Response, bytes: &[u8], reuse: Reuse) -> Res
     Ok(Html {
         markup,
         problem,
+        login,
         asker: Asker::new(page, response.is_local, reuse),
         hiding: String::new(),
         picture: None,

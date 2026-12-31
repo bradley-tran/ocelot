@@ -13,6 +13,7 @@ fn response(address: &str, kind: &str, disposition: &str) -> Response {
         kind: kind.into(),
         charset: None,
         problem: None,
+        demand: None,
         is_local: false,
         disposition: disposition.into(),
         refresh: None,

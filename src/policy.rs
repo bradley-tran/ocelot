@@ -487,6 +487,9 @@ impl Gate {
         if with_cookies && let Some(cookies) = jar.cookies(&trip.url) {
             headers.insert(header::COOKIE, cookies);
         }
+        if let Some(login) = self.login(&trip) {
+            headers.insert(header::AUTHORIZATION, login);
+        }
         let permit = self.client.permit(&trip.url).await;
         let response = self.client.send_lasting(request, asker.is_local).await?;
         drop(permit);
@@ -720,6 +723,11 @@ impl Gate {
         if with_cookies && let Some(cookies) = jar.cookies(&trip.url) {
             headers.insert(header::COOKIE, cookies);
         }
+        if !headers.contains_key(header::AUTHORIZATION)
+            && let Some(login) = self.login(trip)
+        {
+            headers.insert(header::AUTHORIZATION, login);
+        }
         // The answer to a question like "has it changed?" is only for who has asked.
         let has_own_cookies = trip.asker.jar.is_some() && headers.contains_key(header::COOKIE);
         let is_plain = trip.method == Method::GET
@@ -824,6 +832,13 @@ impl Gate {
             content: Content::Coming(response, turn),
             place,
         })
+    }
+
+    /// The login of the user, if the page asks its own server and may use it.
+    fn login(&self, trip: &Trip<'_>) -> Option<HeaderValue> {
+        // Pages in the frames of other sites do not get to know who the user is.
+        let is_own = !trip.is_foreign && trip.asker.jar.is_none() && trip.takes_cookies();
+        self.client.logins.header(&trip.url).filter(|_| is_own)
     }
 
     async fn send(

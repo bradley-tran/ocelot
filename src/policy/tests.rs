@@ -371,6 +371,73 @@ fn cookies_only_go_to_the_site_of_the_page() {
 }
 
 #[test]
+fn logins_only_go_to_the_server_of_the_page() {
+    let (near, far) = ("127.0.0.1", "localhost");
+    let temp = Temp::new("logins");
+    let blocker = Blocker::open(None, Sites::open(None));
+    let web = Web::with(Cache::open(temp.0.clone()), blocker);
+    let page = web.at(near, "/app");
+    for host in [near, far] {
+        let url = Url::parse(&web.at(host, "/")).unwrap();
+        web.gate.client.logins.set(&url, "me", host);
+    }
+    let ask = |fetch: Fetch| {
+        let _ = web.ask(Some(&page), fetch);
+        let asked = web.asked().into_iter();
+        let asked = asked.map(|request| request.contains("authorization: basic"));
+        asked.collect::<Vec<_>>()
+    };
+    let part = |url: &str| Fetch {
+        purpose: Purpose::Part,
+        ..get(url)
+    };
+    // Each time, because what is only for some people is not kept.
+    for _ in 0..2 {
+        assert_eq!(ask(part(&web.at(near, "/good"))), [true]);
+    }
+    assert_eq!(ask(get(&web.at(near, "/open"))), [true]);
+    let secretly = Fetch {
+        credentials: Credentials::Never,
+        ..get(&web.at(near, "/open"))
+    };
+    assert_eq!(ask(secretly), [false]);
+    assert_eq!(ask(part(&web.at(far, "/open"))), [false]);
+    let always = Fetch {
+        credentials: Credentials::Always,
+        ..get(&web.at(far, "/mine"))
+    };
+    assert_eq!(ask(always), [false]);
+    // A page of another server cannot have this one asked in the name of the user.
+    let back = web.at(far, &format!("/to/302/{}", web.at(near, "/none")));
+    assert_eq!(ask(part(&back)), [false, false]);
+    let there = web.at(near, &format!("/to/302/{}", web.at(far, "/none")));
+    assert_eq!(ask(part(&there)), [true, false]);
+
+    // Another port belongs to the same site, so it gets cookies, but it is another server.
+    for purpose in [Purpose::Part, Purpose::Data, Purpose::Frame] {
+        let fetch = Fetch {
+            purpose,
+            credentials: Credentials::Always,
+            ..get(&web.at(near, "/mine"))
+        };
+        web.ask(None, fetch).unwrap();
+        assert!(!web.asked()[0].contains("authorization"), "{purpose:?}");
+    }
+
+    let mut own = get(&web.at(near, "/open"));
+    own.headers = vec![("Authorization".into(), "x".into())];
+    web.ask(Some(&page), own).unwrap();
+    assert!(web.asked()[0].contains("authorization: x"));
+
+    // In the frame of another site, nobody gets to know who the user is.
+    let mut asker = Asker::new(Url::parse(&page).unwrap(), true, Reuse::Allowed);
+    asker.jar = Some(Arc::default());
+    let result = web.gate.fetch(&asker, part(&web.at(near, "/open")));
+    web.runtime.block_on(result).unwrap();
+    assert!(!web.asked()[0].contains("authorization"));
+}
+
+#[test]
 fn redirects_do_not_get_around_the_rules() {
     let web = Web::new();
     let page = web.at("127.0.0.1", "/app");

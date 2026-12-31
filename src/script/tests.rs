@@ -136,6 +136,7 @@ impl Running {
             secret: running.databases.secret(),
             background: WHITE,
             has_backdrops: true,
+            has_prints: false,
             is_dark,
             is_ground_dark: false,
             framing: None,

@@ -95,6 +95,8 @@ pub enum ToPage {
     Seen,
     /// Whether the user wants to see only the article of the page.
     Read(bool),
+    /// Wants to have the pixels of a part of a picture, as a [`FromPage::Developed`].
+    Develop(Tile),
     /// The user has scrolled, so that this row is the first one on screen.
     Scroll(usize),
     Click(#[serde(with = "crate::dom::id")] NodeId),
@@ -295,6 +297,8 @@ pub struct Start {
     pub is_dark: bool,
     /// Whether to show the pictures that the page has behind its texts.
     pub has_backdrops: bool,
+    /// Whether to say which pictures the terminal can draw itself.
+    pub has_prints: bool,
     /// Nothing if the page has the whole window for itself.
     pub framing: Option<Framing>,
     /// Nothing if no script has opened the window.

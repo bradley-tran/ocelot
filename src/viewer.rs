@@ -440,6 +440,7 @@ async fn browse(
             || viewer.next(|next| next.is_same) == Some(false)
             || viewer.awaits_article();
         let is_idle = viewer.is_idle();
+        let pause = viewer.gallery.pause();
         let save_at = unsaved.map(|since| (Instant::now() + CALM).min(since + LONGEST_UNSAVED));
         let mut is_saved = false;
         has_only_moved = false;
@@ -489,6 +490,7 @@ async fn browse(
             problem = viewer.player.problem(), if can_notice => viewer.message = Some(problem),
             () = sleep(PROGRESS), if has_progress => viewer.check_article(),
             () = uploads.started() => {}
+            () = sleep(pause.unwrap_or_default()), if pause.is_some() => {}
             (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
             (tab, frame, news) = awake_news(awake) => {
                 viewer.take_awake_news(tab, frame, news);

@@ -45,7 +45,7 @@ impl Viewer {
             let name = (part.id, tile);
             let found = self
                 .gallery
-                .find(name, print.size, part.drawings, &mut is_wanted);
+                .find(name, print, part.drawings, &mut is_wanted);
             if let Some(number) = found {
                 hung.add(id, place, number);
             }

@@ -6,12 +6,14 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
+use blitz_dom::NodeId;
 use blitz_dom::node::{RasterImageData, SvgImageData};
 use kurbo::{Rect, Size};
 use resvg::tiny_skia::{Pixmap, Transform};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::drawing::Drawings;
 use crate::filters::Filter;
 use crate::picture::{LEAST_ALPHA, Picture};
 
@@ -29,6 +31,8 @@ pub struct Print {
     pub corner: (i64, i64),
     /// How many columns and rows all of it has.
     pub size: (u32, u32),
+    /// Whether scripts could change it all the time, as games and growing charts do.
+    pub is_lively: bool,
 }
 
 impl Print {
@@ -86,6 +90,8 @@ impl Tile {
 pub enum Source {
     Raster(RasterImageData),
     Vector(SvgImageData),
+    /// What scripts have drawn, with its size. It stays where it is, because it can be large.
+    Canvas(NodeId, Size),
 }
 
 impl Source {
@@ -97,6 +103,7 @@ impl Source {
                 let size = svg.tree.size();
                 Size::new(size.width().into(), size.height().into())
             }
+            Self::Canvas(_, size) => *size,
         }
     }
 
@@ -105,7 +112,7 @@ impl Source {
         match self {
             Self::Raster(image) => image.data.id(),
             // These can be made anew for each drawing of the page.
-            Self::Vector(_) => drawn.digest(),
+            Self::Vector(_) | Self::Canvas(..) => drawn.digest(),
         }
     }
 }
@@ -118,6 +125,8 @@ pub struct Negative {
     /// How many columns and rows that takes.
     size: (u32, u32),
     filter: Filter,
+    /// What [`Source::content`] says about it.
+    content: u64,
 }
 
 impl Negative {
@@ -132,7 +141,8 @@ impl Negative {
         // The numbers that this gives are the same in all processes.
         let mut hasher = DefaultHasher::new();
         std::mem::discriminant(&source).hash(&mut hasher);
-        source.content(drawn).hash(&mut hasher);
+        let content = source.content(drawn);
+        content.hash(&mut hasher);
         [part.x0, part.y0, part.x1, part.y1]
             .map(f64::to_bits)
             .hash(&mut hasher);
@@ -143,12 +153,13 @@ impl Negative {
             part,
             size,
             filter: filter.clone(),
+            content,
         };
         (hasher.finish(), negative)
     }
 
     /// The pixels of a tile, with four bytes for each. Red, green and blue are not multiplied by alpha.
-    fn develop(&self, tile: Tile) -> Option<Vec<u8>> {
+    fn develop(&self, tile: Tile, drawings: Option<&Drawings>) -> Option<Vec<u8>> {
         let (cols, rows) = tile.cells(self.size);
         let (width, height) = tile.cell;
         let is_real = |side: u16| (1..=LARGEST_CELL).contains(&side);
@@ -169,6 +180,15 @@ impl Negative {
                 Picture::from_raster(image).pixels(self.part, whole, cols, rows)
             }
             Source::Vector(svg) => self.draw(svg, whole, cols, rows)?,
+            Source::Canvas(node, _) => {
+                let drawing = drawings?.get(node)?.borrow();
+                let picture = Picture::from_drawing(drawing.picture()?);
+                // By now there can be something else on it. Then the page is about to be drawn again.
+                if picture.digest() != self.content {
+                    return None;
+                }
+                picture.pixels(self.part, whole, cols, rows)
+            }
         };
         let bytes = colors.into_iter().flat_map(|color| {
             let [[r, g, b, alpha]] = self.filter.blocks([color]);
@@ -226,10 +246,11 @@ impl Negatives {
         self.0.insert(key, negative);
     }
 
-    /// The pixels of a tile. There are none if the page no longer has that picture.
-    pub fn develop(&self, tile: Tile) -> Vec<u8> {
+    /// The pixels of a tile. There are none if the page no longer has that picture. `drawings` are those that the
+    /// scripts of the page have made.
+    pub fn develop(&self, tile: Tile, drawings: Option<&Drawings>) -> Vec<u8> {
         let negative = self.0.get(&tile.key);
-        let pixels = negative.and_then(|negative| negative.develop(tile));
+        let pixels = negative.and_then(|negative| negative.develop(tile, drawings));
         pixels.unwrap_or_default()
     }
 }

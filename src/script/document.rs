@@ -34,6 +34,7 @@ use crate::html;
 use crate::overlays::{Lifts, Overlays};
 use crate::page::{self, NO_TRANSITIONS, guarded, lay_out};
 use crate::paint::{self, Ground, Painting, Scripted};
+use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
 use crate::slots::{self, SHADOW, Slots};
 use crate::states::{self, Places};
@@ -98,6 +99,8 @@ pub struct Document {
     in_use: usize,
     /// What scripts have drawn on canvases.
     drawings: Drawings,
+    /// The pictures in the last drawing of the page, if the terminal can draw them.
+    negatives: Negatives,
     /// The memory of everything that they have drawn, and how much of it was in use after the last
     /// cleaning up.
     memory: (Memory, usize),
@@ -161,6 +164,7 @@ impl Document {
             loose: HashSet::new(),
             in_use: 0,
             drawings: Drawings::new(),
+            negatives: Negatives::default(),
             memory: (memory, 0),
             has_new_drawing: false,
             has_hidden_drawing: false,
@@ -404,7 +408,8 @@ impl Document {
                 frames: &page.frame_pages,
             };
             let (doc, entered) = (&page.doc, &page.entered);
-            let painting = paint::paint(doc, entered, Some(scripted), &unfolded, ground);
+            let mut painting = paint::paint(doc, entered, Some(scripted), &unfolded, ground);
+            page.negatives = std::mem::take(&mut painting.negatives);
             let extent = match reading {
                 Some(_) => Extent::Article,
                 None if page.reads => Extent::NoArticle,
@@ -434,6 +439,11 @@ impl Document {
             while page.doc.pop_pending_event().is_some() {}
             (painting, row)
         })
+    }
+
+    /// The pixels of a part of a picture that the page has shown.
+    pub fn develop(&self, tile: Tile) -> Vec<u8> {
+        self.negatives.develop(tile, Some(&self.drawings))
     }
 
     /// Finds the boxes that stay at their place in the window.

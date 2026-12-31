@@ -42,7 +42,7 @@ impl Terminal {
         let commands = || text.split('\x1b');
         let background = commands().filter_map(|command| command.strip_prefix("]11;"));
         Self {
-            background: background.filter_map(color).last(),
+            background: background.filter_map(color).next_back(),
             kitty: commands().find_map(kitty_version),
         }
     }

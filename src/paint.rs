@@ -1948,7 +1948,7 @@ impl<'a> Painter<'a> {
                 _ => None,
             };
             if let Some((picture, source)) = picture {
-                self.image_with(&picture, Some(source), &texts, whole, shown, clip);
+                self.image_with(&picture, source, &texts, whole, shown, clip);
                 self.texts(texts, shown.intersect(clip), computed);
             } else {
                 self.fill(shown.intersect(clip), IMAGE_COLOR);
@@ -2099,7 +2099,7 @@ impl<'a> Painter<'a> {
     fn image_with(
         &mut self,
         picture: &Picture<'_>,
-        source: Option<Source>,
+        source: Source,
         texts: &[Placed<'_>],
         whole: Rect,
         shown: Rect,
@@ -2108,7 +2108,7 @@ impl<'a> Painter<'a> {
         let spots = texts.iter().flat_map(|text| &text.cells);
         let behind: FxHashSet<_> = spots.flat_map(Spot::cells).collect();
         let (cols, rows) = cells(shown.intersect(clip));
-        let print = source.and_then(|source| self.print(picture, source, whole, shown));
+        let print = self.print(picture, source, whole, shown);
         self.picture(picture, whole, shown, print, |(col, row)| {
             if !cols.contains(&col) || !rows.contains(&row) {
                 Look::Hidden
@@ -2135,12 +2135,14 @@ impl<'a> Painter<'a> {
         let count = |range: &Range<i64>| u32::try_from(range.end - range.start).ok();
         let size = (count(&cols)?, count(&rows)?);
         let part = part_of(source.size(), whole, shown);
+        let is_lively = self.scripted.is_some() && !matches!(source, Source::Raster(_));
         let (key, negative) = Negative::new(source, picture, part, size, &self.filter);
         self.negatives.keep(key, negative);
         self.prints.push(Print {
             key,
             corner: (cols.start, rows.start),
             size,
+            is_lively,
         });
         Some(self.prints.len() as Id - 1)
     }
@@ -2187,7 +2189,8 @@ impl<'a> Painter<'a> {
         let texts = drawing::place(&drawing.labels, drawing.size(), whole, &cols, &rows);
         if let Some(picture) = drawing.picture() {
             let picture = Picture::from_drawing(picture);
-            self.image_with(&picture, None, &texts, whole, shown, clip);
+            let source = Source::Canvas(node.id, natural);
+            self.image_with(&picture, source, &texts, whole, shown, clip);
         }
         self.texts(texts, shown.intersect(clip), computed);
         if let Some(action) = self.action_of(node) {

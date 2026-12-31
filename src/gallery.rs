@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 
 use crate::grid::{Id, Rgb};
 use crate::page::PageId;
-use crate::prints::Tile;
+use crate::prints::{Print, Tile};
 use crate::terminal;
 
 /// How many bytes of pictures the terminal gets to keep. Kitty allows 320 MB, and forgets some of them by itself
@@ -23,6 +23,8 @@ pub const MOST: usize = if cfg!(test) { 1 << 20 } else { 128 << 20 };
 const CHUNK: usize = 4096;
 /// A page that has not answered after this time has forgotten about it.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// A picture that can move has to stand still for this long. Sending each step would be slow, and for nothing.
+const CALM: Duration = Duration::from_millis(250);
 /// How many tiles are remembered that the terminal does not have.
 const MOST_NOTES: usize = 4096;
 
@@ -178,6 +180,8 @@ impl Hung {
 
 /// What has become of a tile.
 enum State {
+    /// It is on screen, but could soon be something else.
+    Fresh { since: Instant },
     /// The page has been asked for its pixels.
     Asked { at: Instant, size: (u32, u32) },
     /// The page did not have it, in the given one of its drawings.
@@ -206,6 +210,7 @@ pub struct Gallery {
     round: u64,
     /// What to tell the terminal before the next frame.
     news: String,
+    pause: Option<Duration>,
     /// How many tiles have arrived.
     #[cfg(test)]
     arrived: usize,
@@ -237,23 +242,27 @@ impl Gallery {
     /// Starts to look for what is on screen.
     pub fn start_round(&mut self) {
         self.round += 1;
+        self.pause = None;
         if self.tiles.len() > MOST_NOTES {
-            let is_here = |state: &State| matches!(state, State::Here { .. });
-            self.tiles.retain(|_, state| is_here(state));
+            self.tiles.retain(|_, state| match state {
+                State::Here { .. } => true,
+                State::Asked { at, .. } => at.elapsed() < PATIENCE,
+                State::Fresh { .. } | State::Missing { .. } => false,
+            });
         }
     }
 
-    /// The number of a tile that is on screen, if the terminal has it. If the page has to be asked for it,
-    /// `is_wanted` gets true. `size` is how many columns and rows the whole picture has, and `drawing` says which
-    /// drawing of the page this is about.
+    /// The number of a tile of a picture that is on screen, if the terminal has it. If the page has to be asked for
+    /// it, `is_wanted` gets true. `drawing` says which drawing of the page this is about.
     pub fn find(
         &mut self,
         name: Name,
-        size: (u32, u32),
+        print: &Print,
         drawing: usize,
         is_wanted: &mut bool,
     ) -> Option<u32> {
         let round = self.round;
+        let now = Instant::now();
         match self.tiles.get_mut(&name) {
             Some(State::Here { id, seen, .. }) => {
                 *seen = round;
@@ -261,15 +270,34 @@ impl Gallery {
             }
             Some(State::Asked { at, .. }) if at.elapsed() < PATIENCE => return None,
             Some(State::Missing { drawing: last }) if *last == drawing => return None,
+            Some(State::Fresh { since }) if since.elapsed() < CALM => {
+                let left = CALM.saturating_sub(now - *since);
+                self.wait(left);
+                return None;
+            }
+            None if print.is_lively => {
+                self.tiles.insert(name, State::Fresh { since: now });
+                self.wait(CALM);
+                return None;
+            }
             _ => {}
         }
         // What does not fit at all stays as it is.
+        let size = print.size;
         if name.1.weight(size) <= MOST {
-            let at = Instant::now();
-            self.tiles.insert(name, State::Asked { at, size });
+            self.tiles.insert(name, State::Asked { at: now, size });
             *is_wanted = true;
         }
         None
+    }
+
+    fn wait(&mut self, time: Duration) {
+        self.pause = Some(self.pause.map_or(time, |other| other.min(time)));
+    }
+
+    /// When to look again for what is on screen, although nothing may have changed.
+    pub fn pause(&self) -> Option<Duration> {
+        self.pause
     }
 
     /// Takes the pixels of a tile. The process of a page could send anything, so this only takes what was asked
@@ -393,7 +421,12 @@ fn removal(id: u32) -> String {
 mod tests {
     use super::*;
 
-    const SIZE: (u32, u32) = (4, 3);
+    const PICTURE: Print = Print {
+        key: 1,
+        corner: (0, 0),
+        size: (4, 3),
+        is_lively: false,
+    };
 
     fn tile(key: u64) -> Tile {
         Tile {
@@ -406,11 +439,11 @@ mod tests {
     fn ask(
         gallery: &mut Gallery,
         name: Name,
-        size: (u32, u32),
+        print: &Print,
         drawing: usize,
     ) -> (Option<u32>, bool) {
         let mut is_wanted = false;
-        let found = gallery.find(name, size, drawing, &mut is_wanted);
+        let found = gallery.find(name, print, drawing, &mut is_wanted);
         (found, is_wanted)
     }
 
@@ -432,37 +465,73 @@ mod tests {
         let pixels = vec![7; 4 * 2 * 3 * 5 * 4];
         gallery.take((1, tile(1)), &pixels, 1);
         assert_eq!(gallery.take_news(), "");
-        assert_eq!(ask(&mut gallery, (1, tile(1)), SIZE, 1), (None, true));
-        assert_eq!(ask(&mut gallery, (1, tile(1)), SIZE, 1), (None, false));
+        assert_eq!(ask(&mut gallery, (1, tile(1)), &PICTURE, 1), (None, true));
+        assert_eq!(ask(&mut gallery, (1, tile(1)), &PICTURE, 1), (None, false));
         // Another page cannot answer, and neither can one with the wrong number of pixels.
         gallery.take((2, tile(1)), &pixels, 1);
         assert_eq!(gallery.take_news(), "");
         gallery.take((1, tile(1)), &pixels[4..], 1);
         assert_eq!(gallery.take_news(), "");
         // The page gets another chance when it has changed.
-        assert_eq!(ask(&mut gallery, (1, tile(1)), SIZE, 1), (None, false));
-        assert_eq!(ask(&mut gallery, (1, tile(1)), SIZE, 2), (None, true));
+        assert_eq!(ask(&mut gallery, (1, tile(1)), &PICTURE, 1), (None, false));
+        assert_eq!(ask(&mut gallery, (1, tile(1)), &PICTURE, 2), (None, true));
         gallery.take((1, tile(1)), &pixels, 2);
         let news = gallery.take_news();
         assert!(
             news.starts_with("\x1b_Ga=T,U=1,q=2,f=32,i=1,s=8,v=15,c=4,r=3,m=0;"),
             "{news:?}"
         );
-        assert_eq!(ask(&mut gallery, (1, tile(1)), SIZE, 3), (Some(1), false));
-        assert_eq!(ask(&mut gallery, (2, tile(1)), SIZE, 3), (None, true));
+        assert_eq!(
+            ask(&mut gallery, (1, tile(1)), &PICTURE, 3),
+            (Some(1), false)
+        );
+        assert_eq!(ask(&mut gallery, (2, tile(1)), &PICTURE, 3), (None, true));
         assert_eq!(gallery.close(), "\x1b_Ga=d,d=I,q=2,i=1\x1b\\");
     }
 
     #[test]
     fn pictures_with_impossible_sizes_are_left_out() {
         let mut gallery = Gallery::default();
-        let huge = (u32::MAX, u32::MAX);
+        let most = (u32::MAX, u32::MAX);
+        let huge = Print {
+            size: most,
+            ..PICTURE
+        };
         let mut far = tile(1);
         far.cell = (200, 200);
-        assert_eq!(ask(&mut gallery, (1, far), huge, 1), (None, false));
-        far.place = huge;
-        assert_eq!(ask(&mut gallery, (1, far), huge, 1), (None, true));
+        assert_eq!(ask(&mut gallery, (1, far), &huge, 1), (None, false));
+        far.place = most;
+        assert_eq!(ask(&mut gallery, (1, far), &huge, 1), (None, true));
         gallery.take((1, far), &[], 1);
         assert_eq!(gallery.take_news(), "");
+    }
+
+    #[test]
+    fn what_moves_is_not_sent() {
+        let mut gallery = Gallery::default();
+        let lively = Print {
+            is_lively: true,
+            ..PICTURE
+        };
+        let start = Instant::now();
+        for step in 0..3 {
+            gallery.start_round();
+            assert_eq!(
+                ask(&mut gallery, (1, tile(step)), &lively, 1),
+                (None, false)
+            );
+            assert_eq!(gallery.pause(), Some(CALM));
+        }
+        loop {
+            gallery.start_round();
+            let asked = ask(&mut gallery, (1, tile(2)), &lively, 1);
+            if asked.1 {
+                break;
+            }
+            std::thread::sleep(gallery.pause().unwrap());
+        }
+        assert!(start.elapsed() >= CALM);
+        gallery.start_round();
+        assert_eq!(gallery.pause(), None);
     }
 }

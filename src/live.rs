@@ -202,6 +202,7 @@ impl Live {
             is_ground_dark: ground.is_dark,
             is_dark,
             has_backdrops: ground.has_backdrops,
+            has_prints: ground.has_prints,
             framing,
             opener,
         };

@@ -158,25 +158,35 @@ struct Show {
 }
 
 impl Show {
-    /// Opens a page of 80x12 cells, with one row less for the page itself.
-    fn open(url: &Url) -> Self {
+    /// Starts with 80x12 cells, where the page has one row less.
+    fn new() -> Self {
         let mut viewer = Viewer::new(80, 12, Loader::forgetful());
         viewer.gallery.open_with((CELL.0 as u16, CELL.1 as u16));
         let session = Session {
             runtime: Runtime::new().unwrap(),
             viewer,
         };
-        let mut show = Self {
+        Self {
             session,
             kitty: Kitty::default(),
-        };
-        show.go(url);
-        show
+        }
     }
 
     /// A page with a body, and with a picture as `/picture`.
     fn of(body: &str, picture: &RgbaImage) -> Self {
-        Self::open(&serve_page(body, picture))
+        let mut show = Self::new();
+        show.go(&serve_page(body, picture));
+        show
+    }
+
+    /// The same for a page that runs scripts.
+    fn with_scripts(body: &str, picture: &RgbaImage) -> Self {
+        let mut show = Self::new();
+        let url = serve_page(body, picture);
+        let sites = &show.session.viewer.loader.scripts.sites;
+        lock(sites).set(&url, true).unwrap();
+        show.go(&url);
+        show
     }
 
     fn go(&mut self, url: &Url) {
@@ -198,6 +208,10 @@ impl Show {
         loop {
             let hung = self.session.viewer.hang_pictures();
             self.kitty.hear(&self.session.viewer.gallery.take_news());
+            if let Some(pause) = self.session.viewer.gallery.pause() {
+                std::thread::sleep(pause);
+                continue;
+            }
             if !self.session.viewer.gallery.is_waiting() {
                 let frame = self.session.viewer.frame_with(&hung);
                 return self.kitty.look(&self.session.viewer, &frame);
@@ -448,4 +462,63 @@ fn no_text_can_look_like_a_picture() {
     let hung = show.session.viewer.hang_pictures();
     let frame = show.session.viewer.frame_with(&hung);
     assert_eq!(frame.matches('\u{10EEEE}').count(), 20);
+}
+
+/// Draws `source` on a canvas or puts it there as an image, and gives a page with both.
+const SCRIPTED: &str = "<p>Hi<img src=/picture><canvas id=c width=80 height=64></canvas><iframe srcdoc=\"\
+    <style>* { margin: 0 }</style><img src=/picture><script>1</script>\" width=80 height=64></iframe><script>\
+    let c = document.getElementById('c').getContext('2d'), image = document.images[0];\
+    let draw = () => c.drawImage(image, 0, 0);\
+    image.complete ? draw() : image.onload = draw;\
+    document.onclick = () => {};\
+    </script>";
+
+#[test]
+fn pages_with_scripts_have_sharp_pictures_too() {
+    let source = picture(80, 64);
+    let mut show = Show::with_scripts(SCRIPTED, &source);
+    show.session.until("all pictures", |viewer| {
+        let page = viewer.page().unwrap();
+        let page = page.borrow();
+        page.is_live() && page.painting.prints.len() == 3
+    });
+    for top in 0..3 {
+        let screen = show.see();
+        for start in [1, 5, 9] {
+            assert_shows(&screen, &source, (0, (start - top) * 16), 0..11);
+        }
+        show.session.press("j");
+    }
+}
+
+#[test]
+fn canvases_are_sharp_when_they_stand_still() {
+    let body = "<canvas id=c width=80 height=64></canvas><button id=b>Go</button><p id=p>0</p><script>\
+        let c = document.getElementById('c').getContext('2d'), step = 0;\
+        let draw = () => { c.fillStyle = `rgb(${step * 10}, 0, 200)`; c.fillRect(0, 0, 80, 64);\
+            c.fillStyle = 'white'; c.fillRect(step, 0, 1, 64); };\
+        draw();\
+        document.getElementById('b').onclick = () => { let move = () => {\
+            step++; draw(); if (step < 12) setTimeout(move, 30);\
+            else document.getElementById('p').textContent = 'done'; }; move(); };</script>";
+    let expected = |step: u32| {
+        RgbaImage::from_fn(80, 64, |x, _| {
+            let ground = Rgba([step as u8 * 10, 0, 200, 255]);
+            if x == step { Rgba([255; 4]) } else { ground }
+        })
+    };
+    let mut show = Show::with_scripts(body, &picture(1, 1));
+    assert_shows(&show.see(), &expected(0), (0, 0), 0..4);
+    show.session.pick("Go");
+    show.session.until("done", |viewer| {
+        viewer
+            .page()
+            .unwrap()
+            .borrow()
+            .painting
+            .grid
+            .to_text()
+            .contains("done")
+    });
+    assert_shows(&show.see(), &expected(12), (0, 0), 0..4);
 }

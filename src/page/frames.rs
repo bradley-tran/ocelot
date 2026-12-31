@@ -1053,10 +1053,10 @@ impl Page {
 
     /// Has the page in a frame work out a part of a picture. The answer comes as [`FromPage::Developed`].
     pub fn develop(&mut self, frame: FrameId, tile: Tile) {
-        if let Some(page) = self.part_mut(frame)
-            && let Source::Still(still) = &mut page.source
-        {
-            still.develop(tile);
+        match self.part_mut(frame).map(|page| &mut page.source) {
+            Some(Source::Still(still)) => still.develop(tile),
+            Some(Source::Live(live)) => live.tell(ToPage::Develop(tile)),
+            None => {}
         }
     }
 

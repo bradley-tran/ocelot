@@ -116,7 +116,7 @@ pub fn run(
         color: start.background,
         is_dark: start.is_ground_dark,
         has_backdrops: start.has_backdrops,
-        has_prints: false,
+        has_prints: start.has_prints,
     };
     let is_framed = start.framing.is_some();
     let stage = Rc::new(Stage::new(
@@ -314,6 +314,13 @@ impl Running {
                 let mut page = self.stage.page.borrow_mut();
                 page.reads = is_wanted;
                 page.has_changed = true;
+            }
+            ToPage::Develop(tile) => {
+                let page = self.stage.page.borrow();
+                let pixels = page::guarded(|| page.develop(tile)).unwrap_or_default();
+                let answer = FromPage::Developed { tile, pixels };
+                self.shared.outbox.send(&answer);
+                return;
             }
             ToPage::Scroll(row) => {
                 let moved = self.stage.page.borrow_mut().follow(row);

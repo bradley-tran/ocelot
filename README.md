@@ -527,7 +527,7 @@ give each other direct lines (message channels), which embedded logins and payme
 In [Kitty](https://sw.kovidgoyal.net/kitty/), from version 0.28 on, pictures have all of their pixels. Ocelot sends it
 only what is on screen, and you see blocks until that is there. A picture still consists of blocks behind a text, under a
 color that one can see through, and where a page has it in the background, because a cell holds either a letter or a part of
-a picture. If you like blocks better, write `pictures = blocks` into the [settings](#settings).
+a picture. What scripts draw consists of blocks as long as it moves. If you like blocks better, write `pictures = blocks` into the [settings](#settings).
 
 In other terminals, images are drawn with block characters, six blocks to a cell, so they work without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws

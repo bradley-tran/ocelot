@@ -642,7 +642,7 @@ impl Still {
     fn develop(&mut self, tile: Tile) {
         let answer = self
             .workshop
-            .ask(move |sheet| sheet.negatives.develop(tile));
+            .ask(move |sheet| sheet.negatives.develop(tile, None));
         self.tiles.push((tile, answer));
     }
 

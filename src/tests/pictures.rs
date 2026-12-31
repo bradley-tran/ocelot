@@ -181,6 +181,9 @@ fn icon_fonts_do_not_show_the_names_of_icons() {
     assert_eq!(icon("Material Icons", "sports_kabaddi"), ["Docs !"]);
     assert_eq!(icon("Material Icons", "Two words"), ["Docs Two words!"]);
     assert_eq!(icon("Iconic", "star"), ["Docs star!"]);
+    // Some fonts draw icons for letters that hardly any page needs.
+    assert_eq!(icon("docons", "\u{ff33}"), ["Docs !"]);
+    assert_eq!(icon("Noto Sans", "\u{ff33}"), ["Docs \u{ff33}!"]);
     // The word on a link is what it is called, and not the name of its picture.
     let link = "<a href=x aria-label=Books style='display: inline-block; width: 64px'><i style='font-family: Material Icons'>menu_book</i></a>";
     assert_eq!(lines(link, 30), [" Books"]);

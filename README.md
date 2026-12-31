@@ -633,9 +633,9 @@ search and copy it like any other text. If you like small titles better, write `
 [settings](#settings).
 
 Icons that a page draws with CSS are replaced by their name, where there is room for it, or by `◆`. A name can have up
-to three rows if the icon is that high. If a page hides a text behind a small picture, such as the stars of a
-rating, Ocelot shows the text, such as “4 of 5”. Icons from Google's icon fonts become a character that looks like
-them, such as `▾` or `★`, or nothing if there is none.
+to three rows if the icon is that high. If a page hides a text behind a small picture, such as the stars of a rating,
+Ocelot shows the text, such as “4 of 5”. Icons from Google's icon fonts become a character that looks like them, such
+as `▾` or `★`, or nothing if there is none. Letters that other icon fonts use for their icons are left out.
 
 Letters are wider here than in the small print that maps and drawings use for their labels. A label
 that would cover other text moves to the nearest free place.

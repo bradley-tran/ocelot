@@ -53,6 +53,9 @@ const OTHER: &str = "\u{E000}";
 /// What to show for a text in a font, if the font draws an icon for it. The text of such an icon is its
 /// name, which nobody is supposed to see.
 pub fn symbol(font: &str, text: &str) -> Option<&'static str> {
+    if is_wide_letter(text) && has_icons(font) {
+        return Some(OTHER);
+    }
     let font = font.strip_prefix("Google ").unwrap_or(font);
     let font = font.strip_prefix("Material ").unwrap_or(font);
     if !font.starts_with("Icons") && !font.starts_with("Symbols") {
@@ -71,6 +74,18 @@ pub fn symbol(font: &str, text: &str) -> Option<&'static str> {
             .then_some(symbol)
     });
     Some(known.unwrap_or(OTHER))
+}
+
+/// Whether a font is for icons, going by its name.
+fn has_icons(font: &str) -> bool {
+    let name = font.to_ascii_lowercase();
+    name.contains("icon") || name.contains("docons")
+}
+
+/// Whether a text is just one of the letters that are as wide as Chinese ones. Some fonts have icons instead.
+fn is_wide_letter(text: &str) -> bool {
+    let mut letters = text.trim().chars();
+    matches!(letters.next(), Some('\u{ff01}'..='\u{ff5e}')) && letters.next().is_none()
 }
 
 /// What a page calls a link or button for people who cannot see its icon. Gives nothing if the page

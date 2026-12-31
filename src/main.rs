@@ -56,6 +56,7 @@ mod sandbox;
 mod saved;
 mod screen;
 mod script;
+mod select;
 mod session;
 mod settings;
 mod shapes;

@@ -264,7 +264,10 @@ fn storing_little_changes_nothing_about_the_cells() {
                 _ => {
                     let letters = ['a', 'b', ' ', 'é', '漢', '字', '\u{301}', '\u{323}'];
                     let c = letters[dice.roll(letters.len() as i64) as usize];
-                    let piece = Piece { id, goes_on: false };
+                    let piece = Piece {
+                        id,
+                        ..Piece::default()
+                    };
                     let style = Style {
                         fg: [[0; 3], [0, 0, 90], WHITE][id as usize],
                         bold: id == 1,
@@ -303,7 +306,13 @@ fn draw(grid: &mut Grid, dice: &mut Dice) {
             grid.put_picture((col, row), c, colors, behind, id % 5 == 0, None);
         }
         _ => {
-            let (mut col, piece) = (col, Piece { id, goes_on: false });
+            let (mut col, piece) = (
+                col,
+                Piece {
+                    id,
+                    ..Piece::default()
+                },
+            );
             for c in [['a', 'b'], ['漢', '字'], ['e', '\u{301}'], ['x', ' ']][id as usize % 4] {
                 let style = style(grid);
                 grid.put(col, row, c, style, None, piece);
@@ -476,7 +485,7 @@ fn blocks_that_are_text_are_no_picture() {
         [[9; 3], [99; 3]],
         Piece {
             id: 7,
-            goes_on: false,
+            line: LineStart::New,
         },
     );
     grid.put_picture((0, 0), '▌', colors, Behind::Picture, true, None);

@@ -9,7 +9,7 @@ use std::ops::Range;
 use icu_normalizer::DecomposingNormalizerBorrowed;
 
 use crate::cell_font::char_width;
-use crate::grid::{Grid, Id};
+use crate::grid::{Grid, Id, LineStart};
 
 /// Where some text is on the page.
 #[derive(PartialEq, Debug)]
@@ -71,7 +71,7 @@ impl PageText {
                 last.row == shown.row as u32 && last.col + u32::from(last.width) < shown.col as u32
             });
             let is_space = shown.is_space();
-            if is_space || is_after_gap || (is_new_line && !piece.goes_on) {
+            if is_space || is_after_gap || (is_new_line && piece.line != LineStart::InWord) {
                 if letters.last().is_some_and(|last| last.c != ' ') {
                     letters.push(letter(' '));
                 }

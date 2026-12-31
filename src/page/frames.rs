@@ -31,7 +31,7 @@ use crate::charset;
 use crate::colors;
 use crate::downloads::Offer;
 use crate::forms::{self, Control};
-use crate::grid::{Grid, Piece, Style};
+use crate::grid::{Grid, LineStart, Piece, Style};
 use crate::live;
 use crate::net::{Jar, Response, decode_data, essence};
 use crate::paint::{Action, Area, Content, Field, Ground, Opening, Painting};
@@ -711,7 +711,7 @@ fn notice(opening: &Opening, address: &Url) -> Painting {
     };
     let piece = Piece {
         id: 1,
-        goes_on: false,
+        line: LineStart::New,
     };
     let mut col = 0;
     for c in shorten_middle(&text, cols).chars() {

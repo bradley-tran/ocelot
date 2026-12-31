@@ -110,7 +110,7 @@ impl<'a> Painter<'a> {
             let mut style = self.text_style(&computed);
             let color = srgb(&computed.clone_color());
             let action = self.own_action(node);
-            self.start_piece();
+            self.start_piece(Some(node.id));
             let rows = &icon.area.rows;
             let first = match lines.len() {
                 1 => row,

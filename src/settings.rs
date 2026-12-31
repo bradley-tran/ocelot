@@ -266,7 +266,7 @@ mod tests {
             ("color menu = red", "a color looks like #ffcc00 in line 1"),
             (
                 "color sky = #0000ff",
-                "the color can be active, menu, found, current or label in line 1",
+                "the color can be active, menu, found, current, selected or label in line 1",
             ),
         ] {
             assert_eq!(Settings::parse(content), Err(problem.into()));

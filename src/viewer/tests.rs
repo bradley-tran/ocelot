@@ -324,7 +324,7 @@ fn addresses_can_be_copied() {
         ("Cd", "ftp://a.test/file", "Copied ftp://a.test/file"),
     ] {
         press(&mut viewer, keys);
-        assert_eq!(viewer.copied.take().as_deref(), Some(copied));
+        assert_eq!(viewer.copied.take(), Some((Clip::Board, copied.into())));
         assert_eq!(viewer.message.as_deref(), Some(message));
         assert!(matches!(viewer.mode, Mode::Normal));
         assert_eq!((loading(&viewer), viewer.others.len()), (None, 0));
@@ -345,7 +345,7 @@ fn very_long_addresses_are_not_copied() {
         (viewer.copied.take(), viewer.message.take().unwrap())
     };
     assert_eq!(
-        copy(LONGEST_COPY).0.map(|text| text.len()),
+        copy(LONGEST_COPY).0.map(|(_, text)| text.len()),
         Some(LONGEST_COPY)
     );
     let message = "This address is too long to copy".to_owned();

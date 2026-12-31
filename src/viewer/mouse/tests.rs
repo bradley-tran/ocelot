@@ -93,12 +93,10 @@ fn clicks_count_when_the_button_comes_up() {
         assert_eq!(loading(viewer), None);
         event(viewer, up, to, KeyModifiers::NONE);
     };
-    // Letting go somewhere else is no click, but maybe a try to select text.
+    // Letting go somewhere else is no click.
     let elsewhere = find(&viewer, "row 5");
     drag(&mut viewer, two, elsewhere);
     assert_eq!(loading(&viewer), None);
-    let message = viewer.message.take().unwrap();
-    assert!(message.contains("Shift"));
     // Something else has got there in the meantime.
     event(&mut viewer, down, two, KeyModifiers::NONE);
     let html = "<style>*{margin:0}</style><a href=/other>other</a>";

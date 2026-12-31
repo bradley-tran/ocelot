@@ -4,7 +4,7 @@ use crate::colors::plain_on;
 use crate::grid::{Rgb, blend};
 
 /// The names of these colors in the settings.
-pub const NAMES: &str = "active, menu, found, current or label";
+pub const NAMES: &str = "active, menu, found, current, selected or label";
 
 /// How things look that are not part of a page, as commands for the terminal.
 #[derive(Clone, PartialEq, Debug)]
@@ -17,6 +17,8 @@ pub struct Palette {
     pub found: String,
     /// The place with it that the user has got to.
     pub current: String,
+    /// The text that the user has selected.
+    pub selected: String,
     /// Nothing if the terminal decides what yellow and cyan are.
     label: Option<Rgb>,
 }
@@ -28,6 +30,7 @@ impl Default for Palette {
             menu: on([215, 215, 215]),
             found: on([255, 225, 90]),
             current: on([255, 150, 40]),
+            selected: on([170, 210, 255]),
             label: None,
         }
     }
@@ -42,6 +45,7 @@ impl Palette {
             "menu" => self.menu = on(color),
             "found" => self.found = on(color),
             "current" => self.current = on(color),
+            "selected" => self.selected = on(color),
             "label" => self.label = Some(color),
             _ => return Err(format!("the color can be {NAMES}")),
         }

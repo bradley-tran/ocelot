@@ -43,6 +43,7 @@ impl Session {
                 }
                 viewer.tell_scroll();
                 viewer.go_on_finding();
+                viewer.go_on_selecting();
                 let page = viewer.changing_page();
                 let shown = viewer.page();
                 let can_listen = page.is_some() && viewer.can_listen();
@@ -348,7 +349,7 @@ fn copying_an_address_does_not_click() {
     });
     session.until_shown("unused");
     session.press("c");
-    let copied = |viewer: &mut Viewer| viewer.copied.take().unwrap_or_default();
+    let copied = |viewer: &mut Viewer| viewer.copied.take().unwrap().1;
     assert_eq!(copied(&mut session.viewer), format!("{server}now"));
     session.pick_with("C", "Link");
     assert_eq!(copied(&mut session.viewer), format!("{server}there"));

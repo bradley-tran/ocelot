@@ -885,10 +885,10 @@ fn links_in_frames_can_be_copied() {
     let port = server.port().unwrap();
     session.pick_with("C", "Other");
     let link = format!("http://localhost:{port}/in/other");
-    assert_eq!(session.viewer.copied.take(), Some(link));
+    assert_eq!(session.viewer.copied.take().unwrap().1, link);
     // The page is the one that the user has opened.
     session.press("c");
-    assert_eq!(session.viewer.copied.take(), Some(server.to_string()));
+    assert_eq!(session.viewer.copied.take().unwrap().1, server.to_string());
 }
 
 #[test]

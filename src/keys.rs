@@ -27,6 +27,7 @@ pub enum Command {
     Play,
     CopyAddress,
     CopyLink,
+    Select,
     SavePicture,
     OpenFile,
     Back,
@@ -77,6 +78,7 @@ const COMMANDS: &[(Command, &str, &[&str])] = &[
     (C::Play, "play", &["v"]),
     (C::CopyAddress, "copy address", &["c"]),
     (C::CopyLink, "copy link", &["C"]),
+    (C::Select, "select", &["V"]),
     (C::SavePicture, "save picture", &["y"]),
     (C::OpenFile, "open file", &["S"]),
     (C::Back, "back", &["H", "backspace", "alt-left"]),
@@ -140,6 +142,11 @@ const HELP: &[(&[Command], &str, &str)] = &[
         &[C::CopyLink],
         "",
         "Label the links and videos, then type a label to copy the address of one",
+    ),
+    (
+        &[C::Select],
+        "",
+        "Select text: move with h j k l and w b, v to start, V for the paragraph, y to copy",
     ),
     (
         &[C::SavePicture],

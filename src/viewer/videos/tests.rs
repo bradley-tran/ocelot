@@ -199,7 +199,7 @@ fn videos_can_be_picked_like_links() {
     press(&mut viewer, "fs");
     assert_eq!(stand_in.played(), "https://a.test/a.mp4");
     press(&mut viewer, "Cs");
-    assert_eq!(viewer.copied.take().unwrap(), "https://a.test/a.mp4");
+    assert_eq!(viewer.copied.take().unwrap().1, "https://a.test/a.mp4");
     // Only the link leads somewhere that can be shown in a tab.
     press(&mut viewer, "F");
     assert!(matches!(&viewer.mode, Mode::Hints(Hints { labels: hints, .. }) if hints.len() == 1));

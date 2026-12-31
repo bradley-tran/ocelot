@@ -63,17 +63,29 @@ impl Screen {
         out.flush()
     }
 
-    /// Asks the terminal to put a text on the clipboard. It does not say whether it has done so.
-    pub fn copy(&self, text: &str) -> io::Result<()> {
+    /// Asks the terminal to keep a text for the user. It does not say whether it has done so.
+    pub fn copy(&self, clip: Clip, text: &str) -> io::Result<()> {
         let mut out = io::stdout().lock();
-        out.write_all(copying(text).as_bytes())?;
+        out.write_all(copying(clip, text).as_bytes())?;
         out.flush()
     }
 }
 
+/// Where the terminal keeps a text for the user.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Clip {
+    Board,
+    /// What a middle click pastes.
+    Selection,
+}
+
 /// What tells a terminal to copy a text. The text is coded, so nothing in it can end this early.
-fn copying(text: &str) -> String {
-    format!("\x1b]52;c;{}\x07", BASE64.encode(text))
+fn copying(clip: Clip, text: &str) -> String {
+    let clip = match clip {
+        Clip::Board => 'c',
+        Clip::Selection => 'p',
+    };
+    format!("\x1b]52;{clip};{}\x07", BASE64.encode(text))
 }
 
 impl Drop for Screen {
@@ -154,8 +166,9 @@ mod tests {
 
     #[test]
     fn copied_texts_cannot_give_commands() {
-        assert_eq!(copying("a"), "\x1b]52;c;YQ==\x07");
-        let sequence = copying("\x07\x1b[2J;à\n");
+        assert_eq!(copying(Clip::Board, "a"), "\x1b]52;c;YQ==\x07");
+        assert_eq!(copying(Clip::Selection, "a"), "\x1b]52;p;YQ==\x07");
+        let sequence = copying(Clip::Board, "\x07\x1b[2J;à\n");
         assert_eq!(sequence.matches(['\x07', '\x1b', '\n']).count(), 2);
     }
 }

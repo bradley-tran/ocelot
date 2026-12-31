@@ -1,7 +1,7 @@
 //! The interactive browser.
 
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::future::poll_fn;
 use std::io;
@@ -29,7 +29,7 @@ use crate::files;
 use crate::find::{Found, PageText};
 use crate::forms::{self, Choice, Control};
 use crate::gallery::{Gallery, Hung};
-use crate::grid::{Id, Spot};
+use crate::grid::{Id, Marked, Spot};
 use crate::icons;
 use crate::keys::{Command, Keys};
 use crate::labels::{self, Label};
@@ -44,7 +44,7 @@ use crate::player::Player;
 use crate::prompt::Prompt;
 use crate::refresh::Next;
 use crate::saved::SavedFiles;
-use crate::screen::{Screen, first_shown, fit, shorten, shorten_middle, width};
+use crate::screen::{Clip, Screen, first_shown, fit, shorten, shorten_middle, width};
 use crate::session::Session;
 use crate::settings::{Colors, Settings};
 use crate::storage::site_name;
@@ -54,6 +54,7 @@ use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View,
 use leads::{Hints, Pointer};
 use lists::{List, Listing};
 use mouse::{Place, Press};
+use selecting::{DRAG_PAUSE, Selection};
 use suggestions::Suggestions;
 use tabs::{Presence, Tab, unseen_loaded};
 use ties::awake_news;
@@ -148,6 +149,9 @@ pub struct Viewer {
     /// When the page on screen came, or when its scripts last gave it another address.
     moved: Instant,
     press: Option<Press>,
+    selection: Option<Selection>,
+    /// Where the mouse is while the user selects text with it.
+    drag: Option<Place>,
     pointer: Option<Pointer>,
     /// An image or a file on its way to another program.
     export: Option<Work<()>>,
@@ -185,7 +189,7 @@ pub struct Viewer {
     has_entered: bool,
     message: Option<String>,
     /// What the user wants to have on the clipboard.
-    copied: Option<String>,
+    copied: Option<(Clip, String)>,
     /// A message that has to wait until the user is done with what they are typing.
     unread: Option<String>,
     /// What the user has been asked since they last did something else than answer.
@@ -237,6 +241,8 @@ enum Mode {
         /// Where the page was before.
         scroll: usize,
     },
+    /// Moving a cursor over the page to select text.
+    Select,
     /// Typing in a text field on the page.
     Edit {
         field: Element,
@@ -463,6 +469,7 @@ async fn browse(
         viewer.give_news();
         viewer.tell_scroll();
         viewer.go_on_finding();
+        viewer.go_on_selecting();
         let hung = viewer.hang_pictures();
         let frame = viewer.frame_with(&hung);
         let news = match has_only_moved {
@@ -490,6 +497,7 @@ async fn browse(
             || viewer.awaits_article();
         let is_idle = viewer.is_idle();
         let pause = viewer.gallery.pause();
+        let is_dragging = viewer.drag_direction().is_some();
         let save_at = unsaved.map(|since| (Instant::now() + CALM).min(since + LONGEST_UNSAVED));
         let mut is_saved = false;
         has_only_moved = false;
@@ -509,8 +517,8 @@ async fn browse(
                     has_new_size |= matches!(next, Event::Resize(..));
                     has_only_moved &= mouse::is_move(&next);
                     let flow = viewer.event(next);
-                    if let Some(text) = viewer.copied.take() {
-                        screen.copy(&text).map_err(explain)?;
+                    if let Some((clip, text)) = viewer.copied.take() {
+                        screen.copy(clip, &text).map_err(explain)?;
                     }
                     if flow == Flow::Quit {
                         return Ok(());
@@ -540,6 +548,7 @@ async fn browse(
             () = sleep(PROGRESS), if has_progress => viewer.check_article(),
             () = uploads.started() => {}
             () = sleep(pause.unwrap_or_default()), if pause.is_some() => {}
+            () = sleep(DRAG_PAUSE), if is_dragging => viewer.scroll_for_drag(),
             (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
             (tab, frame, news) = awake_news(awake) => {
                 viewer.take_awake_news(tab, frame, news);
@@ -687,6 +696,8 @@ impl Viewer {
             last_key: Instant::now(),
             moved: Instant::now(),
             press: None,
+            selection: None,
+            drag: None,
             pointer: None,
             export: None,
             exports: Rc::default(),
@@ -793,6 +804,7 @@ impl Viewer {
                 suggestions,
             } => self.address_key(key, prompt, in_tab, suggestions),
             Mode::Find { prompt, scroll } => self.find_key(key, prompt, scroll),
+            Mode::Select => self.select_key(key),
             Mode::Edit { field, prompt } => self.edit_key(key, field, prompt),
             Mode::Choose(menu) => self.menu_key(key, menu),
             Mode::Files(frame, picker) => self.file_key(key, frame, picker),
@@ -809,7 +821,10 @@ impl Viewer {
     }
 
     fn normal_key(&mut self, key: KeyEvent) -> Flow {
+        let has_selection = self.selected().is_some();
         match key.code {
+            KeyCode::Esc if has_selection => self.end_selection(),
+            KeyCode::Char('y') | KeyCode::Enter if has_selection => self.copy_selected(),
             KeyCode::Esc if self.tab.loading.is_some() || self.export.is_some() => {
                 (self.tab.loading, self.export) = (None, None);
                 self.drop_empty_tab();
@@ -907,6 +922,7 @@ impl Viewer {
                 None => self.message = Some("There is no page to copy the address of".into()),
             },
             Command::CopyLink => self.show_hints(Hint::Copy),
+            Command::Select => self.start_selecting(),
             Command::Image if self.picture(|_| ()).is_some() => self.export_picture(),
             Command::Image => self.show_hints(Hint::Image),
             Command::Play => self.play_here(),
@@ -1487,13 +1503,15 @@ impl Viewer {
         Some(found.row()..last + 1)
     }
 
+    /// The row of the page that is at the top of the screen.
+    fn top(&self) -> usize {
+        let entry = self.tab.history.get(self.tab.current);
+        entry.map_or(0, |entry| entry.scroll)
+    }
+
     /// Whether the place that the search has got to is on screen.
     fn shows_found(&self) -> bool {
-        let top = self
-            .tab
-            .history
-            .get(self.tab.current)
-            .map_or(0, |e| e.scroll);
+        let top = self.top();
         let rows = self.found_rows();
         rows.is_some_and(|rows| (top..top + self.rows).contains(&rows.start))
     }
@@ -1606,7 +1624,7 @@ impl Viewer {
         }
         let shown = Url::parse(&text).map_or_else(|_| text.clone(), |url| address::readable(&url));
         self.message = Some(format!("Copied {shown}"));
-        self.copied = Some(text);
+        self.copied = Some((Clip::Board, text));
     }
 
     /// Opens a link in a tab for later.
@@ -2728,6 +2746,7 @@ impl Viewer {
         let entry = self.tab.history.get(self.tab.current);
         let page = self.page();
         let list = self.list_rows().or_else(|| self.file_rows());
+        let (marked, plain) = (self.marked(), Marked::default());
         for row in 0..self.rows {
             let _ = write!(out, "\x1b[{};1H", row + 1);
             match (&page, entry) {
@@ -2737,15 +2756,17 @@ impl Viewer {
                 (Some(page), Some(entry)) => {
                     let page = page.borrow();
                     let (painting, row) = (&page.painting, entry.scroll + row);
-                    painting.grid.write_row_with(&mut out, row, |id, col| {
-                        let (_, print) = painting.print(id)?;
-                        hung.seat(id, print.place(col, row)?)
-                    });
+                    let marked = marked.get(&(row - entry.scroll)).unwrap_or(&plain);
+                    painting
+                        .grid
+                        .write_row_with(&mut out, row, marked, |id, col| {
+                            let (_, print) = painting.print(id)?;
+                            hung.seat(id, print.place(col, row)?)
+                        });
                 }
                 _ => out.push_str("\x1b[K"),
             }
         }
-        self.write_found(&mut out);
         self.write_suggestions(&mut out);
         if let (Mode::Hints(hints), Some(entry)) = (&self.mode, entry) {
             for (index, label) in hints.shown() {
@@ -2754,12 +2775,12 @@ impl Viewer {
                 label.write(&mut out, &hints.typed, &style, entry.scroll);
             }
         }
-        let field_cursor = self.write_active(&mut out);
+        let page_cursor = self.write_active(&mut out).or(self.cursor_place());
         if self.has_bar() {
             let _ = write!(out, "\x1b[{};1H{}", self.rows + 1, self.bar());
         }
         out.push_str(&self.status_start());
-        let cursor = self.write_status(&mut out).or(field_cursor);
+        let cursor = self.write_status(&mut out).or(page_cursor);
         if let Some((row, col)) = cursor {
             let _ = write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1);
         }
@@ -2806,30 +2827,29 @@ impl Viewer {
         Some(rows.collect())
     }
 
-    /// Marks what the user has searched for.
-    fn write_found(&self, out: &mut String) {
-        let (Some(find), Some(page)) = (&self.tab.find, self.page()) else {
-            return;
+    /// The colors of what the user has searched for and selected, for each row of the screen that has any.
+    fn marked(&self) -> HashMap<usize, Marked<'_>> {
+        let mut marked: HashMap<_, Marked<'_>> = HashMap::new();
+        let top = self.top();
+        let mut add = |(row, cols): (usize, Range<usize>), color| {
+            if let Some(row) = row.checked_sub(top).filter(|row| *row < self.rows) {
+                marked.entry(row).or_default().add(cols, color);
+            }
         };
-        if let Mode::List(_) | Mode::Files(..) = self.mode {
-            return;
-        }
-        let page = page.borrow();
-        let top = self.tab.history[self.tab.current].scroll;
-        for (index, found) in find.found.iter().enumerate() {
-            let is_current = find.current == Some(index);
-            let style = match is_current {
-                true => &self.palette.current,
-                false => &self.palette.found,
-            };
-            for (row, cols) in &found.parts {
-                if (top..top + self.rows).contains(row) {
-                    let text = page.painting.grid.text_in(*row, cols.clone());
-                    let (row, col) = (row - top + 1, cols.start + 1);
-                    let _ = write!(out, "\x1b[{row};{col}H{style}{text}\x1b[0m");
-                }
+        if let Some(find) = &self.tab.find {
+            for (index, found) in find.found.iter().enumerate() {
+                let color = match find.current == Some(index) {
+                    true => &self.palette.current,
+                    false => &self.palette.found,
+                };
+                found.parts.iter().for_each(|part| add(part.clone(), color));
             }
         }
+        if let Some(selection) = self.selected() {
+            let cells = selection.cells();
+            cells.for_each(|cells| add(cells, &self.palette.selected));
+        }
+        marked
     }
 
     /// Draws the field or menu that the user is working in over the page. Gives the row and column
@@ -3028,6 +3048,7 @@ impl Viewer {
         let count = self.count_text();
         let mut right = format!(" {count}{progress}{article}{scripts} {position:>4} ");
         let is_asking = matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_));
+        let selection = self.selection_text();
         let (keys, enough) = match self.picture(|_| ()) {
             Some(()) => (PICTURE_KEYS, 80),
             None if is_article => (ARTICLE_KEYS, 110),
@@ -3036,7 +3057,7 @@ impl Viewer {
         };
         let pointed = self.pointed();
         // They only do something else while there are labels.
-        let has_room = pointed.is_none() && self.message.is_none();
+        let has_room = pointed.is_none() && self.message.is_none() && selection.is_none();
         let has_keys =
             self.cols >= enough && has_room && !is_asking && !matches!(self.mode, Mode::Hints(_));
         let keys = match has_keys {
@@ -3055,6 +3076,8 @@ impl Viewer {
             shorten(&pointed, space.saturating_sub(1))
         } else if let Some(message) = &self.message {
             message.clone()
+        } else if let Some(selection) = selection {
+            selection
         } else if let Some(loading) = &self.tab.loading {
             let address = address::readable(&loading.url);
             format!("{} {address}  (Esc to stop)", loading.label)
@@ -3166,6 +3189,7 @@ mod lists;
 mod mouse;
 mod pictures;
 mod saving;
+mod selecting;
 mod suggestions;
 mod tabs;
 mod ties;

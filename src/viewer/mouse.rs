@@ -8,14 +8,21 @@ use crate::keys::key_at;
 /// How far a step of the wheel scrolls. Terminals do the same for programs that do not use the mouse.
 const WHEEL: usize = 3;
 /// A hand moves a little during a click. If this is the same link, it still counts.
-const SHAKING: usize = 2;
+pub const SHAKING: usize = 2;
 
 /// Where the user has pressed a button that they have not let go of.
 pub struct Press {
     button: MouseButton,
-    place: Place,
+    pub place: Place,
     /// What was there.
     action: Option<(FrameId, Action)>,
+}
+
+impl Press {
+    /// Whether there is a link or the like, which the user may only want to click.
+    pub fn is_on_action(&self) -> bool {
+        self.action.is_some()
+    }
 }
 
 /// A cell of the screen.
@@ -37,6 +44,8 @@ impl Viewer {
             col: event.column.into(),
         };
         if event.kind == MouseEventKind::Moved {
+            // The user can also let go of the button outside of the terminal.
+            self.end_drag();
             self.hover(place);
             return Flow::Continue;
         }
@@ -53,7 +62,11 @@ impl Viewer {
                     action,
                 });
             }
+            MouseEventKind::Drag(MouseButton::Left) => self.drag(place),
             MouseEventKind::Up(button) => {
+                if button == MouseButton::Left && self.end_drag() {
+                    return Flow::Continue;
+                }
                 let press = self.press.take();
                 let Some(press) = press.filter(|press| press.button == button) else {
                     return Flow::Continue;
@@ -70,11 +83,6 @@ impl Viewer {
                         MouseButton::Middle => return self.click(place, true),
                         MouseButton::Right => {}
                     }
-                } else if button == MouseButton::Left
-                    && press.place != place
-                    && !matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_))
-                {
-                    self.message = Some("Hold Shift to select text with the mouse".into());
                 }
             }
             _ => {}
@@ -132,6 +140,7 @@ impl Viewer {
         }
         self.message = None;
         self.questions = 0;
+        self.end_selection();
         if self.click_suggestion(place.row, in_tab) {
             return Flow::Continue;
         }

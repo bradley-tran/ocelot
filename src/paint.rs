@@ -5,12 +5,14 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, Range};
+use std::rc::Rc;
 
 use blitz_dom::node::{
     ImageData, ListItemLayoutPosition, Marker, SpecialElementData, SvgImageData, TextBrush,
 };
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::{Affine, Point, Rect, Size, Vec2};
+use parley::layout::BreakReason;
 use parley::{GlyphRun, Layout, PositionedLayoutItem};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -33,7 +35,7 @@ use crate::dom::{attr, is_described, is_frame, is_picture, shown_around, tag};
 use crate::drawing::{self, Drawings, Placed, Spot, scale_in};
 use crate::filters::{Filter, opacity_of};
 use crate::forms::{self, Choice, Control, Entered};
-use crate::grid::{Grid, Id, Mask, Piece, Rgb, Shift, Style, blend};
+use crate::grid::{Grid, Id, LineStart, Mask, Piece, Rgb, Shift, Style, blend};
 use crate::media::{self, Media, is_media};
 use crate::overlays::Lifts;
 use crate::page::frames::FrameId;
@@ -551,7 +553,10 @@ pub fn paint(
         groups: Vec::new(),
         shell: None,
         piece: Piece::default(),
-        pieces: 0,
+        owners: Vec::new(),
+        is_copy: false,
+        lines: None,
+        beside: None,
     };
     if let Some(root) = doc.try_root_element() {
         let rows = (drawn_height(doc, &unfolded.lifts) / CELL_H)
@@ -563,6 +568,8 @@ pub fn paint(
         painter.mark_toggles();
         painter.name_icons();
         painter.grid.draw_lines();
+        let numbers = in_reading_order(doc, &painter.owners);
+        painter.grid.number_pieces(&numbers);
     }
     Painting {
         grid: painter.grid,
@@ -991,8 +998,32 @@ struct Painter<'a> {
     shell: Option<Shell>,
     /// What the text that is being drawn belongs to.
     piece: Piece,
-    /// How many pieces of text there are.
-    pieces: Id,
+    /// The element that each piece of text comes from. Nothing for copies of what is somewhere else on the page.
+    owners: Vec<Option<NodeId>>,
+    /// Whether it is a copy of something else on the page.
+    is_copy: bool,
+    /// The text whose boxes are being drawn, if it has any.
+    lines: Option<Rc<Lines>>,
+    /// The text that what is being drawn is a part of, such as the button in a sentence.
+    beside: Option<Rc<Lines>>,
+}
+
+/// A text with boxes in its lines. What a button in it says belongs to the sentence.
+struct Lines {
+    piece: Id,
+    /// The row of each line.
+    starts: Vec<(i64, LineStart)>,
+}
+
+impl Lines {
+    fn piece_on(&self, row: i64) -> Option<Piece> {
+        let mut lines = self.starts.iter();
+        let (_, line) = lines.find(|(other, _)| *other == row)?;
+        Some(Piece {
+            id: self.piece,
+            line: *line,
+        })
+    }
 }
 
 /// Something that is drawn as a whole before it lets through what is behind it.
@@ -1223,15 +1254,20 @@ impl<'a> Painter<'a> {
             if self.is_label {
                 start += self.shift_of_label(&text.layout, &text.text, start, clip);
             }
-            self.text(&text.layout, &text.text, start, node.id, clip);
-            (text, start)
+            let lines = self.text(&text.layout, &text.text, start, node.id, clip);
+            self.lines = Some(lines.clone());
+            (text, start, lines)
         });
         self.children(node, Level::InFront, scrolled, clip);
-        if let Some((text, start)) = text {
-            self.raise_text(&text.layout, &text.text, start, node, (scrolled, clip));
+        if let Some((text, start, lines)) = text {
+            let place = (scrolled, clip);
+            self.raise_text(&text.layout, &text.text, start, node, &lines, place);
         }
         // An item without text still shows its marker.
-        self.draw_markers(waiting, cell_row(content.y));
+        if self.markers.len() > waiting {
+            self.start_piece(Some(node.id));
+            self.draw_markers(waiting, cell_row(content.y));
+        }
     }
 
     /// Draws a cell again. A table in parts has the names of its rows in each of them.
@@ -1258,16 +1294,19 @@ impl<'a> Painter<'a> {
         let shift = Vec2::new(more.width * across, more.height * along);
         let clip = clip.intersect(copy);
         self.fill(clip, background_color(&style));
+        let around = std::mem::replace(&mut self.is_copy, true);
         self.element(
             cell,
             origin + (copy.origin() - place.origin()) + shift,
             clip,
         );
+        self.is_copy = around;
     }
 
     fn draw_markers(&mut self, from: usize, row: i64) {
         for marker in self.markers.split_off(from.min(self.markers.len())) {
-            self.label(&marker.text, marker.col, row, marker.clip, marker.style);
+            // It belongs to the text beside it.
+            self.letters(&marker.text, marker.col, row, marker.clip, marker.style);
         }
     }
 
@@ -1307,7 +1346,7 @@ impl<'a> Painter<'a> {
             };
             if let Some(toggle) = Toggle::real(node) {
                 self.toggles.marked.insert(node.id);
-                self.mark(toggle, &area, style);
+                self.mark(node, toggle, &area, style);
             }
         } else if is_field {
             if let Some(Control::Text {
@@ -1330,11 +1369,11 @@ impl<'a> Painter<'a> {
                 let line = fit(&line, area.cols.len());
                 let (place, row) = (place_of(&area), row as i64);
                 let text = line.trim_end();
-                self.label(text, area.cols.start as i64, row, place, style);
+                self.label(node, text, (area.cols.start as i64, row), place, style);
                 // Only what something else has left there has to go. The rest can have round corners.
                 for col in area.cols.start + width(text)..area.cols.end {
                     if self.grid.has_text(col as i64, row) {
-                        self.label(" ", col as i64, row, place, style);
+                        self.label(node, " ", (col as i64, row), place, style);
                     }
                 }
             }
@@ -1361,11 +1400,11 @@ impl<'a> Painter<'a> {
     }
 
     /// Draws a check box or radio button.
-    fn mark(&mut self, toggle: Toggle, area: &Area, mut style: Style) {
+    fn mark(&mut self, node: &Node, toggle: Toggle, area: &Area, mut style: Style) {
         // Pages do not expect their text color to apply to these, so it may be unreadable.
         let (col, row) = (area.cols.start as i64, area.rows.start as i64);
         style.fg = plain_on(self.grid.background(col, row));
-        self.label(toggle.mark(), col, row, place_of(area), style);
+        self.label(node, toggle.mark(), (col, row), place_of(area), style);
         self.toggles.marks.push((area.cols.start, area.rows.start));
     }
 
@@ -1493,15 +1532,19 @@ impl<'a> Painter<'a> {
             return;
         }
         let around = (self.is_label, self.is_lifted, self.shell, self.turn);
+        let (lines, beside) = (self.lines.take(), self.beside.take());
         let filter = self.filter.clone();
         let groups = self.groups.len();
         self.is_label = self.is_label(node);
         self.is_lifted |= self.unfolded.lifts.of(node.id).is_some();
-        if !is_in_line(self.doc, node) {
+        if is_in_line(self.doc, node) {
+            self.beside.clone_from(&lines);
+        } else {
             self.filter = filter_between(self.doc, node, painter, &filter);
             self.start_group(opacity, None);
         }
         self.element(node, origin, clip);
+        (self.lines, self.beside) = (lines, beside);
         self.end_groups(groups);
         self.filter = filter;
         (self.is_label, self.is_lifted, self.shell, self.turn) = around;
@@ -1649,11 +1692,28 @@ impl<'a> Painter<'a> {
         origin: Point,
         inline_root: NodeId,
         clip: Rect,
-    ) {
-        self.start_piece();
+    ) -> Rc<Lines> {
+        let row = |baseline: f32| cell_row(origin.y + f64::from(baseline) - BASELINE);
+        let baselines = layout.lines().map(|line| row(line.metrics().baseline));
+        let mut starts: Vec<_> = baselines.zip(line_starts(layout, text)).collect();
+        // If it has several lines, it is not a part of any sentence.
+        let beside = match &starts[..] {
+            [(row, _)] => self.beside.as_ref().and_then(|it| it.piece_on(*row)),
+            _ => None,
+        };
+        if let Some(piece) = beside {
+            self.piece = piece;
+            starts[0].1 = piece.line;
+        } else {
+            self.start_piece(Some(inline_root));
+        }
+        let starts = Rc::new(Lines {
+            piece: self.piece.id,
+            starts,
+        });
         let mut bits = Vec::new();
-        each_run(layout, text, |goes_on, run, clusters| {
-            self.piece.goes_on = goes_on;
+        each_run(layout, text, |line, run, clusters| {
+            self.piece.line = starts.starts[line].1;
             self.run(run, clusters, origin, inline_root, clip);
             let node = run.style().brush.id;
             if node != inline_root {
@@ -1668,6 +1728,7 @@ impl<'a> Painter<'a> {
         if !bits.is_empty() {
             self.pieces(&bits, layout, inline_root, clip);
         }
+        starts
     }
 
     /// Draws the texts of an element again that it has placed in front of the boxes in it, where one of those
@@ -1678,6 +1739,7 @@ impl<'a> Painter<'a> {
         text: &str,
         origin: Point,
         inline_root: &Node,
+        lines: &Lines,
         (box_origin, clip): (Point, Rect),
     ) {
         let doc = self.doc;
@@ -1692,8 +1754,7 @@ impl<'a> Painter<'a> {
         if boxes.is_empty() {
             return;
         }
-        self.start_piece();
-        each_run(layout, text, |goes_on, run, clusters| {
+        each_run(layout, text, |line, run, clusters| {
             let node = doc.get_node(run.style().brush.id);
             let Some(height) = node.and_then(|node| height_in(doc, node, inline_root)) else {
                 return;
@@ -1710,7 +1771,10 @@ impl<'a> Painter<'a> {
                 && !boxes.iter().any(is_below)
                 && !cells.any(|(col, _)| self.grid.has_text(col, row))
             {
-                self.piece.goes_on = goes_on;
+                self.piece = Piece {
+                    id: lines.piece,
+                    line: lines.starts[line].1,
+                };
                 self.run(run, clusters, origin, inline_root.id, clip);
             }
         });
@@ -1846,10 +1910,17 @@ impl<'a> Painter<'a> {
         Some(image)
     }
 
+    /// Draws text that an element shows without having it as text, such as the description of a picture.
+    fn label(&mut self, node: &Node, text: &str, (col, row): (i64, i64), clip: Rect, style: Style) {
+        match self.beside.as_ref().and_then(|it| it.piece_on(row)) {
+            Some(piece) => self.piece = piece,
+            None => self.start_piece(Some(node.id)),
+        }
+        self.letters(text, col, row, clip, style);
+    }
+
     /// Draws text that Blitz's layout has no cell positions for, such as list markers.
-    fn label(&mut self, text: &str, mut col: i64, row: i64, clip: Rect, style: Style) {
-        // This can be a marker beside the first line of a text.
-        let around = self.start_piece();
+    fn letters(&mut self, text: &str, mut col: i64, row: i64, clip: Rect, style: Style) {
         for c in text.chars() {
             let (x, y) = ((col as f64 + 0.5) * CELL_W, (row as f64 + 0.5) * CELL_H);
             if contains(clip, x, y) {
@@ -1857,17 +1928,15 @@ impl<'a> Painter<'a> {
             }
             col += char_width(c) as i64;
         }
-        self.piece = around;
     }
 
-    /// Makes the text that is drawn next belong together, and gives the piece before it.
-    fn start_piece(&mut self) -> Piece {
-        self.pieces += 1;
-        let piece = Piece {
-            id: self.pieces,
-            goes_on: false,
+    /// Makes the text that is drawn next belong together. It comes from the given element, if from any.
+    fn start_piece(&mut self, owner: Option<NodeId>) {
+        self.owners.push(owner.filter(|_| !self.is_copy));
+        self.piece = Piece {
+            id: self.owners.len() as Id,
+            line: LineStart::New,
         };
-        std::mem::replace(&mut self.piece, piece)
     }
 
     fn image(&mut self, node: &Node, content: Rect, clip: Rect, computed: &ComputedValues) {
@@ -1932,7 +2001,7 @@ impl<'a> Painter<'a> {
         // Icons this small would only be a smudge. Their description may say it better.
         if is_small && labels.is_empty() {
             if alt.chars().map(char_width).sum::<usize>() as i64 <= cols.end - cols.start {
-                self.label(alt, cols.start, rows.start, clip, alt_style);
+                self.label(node, alt, (cols.start, rows.start), clip, alt_style);
             }
         } else {
             let texts = drawing::place(&labels, natural, whole, &cols, &rows);
@@ -1949,16 +2018,11 @@ impl<'a> Painter<'a> {
             };
             if let Some((picture, source)) = picture {
                 self.image_with(&picture, source, &texts, whole, shown, clip);
-                self.texts(texts, shown.intersect(clip), computed);
+                self.texts(node, texts, shown.intersect(clip), computed);
             } else {
                 self.fill(shown.intersect(clip), IMAGE_COLOR);
-                self.label(
-                    alt,
-                    cols.start,
-                    rows.start,
-                    shown.intersect(clip),
-                    alt_style,
-                );
+                let place = (cols.start, rows.start);
+                self.label(node, alt, place, shown.intersect(clip), alt_style);
             }
             if let Some(source) = largest_source(self.doc, node) {
                 let id = self.images.len() as Id;
@@ -2043,7 +2107,7 @@ impl<'a> Painter<'a> {
                 continue;
             }
             self.grid.color(cols.clone(), row..row + 1, LABEL_COLOR);
-            self.start_piece();
+            self.start_piece(None);
             for (col, letter) in cols.zip(name.chars()) {
                 let action = self.grid.action_at(row as usize, col as usize);
                 self.write(col, row, letter, style, action);
@@ -2071,11 +2135,17 @@ impl<'a> Painter<'a> {
     }
 
     /// Writes texts over the picture that they belong to.
-    fn texts(&mut self, texts: Vec<Placed<'_>>, visible: Rect, computed: &ComputedValues) {
+    fn texts(
+        &mut self,
+        node: &Node,
+        texts: Vec<Placed<'_>>,
+        visible: Rect,
+        computed: &ComputedValues,
+    ) {
         let (cols, rows) = cells(visible);
         let plain = self.text_style(computed);
         for text in texts {
-            let around = self.start_piece();
+            self.start_piece(Some(node.id));
             for Spot { col, row, c } in text.cells {
                 if cols.contains(&col) && rows.contains(&row) {
                     let style = Style {
@@ -2090,7 +2160,6 @@ impl<'a> Painter<'a> {
                     self.write(col, row, c, style, None);
                 }
             }
-            self.piece = around;
         }
     }
 
@@ -2197,7 +2266,7 @@ impl<'a> Painter<'a> {
             let source = Source::Canvas(node.id, natural);
             self.image_with(&picture, source, &texts, whole, shown, clip);
         }
-        self.texts(texts, shown.intersect(clip), computed);
+        self.texts(node, texts, shown.intersect(clip), computed);
         if let Some(action) = self.action_of(node) {
             self.grid.set_action(visible_cols, visible_rows, action);
         }
@@ -2516,19 +2585,83 @@ fn largest_source(doc: &BaseDocument, node: &Node) -> Option<String> {
 /// The text and width of a character as the user sees it, which can consist of several.
 type Cluster<'t> = (&'t str, f64);
 
-/// Visits the parts of a text that have the same style, with whether their line starts in the middle
-/// of a word.
+/// What each line of a text is to the one before it.
+fn line_starts(layout: &Layout<TextBrush>, text: &str) -> impl Iterator<Item = LineStart> {
+    let is_box = |item: Option<PositionedLayoutItem<_>>| {
+        matches!(item, Some(PositionedLayoutItem::InlineBox(_)))
+    };
+    let mut next = LineStart::New;
+    let mut is_after_box = false;
+    layout.lines().map(move |line| {
+        let shown = text.get(line.text_range()).unwrap_or_default();
+        let after = match line.break_reason() {
+            BreakReason::Explicit => LineStart::New,
+            _ if shown.ends_with(char::is_whitespace) => LineStart::Wrapped,
+            _ => LineStart::InWord,
+        };
+        let mut start = std::mem::replace(&mut next, after);
+        // Buttons and the like are not parts of a word.
+        if start == LineStart::InWord && (is_after_box || is_box(line.items().next())) {
+            start = LineStart::Wrapped;
+        }
+        is_after_box = is_box(line.items().last());
+        start
+    })
+}
+
+/// New numbers for the pieces of text, in the order in which people read the page. They are drawn from back to
+/// front, and what the page has moved is in front of everything else.
+fn in_reading_order(doc: &BaseDocument, owners: &[Option<NodeId>]) -> Vec<Id> {
+    // Boxes that the layout has added are where the first thing in them is.
+    let real = |id: NodeId| {
+        let mut node = doc.get_node(id);
+        while let Some(added) = node.filter(|node| is_added(doc, node)) {
+            node = added.children.first().and_then(|id| doc.get_node(*id));
+        }
+        node.map(|node| node.id)
+    };
+    let owners: Vec<_> = owners.iter().map(|owner| owner.and_then(real)).collect();
+    let mut places: FxHashMap<_, _> = owners
+        .iter()
+        .flatten()
+        .map(|id| (*id, usize::MAX))
+        .collect();
+    let mut rest: Vec<_> = doc
+        .try_root_element()
+        .map(|root| root.id)
+        .into_iter()
+        .collect();
+    let mut count = 0;
+    while let Some(id) = rest.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        if let Some(place) = places.get_mut(&id) {
+            *place = count;
+            count += 1;
+        }
+        rest.extend(node.after());
+        rest.extend(doc.shown_children(node).iter().rev());
+        rest.extend(node.before());
+    }
+    let place = |owner: &Option<NodeId>| owner.map_or(usize::MAX, |id| places[&id]);
+    let mut order: Vec<_> = (0..owners.len()).collect();
+    order.sort_by_key(|index| place(&owners[*index]));
+    let mut numbers = vec![0; owners.len()];
+    for (number, index) in (1..).zip(order) {
+        numbers[index] = number;
+    }
+    numbers
+}
+
+/// Visits the parts of a text that have the same style, with the index of their line.
 fn each_run<'t>(
     layout: &Layout<TextBrush>,
     text: &'t str,
-    mut visit: impl FnMut(bool, &GlyphRun<'_, TextBrush>, &[Cluster<'t>]),
+    mut visit: impl FnMut(usize, &GlyphRun<'_, TextBrush>, &[Cluster<'t>]),
 ) {
-    let mut is_in_word = false;
     let (mut clusters, mut styles) = (Vec::new(), Vec::new());
-    for line in layout.lines() {
-        let goes_on = is_in_word;
-        let shown = text.get(line.text_range()).unwrap_or_default();
-        is_in_word = !shown.ends_with(char::is_whitespace);
+    for (index, line) in layout.lines().enumerate() {
         // Text shaped together is split into one glyph run per style. Each of them only knows
         // the whole shaped run, so count how much of it the previous ones covered.
         let (mut shaped_run, mut covered) = (None, 0);
@@ -2550,7 +2683,7 @@ fn each_run<'t>(
             let count = others.take_while(|style| **style == run.style_index());
             let start = covered;
             covered += count.count();
-            visit(goes_on, &run, &clusters[start..covered]);
+            visit(index, &run, &clusters[start..covered]);
         }
     }
 }

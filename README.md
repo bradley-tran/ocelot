@@ -29,6 +29,7 @@ cargo run -- news.ycombinator.com
 | `v` | Play the video or sound on screen in `mpv`. If there are several, type a label | `play` |
 | `c` | Copy the address of the page | `copy address` |
 | `C` | Label the links and videos, then type a label to copy the address of one | `copy link` |
+| `V` | [Select text](#selecting-text) to copy it | `select` |
 | `y` | Save the picture that you have opened by itself | `save picture` |
 | `S` | Open the file that you have saved last in another program | `open file` |
 | `H` `L` | Go back or forward | `back`, `forward` |
@@ -63,8 +64,8 @@ part of the same page only shows the name of that part, such as `→ #History`.
 A label is at the start of what it belongs to. Where links are too close together for that, the labels move
 a little to the side, and they are yellow and cyan in turn if there is no space between them.
 
-Ocelot asks the terminal to put what you copy on the clipboard. Alacritty does that. Other terminals may
-have to be told to allow it (OSC 52), and `tmux` needs `set -g set-clipboard on`. For a link that writes a
+Ocelot asks the terminal to put what you copy on the clipboard. Kitty and Alacritty do that. Other terminals
+may have to be told to allow it (OSC 52), and `tmux` needs `set -g set-clipboard on`. For a link that writes a
 mail or calls somebody, only the mail address or the number is copied.
 
 While you type in a field, `Enter` sends the form, `Tab` and `Shift+Tab` go to the next or previous
@@ -103,10 +104,39 @@ downloads those if the page's scripts run. If it finds no article, it says so an
 | Click on the status bar | Change the address, or do what it says there, such as `H:back` or `y: yes` |
 | Click on a suggested page | Open it. A middle click opens it in a new tab behind the page |
 | Wheel | Scroll, or move in a list |
+| Drag | [Select text](#selecting-text). At the edge of the page, it scrolls |
 | Rest on a link | See in the status bar where it leads |
 
-Hold `Shift` to select text with the mouse, as in any program that uses it. If you would rather select text
-without that, turn the mouse off in the [settings](#settings).
+If you hold `Shift`, the terminal selects text itself, as in any program that uses the mouse. That takes whole
+rows, also what is beside the text. You can also turn the mouse off in the [settings](#settings).
+
+### Selecting text
+
+`V` shows a cursor on the page. It starts at the place that you have searched for, or else at the first word on
+the screen. These keys are those of `vim`:
+
+| Key | Action |
+|---|---|
+| `h` `j` `k` `l`, arrows | Move by a letter or a line |
+| `w` `b` `e` | Go to the next word, back to the one before, or to the end of the word |
+| `0` `$` | Go to the start or end of the line |
+| `{` `}` | Go to the start of this paragraph, or of the next one |
+| `g` `G` | Go to the start or end of the page |
+| `Ctrl-d` `Ctrl-u`, `PageDown` `PageUp` | Move by half a screen or by a screen |
+| `v` | Select from here on |
+| `V` | Select the whole paragraph, or all lines of a box with code |
+| `o` | Go to the other end of what is selected |
+| `y`, `Enter` | Copy it |
+| `Esc` | Stop |
+
+With the mouse, just drag over the text. A middle click then pastes it, as usual in a terminal. What you have
+copied before stays on the clipboard until you press `y` or `Enter`. All other keys work as before, and `V`
+lets you change the selection with the keys.
+
+The selection follows the text and not the rows of the screen. It stays in a column and leaves out what is beside
+it. A paragraph becomes one line, without the line breaks that are only there because the window is not wider. Code
+keeps its lines and its indentation, and there are tabs between the cells of a table, so that you can paste it into
+a spreadsheet. Empty cells are missing there. At most 64 KB can be copied at once.
 
 ### Reading view
 
@@ -249,9 +279,10 @@ Any key can do something else. Write it into the [settings](#settings) with the 
 key ctrl-x = close tab
 key x = none
 
-# The field or menu that you are working in, and the labels.
+# The field or menu that you are working in, the labels, and the text that you select.
 color active = #a6e3a1
 color label = #f9e2af
+color selected = #89b4fa
 ```
 
 The other keys for the same thing stay unless you change them, too. Ocelot names your keys in its messages, in the
@@ -273,6 +304,7 @@ These colors can change. The text on them becomes black or white, whichever is e
 | `menu` | The rest of a menu |
 | `found` | The text that you search for |
 | `current` | The place with this text that you have got to |
+| `selected` | The text that you have [selected](#selecting-text) |
 | `label` | The labels for picking something |
 
 ### Proxies

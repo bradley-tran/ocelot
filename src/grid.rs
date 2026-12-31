@@ -89,9 +89,21 @@ impl Look {
 /// Text that belongs together, such as a paragraph.
 #[derive(Clone, Copy, PartialEq, Default, Debug, Serialize, Deserialize)]
 pub struct Piece {
+    /// These are in the order in which people read the page.
     pub id: Id,
-    /// Whether this line starts in the middle of a word.
-    pub goes_on: bool,
+    pub line: LineStart,
+}
+
+/// What a line of a text is to the one before it.
+#[derive(Clone, Copy, PartialEq, Default, Debug, Serialize, Deserialize)]
+pub enum LineStart {
+    /// The text starts here, or the page wants a new line, as in code.
+    #[default]
+    New,
+    /// There was no room for another word. The space before it is not on screen.
+    Wrapped,
+    /// It starts in the middle of a word, or between letters that have no spaces between them.
+    InWord,
 }
 
 /// What [`Grid::mark`] puts in cells. No page can have this as text.
@@ -853,6 +865,16 @@ impl Grid {
         runs.map(|run| &run.look)
     }
 
+    /// Gives other numbers to the pieces of text. The first one is for the piece with the number 1.
+    pub fn number_pieces(&mut self, numbers: &[Id]) {
+        let runs = self.rows.iter_mut().flat_map(|row| &mut row.runs);
+        for piece in runs.filter_map(|run| run.look.piece.as_mut()) {
+            let number = (piece.id as usize).checked_sub(1);
+            let number = number.and_then(|index| numbers.get(index));
+            piece.id = number.copied().unwrap_or(piece.id);
+        }
+    }
+
     /// The largest number that a piece of text has.
     pub fn last_piece(&self) -> Id {
         let pieces = self.looks().filter_map(|look| look.piece);
@@ -1063,15 +1085,16 @@ impl Grid {
 
     /// Writes one row with its colors. Rows below the end of the page are empty.
     pub fn write_row(&self, out: &mut String, row: usize) {
-        self.write_row_with(out, row, |_, _| None);
+        self.write_row_with(out, row, &Marked::default(), |_, _| None);
     }
 
-    /// The same if the terminal can draw pictures itself. `seat` tells which part of which one it has for a
-    /// column, or nothing if that is not there yet.
+    /// The same with other colors for some cells, and if the terminal can draw pictures itself. `seat` tells
+    /// which part of which one it has for a column, or nothing if that is not there yet.
     pub fn write_row_with(
         &self,
         out: &mut String,
         row: usize,
+        marked: &Marked<'_>,
         seat: impl Fn(Id, usize) -> Option<Seat>,
     ) {
         let Some(row) = self.rows.get(row) else {
@@ -1080,36 +1103,39 @@ impl Grid {
             out.push_str("\x1b[0m");
             return;
         };
-        let mut current = None;
-        let mut set_style = |out: &mut String, style: Style| {
-            if current != Some(style) {
-                write_style(out, &style);
-                current = Some(style);
-            }
-        };
-        let mut end = 0;
-        let mut write = |cols: Range<usize>, look: &Look| {
+        let mut pen = Pen { out, style: None };
+        let write_plain = |pen: &mut Pen<'_>, cols: Range<usize>, look: &Look| {
             let Some(Sharp { print, under }) = look.sharp else {
                 if !cols.is_empty() {
-                    set_style(out, look.style);
+                    pen.take(look.style);
                 }
-                return row.write(out, cols);
+                return row.write(pen.out, cols);
             };
             for col in cols {
                 if let Some(seat) = seat(print, col) {
-                    let style = Style {
+                    pen.take(Style {
                         fg: seat.color(),
                         bg: under.unwrap_or(look.style.bg),
                         ..self.blank.style
-                    };
-                    set_style(out, style);
-                    seat.write(out);
+                    });
+                    seat.write(pen.out);
                 } else {
-                    set_style(out, look.style);
-                    row.write(out, col..col + 1);
+                    pen.take(look.style);
+                    row.write(pen.out, col..col + 1);
                 }
             }
         };
+        let mut write = |cols: Range<usize>, look: &Look| {
+            let mut start = cols.start;
+            for (part, color) in marked.within(&cols) {
+                write_plain(&mut pen, start..part.start, look);
+                start = part.end;
+                pen.take_color(color);
+                row.write(pen.out, part);
+            }
+            write_plain(&mut pen, start..cols.end, look);
+        };
+        let mut end = 0;
         for (cols, look) in row.runs(0..self.cols) {
             end = cols.end;
             write(cols, look);
@@ -1218,6 +1244,52 @@ impl Grid {
             }
         }
         found
+    }
+}
+
+/// Writes cells, and only says what they look like if that is something new.
+struct Pen<'a> {
+    out: &'a mut String,
+    style: Option<Style>,
+}
+
+impl Pen<'_> {
+    fn take(&mut self, style: Style) {
+        if self.style != Some(style) {
+            write_style(self.out, &style);
+            self.style = Some(style);
+        }
+    }
+
+    fn take_color(&mut self, color: &str) {
+        self.out.push_str(color);
+        self.style = None;
+    }
+}
+
+/// Cells of a row that have other colors for a while, because the user has found or selected them. Each color
+/// is a command for the terminal.
+#[derive(Default)]
+pub struct Marked<'a>(Vec<(Range<usize>, &'a str)>);
+
+impl<'a> Marked<'a> {
+    /// Colors some cells, whatever they have been before.
+    pub fn add(&mut self, cols: Range<usize>, color: &'a str) {
+        let mut parts = Vec::with_capacity(self.0.len() + 2);
+        for (other, its) in self.0.drain(..) {
+            parts.push((other.start..other.end.min(cols.start), its));
+            parts.push((other.start.max(cols.end)..other.end, its));
+        }
+        parts.push((cols, color));
+        parts.retain(|(cols, _)| !cols.is_empty());
+        parts.sort_by_key(|(cols, _)| cols.start);
+        self.0 = parts;
+    }
+
+    fn within(&self, cols: &Range<usize>) -> impl Iterator<Item = (Range<usize>, &'a str)> {
+        let part = |own: &Range<usize>| own.start.max(cols.start)..own.end.min(cols.end);
+        let parts = self.0.iter().map(move |(own, color)| (part(own), *color));
+        parts.filter(|(cols, _)| !cols.is_empty())
     }
 }
 

@@ -196,7 +196,7 @@ impl Painter<'_> {
             cols: start..area.cols.end,
             rows: area.rows.clone(),
         };
-        self.mark(toggle, &mark, style);
+        self.mark(shown, toggle, &mark, style);
         if let Some(action) = action {
             let col = start as i64;
             self.grid.set_action(col..col + 1, row..row + 1, action);
@@ -296,7 +296,8 @@ impl Painter<'_> {
         style.fg = plain_on(background(from));
         let (row, cols) = (row as i64, from as i64..(from + width(&name)) as i64);
         let everywhere = Rect::new(0.0, 0.0, f64::MAX, f64::MAX);
-        self.label(&name, cols.start, row, everywhere, style);
+        // It belongs to the mark.
+        self.letters(&name, cols.start, row, everywhere, style);
         if let Some(action) = action {
             self.grid.set_action(cols, row..row + 1, action);
         }

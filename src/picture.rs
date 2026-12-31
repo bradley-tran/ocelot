@@ -4,14 +4,15 @@
 //! so its six blocks are divided into the two groups that change the picture the least.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::hash::Hasher;
 use std::ops::Range;
+use std::rc::Rc;
 
 use blitz_dom::node::{RasterImageData, SvgImageData};
 use kurbo::{Point, Rect, Size, Vec2};
 use resvg::tiny_skia::{Pixmap, Transform};
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::colors::{Behind, fades_in_the_dark};
 use crate::filters::Filter;
@@ -46,6 +47,59 @@ pub struct Picture<'a> {
     has_lines: bool,
     /// What [`Self::digest`] has found.
     digest: OnceCell<u64>,
+    /// Stands for its file, if it comes from one. It never changes then.
+    file: Option<u64>,
+}
+
+/// The colors of the blocks in a cell.
+type Colors = [[f32; 4]; BLOCKS];
+/// The cells of a picture, by rows. Those that nobody has asked for are empty.
+type Cells = Rc<[OnceCell<Colors>]>;
+
+/// The content of a picture, the part that is shown of it, in how many columns, and which rows of blocks its lines
+/// were looked for in.
+type Shown = (u64, [u64; 4], usize, Option<Range<usize>>);
+
+/// What has been worked out for the pictures of a page. Scripts have the page drawn again and again, but its pictures
+/// stay as they are, and large ones have many pixels for each cell.
+#[derive(Default)]
+struct Seen {
+    pictures: FxHashMap<Shown, Cells>,
+    /// How many cells all of them have.
+    count: usize,
+}
+
+thread_local! {
+    static SEEN: RefCell<Seen> = RefCell::default();
+}
+
+impl Seen {
+    /// How many cells are kept. This takes about 30 MB.
+    const MOST: usize = 300_000;
+
+    /// The cells of a picture in some place, unless they are too many.
+    fn of(content: u64, place: &Placement, rows: Option<Range<usize>>) -> Option<Cells> {
+        let source = &place.source;
+        let length = |range: &Range<i64>| usize::try_from(range.end - range.start).ok();
+        let (width, height) = (length(&place.cols)?, length(&place.rows)?);
+        let count = width
+            .checked_mul(height)
+            .filter(|count| *count <= Self::MOST)?;
+        let source = [source.x0, source.y0, source.x1, source.y1].map(f64::to_bits);
+        SEEN.with_borrow_mut(|seen| {
+            let key = (content, source, width, rows);
+            if let Some(cells) = seen.pictures.get(&key).filter(|cells| cells.len() == count) {
+                return Some(cells.clone());
+            }
+            if seen.count + count > Self::MOST {
+                *seen = Self::default();
+            }
+            let cells: Cells = std::iter::repeat_with(OnceCell::new).take(count).collect();
+            seen.count += count;
+            seen.pictures.insert(key, cells.clone());
+            Some(cells)
+        })
+    }
 }
 
 /// Where a picture goes on the grid, and which part of it.
@@ -79,6 +133,7 @@ impl<'a> Picture<'a> {
             is_multiplied: false,
             has_lines: false,
             digest: OnceCell::new(),
+            file: Some(image.data.id()),
         }
     }
 
@@ -90,6 +145,7 @@ impl<'a> Picture<'a> {
             is_multiplied: true,
             has_lines: true,
             digest: OnceCell::new(),
+            file: None,
         }
     }
 
@@ -113,6 +169,7 @@ impl<'a> Picture<'a> {
             is_multiplied: true,
             has_lines: true,
             digest: OnceCell::new(),
+            file: None,
         })
     }
 
@@ -132,6 +189,7 @@ impl<'a> Picture<'a> {
             is_multiplied: true,
             has_lines: true,
             digest: OnceCell::new(),
+            file: None,
         })
     }
 
@@ -397,20 +455,31 @@ impl<'a> Picture<'a> {
     ) -> impl Fn(i64, i64) -> [[f32; 4]; BLOCKS] {
         let all = Blocks::of(place);
         let (first_col, first_row) = (place.cols.start, place.rows.start);
-        let known = (self.has_lines && !rows.is_empty()).then(|| {
-            let [start, end] =
-                [rows.start, rows.end].map(|row| (row - first_row) as usize * BLOCK_ROWS);
-            (start, self.with_lines(&all, start..end))
-        });
+        let rows = [rows.start, rows.end].map(|row| (row - first_row) as usize * BLOCK_ROWS);
+        let rows = (self.has_lines).then_some(rows[0]..rows[1]);
+        // The next picture of an animation is another one, and there would soon be too many of them.
+        let is_vector = self.has_lines && matches!(self.rgba, Cow::Owned(_));
+        let content = (self.file).or_else(|| is_vector.then(|| self.digest()));
+        let seen = content.and_then(|content| Seen::of(content, place, rows.clone()));
+        let with_lines = OnceCell::new();
         move |col, row| {
-            std::array::from_fn(|block| {
-                let x = (col - first_col) as usize * BLOCK_COLS + block % BLOCK_COLS;
-                let y = (row - first_row) as usize * BLOCK_ROWS + block / BLOCK_COLS;
-                match &known {
-                    Some((first, colors)) => colors[(y - first) * all.cols + x],
-                    None => self.average(all.area(x, y)),
-                }
-            })
+            let (col, row) = ((col - first_col) as usize, (row - first_row) as usize);
+            let work_out = || {
+                std::array::from_fn(|block| {
+                    let x = col * BLOCK_COLS + block % BLOCK_COLS;
+                    let y = row * BLOCK_ROWS + block / BLOCK_COLS;
+                    let Some(rows) = &rows else {
+                        return self.average(all.area(x, y));
+                    };
+                    let colors = with_lines.get_or_init(|| self.with_lines(&all, rows.clone()));
+                    colors[(y - rows.start) * all.cols + x]
+                })
+            };
+            let place = row * (all.cols / BLOCK_COLS) + col;
+            match seen.as_ref().and_then(|seen| seen.get(place)) {
+                Some(cell) => *cell.get_or_init(work_out),
+                None => work_out(),
+            }
         }
     }
 
@@ -764,6 +833,32 @@ mod tests {
     }
 
     #[test]
+    fn colors_are_only_worked_out_once() {
+        let place = |x: f64, cols: Range<i64>| Placement {
+            cols,
+            rows: 0..2,
+            source: Rect::new(x, 0.0, x + 4.0, 4.0),
+        };
+        let seen = |file, place: &Placement| Seen::of(file, place, None).unwrap();
+        let is_same = |a: &Cells, b: &Cells| Rc::ptr_eq(a, b);
+        let first = seen(1, &place(0.0, 0..4));
+        assert_eq!(first.len(), 8);
+        // Where it is on the page does not matter.
+        assert!(is_same(&first, &seen(1, &place(0.0, 3..7))));
+        for other in [
+            seen(2, &place(0.0, 0..4)),
+            seen(1, &place(1.0, 0..4)),
+            seen(1, &place(0.0, 0..5)),
+        ] {
+            assert!(!is_same(&first, &other));
+        }
+        // They do not take more and more memory.
+        assert!(Seen::of(1, &place(0.0, 0..Seen::MOST as i64), None).is_none());
+        seen(3, &place(0.0, 0..Seen::MOST as i64 / 2));
+        assert!(!is_same(&first, &seen(1, &place(0.0, 0..4))));
+    }
+
+    #[test]
     fn characters_match_their_blocks() {
         let (red, blue) = ([255, 0, 0], [0, 0, 255]);
         assert_eq!(
@@ -831,6 +926,7 @@ mod tests {
             is_multiplied: false,
             has_lines: false,
             digest: OnceCell::new(),
+            file: None,
         };
         let all = Rect::new(0.0, 0.0, 2.0, 1.0);
         assert_eq!(picture.average(all), [100.0, 50.0, 0.0, 0.5]);

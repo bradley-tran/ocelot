@@ -1032,7 +1032,8 @@ fn a_quick_look_is_not_remembered() {
     quit(session, 'q');
     let mut session = start(&temp.0, None, false);
     assert_eq!(session.viewer.count(), 1);
-    assert!(screen(&session.viewer).contains("This page is from last time"));
+    let shown = screen(&session.viewer);
+    assert!(shown.contains("This page is from last time"), "{shown}");
     // The user has been there before, and not again.
     session.until("the page", |viewer| viewer.tab.loading.is_none());
     session.viewer.remember();

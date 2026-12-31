@@ -187,6 +187,13 @@ impl Painting {
         owners.zip(fields.iter().map(|field| &field.area))
     }
 
+    /// All videos and sounds, with the frame that they are in and their place in the drawing.
+    pub fn whole_media(&self) -> impl Iterator<Item = (FrameId, &Media)> {
+        let media = self.laid.as_ref().map_or(&self.media, |laid| &laid.media);
+        let owners = self.all_media().map(|(frame, _)| frame);
+        owners.zip(media)
+    }
+
     /// All frames with their places in the drawing.
     pub fn whole_openings(&self) -> &[Opening] {
         let laid = self.laid.as_ref();

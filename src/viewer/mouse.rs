@@ -143,6 +143,9 @@ impl Viewer {
         }
         self.message = None;
         self.questions = 0;
+        if !in_tab && self.click_show(place) {
+            return Flow::Continue;
+        }
         self.end_selection();
         if self.click_suggestion(place.row, in_tab) {
             return Flow::Continue;
@@ -276,6 +279,11 @@ impl Viewer {
             return Flow::Continue;
         }
         let status = self.status();
+        if let Some(bar) = status.bar.filter(|bar| bar.contains(&col)) {
+            // The first cell leads to the start, and the last one almost to the end.
+            self.go_to_part((col - bar.start) as f64 / bar.len() as f64);
+            return Flow::Continue;
+        }
         if let Some(col) = col.checked_sub(status.keys.0)
             && let Some(key) = key_at(&status.keys.1, "  ", col)
         {

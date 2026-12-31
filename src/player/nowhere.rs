@@ -55,6 +55,10 @@ impl Inside {
         match self.nothing {}
     }
 
+    pub fn finish(self) {
+        match self.nothing {}
+    }
+
     pub async fn news(&mut self) -> Option<End> {
         match self.nothing {}
     }

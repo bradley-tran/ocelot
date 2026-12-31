@@ -5,11 +5,14 @@
 //! scroll and be covered like any others.
 
 use std::fmt::Write;
+use std::io::Read;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 use rustc_hash::FxHashMap;
 
 use crate::cell_font::{CELL_H, CELL_W};
@@ -199,6 +202,8 @@ pub struct Hung {
     ids: FxHashMap<(Id, (u32, u32)), u32>,
     /// The pictures that the terminal has as a whole, with all of their frames.
     films: FxHashMap<Id, u32>,
+    /// A video in front of everything else, with its columns and rows.
+    screen: Option<(u32, (u32, u32))>,
     cell: (u16, u16),
 }
 
@@ -208,6 +213,7 @@ impl Hung {
         Self {
             ids: FxHashMap::default(),
             films: FxHashMap::default(),
+            screen: None,
             cell,
         }
     }
@@ -220,6 +226,28 @@ impl Hung {
     /// Notes that the terminal has all frames of a picture.
     pub fn add_film(&mut self, print: Id, id: u32) {
         self.films.insert(print, id);
+    }
+
+    /// Notes that a video is all that there is to see. It has so many columns and rows.
+    pub fn fill_screen(&mut self, id: u32, cells: (u32, u32)) {
+        self.screen = Some((id, cells));
+    }
+
+    /// The rows of the screen, if there is only a video on it.
+    pub fn screen_rows(&self, cols: usize) -> Option<Vec<String>> {
+        let (id, (width, height)) = self.screen?;
+        let cell = self.cell;
+        let left = cols.saturating_sub(width as usize) / 2;
+        let rows = (0..height).map(|row| {
+            let seat = |col| Seat { id, col, row, cell };
+            let [r, g, b] = seat(0).color();
+            let blank = "\x1b[0;48;2;0;0;0m";
+            let mut out = format!("{blank}{}\x1b[38;2;{r};{g};{b}m", " ".repeat(left));
+            (0..width).for_each(|col| seat(col).write(&mut out));
+            out.push_str("\x1b[K\x1b[0m");
+            out
+        });
+        Some(rows.collect())
     }
 
     /// What to write for a column and row of a picture, if the terminal has it.
@@ -469,6 +497,24 @@ impl Gallery {
             self.weight -= weight;
             self.news.push_str(&removal(id));
         }
+    }
+
+    /// Has the terminal make room for a video. All of it is black until there are frames. Gives the number that the
+    /// terminal knows it by.
+    pub fn open_screen(&mut self, (cols, rows): (u32, u32), (width, height): (u16, u16)) -> u32 {
+        let id = self.next_id();
+        let count = usize::from(width) * usize::from(height) * 3;
+        let mut packer = ZlibEncoder::new(Vec::new(), Compression::fast());
+        // Writing into memory cannot fail.
+        let _ = std::io::copy(&mut std::io::repeat(0).take(count as u64), &mut packer);
+        let pixels = packer.finish().unwrap_or_default();
+        let keys = format!("a=T,U=1,q=2,f=24,o=z,i={id},s={width},v={height},c={cols},r={rows}");
+        self.send(&keys, "", &pixels);
+        id
+    }
+
+    pub fn close_screen(&mut self, id: u32) {
+        self.news.push_str(&removal(id));
     }
 
     /// A number for a new picture. The color of a cell has room for 24 bits, and zero is no picture.

@@ -29,7 +29,7 @@ cargo run -- news.ycombinator.com
 | `f` | Label the links, fields and buttons on screen, then type a label to pick one | `pick` |
 | `Tab` | Type in the next text field, or with `Shift` in the one before | `next field`, `previous field` |
 | `i` | Label the images on screen, then type a label to open one in another program | `image` |
-| `v` | Play the video or sound on screen in `mpv`, or stop the pictures that move. If there are several, type a label | `play` |
+| `v` | Play the [video or sound](#videos-and-sounds) on screen, or stop the pictures that move. If there are several, type a label | `play` |
 | `c` | Copy the address of the page | `copy address` |
 | `C` | Label the links and videos, then type a label to copy the address of one | `copy link` |
 | `V` | [Select text](#selecting-text) to copy it | `select` |
@@ -298,6 +298,9 @@ colors = light
 # Draws pictures with blocks even if the terminal can do better.
 pictures = blocks
 
+# Plays videos and sounds in a window instead of the page.
+videos = window
+
 # Gives titles the size of all other text.
 titles = small
 
@@ -465,9 +468,34 @@ Files that you have moved or deleted since are faint, and say `gone`.
 
 ### Videos and sounds
 
-A video shows its preview picture and `▶ Video`, and a sound `▶ Audio`. Press `v` to play what is on screen
-in a window of its own. This needs [mpv](https://mpv.io). A click on the player does the same, unless it is
-part of a link. The window stays open when you go on browsing or quit Ocelot.
+A video shows its preview picture and `▶ Video`, and a sound `▶ Audio`. Press `v` to play what is on screen, or click
+on the player, unless that is part of a link. This needs [mpv](https://mpv.io). In Kitty, the video plays in its place on
+the page. It moves along when you scroll, and menus and headers stay in front of it. While it plays, these keys belong
+to the player:
+
+| Key | Action |
+|---|---|
+| `space`, click on the video | Stop it, or let it go on. If it is over, it starts again |
+| `←` `→` | Go 5 seconds back or forward |
+| Click on the time bar | Go to this part of it |
+| `↑` `↓` | Make it louder or quieter |
+| `m` | Turn the sound off or on |
+| `f` | Show it on the whole screen, or in its place again |
+| `w` | Go on in a window of its own |
+| `x` | End it |
+| `Esc` | Give the keys back to the page. The video goes on, and `v` takes them again |
+
+All other keys do what they always do on the page. Those in the table are always the same, also if you have
+[keys of your own](#your-own-keys-and-colors).
+
+Once you have scrolled away from a video, you still hear it, but no more pictures are worked out for it. The status bar
+goes on to show how far it is, also in other tabs. It ends when you leave its page, close the tab or quit Ocelot, and
+when you play something else. Sounds only need the status bar. A video that has no place on its page fills the screen
+until you press `Esc`.
+
+Other terminals cannot show videos, and Kitty cannot do so over SSH, because Ocelot hands it the pictures in the memory
+that they share. A window opens for them instead, which stays when you go on browsing or quit Ocelot. If you like that
+better, write `videos = window` into the [settings](#settings). `pictures = blocks` has the same effect on videos.
 
 If nothing on screen can be played, `v` takes the only video of the page, or the one that the page tells
 search engines about. This also works for many sites whose own players need scripts. When a link leads to a
@@ -475,8 +503,8 @@ video, the question whether to save it has `v` as a third answer.
 
 Some sites, such as YouTube, only give their videos to their own scripts. If you have
 [yt-dlp](https://github.com/yt-dlp/yt-dlp), `v` hands the address of the page to `mpv`, which can then find
-the video on most of them. A page can never start `mpv` itself. If you press its play button, the status bar
-tells you to press `v`.
+the video on most of them. A page can never start a video itself, and does not learn that you play one, so its site does
+not remember how much of it you have seen. If you press its play button, the status bar tells you to press `v`.
 
 `mpv` does not get your logins, so it cannot play videos that a site only shows to its members.
 

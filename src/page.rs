@@ -1250,7 +1250,6 @@ impl Page {
 
     /// Leaves room for a video that plays, in front of the player that the page has for it, or shows that again. Takes
     /// the row at the top of the screen.
-    #[cfg_attr(not(test), allow(dead_code))] // The viewer does not use this yet.
     pub fn play(&mut self, node: NodeId, is_on: bool, top: usize) {
         match &mut self.source {
             Source::Still(still) => {

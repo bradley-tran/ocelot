@@ -40,7 +40,7 @@ use crate::page::{Allow, Caller, Loader, Manner, Page, PictureFile, Visit};
 use crate::paint::{Action, Area};
 use crate::palette::Palette;
 use crate::picker::{Picker, Row, Step};
-use crate::player::Player;
+use crate::player::{Out, Player};
 use crate::prompt::Prompt;
 use crate::refresh::Next;
 use crate::saved::SavedFiles;
@@ -55,6 +55,7 @@ use areas::{Chosen, Places};
 use leads::{Hints, Pointer};
 use lists::{List, Listing};
 use mouse::{Place, Press};
+use playing::{Loudness, Show, show_news, terminal_out};
 use selecting::{DRAG_PAUSE, Selection};
 use suggestions::Suggestions;
 use tabs::{Presence, Tab, unseen_loaded};
@@ -164,6 +165,14 @@ pub struct Viewer {
     /// The other programs of the user.
     programs: Programs,
     player: Player,
+    /// Whether videos have their place on the page. If not, they have a window.
+    plays_inside: bool,
+    /// What plays there now.
+    show: Option<Show>,
+    /// How loud that was the last time.
+    loudness: Option<Loudness>,
+    /// Where the frames of videos go.
+    out: Out,
     /// Where files go that the user saves.
     folder: Option<PathBuf>,
     /// The file with what the user has decided on.
@@ -254,6 +263,8 @@ enum Mode {
     },
     /// Moving a cursor over the page to select text.
     Select,
+    /// Using the player of what plays on the page.
+    Play,
     /// Typing in a text field on the page.
     Edit {
         field: Element,
@@ -349,6 +360,8 @@ struct Status {
     right: String,
     /// The names of keys on the right, and where they start.
     keys: (usize, String),
+    /// The columns that stand for the time of a video, from its start to its end.
+    bar: Option<Range<usize>>,
 }
 
 impl Menu {
@@ -437,6 +450,8 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     if terminal.draws_pictures() && !wants_blocks {
         viewer.gallery.open();
     }
+    let wants_window = settings.as_ref().is_ok_and(|settings| settings.windows);
+    viewer.plays_inside = terminal.shows_videos() && !wants_window;
     let wants_rest = settings.as_ref().is_ok_and(|settings| !settings.motion);
     viewer.gallery.let_move(!wants_rest);
     let wants_small = settings
@@ -466,6 +481,7 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     }
     viewer.start(url);
     let result = browse(&mut viewer, &screen, &mut events).await;
+    viewer.finish_show();
     // There may be nobody left to tell.
     let _ = screen.send(&viewer.gallery.close());
     viewer.remember();
@@ -492,6 +508,7 @@ async fn browse(
         viewer.tell_scroll();
         viewer.go_on_finding();
         viewer.go_on_selecting();
+        viewer.tend_show();
         let hung = viewer.hang_pictures();
         let frame = viewer.frame_with(&hung);
         let news = match has_only_moved {
@@ -504,6 +521,10 @@ async fn browse(
         }
         if !news.is_empty() {
             screen.show(news).map_err(explain)?;
+        }
+        let rest = viewer.direct_show();
+        if !rest.is_empty() {
+            screen.send(&rest).map_err(explain)?;
         }
         shown_frame = frame;
         let page = viewer.changing_page();
@@ -520,6 +541,7 @@ async fn browse(
         let is_idle = viewer.is_idle();
         let pause = viewer.gallery.pause();
         let is_dragging = viewer.drag_direction().is_some();
+        let show_pause = viewer.show_pause();
         let save_at = unsaved.map(|since| (Instant::now() + CALM).min(since + LONGEST_UNSAVED));
         let mut is_saved = false;
         has_only_moved = false;
@@ -567,6 +589,12 @@ async fn browse(
                 viewer.saved(result);
             }
             problem = viewer.player.problem(), if can_notice => viewer.message = Some(problem),
+            end = show_news(viewer.show.as_mut()) => {
+                // Often only a second has passed.
+                has_only_moved = end.is_none();
+                viewer.follow_show(end);
+            }
+            () = sleep(show_pause.unwrap_or_default()), if show_pause.is_some() => {}
             () = sleep(PROGRESS), if has_progress => viewer.check_article(),
             () = uploads.started() => {}
             () = sleep(pause.unwrap_or_default()), if pause.is_some() => {}
@@ -727,6 +755,10 @@ impl Viewer {
             exports: Rc::default(),
             programs: Programs::default(),
             player: Player::new(Programs::default()),
+            plays_inside: false,
+            show: None,
+            loudness: None,
+            out: terminal_out(),
             folder: None,
             settings: None,
             source: "~/".into(),
@@ -831,6 +863,7 @@ impl Viewer {
             } => self.address_key(key, prompt, in_tab, suggestions),
             Mode::Find { prompt, start } => self.find_key(key, prompt, start),
             Mode::Select => self.select_key(key),
+            Mode::Play => return self.play_key(key),
             Mode::Edit { field, prompt } => self.edit_key(key, field, prompt),
             Mode::Choose(menu) => self.menu_key(key, menu),
             Mode::Files(frame, picker) => self.file_key(key, frame, picker),
@@ -2259,7 +2292,7 @@ impl Viewer {
             && key.code == KeyCode::Char('v')
             && let Some(video) = videos::offered(offer)
         {
-            self.play(&video);
+            self.play(&video, None);
             return Flow::Continue;
         }
         if let Confirm::GoOnSaving(start) = &what
@@ -2395,12 +2428,15 @@ impl Viewer {
 
     /// Whether the user sees a message that has nothing to do with what they are doing.
     fn can_notice(&self) -> bool {
-        matches!(self.mode, Mode::Normal | Mode::Edit { .. })
+        matches!(self.mode, Mode::Normal | Mode::Edit { .. } | Mode::Play)
     }
 
     /// Whether the user is only reading, so that the page may go to another one by itself.
     fn is_idle(&self) -> bool {
-        matches!(self.mode, Mode::Normal) && self.tab.find.is_none() && self.tab.loading.is_none()
+        matches!(self.mode, Mode::Normal)
+            && self.tab.find.is_none()
+            && self.tab.loading.is_none()
+            && self.show.is_none()
     }
 
     /// Looks at where the current page goes by itself.
@@ -2426,7 +2462,7 @@ impl Viewer {
     fn can_listen(&self) -> bool {
         matches!(
             self.mode,
-            Mode::Normal | Mode::Edit { .. } | Mode::Choose(_)
+            Mode::Normal | Mode::Edit { .. } | Mode::Choose(_) | Mode::Play
         )
     }
 
@@ -2850,6 +2886,7 @@ impl Viewer {
         let entry = self.tab.history.get(self.tab.current);
         let page = self.page();
         let list = self.list_rows().or_else(|| self.file_rows());
+        let list = list.or_else(|| hung.screen_rows(self.cols));
         let (marked, plain) = (self.marked(), Marked::default());
         let marks_in = |row: Option<usize>| {
             let row = row.filter(|row| *row < self.rows)?;
@@ -3187,6 +3224,14 @@ impl Viewer {
     }
 
     fn status(&self) -> Status {
+        let pointed = self.pointed();
+        if matches!(self.mode, Mode::Play)
+            && self.message.is_none()
+            && pointed.is_none()
+            && let Some(status) = self.show_status()
+        {
+            return status;
+        }
         let entry = self.tab.history.get(self.tab.current);
         let position = match (entry, self.progress()) {
             (None, _) => String::new(),
@@ -3201,7 +3246,8 @@ impl Viewer {
         let sent = self.sent().map(|percent| format!(" ↑ {percent}%"));
         let progress = self.saved_part() + &sent.unwrap_or_default();
         let count = self.count_text();
-        let mut right = format!(" {count}{progress}{article}{scripts} {position:>4} ");
+        let show = self.show_text().unwrap_or_default();
+        let mut right = format!("{show} {count}{progress}{article}{scripts} {position:>4} ");
         let is_asking = matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_));
         let selection = self.selection_text();
         let (keys, enough) = match self.picture(|_| ()) {
@@ -3210,7 +3256,6 @@ impl Viewer {
             None if self.has_bar() => (TAB_KEYS, 110),
             None => (KEYS, 110),
         };
-        let pointed = self.pointed();
         // They only do something else while there are labels.
         let area = self
             .area_text()
@@ -3285,6 +3330,7 @@ impl Viewer {
             left: fit(&format!(" {left}"), space),
             right: fit(&right, self.cols - space),
             keys: (space + 2, keys),
+            bar: None,
         }
     }
 }
@@ -3350,6 +3396,7 @@ mod leads;
 mod lists;
 mod mouse;
 mod pictures;
+mod playing;
 mod saving;
 mod selecting;
 mod suggestions;

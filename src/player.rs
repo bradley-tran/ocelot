@@ -1,6 +1,5 @@
 //! Plays videos and sounds in mpv, which has everything that a terminal lacks for them. It opens a window for that, or
 //! it only makes the frames and Ocelot shows them, see `inside.rs`.
-#![cfg_attr(not(test), allow(dead_code))] // Pages do not use all of this yet.
 
 #[cfg(target_os = "linux")]
 mod inside;
@@ -89,6 +88,8 @@ pub struct State {
     pub is_muted: bool,
     /// Whether there is anything to hear. One can only know that after it has started.
     pub has_sound: bool,
+    /// Whether there is anything to see. Nothing until that is known.
+    pub has_picture: Option<bool>,
 }
 
 impl Default for State {
@@ -102,6 +103,7 @@ impl Default for State {
             volume: 100.0,
             is_muted: false,
             has_sound: true,
+            has_picture: None,
         }
     }
 }
@@ -144,14 +146,15 @@ impl Player {
         self.programs.find(FINDER).is_some()
     }
 
-    /// Opens a window that plays something. It stays when Ocelot quits.
-    pub fn play(&self, video: &Video) -> Result<(), String> {
+    /// Opens a window that plays something, from the start or from a time in seconds. It stays when Ocelot quits.
+    pub fn play(&self, video: &Video, start: Option<f64>) -> Result<(), String> {
         let program = self.program()?;
         if !self.programs.has_desktop {
             // It could take over the whole screen here.
             return Err("Playing videos needs a desktop with windows".into());
         }
         let mut command = Command::new(program);
+        command.args(start.map(|start| format!("--start={start:.1}")));
         command
             // The window is also there for sounds, so that the user can stop them.
             .args(["--no-terminal", "--force-window=immediate"])
@@ -173,7 +176,8 @@ impl Player {
         Ok(())
     }
 
-    /// Plays something without a window, until what this gives is dropped. The frames have this size.
+    /// Plays something without a window, until what this gives is dropped. The frames have this size at first, and
+    /// never need to be higher.
     pub fn play_inside(&self, video: &Video, size: Size, out: Out) -> Result<Inside, String> {
         let program = self.program()?;
         let mut arguments = Vec::new();

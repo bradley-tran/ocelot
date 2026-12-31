@@ -1,26 +1,31 @@
-//! Lets the user play the videos and sounds of a page in another program, and stop the pictures that move.
+//! Lets the user play the videos and sounds of a page, and stop the pictures that move.
 
 use super::*;
 use crate::gallery::Mover;
-use crate::media::{is_media_file, is_media_link};
+use crate::media::{Media, is_media_file, is_media_link};
 use crate::player::Video;
 
 /// Something on screen that the user can play.
 #[derive(Clone)]
 pub(super) enum Playable {
-    Video(Video),
+    /// Some have a player on the page.
+    Video(Video, Option<Element>),
     /// The terminal plays this one as a part of the page.
     Picture(Mover),
 }
 
 impl Viewer {
     /// Plays what is on screen, or asks which one if there are several. If there is nothing, this is about
-    /// the rest of the page. Pictures all move or stand still together, unless there is a video too.
+    /// the rest of the page. Pictures all move or stand still together, unless there is a video too. If one of the videos
+    /// plays already, its player gets the keys again.
     pub(super) fn play_here(&mut self) {
         let mut found = self.playable();
+        if found.iter().all(|(_, it)| self.plays(it)) && self.take_player() {
+            return;
+        }
         let movers = found.iter().filter_map(|(_, it)| match it {
             Playable::Picture(mover) => Some(*mover),
-            Playable::Video(_) => None,
+            Playable::Video(..) => None,
         });
         let movers: Vec<_> = movers.collect();
         if !movers.is_empty() && movers.len() == found.len() {
@@ -32,11 +37,11 @@ impl Viewer {
             return;
         }
         let video = match found.pop() {
-            Some((_, Playable::Video(video))) => Some(video),
+            Some((_, Playable::Video(video, element))) => Some((video, element)),
             _ => None,
         };
         match video.map_or_else(|| self.playable_elsewhere(), Ok) {
-            Ok(video) => self.play(&video),
+            Ok((video, element)) => self.play(&video, element),
             Err(message) => self.message = Some(message.into()),
         }
     }
@@ -44,7 +49,10 @@ impl Viewer {
     /// Plays the one with a label from [`Self::play_here`]. The page has not changed since then.
     pub(super) fn play_label(&mut self, spot: Spot) {
         match self.playable_at(spot) {
-            Some(Playable::Video(video)) => self.play(&video),
+            Some(it) if self.plays(&it) => {
+                self.take_player();
+            }
+            Some(Playable::Video(video, element)) => self.play(&video, element),
             Some(Playable::Picture(mover)) => self.move_or_stop(&[mover]),
             None => {}
         }
@@ -79,15 +87,38 @@ impl Viewer {
     }
 
     pub(super) fn play_source(&mut self, frame: FrameId, source: &str) {
-        match self.look(frame, |page| video(page, source)) {
-            Some(Ok(video)) => self.play(&video),
+        let found = self.look(frame, |page| {
+            let mut media = page.painting.all_media();
+            let own =
+                media.find(|(inner, media)| *inner == 0 && media.source.as_deref() == Some(source));
+            let node = own.and_then(|(_, media)| media.node);
+            let element = node.map(|node| Element { frame, node });
+            video(page, source).map(|video| (video, element))
+        });
+        match found {
+            Some(Ok((video, element))) => self.play(&video, element),
             Some(Err(message)) => self.message = Some(message),
             None => {}
         }
     }
 
-    pub(super) fn play(&mut self, video: &Video) {
-        self.message = Some(match self.player.play(video) {
+    /// Whether this is what plays already.
+    fn plays(&self, playable: &Playable) -> bool {
+        let Playable::Video(video, element) = playable else {
+            return false;
+        };
+        self.show
+            .as_ref()
+            .is_some_and(|show| show.is_of(video, *element))
+    }
+
+    /// Plays something in its place on the page, or in a window of its own. `element` is the player that the page has for
+    /// it.
+    pub(super) fn play(&mut self, video: &Video, element: Option<Element>) {
+        if self.plays_inside && self.gallery.cell().is_some() {
+            return self.start_show(video, element);
+        }
+        self.message = Some(match self.player.play(video, None) {
             Ok(()) if video.is_page => "mpv looks for a video on this page".into(),
             Ok(()) => format!("Playing {} in mpv", video.name()),
             Err(message) => message,
@@ -102,7 +133,7 @@ impl Viewer {
         };
         let rows = entry.scroll..entry.scroll + self.rows;
         let videos = self.videos(rows.clone()).into_iter();
-        let videos = videos.map(|(spot, video)| (spot, Playable::Video(video)));
+        let videos = videos.map(|(spot, video, own)| (spot, Playable::Video(video, own)));
         let movers = self.movers(rows).into_iter();
         let movers = movers.map(|(spot, mover)| (spot, Playable::Picture(mover)));
         let mut found: Vec<_> = videos.chain(movers).collect();
@@ -133,8 +164,8 @@ impl Viewer {
             .collect()
     }
 
-    /// Everything in some rows that has an address to play, in reading order.
-    fn videos(&self, rows: Range<usize>) -> Vec<(Spot, Video)> {
+    /// Everything in some rows that has an address to play, in reading order, with the players that belong to it.
+    fn videos(&self, rows: Range<usize>) -> Vec<(Spot, Video, Option<Element>)> {
         let Some(page) = self.page() else {
             return Vec::new();
         };
@@ -150,24 +181,33 @@ impl Viewer {
                 col: area.cols.start,
                 row: area.rows.start.max(rows.start),
             };
-            is_seen.then_some((spot, video))
+            let element = media.node.map(|node| Element { frame, node });
+            is_seen.then_some((spot, video, element))
         });
         let links = painting.grid.actions_in(rows.clone());
         let links = links.into_iter().filter_map(|spot| {
             let (frame, action) = painting.action(spot.id)?;
             let video = video(part(frame), action.address()?).ok()?;
-            is_media_link(&video.url).then_some((spot, video))
+            is_media_link(&video.url).then_some((spot, video, None))
         });
         let mut found: Vec<_> = players.chain(links).collect();
-        found.sort_by_key(|(spot, _)| (spot.row, spot.col));
+        found.sort_by_key(|(spot, ..)| (spot.row, spot.col));
         // Many players have a link to the same file.
-        let mut seen = HashSet::new();
-        found.retain(|(_, video)| seen.insert(video.url.clone()));
+        let mut owners = HashMap::new();
+        for (_, video, element) in &found {
+            let owner = owners.entry(video.url.clone()).or_insert(*element);
+            *owner = owner.or(*element);
+        }
+        found.retain_mut(|(_, video, element)| {
+            let owner = owners.remove(&video.url);
+            *element = owner.flatten();
+            owner.is_some()
+        });
         found
     }
 
     /// What to play if there is nothing with an address on screen.
-    fn playable_elsewhere(&self) -> Result<Video, &'static str> {
+    fn playable_elsewhere(&self) -> Result<(Video, Option<Element>), &'static str> {
         const NOTHING: &str = "There is nothing to play on this page";
         let page = self.page().ok_or(NOTHING)?;
         let page = page.borrow();
@@ -179,9 +219,19 @@ impl Viewer {
             area.is_some_and(|it| it.rows.start < rows.end && it.rows.end > rows.start)
         });
         let part = |frame| page.part(frame).unwrap_or(&page);
+        let element =
+            |(frame, media): (FrameId, &Media)| media.node.map(|node| Element { frame, node });
+        // The page can have a player for something that only the rest of it knows an address of.
+        let any_player = || {
+            let mut media = page.painting.all_media();
+            media.find(|(_, media)| !media.is_sound && media.node.is_some())
+        };
         let mut hidden = (page.painting.all_media()).filter(|(_, media)| media.area.is_none());
-        let hidden =
-            hidden.find_map(|(frame, media)| video(part(frame), media.source.as_ref()?).ok());
+        let hidden = hidden.find_map(|(frame, media)| {
+            let video = video(part(frame), media.source.as_ref()?).ok()?;
+            let player = Some((frame, media)).filter(|_| media.node.is_some() || media.is_sound);
+            Some((video, player.or_else(any_player).and_then(element)))
+        });
         if shown.is_none() {
             let mut players = page.painting.all_media();
             let has_players =
@@ -189,7 +239,7 @@ impl Viewer {
             let mut all = self
                 .videos(0..page.painting.grid.height())
                 .into_iter()
-                .map(|(_, video)| video);
+                .map(|(_, video, element)| (video, element));
             match (all.next(), all.next()) {
                 (Some(video), None) => return Ok(video),
                 // Links to files are often other versions of the video that the page is about.
@@ -209,11 +259,12 @@ impl Viewer {
         if !self.player.can_search() {
             return Err("No video found. If you install yt-dlp, mpv can look for one");
         }
-        Ok(Video {
+        let video = Video {
             url: url.clone(),
             referer: None,
             is_page: true,
-        })
+        };
+        Ok((video, shown.or_else(any_player).and_then(element)))
     }
 
     /// Tells the user how to play what a page wanted to play itself after they have used it.
@@ -223,7 +274,8 @@ impl Viewer {
         let is_touched = state.is_some_and(|(is_touched, _)| is_touched);
         if is_touched && self.message.is_none() && matches!(self.mode, Mode::Normal) {
             let press = self.keys.press(Command::Play);
-            self.message = Some(format!("{press} to play this in mpv"));
+            let place = if self.plays_inside { "" } else { " in mpv" };
+            self.message = Some(format!("{press} to play this{place}"));
         }
     }
 }

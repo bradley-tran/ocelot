@@ -11,11 +11,22 @@ impl Viewer {
     /// Finds out which of the pictures on screen the terminal has, and asks the page for the pixels of the
     /// others.
     pub(super) fn hang_pictures(&mut self) -> Hung {
+        let mut place = None;
+        let mut hung = self.hang_page(&mut place);
+        self.hang_show(place, &mut hung);
+        hung
+    }
+
+    /// The same for the pictures of the page. Tells where that has a video that plays.
+    fn hang_page(&mut self, video: &mut Option<(Id, (u32, u32))>) -> Hung {
         let hides_page = matches!(self.mode, Mode::List(_) | Mode::Files(..));
         let page = self.page().filter(|_| !hides_page);
         let entry = self.tab.history.get(self.tab.current);
-        let (Some(cell), Some(page), Some(entry)) = (self.gallery.cell(), page, entry) else {
+        let Some(cell) = self.gallery.cell() else {
             return Hung::default();
+        };
+        let (Some(page), Some(entry)) = (page, entry) else {
+            return Hung::new(cell);
         };
         let mut hung = Hung::new(cell);
         self.gallery.start_round();
@@ -28,6 +39,10 @@ impl Viewer {
             let Some((frame, print)) = page.painting.print(id) else {
                 continue;
             };
+            if print.is_screen {
+                video.get_or_insert((id, print.size));
+                continue;
+            }
             // As long as a film is not there, one sees its first frame.
             let film = films.entry(id).or_insert_with(|| {
                 let (part, mover) = page.mover(id, cell)?;

@@ -1755,6 +1755,21 @@ impl Page {
         area.map(|(_, (_, area))| area.rows.clone())
     }
 
+    /// The rows of a video or sound in the drawing, if one can see it.
+    pub fn drawn_media(&self, player: Element) -> Option<Range<usize>> {
+        let mut media = self.painting.whole_media();
+        let found = media.find(|(frame, media)| {
+            (*frame, media.node) == (player.frame, Some(player.node)) && media.area.is_some()
+        });
+        found.and_then(|(_, media)| Some(media.area.as_ref()?.rows.clone()))
+    }
+
+    /// Whether the page still has a video or sound.
+    pub fn has_media(&self, player: Element) -> bool {
+        let mut media = self.painting.all_media();
+        media.any(|(frame, media)| (frame, media.node) == (player.frame, Some(player.node)))
+    }
+
     /// The text fields that the user can type in, with the row of the page where they start.
     pub fn text_fields(&self) -> Vec<(Element, usize)> {
         let fields = self.painting.all_fields();

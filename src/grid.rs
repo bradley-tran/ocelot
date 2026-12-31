@@ -1104,6 +1104,11 @@ impl Grid {
         prints.all(|sharp| (sharp.print as usize) < count)
     }
 
+    /// The picture of the terminal that a cell belongs to.
+    pub fn print_at(&self, row: usize, col: usize) -> Option<Id> {
+        Some(self.rows.get(row)?.look(col)?.sharp?.print)
+    }
+
     /// The cells in the given rows that the terminal can draw better, with the picture that each belongs to.
     pub fn sharp_cells(&self, rows: Range<usize>) -> impl Iterator<Item = (usize, usize, Id)> {
         let visible = self.rows.iter().enumerate().take(rows.end).skip(rows.start);

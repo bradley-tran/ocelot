@@ -158,7 +158,7 @@ const HELP: &[(&[Command], &str, &str)] = &[
     (
         &[C::Play],
         "",
-        "Play the video or sound on screen in mpv, or stop pictures that move. If there are several, type a label",
+        "Play the video or sound on screen, or stop pictures that move. If there are several, type a label",
     ),
     (&[C::CopyAddress], "", "Copy the address of the page"),
     (

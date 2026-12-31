@@ -122,7 +122,7 @@ impl Viewer {
 
     /// Scrolls the box under the mouse sideways, if it has its original width.
     pub(super) fn wheel_sideways(&mut self, place: Place, is_right: bool) {
-        if !matches!(self.mode, Mode::Normal | Mode::Edit { .. }) {
+        if !matches!(self.mode, Mode::Normal | Mode::Edit { .. } | Mode::Play) {
             return;
         }
         let row = self.top() + place.row;

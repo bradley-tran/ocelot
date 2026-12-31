@@ -43,6 +43,8 @@ pub struct Settings {
     pub areas_scroll: bool,
     /// Whether pictures with several frames move by themselves.
     pub motion: bool,
+    /// Whether videos have a window of their own, also if the terminal could show them on the page.
+    pub windows: bool,
     pub keys: Keys,
     pub palette: Palette,
 }
@@ -98,6 +100,7 @@ impl Settings {
             large_titles: true,
             areas_scroll: true,
             motion: true,
+            windows: false,
             keys: Keys::default(),
             palette: Palette::default(),
         };
@@ -154,6 +157,9 @@ impl Settings {
                 ("motion", "on") => settings.motion = true,
                 ("motion", "off") => settings.motion = false,
                 ("motion", _) => return Err(explain("motion can be on or off")),
+                ("videos", "page") => settings.windows = false,
+                ("videos", "window") => settings.windows = true,
+                ("videos", _) => return Err(explain("videos can be page or window")),
                 _ => return Err(explain("there is no such setting")),
             }
             if settings.search_for("x").is_err() || !settings.search.contains("%s") {
@@ -295,6 +301,16 @@ mod tests {
         assert_eq!(may_move("motion = off\nmotion = on"), Ok(true));
         let problem = "motion can be on or off in line 1".to_owned();
         assert_eq!(may_move("motion = slow"), Err(problem));
+    }
+
+    #[test]
+    fn videos_can_have_a_window() {
+        let have_windows = |content| Settings::parse(content).map(|it| it.windows);
+        assert_eq!(have_windows(""), Ok(false));
+        assert_eq!(have_windows("videos = window"), Ok(true));
+        assert_eq!(have_windows("videos = window\nvideos = page"), Ok(false));
+        let problem = "videos can be page or window in line 1".to_owned();
+        assert_eq!(have_windows("videos = tab"), Err(problem));
     }
 
     #[test]

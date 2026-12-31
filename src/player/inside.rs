@@ -67,6 +67,8 @@ struct Stage {
     size: Size,
     /// The frames that the terminal has been told about. It removes them once it has them.
     waiting: VecDeque<(PathBuf, Instant)>,
+    /// Where mpv puts its frames. It should remove this itself, but that does not always happen.
+    source: Option<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -76,7 +78,7 @@ enum News {
 }
 
 /// What Ocelot wants to know about all the time.
-const WATCHED: [&str; 8] = [
+const WATCHED: [&str; 9] = [
     "time-pos",
     "duration",
     "pause",
@@ -85,6 +87,7 @@ const WATCHED: [&str; 8] = [
     "volume",
     "mute",
     "aid",
+    "vid",
 ];
 
 impl Inside {
@@ -101,6 +104,9 @@ impl Inside {
         let mut command = Command::new(program);
         command
             .args(["--vo=kitty", "--vo-kitty-use-shm=yes", "--profile=sw-fast"])
+            // The other library for this has many threads, which mostly wait for each other. That takes three times
+            // as much of the processor.
+            .arg("--sws-allow-zimg=no")
             // It only finds out how large that is if it uses the terminal. But there are no keys from there.
             .args(["--terminal=yes", "--really-quiet", "--input-terminal=no"])
             // Ocelot shows all of this itself, and scripts of the user would do so too.
@@ -127,6 +133,7 @@ impl Inside {
             picture: None,
             size,
             waiting: VecDeque::new(),
+            source: None,
         }));
         let (sender, news) = mpsc::unbounded_channel();
         let (frames, for_frames) = (terminal.try_clone()?, stage.clone());
@@ -209,6 +216,19 @@ impl Inside {
         lock(&self.stage).picture = picture;
     }
 
+    /// Tells the stand-in something that mpv would not know.
+    #[cfg(test)]
+    pub fn whisper(&mut self, text: &str) {
+        let _ = self.control.write_all(format!("{text}\n").as_bytes());
+    }
+
+    /// Ends it, and waits until nothing is left of it. That is for when Ocelot ends too.
+    pub fn finish(self) {
+        let (child, stage) = (self.child.clone(), self.stage.clone());
+        drop(self);
+        clear_away(&child, &stage);
+    }
+
     /// Waits until something is different, which is in the state then. Gives something only at the end.
     pub async fn news(&mut self) -> Option<End> {
         match self.news.recv().await {
@@ -232,8 +252,16 @@ impl Drop for Inside {
             let _ = fs::remove_file(frame);
         }
         drop(stage);
-        let child = self.child.clone();
-        thread::spawn(move || wait_for(&child));
+        let (child, stage) = (self.child.clone(), self.stage.clone());
+        thread::spawn(move || clear_away(&child, &stage));
+    }
+}
+
+/// Waits until mpv has ended, and removes its last frame.
+fn clear_away(child: &Mutex<Child>, stage: &Mutex<Stage>) {
+    wait_for(child);
+    if let Some(source) = lock(stage).source.take() {
+        let _ = fs::remove_file(source);
     }
 }
 
@@ -291,6 +319,11 @@ fn change(state: &mut State, name: &str, value: &Value) {
         "mute" => state.is_muted = is_true,
         // This is the number of a track, or no.
         "aid" => state.has_sound = value.is_number(),
+        "vid" if value.is_number() => state.has_picture = Some(true),
+        // Ocelot also wants no frames when nobody can see them.
+        "vid" if value.as_bool() == Some(false) => {
+            state.has_picture.get_or_insert(false);
+        }
         _ => {}
     }
 }
@@ -387,6 +420,7 @@ fn pass_frames_on(mut from: File, stage: &Mutex<Stage>) {
 impl Stage {
     fn pass_on(&mut self, frame: &Frame) {
         let path = Path::new(SHARED).join(&frame.name);
+        self.source = Some(path.clone());
         let (width, height) = frame.size;
         let weight = u64::from(width) * u64::from(height) * 3;
         let has_size = (width, height) == (self.size.0.into(), self.size.1.into());

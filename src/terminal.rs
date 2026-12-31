@@ -50,7 +50,6 @@ impl Terminal {
     }
 
     /// Whether videos can be on the page. This does not work if the terminal is on another computer.
-    #[allow(dead_code)] // Pages do not use this yet.
     pub fn shows_videos(&self) -> bool {
         self.shows_videos
     }

@@ -124,6 +124,16 @@ While there are labels:
   Tab, arrows        Go from one label to the next, and see where it leads
   Enter              Pick the label that you have gone to
 
+While a video or sound plays:
+  Space              Stop it, or let it go on
+  Left, Right        Go 5 seconds back or forward
+  Up, Down           Make it louder or quieter
+  m                  Turn the sound off or on
+  f                  Show it on the whole screen, or in its place again
+  w                  Go on in a window
+  x                  End it
+  Esc                Give the keys back to the page. The key for playing takes them again
+
 With the mouse:
   Click              Pick a link, field, button, tab, or something that the status bar names
   Middle click       Open a link in a new tab behind the page, or close a tab

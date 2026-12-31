@@ -258,6 +258,7 @@ async fn mpv_says_how_far_it_is() {
         volume: 40.0,
         is_muted: true,
         has_sound: false,
+        has_picture: None,
     };
     assert_eq!(show.inside.state, state);
 }
@@ -345,6 +346,22 @@ fn it_ends_with_ocelot() {
     let start = Instant::now();
     wait_until(|| lock(&child).try_wait().unwrap().is_some());
     assert!(start.elapsed() < PATIENCE);
+}
+
+#[test]
+fn nothing_is_left_when_ocelot_ends() {
+    // This one does not clean up after itself.
+    let show = Show::new("inside-finish", "hear go; frame 4 2; frame 4 2; exit 0");
+    show.inside.show_in(None);
+    let child = show.inside.child.clone();
+    let mut control = show.inside.control.try_clone().unwrap();
+    control.write_all(b"go\n").unwrap();
+    wait_until(|| lock(&show.inside.stage).source.is_some());
+    wait_until(|| lock(&child).try_wait().unwrap().is_some());
+    let name = format!("{FRAMES}{}", lock(&child).id());
+    fs::write(Path::new(SHARED).join(name), "").unwrap();
+    show.inside.finish();
+    assert!(!has_frame_of(&child));
 }
 
 #[test]

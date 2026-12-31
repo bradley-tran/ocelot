@@ -172,7 +172,7 @@ impl Viewer {
 
     fn lead_at(&self, place: Place) -> Option<String> {
         match &self.mode {
-            Mode::Normal | Mode::Edit { .. } => {}
+            Mode::Normal | Mode::Edit { .. } | Mode::Play => {}
             Mode::Hints(hints) => {
                 let row = self.tab.history.get(self.tab.current)?.scroll + place.row;
                 let mut shown = hints.shown();
@@ -206,7 +206,7 @@ impl Viewer {
                 Some(format!("→ {}", destination(&url, None)?))
             }
             Hint::Video => match self.playable_at(spot)? {
-                Playable::Video(video) => Some(format!("▶ {}", destination(&video.url, None)?)),
+                Playable::Video(video, _) => Some(format!("▶ {}", destination(&video.url, None)?)),
                 Playable::Picture(mover) => Some(match self.is_moving(mover) {
                     true => "A picture that moves".into(),
                     false => "A picture that can move".into(),

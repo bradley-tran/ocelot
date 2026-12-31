@@ -49,6 +49,7 @@ impl Session {
         let run = async {
             loop {
                 viewer.tend_ties();
+                viewer.tend_show();
                 viewer.give_news();
                 if is_true(viewer) {
                     break;
@@ -69,6 +70,7 @@ impl Session {
                     }
                     result = downloads::finished(&mut viewer.downloads) => viewer.saved(result),
                     problem = viewer.player.problem() => viewer.message = Some(problem),
+                    end = playing::show_news(viewer.show.as_mut()) => viewer.follow_show(end),
                     result = finished(viewer.export.as_mut()) => {
                         viewer.export = None;
                         viewer.message = result.err();

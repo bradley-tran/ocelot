@@ -657,9 +657,9 @@ a page has in the background, and for those with a see-through color or gradient
 colors like that, so Ocelot does it before it sends the picture. If a script changes such a color, the picture follows a
 moment later. The lines of a chart are faint behind its words, because these are larger here than in the chart.
 
-A picture still consists of blocks where one can see another picture through it, and at the edges of masks and of shapes
-that are not round. What scripts draw consists of blocks as long as it moves. If you like blocks better, write
-`pictures = blocks` into the [settings](#settings).
+A picture still consists of blocks where one can see another picture through it, and at the edges of masks. What scripts
+draw consists of blocks as long as it moves. If you like blocks better, write `pictures = blocks` into the
+[settings](#settings).
 
 In other terminals, images are drawn with block characters, six blocks to a cell, so they work without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws
@@ -688,8 +688,9 @@ labels look like pills. A radius of up to about 5 pixels makes no difference, be
 that. A text in a corner is always shown completely.
 
 Pages can also cut a shape out of an element with `clip-path`, such as a circle, a triangle or a header with a slanted
-end. Texts stay whole here too, except for what is outside of the smallest box around the shape. What a page hides with
-an empty shape is left out. Shapes from an SVG picture (`clip-path: url(#id)`) are not cut out yet.
+end. Where pictures have all of their pixels, their edges are as exact as those. Texts stay whole here too, except for
+what is outside of the smallest box around the shape. What a page hides with an empty shape is left out. Shapes from an
+SVG picture (`clip-path: url(#id)`) are not cut out yet.
 
 A terminal cannot turn letters. So texts and pictures that a page has turned stay upright, in the middle of the place
 where they would be, and keep their size. Boxes that consist only of colors are turned and scaled, such as the slices

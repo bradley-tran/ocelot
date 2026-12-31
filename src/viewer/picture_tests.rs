@@ -676,6 +676,64 @@ fn round_corners_cut_off_pixels() {
 }
 
 #[test]
+fn shapes_cut_off_pixels() {
+    let source = picture(160, 160);
+    // How far a pixel is inside, or outside if it is less than zero.
+    type Depth = fn(f64, f64) -> f64;
+    let slanted: Depth = |x, y| (144.0 - 0.45 * x - y) / 1.1;
+    let ring: Depth = |x, y| {
+        let from_middle = (x - 80.0).hypot(y - 80.0);
+        (from_middle - 40.0).min(70.0 - from_middle)
+    };
+    let round: Depth = |x, y| 64.0 - (x - 80.0).hypot(y - 64.0);
+    let shapes = [
+        ("polygon(0 0, 100% 0, 100% 45%, 0 90%)", slanted),
+        ("circle(64px at 50% 40%)", round),
+        (
+            "path(evenodd, \"M10 80a70 70 0 1 0 140 0a70 70 0 1 0 -140 0z\
+             M40 80a40 40 0 1 0 80 0a40 40 0 1 0 -80 0z\")",
+            ring,
+        ),
+    ];
+    for (shape, depth) in shapes {
+        let cut = format!("clip-path: {shape}").replace('"', "&quot;");
+        let plain = format!("<img src=/picture style=\"{cut}\">");
+        let box_of = |style: &str| {
+            format!("<div style=\"{cut}; {style}; width: 160px; height: 160px\"></div>")
+        };
+        for body in [plain, box_of("background: url(/picture)")] {
+            let mut show = Show::of(&format!("<body bgcolor=#204060>{body}"), &source);
+            let screen = show.see();
+            let mut near = 0;
+            for (x, y, color) in source.enumerate_pixels() {
+                let seen = screen.get_pixel(x, y);
+                match depth(f64::from(x) + 0.5, f64::from(y) + 0.5) {
+                    0.8.. => assert_eq!(seen, color, "{shape}: {x}, {y}"),
+                    ..-0.8 => {
+                        let ground = [[0x20, 0x40, 0x60], NOTHING];
+                        assert!(
+                            ground.contains(&[seen[0], seen[1], seen[2]]),
+                            "{shape}: {x}, {y}"
+                        );
+                    }
+                    _ => near += 1,
+                }
+            }
+            assert!((100..1500).contains(&near), "{near}");
+        }
+        // The curves of a path are not split in quite the same way everywhere.
+        if shape.starts_with("path") {
+            continue;
+        }
+        // The same one in another place has the same pixels.
+        let boxes = box_of("background: url(/picture)").repeat(2);
+        let mut show = Show::of(&format!("<p>{boxes}"), &source);
+        show.see();
+        assert_eq!(show.session.viewer.gallery.arrived(), 1);
+    }
+}
+
+#[test]
 fn clear_parts_are_dark_on_dark_pages_unless_the_picture_is() {
     let logo = |color: [u8; 3]| {
         RgbaImage::from_fn(80, 64, |x, _| {

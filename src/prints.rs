@@ -13,10 +13,10 @@ use resvg::tiny_skia::{Pixmap, Transform};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::corners::Corners;
 use crate::drawing::Drawings;
 use crate::filters::Filter;
 use crate::picture::{LEAST_ALPHA, Picture};
+use crate::shapes::Cut;
 
 /// How many columns and rows a tile has. Kitty can tell 297 of each apart. Fewer rows arrive sooner.
 pub const TILE: (u32, u32) = (256, 32);
@@ -155,8 +155,8 @@ pub struct Negative {
     /// How many columns and rows that takes.
     size: (u32, u32),
     filter: Filter,
-    /// The round corners that cut something off, with columns and rows of the picture.
-    corners: Vec<Corners>,
+    /// The round corners and shapes that cut something off, with columns and rows of the picture.
+    cuts: Vec<Cut>,
     /// The same as in [`Original`].
     content: u64,
 }
@@ -168,7 +168,7 @@ impl Negative {
         part: Rect,
         size: (u32, u32),
         filter: &Filter,
-        corners: Vec<Corners>,
+        cuts: Vec<Cut>,
     ) -> (u64, Self) {
         let Original {
             source, content, ..
@@ -182,13 +182,13 @@ impl Negative {
             .hash(&mut hasher);
         size.hash(&mut hasher);
         filter.hash(&mut hasher);
-        corners.hash(&mut hasher);
+        cuts.hash(&mut hasher);
         let negative = Self {
             source: source.clone(),
             part,
             size,
             filter: filter.clone(),
-            corners,
+            cuts,
             content: *content,
         };
         (hasher.finish(), negative)
@@ -226,8 +226,8 @@ impl Negative {
                 picture.pixels(self.part, whole, &cols, &rows)
             }
         };
-        for corners in &self.corners {
-            corners.trim(&mut colors, &cols, &rows, tile.cell);
+        for cut in &self.cuts {
+            cut.trim(&mut colors, &cols, &rows, tile.cell);
         }
         let bytes = colors.into_iter().flat_map(|color| {
             let [[r, g, b, alpha]] = self.filter.blocks([color]);

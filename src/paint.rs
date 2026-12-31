@@ -2221,8 +2221,8 @@ impl<'a> Painter<'a> {
         let size = (count(&cols)?, count(&rows)?);
         let part = part_of(original.size(), whole, shown);
         let corner = (cols.start, rows.start);
-        let corners = self.grid.corners(corner);
-        let (key, negative) = Negative::new(original, part, size, &self.filter, corners);
+        let cuts = self.grid.cuts(corner);
+        let (key, negative) = Negative::new(original, part, size, &self.filter, cuts);
         self.negatives.keep(key, negative);
         self.prints.push(Print {
             key,

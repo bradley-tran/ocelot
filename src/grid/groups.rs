@@ -10,7 +10,6 @@ use rustc_hash::FxHashMap;
 use super::{Grid, Look, MARK, PAD, REST, Rgb, Row, Run, Sharp, blend};
 use crate::cell_font::char_width;
 use crate::colors::{Behind, stay_apart};
-use crate::corners::Corners;
 use crate::picture::{BLOCKS, blocks_of, two_colors, two_colors_for};
 use crate::shapes::Cut;
 
@@ -132,6 +131,12 @@ impl Sight<'_> {
             None => ([self.opacity; BLOCKS], usize::MAX),
         }
     }
+
+    /// Whether a picture of the terminal can be seen in a cell in which nothing is left of its blocks.
+    fn has_pixels(&self, col: usize) -> bool {
+        self.cut
+            .is_some_and(|(cut, row)| cut.has_pixels(col as i64, row as i64))
+    }
 }
 
 fn mean_of(share: Share) -> f32 {
@@ -155,14 +160,10 @@ impl Grid {
         });
     }
 
-    /// The round corners of everything that is being drawn, as seen from a cell.
-    pub fn corners(&self, from: (i64, i64)) -> Vec<Corners> {
+    /// What everything that is being drawn loses at its edges, as seen from a cell.
+    pub fn cuts(&self, from: (i64, i64)) -> Vec<Cut> {
         let cuts = self.groups.iter().filter_map(|group| group.cut.as_ref());
-        let corners = cuts.filter_map(|cut| match cut {
-            Cut::Corners(corners) => Some(corners.seen_from(from)),
-            Cut::Shape(_) => None,
-        });
-        corners.collect()
+        cuts.map(|cut| cut.seen_from(from)).collect()
     }
 
     /// Mixes what has been drawn since the start of the group with what was there before. `opacity` is how much
@@ -364,20 +365,30 @@ impl<'a> Seen<'a> {
     }
 
     /// What a cell shows that is cut by a round corner or the edge of a shape. The background is still that of the
-    /// box, for the texts that can follow. `is_round` says that pictures know about it.
-    fn cut(&self, under: &Self, share: Share, is_round: bool) -> (char, Look) {
-        if mean_of(share) < LEAST_TO_SEE {
-            return (under.pattern, *under.look);
-        }
-        let mut look = *self.look;
+    /// box, for the texts that can follow. `has_pixels` is for a picture, which knows about it. These can be more
+    /// exact than blocks.
+    fn cut(&self, under: &Self, share: Share, has_pixels: bool) -> (char, Look) {
         // The terminal can only have one color behind it.
-        look.sharp = look.sharp.filter(|sharp| {
-            let below = under.look.style.bg;
-            is_round && under.pattern == ' ' && sharp.under.is_none_or(|color| color == below)
+        let below = under.look.style.bg;
+        let sharp = self
+            .look
+            .sharp
+            .filter(|sharp| under.pattern == ' ' && sharp.under.is_none_or(|color| color == below));
+        let sharp = sharp.map(|sharp| Sharp {
+            under: Some(below),
+            ..sharp
         });
-        if let Some(sharp) = &mut look.sharp {
-            sharp.under = Some(under.look.style.bg);
+        if mean_of(share) < LEAST_TO_SEE {
+            let mut look = *under.look;
+            if has_pixels && sharp.is_some() && look.sharp.is_none() {
+                (look.sharp, look.behind) = (sharp, self.look.behind);
+            }
+            return (under.pattern, look);
         }
+        let mut look = Look {
+            sharp,
+            ..*self.look
+        };
         let own = (self.pattern == ' ').then_some(look.style.bg);
         let (pattern, fg, bg) = two_colors_for(&self.blocks_over(under, share), &share, own);
         look.style.bg = bg;
@@ -416,7 +427,6 @@ impl Row {
         });
         let purpose = sight.mask.map(|(mask, _)| mask.purpose);
         let is_cut = sight.cut.is_some();
-        let is_round = matches!(sight.cut, Some((Cut::Corners(_), _)));
         let shows_text = |share| {
             let opacity = mean_of(share);
             if is_cut {
@@ -456,7 +466,7 @@ impl Row {
                 if is_cut && (is_text || share == [1.0; BLOCKS]) {
                     let mut look = *look;
                     // Even so, a few pixels can be missing.
-                    if is_round && let Some(sharp) = &mut look.sharp {
+                    if let Some(sharp) = &mut look.sharp {
                         sharp.under.get_or_insert(below.style.bg);
                     }
                     self.add_run(col..next, blank, look);
@@ -491,10 +501,11 @@ impl Row {
                     col = next;
                     continue;
                 }
-                let both = ([seen, under], share);
+                let has_pixels = look.sharp.is_some() && sight.has_pixels(col);
+                let both = ([seen, under], share, has_pixels);
                 let (pattern, mut mixed) = match last {
                     Some((same, mixed)) if same == both => mixed,
-                    _ if is_cut => last.insert((both, seen.cut(&under, share, is_round))).1,
+                    _ if is_cut => last.insert((both, seen.cut(&under, share, has_pixels))).1,
                     _ => last.insert((both, seen.over(&under, share))).1,
                 };
                 if let Some(Purpose::Shape(shape)) = purpose

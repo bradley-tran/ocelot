@@ -1,6 +1,7 @@
 //! Finds out what the shapes that pages cut out with `clip-path`, and boxes that are turned, leave of the cells
 //! that they are in.
 
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -28,9 +29,11 @@ const TOLERANCE: f64 = 0.1;
 const LARGEST: f64 = 4e6;
 /// A cell is not touched by something that is less than this part of it inside of it.
 const LEAST_TOUCH: f64 = 0.02;
+/// How much of a cell has to be inside for a picture that the terminal draws. This is less than a pixel.
+const LEAST_PIXELS: f64 = 0.004;
 
 /// What something that is drawn as a whole loses at its edges.
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 pub enum Cut {
     Corners(Corners),
     Shape(Shape),
@@ -52,6 +55,38 @@ impl Cut {
             Self::Shape(shape) => shape.cuts_in(row),
         }
     }
+
+    /// Whether a cell keeps some pixels, even if it is too little for its blocks.
+    pub fn has_pixels(&self, col: i64, row: i64) -> bool {
+        match self {
+            // Their blocks can also be there partly.
+            Self::Corners(_) => false,
+            Self::Shape(shape) => shape.left(col, row).is_none_or(|left| left.has_pixels),
+        }
+    }
+
+    /// The same as seen from another cell.
+    pub fn seen_from(&self, from: (i64, i64)) -> Self {
+        match self {
+            Self::Corners(corners) => Self::Corners(corners.seen_from(from)),
+            Self::Shape(shape) => Self::Shape(shape.seen_from(from)),
+        }
+    }
+
+    /// Lets the pixels of a picture fade that are cut off. They are those in the given columns and rows of pixels
+    /// from the cell where this starts to count. `cell` is the size of a cell in pixels.
+    pub fn trim(
+        &self,
+        colors: &mut [[f32; 4]],
+        cols: &Range<u32>,
+        rows: &Range<u32>,
+        cell: (u16, u16),
+    ) {
+        match self {
+            Self::Corners(corners) => corners.trim(colors, cols, rows, cell),
+            Self::Shape(shape) => shape.trim(colors, cols, rows, cell),
+        }
+    }
 }
 
 /// A shape at the cells that it touches.
@@ -59,9 +94,22 @@ impl Cut {
 pub struct Shape {
     cols: Range<i64>,
     rows: Range<i64>,
-    /// How much is left of the cells of each row, with the column after the last one that is like that. Nothing
-    /// where all of them are whole.
-    shares: Arc<[Vec<(i64, Share)>]>,
+    /// What is left of the cells of each row. Nothing where all of them are whole.
+    rests: Arc<[Vec<Left>]>,
+    /// Its exact shape, for pictures that the terminal draws. A cell has the size 1 there.
+    edges: Arc<[Edge]>,
+    is_even_odd: bool,
+    /// The column and row from which all of this counts.
+    from: (i64, i64),
+}
+
+/// How much is left of cells beside each other.
+#[derive(Clone)]
+struct Left {
+    /// The column after the last one.
+    end: i64,
+    share: Share,
+    has_pixels: bool,
 }
 
 impl Shape {
@@ -100,11 +148,18 @@ impl Shape {
         );
         // Of enormous shapes, the edges are often far away.
         let is_seen = |edge: &Edge| Rect::from_points(edge.from, edge.to).overlaps(seen);
-        let shares = match edges.iter().any(is_seen) {
+        let rests = match edges.iter().any(is_seen) {
             true => rows.clone().map(of_row).collect(),
             false => std::iter::repeat_n(of_row(rows.start), rows.clone().count()).collect(),
         };
-        Some(Self { cols, rows, shares })
+        Some(Self {
+            cols,
+            rows,
+            rests,
+            edges: edges.into(),
+            is_even_odd,
+            from: (0, 0),
+        })
     }
 
     /// The cells that it touches, in pixels.
@@ -117,25 +172,79 @@ impl Shape {
         )
     }
 
-    fn row(&self, row: i64) -> &[(i64, Share)] {
+    fn row(&self, row: i64) -> &[Left] {
         let index = usize::try_from(row - self.rows.start).ok();
         index
-            .and_then(|index| self.shares.get(index))
+            .and_then(|index| self.rests.get(index))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Nothing if all of the cell is left, or if the shape is not there at all.
+    fn left(&self, col: i64, row: i64) -> Option<&Left> {
+        let cells = self.row(row);
+        let index = cells.partition_point(|left| left.end <= col);
+        cells.get(index).filter(|_| col >= self.cols.start)
     }
 
     fn share(&self, col: i64, row: i64) -> (Share, i64) {
         const WHOLE: Share = [1.0; BLOCKS];
-        let shares = self.row(row);
-        if col < self.cols.start && !shares.is_empty() {
+        if col < self.cols.start && !self.row(row).is_empty() {
             return (WHOLE, self.cols.start);
         }
-        let index = shares.partition_point(|(end, _)| *end <= col);
-        match shares.get(index) {
-            Some((end, share)) if share.iter().all(|other| *other == share[0]) => (*share, *end),
+        match self.left(col, row) {
+            Some(Left { end, share, .. }) if share.iter().all(|other| *other == share[0]) => {
+                (*share, *end)
+            }
             // Cells with a pattern are drawn one by one.
-            Some((_, share)) => (*share, col + 1),
+            Some(Left { share, .. }) => (*share, col + 1),
             None => (WHOLE, i64::MAX),
+        }
+    }
+
+    /// See [`Cut::seen_from`]. This only counts for its pixels.
+    fn seen_from(&self, from: (i64, i64)) -> Self {
+        Self {
+            from,
+            ..self.clone()
+        }
+    }
+
+    /// See [`Cut::trim`].
+    fn trim(
+        &self,
+        colors: &mut [[f32; 4]],
+        cols: &Range<u32>,
+        rows: &Range<u32>,
+        cell: (u16, u16),
+    ) {
+        /// In how many lines a pixel is measured.
+        const LINES: usize = 4;
+        let (width, height) = (f64::from(cell.0), f64::from(cell.1));
+        let across = Steps {
+            start: self.from.0 as f64 + f64::from(cols.start) / width,
+            size: 1.0 / width,
+            count: cols.len(),
+        };
+        let place = |y: f64| self.from.1 as f64 + y / height;
+        // Many rows of pixels are beside the same edges.
+        let mut known: Option<(i64, Vec<&Edge>)> = None;
+        for (y, colors) in rows.clone().zip(colors.chunks_mut(cols.len().max(1))) {
+            let row = place(f64::from(y) + 0.5).floor() as i64;
+            let near = match &known {
+                Some((of, near)) if *of == row => near,
+                _ => {
+                    let near = beside(&self.edges, row as f64, row as f64 + 1.0);
+                    &known.insert((row, near)).1
+                }
+            };
+            let lines =
+                (0..LINES).map(|line| place(f64::from(y) + (line as f64 + 0.5) / LINES as f64));
+            let shares = shares_between(near, self.is_even_odd, &across, lines);
+            for (color, share) in colors.iter_mut().zip(shares) {
+                if share < 1.0 {
+                    *color = color.map(|part| part * share as f32);
+                }
+            }
         }
     }
 
@@ -157,6 +266,24 @@ impl Shape {
             true
         };
         rows.clone().all(is_whole)
+    }
+}
+
+impl Hash for Shape {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        /// Where it is on a page changes its numbers a bit, but not what one sees.
+        const FINEST: f64 = 4096.0;
+        self.is_even_odd.hash(state);
+        for Edge { from, to } in self.edges.iter() {
+            let ends = [from, to].map(|Point { x, y }| {
+                let place = [x - self.from.0 as f64, y - self.from.1 as f64];
+                place.map(|it| (it * FINEST).round() as i64)
+            });
+            // Where a curve ends, a tiny edge can be left that is only there in some places.
+            if ends[0] != ends[1] {
+                ends.hash(state);
+            }
+        }
     }
 }
 
@@ -189,72 +316,104 @@ fn edges_of(path: &BezPath, to_cells: Affine) -> Vec<Edge> {
 }
 
 /// How much a shape leaves of the cells of a row. Nothing if it leaves all of them.
-fn shares_of_row(
-    edges: &[Edge],
-    is_even_odd: bool,
-    cols: &Range<i64>,
-    row: i64,
-) -> Vec<(i64, Share)> {
-    let (top, bottom) = (row as f64, row as f64 + 1.0);
+fn shares_of_row(edges: &[Edge], is_even_odd: bool, cols: &Range<i64>, row: i64) -> Vec<Left> {
+    let edges = beside(edges, row as f64, row as f64 + 1.0);
+    let width = (cols.end - cols.start) as usize * BLOCK_COLS;
+    let across = Steps {
+        start: cols.start as f64,
+        size: 1.0 / BLOCK_COLS as f64,
+        count: width,
+    };
+    let of_blocks = |index: usize| {
+        let lines = (0..LINES).map(|line| {
+            let part = (index as f64 + (line as f64 + 0.5) / LINES as f64) / BLOCK_ROWS as f64;
+            row as f64 + part
+        });
+        shares_between(&edges, is_even_odd, &across, lines)
+    };
+    let blocks: [_; BLOCK_ROWS] = std::array::from_fn(of_blocks);
+    let mut left: Vec<Left> = Vec::new();
+    let mut is_whole = true;
+    for (index, col) in cols.clone().enumerate() {
+        let exact: [f64; BLOCKS] = std::array::from_fn(|block| {
+            blocks[block / BLOCK_COLS][index * BLOCK_COLS + block % BLOCK_COLS]
+        });
+        is_whole &= exact.iter().all(|share| *share > 1.0 - LEAST_PIXELS);
+        let share = exact.map(|share| if share >= LEAST_LEFT { 1.0 } else { 0.0 });
+        let has_pixels = exact.iter().sum::<f64>() > LEAST_PIXELS * BLOCKS as f64;
+        match left.last_mut() {
+            Some(last) if (last.share, last.has_pixels) == (share, has_pixels) => {
+                last.end = col + 1;
+            }
+            _ => left.push(Left {
+                end: col + 1,
+                share,
+                has_pixels,
+            }),
+        }
+    }
+    if is_whole {
+        left.clear();
+    }
+    left
+}
+
+/// The edges that are at least partly between two heights.
+fn beside(edges: &[Edge], top: f64, bottom: f64) -> Vec<&Edge> {
     let is_beside =
         |edge: &&Edge| edge.from.y.min(edge.to.y) < bottom && edge.from.y.max(edge.to.y) > top;
-    let edges: Vec<_> = edges.iter().filter(is_beside).collect();
-    let width = (cols.end - cols.start) as usize * BLOCK_COLS;
-    let mut blocks = vec![0.0; width * BLOCK_ROWS];
+    edges.iter().filter(is_beside).collect()
+}
+
+/// Areas of the same width beside each other, such as blocks or pixels.
+struct Steps {
+    start: f64,
+    size: f64,
+    count: usize,
+}
+
+/// How much of each area is inside of a shape, where these lines go through them.
+fn shares_between(
+    edges: &[&Edge],
+    is_even_odd: bool,
+    across: &Steps,
+    lines: impl ExactSizeIterator<Item = f64>,
+) -> Vec<f64> {
+    let width = across.count;
+    let mut shares = vec![0.0; width];
+    // By how much more of each area is covered than of the one before it, for those that are all covered.
+    let mut steps = vec![0.0; width + 1];
     let mut crossings = Vec::new();
-    for (index, blocks) in blocks.chunks_exact_mut(width).enumerate() {
-        // By how much more of each block is covered than of the one before it, for those that are all covered.
-        let mut steps = vec![0.0; width + 1];
-        for line in 0..LINES {
-            let part = (index as f64 + (line as f64 + 0.5) / LINES as f64) / BLOCK_ROWS as f64;
-            let y = top + part;
-            crossings.clear();
-            crossings.extend(edges.iter().filter_map(|Edge { from, to }| {
-                let is_down = to.y > from.y;
-                let crosses = (from.y <= y) != (to.y <= y);
-                let x = from.x + (y - from.y) / (to.y - from.y) * (to.x - from.x);
-                let x = (x - cols.start as f64) * BLOCK_COLS as f64;
-                crosses.then_some((x.clamp(0.0, width as f64), if is_down { 1 } else { -1 }))
-            }));
-            crossings.sort_by(|one, other| one.0.total_cmp(&other.0));
-            let (mut turns, mut start) = (0, 0.0);
-            for (x, turn) in &crossings {
-                let is_inside = |turns: i32| match is_even_odd {
-                    true => turns % 2 != 0,
-                    false => turns != 0,
-                };
-                let was_inside = is_inside(turns);
-                turns += turn;
-                match (was_inside, is_inside(turns)) {
-                    (false, true) => start = *x,
-                    (true, false) => cover(blocks, &mut steps, start, *x),
-                    _ => {}
-                }
+    let count = lines.len() as f64;
+    for y in lines {
+        crossings.clear();
+        crossings.extend(edges.iter().filter_map(|Edge { from, to }| {
+            let is_down = to.y > from.y;
+            let crosses = (from.y <= y) != (to.y <= y);
+            let x = from.x + (y - from.y) / (to.y - from.y) * (to.x - from.x);
+            let x = (x - across.start) / across.size;
+            crosses.then_some((x.clamp(0.0, width as f64), if is_down { 1 } else { -1 }))
+        }));
+        crossings.sort_by(|one, other| one.0.total_cmp(&other.0));
+        let (mut turns, mut start) = (0, 0.0);
+        for (x, turn) in &crossings {
+            let is_inside = |turns: i32| match is_even_odd {
+                true => turns % 2 != 0,
+                false => turns != 0,
+            };
+            let was_inside = is_inside(turns);
+            turns += turn;
+            match (was_inside, is_inside(turns)) {
+                (false, true) => start = *x,
+                (true, false) => cover(&mut shares, &mut steps, start, *x),
+                _ => {}
             }
         }
-        let mut whole = 0.0;
-        for (block, step) in blocks.iter_mut().zip(steps) {
-            whole += step;
-            *block = (*block + whole) / LINES as f64;
-        }
     }
-    let mut shares: Vec<(i64, Share)> = Vec::new();
-    for (index, col) in cols.clone().enumerate() {
-        let share = std::array::from_fn(|block| {
-            let (x, y) = (index * BLOCK_COLS + block % BLOCK_COLS, block / BLOCK_COLS);
-            match blocks[y * width + x] >= LEAST_LEFT {
-                true => 1.0,
-                false => 0.0,
-            }
-        });
-        match shares.last_mut() {
-            Some((end, last)) if *last == share => *end = col + 1,
-            _ => shares.push((col + 1, share)),
-        }
-    }
-    let is_whole = |(_, share): &(i64, Share)| *share == [1.0; BLOCKS];
-    if shares.iter().all(is_whole) {
-        shares.clear();
+    let mut whole = 0.0;
+    for (share, step) in shares.iter_mut().zip(steps) {
+        whole += step;
+        *share = (*share + whole) / count;
     }
     shares
 }

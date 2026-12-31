@@ -13,6 +13,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use blitz_dom::NodeId;
 use blitz_traits::net::Request;
@@ -735,6 +736,17 @@ pub(super) fn next_id() -> FrameId {
     LAST.fetch_add(1, Ordering::Relaxed) as FrameId + 1
 }
 
+/// Where a page in a frame wants the user to be.
+pub struct Unmet {
+    frame: FrameId,
+    /// The row of the frame.
+    row: usize,
+    /// The area that the frame is in, and how far it has scrolled.
+    area: NodeId,
+    scroll: usize,
+    since: Instant,
+}
+
 impl Page {
     /// Lets the page have frames.
     pub(super) fn settle_in(&mut self, mut world: World) {
@@ -1406,9 +1418,49 @@ impl Page {
                 None => (inner > 0 && inner < height).then_some(row),
             }
         });
-        match shown.flatten() {
-            Some(row) if let Some((_, start)) = area => self.painting.show_at_top(start + row),
-            Some(row) => usize::try_from(start + row as i64).unwrap_or(0),
+        let Some(row) = shown.flatten() else {
+            return top;
+        };
+        match area {
+            Some((area, start)) => {
+                let top = self.painting.show_at_top(start + row);
+                let area = &self.painting.panes[area];
+                let is_met = area.rows.start + area.last() >= start + row;
+                self.unmet = (!is_met).then_some(Unmet {
+                    frame,
+                    row,
+                    area: area.node,
+                    scroll: area.scroll,
+                    since: Instant::now(),
+                });
+                top
+            }
+            None => usize::try_from(start + row as i64).unwrap_or(0),
+        }
+    }
+
+    /// Goes to where a page in a frame wants the user to be once there is enough room, unless they have gone somewhere
+    /// else in the meantime. Takes and gives the row at the top of the screen.
+    pub(super) fn meet(&mut self, top: usize) -> usize {
+        /// What makes the page longer after this has nothing to do with the frame.
+        const PATIENCE: Duration = Duration::from_secs(5);
+        let unmet = self.unmet.take();
+        let Some(unmet) = unmet.filter(|unmet| unmet.since.elapsed() < PATIENCE) else {
+            return top;
+        };
+        let area = self.painting.panes.iter().find(|it| it.node == unmet.area);
+        let Some(area) = area.filter(|area| area.scroll == unmet.scroll) else {
+            return top;
+        };
+        let end = area.rows.start + area.last();
+        let start = self.drawn_row_of(unmet.frame);
+        let start = start.and_then(|start| usize::try_from(start).ok());
+        match start.map(|start| start + unmet.row) {
+            Some(row) if row <= end => self.painting.show_at_top(row),
+            Some(_) => {
+                self.unmet = Some(unmet);
+                top
+            }
             None => top,
         }
     }

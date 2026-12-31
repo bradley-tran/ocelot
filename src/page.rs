@@ -533,6 +533,9 @@ pub struct Page {
     has_view: bool,
     /// How far the area should scroll that the page is about, once that is possible.
     main_start: usize,
+    /// Where a page in a frame wants the user to be, but which the page is too short for until it knows how tall the
+    /// frame is.
+    unmet: Option<frames::Unmet>,
     /// Whether the page has stopped changing.
     is_settled: bool,
     /// Whether the user wants to see only its article, and what they see.
@@ -911,6 +914,7 @@ impl Page {
             })),
             has_view: true,
             main_start: 0,
+            unmet: None,
             is_settled: true,
             wants_article: false,
             extent: Extent::Whole,
@@ -940,6 +944,7 @@ impl Page {
             source: Source::Live(Box::new(live)),
             has_view: false,
             main_start: 0,
+            unmet: None,
             is_settled: false,
             wants_article: false,
             extent: Extent::Whole,
@@ -1060,6 +1065,7 @@ impl Page {
         self.asked_at.get_or_insert_with(Instant::now);
         (self.has_view, self.is_settled) = (true, false);
         self.set_painting(view.painting);
+        let row = self.meet(row);
         if let Some(live) = self.as_live() {
             live.tell(ToPage::Seen);
             if has_other_rows {

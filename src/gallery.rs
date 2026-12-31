@@ -5,6 +5,7 @@
 //! scroll and be covered like any others.
 
 use std::fmt::Write;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -16,6 +17,7 @@ use crate::grid::{Id, Rgb};
 use crate::page::PageId;
 use crate::prints::{Print, Tile};
 use crate::terminal;
+use crate::wash::Washes;
 
 /// How many bytes of pictures the terminal gets to keep. Kitty allows 320 MB, and forgets some of them by itself
 /// if there are more.
@@ -141,6 +143,8 @@ pub struct Seat {
     id: u32,
     col: u32,
     row: u32,
+    /// How wide and high a cell is, in pixels.
+    cell: (u16, u16),
 }
 
 impl Seat {
@@ -155,26 +159,70 @@ impl Seat {
     pub fn write(self, out: &mut String) {
         out.extend([PLACEHOLDER, mark(self.row), mark(self.col)]);
     }
+
+    /// What a cell needs that is so many columns further to the right.
+    pub fn after(self, cols: usize) -> Self {
+        Self {
+            col: self.col + cols as u32,
+            ..self
+        }
+    }
+
+    /// Has the terminal draw the picture between the background and the letters of some cells, from this one on.
+    /// They are in the row where the cursor is. `row` is their row in the page.
+    pub fn lie_behind(self, out: &mut String, cols: Range<usize>, row: usize) {
+        let (width, height) = self.cell;
+        let (x, y) = (self.col * u32::from(width), self.row * u32::from(height));
+        let (id, count) = (self.id, cols.len());
+        // No two of them on a screen have the same number.
+        let number = (row as u32 & 0xFFFF) << 16 | (cols.start as u32 + 1) & 0xFFFF;
+        let _ = write!(
+            out,
+            "\x1b[{}G\x1b_Ga=p,q=2,C=1,z={BEHIND_TEXTS},i={id},p={number},x={x},y={y},w={},h={height},c={count},r=1\x1b\\",
+            cols.start + 1,
+            count * usize::from(width),
+        );
+    }
+}
+
+/// How far behind everything else a picture is that lies behind texts.
+const BEHIND_TEXTS: i32 = -1;
+
+/// Takes away the pictures that lie behind texts. The terminal still has them.
+pub fn clear_behind_texts() -> String {
+    format!("\x1b_Ga=d,d=z,q=2,z={BEHIND_TEXTS}\x1b\\")
 }
 
 /// Where the pictures of a page are that are on screen.
 #[derive(Default)]
-pub struct Hung(FxHashMap<(Id, (u32, u32)), u32>);
+pub struct Hung {
+    ids: FxHashMap<(Id, (u32, u32)), u32>,
+    cell: (u16, u16),
+}
 
 impl Hung {
+    /// Without any picture. A cell has the given size, in pixels.
+    pub fn new(cell: (u16, u16)) -> Self {
+        Self {
+            ids: FxHashMap::default(),
+            cell,
+        }
+    }
+
     /// Notes that the terminal has a tile of a picture, by the position of that in the list of the page.
     pub fn add(&mut self, print: Id, tile: (u32, u32), id: u32) {
-        self.0.insert((print, tile), id);
+        self.ids.insert((print, tile), id);
     }
 
     /// What to write for a column and row of a picture, if the terminal has it.
     pub fn seat(&self, print: Id, (col, row): (u32, u32)) -> Option<Seat> {
         let (cols, rows) = crate::prints::TILE;
-        let id = *self.0.get(&(print, (col / cols, row / rows)))?;
+        let id = *self.ids.get(&(print, (col / cols, row / rows)))?;
         Some(Seat {
             id,
             col: col % cols,
             row: row % rows,
+            cell: self.cell,
         })
     }
 }
@@ -184,7 +232,11 @@ enum State {
     /// It is on screen, but could soon be something else.
     Fresh { since: Instant },
     /// The page has been asked for its pixels.
-    Asked { at: Instant, size: (u32, u32) },
+    Asked {
+        at: Instant,
+        size: (u32, u32),
+        washes: Washes,
+    },
     /// The page did not have it, in the given one of its drawings.
     Missing { drawing: usize },
     /// The terminal has it.
@@ -263,42 +315,73 @@ impl Gallery {
     }
 
     /// The number of a tile of a picture that is on screen, if the terminal has it. If the page has to be asked for
-    /// it, `is_wanted` gets true. `drawing` says which drawing of the page this is about.
+    /// it, `is_wanted` gets true. `washes` are the colors that lie over it, and `drawing` says which drawing of the
+    /// page this is about.
     pub fn find(
         &mut self,
         name: Name,
         print: &Print,
+        washes: Washes,
         drawing: usize,
         is_wanted: &mut bool,
     ) -> Option<u32> {
         let round = self.round;
-        let now = Instant::now();
         match self.tiles.get_mut(&name) {
             Some(State::Here { id, seen, .. }) => {
                 *seen = round;
                 return Some(*id);
             }
-            Some(State::Asked { at, .. }) if at.elapsed() < PATIENCE => return None,
             Some(State::Missing { drawing: last }) if *last == drawing => return None,
+            _ => {}
+        }
+        let now = Instant::now();
+        let earlier = self.earlier(name);
+        match self.tiles.get(&name) {
+            Some(State::Asked { at, .. }) if at.elapsed() < PATIENCE => return earlier,
             Some(State::Fresh { since }) if since.elapsed() < CALM => {
-                let left = CALM.saturating_sub(now - *since);
-                self.wait(left);
-                return None;
+                self.wait(CALM.saturating_sub(now - *since));
+                return earlier;
             }
-            None if print.is_lively => {
+            // Colors can move as well, when something fades.
+            None if print.is_lively || earlier.is_some() => {
                 self.tiles.insert(name, State::Fresh { since: now });
                 self.wait(CALM);
-                return None;
+                return earlier;
             }
             _ => {}
         }
         // What does not fit at all stays as it is.
         let size = print.size;
         if name.1.weight(size) <= MOST {
-            self.tiles.insert(name, State::Asked { at: now, size });
+            let asked = State::Asked {
+                at: now,
+                size,
+                washes,
+            };
+            self.tiles.insert(name, asked);
             *is_wanted = true;
         }
-        None
+        earlier
+    }
+
+    /// The same tile with other colors over it, as it was on screen last. This is better to look at than blocks
+    /// while the new one is on its way.
+    fn earlier(&mut self, (page, tile): Name) -> Option<u32> {
+        let is_same = |(other, its): &Name| {
+            *other == page
+                && Tile {
+                    wash: tile.wash,
+                    ..*its
+                } == tile
+        };
+        let same = self.tiles.iter_mut().filter(|(name, _)| is_same(name));
+        let here = same.filter_map(|(_, state)| match state {
+            State::Here { id, seen, .. } => Some((id, seen)),
+            _ => None,
+        });
+        let (id, seen) = here.max_by_key(|(_, seen)| **seen)?;
+        *seen = self.round;
+        Some(*id)
     }
 
     fn wait(&mut self, time: Duration) {
@@ -312,11 +395,11 @@ impl Gallery {
 
     /// Takes the pixels of a tile. The process of a page could send anything, so this only takes what was asked
     /// for. `drawing` is the one that the page shows now.
-    pub fn take(&mut self, name: Name, pixels: &[u8], drawing: usize) {
-        let Some(State::Asked { size, .. }) = self.tiles.get(&name) else {
+    pub fn take(&mut self, name: Name, mut pixels: Vec<u8>, drawing: usize) {
+        let Some(State::Asked { size, washes, .. }) = self.tiles.get_mut(&name) else {
             return;
         };
-        let size = *size;
+        let (size, washes) = (*size, std::mem::take(washes));
         #[cfg(test)]
         {
             self.arrived += 1;
@@ -327,10 +410,12 @@ impl Gallery {
             self.tiles.insert(name, State::Missing { drawing });
             return;
         }
+        let (cols, rows) = name.1.cells(size);
+        washes.color(&mut pixels, (cols.len(), rows.len()), name.1.cell);
         // The color of a cell has room for 24 bits, and zero is no picture.
         self.last_id = self.last_id % 0xFF_FFFF + 1;
         let id = self.last_id;
-        self.send(id, name.1, size, pixels);
+        self.send(id, name.1, size, &pixels);
         self.weight += weight;
         let seen = self.round;
         self.tiles.insert(name, State::Here { id, weight, seen });
@@ -444,6 +529,7 @@ mod tests {
             key,
             place: (0, 0),
             cell: (2, 5),
+            wash: 0,
         }
     }
 
@@ -454,7 +540,7 @@ mod tests {
         drawing: usize,
     ) -> (Option<u32>, bool) {
         let mut is_wanted = false;
-        let found = gallery.find(name, print, drawing, &mut is_wanted);
+        let found = gallery.find(name, print, Washes::default(), drawing, &mut is_wanted);
         (found, is_wanted)
     }
 
@@ -474,19 +560,19 @@ mod tests {
     fn only_what_was_asked_for_gets_to_the_terminal() {
         let mut gallery = Gallery::default();
         let pixels = vec![7; 4 * 2 * 3 * 5 * 4];
-        gallery.take((1, tile(1)), &pixels, 1);
+        gallery.take((1, tile(1)), pixels.clone(), 1);
         assert_eq!(gallery.take_news(), "");
         assert_eq!(ask(&mut gallery, (1, tile(1)), &PICTURE, 1), (None, true));
         assert_eq!(ask(&mut gallery, (1, tile(1)), &PICTURE, 1), (None, false));
         // Another page cannot answer, and neither can one with the wrong number of pixels.
-        gallery.take((2, tile(1)), &pixels, 1);
+        gallery.take((2, tile(1)), pixels.clone(), 1);
         assert_eq!(gallery.take_news(), "");
-        gallery.take((1, tile(1)), &pixels[4..], 1);
+        gallery.take((1, tile(1)), pixels[4..].to_vec(), 1);
         assert_eq!(gallery.take_news(), "");
         // The page gets another chance when it has changed.
         assert_eq!(ask(&mut gallery, (1, tile(1)), &PICTURE, 1), (None, false));
         assert_eq!(ask(&mut gallery, (1, tile(1)), &PICTURE, 2), (None, true));
-        gallery.take((1, tile(1)), &pixels, 2);
+        gallery.take((1, tile(1)), pixels.clone(), 2);
         let news = gallery.take_news();
         assert!(
             news.starts_with("\x1b_Ga=T,U=1,q=2,f=32,i=1,s=8,v=15,c=4,r=3,m=0;"),
@@ -513,7 +599,7 @@ mod tests {
         assert_eq!(ask(&mut gallery, (1, far), &huge, 1), (None, false));
         far.place = most;
         assert_eq!(ask(&mut gallery, (1, far), &huge, 1), (None, true));
-        gallery.take((1, far), &[], 1);
+        gallery.take((1, far), Vec::new(), 1);
         assert_eq!(gallery.take_news(), "");
     }
 

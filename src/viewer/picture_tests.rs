@@ -17,9 +17,9 @@ use crate::gallery::{MOST, number_of};
 use crate::tests::serve_with;
 
 /// Pixels of a cell. With this size, a pixel of the page is one of the terminal.
-const CELL: (usize, usize) = (8, 16);
+pub const CELL: (usize, usize) = (8, 16);
 /// The color of cells that do not show a picture of the terminal.
-const NOTHING: [u8; 3] = [1, 2, 3];
+pub const NOTHING: [u8; 3] = [1, 2, 3];
 
 /// Knows what Ocelot needs of Kitty, and only that.
 #[derive(Default)]
@@ -80,46 +80,79 @@ impl Kitty {
         assert!(weight <= MOST);
     }
 
-    /// What one sees of a frame. Only cells with pictures count.
+    /// What one sees of a frame. Only cells with pictures count. Letters do not cover anything here, so that one
+    /// can compare what is behind them.
     fn look(&self, viewer: &Viewer, frame: &str) -> RgbaImage {
         let size = [viewer.cols * CELL.0, viewer.height * CELL.1].map(|side| side as u32);
         let [r, g, b] = NOTHING;
         let mut screen = RgbaImage::from_pixel(size[0], size[1], Rgba([r, g, b, 255]));
         let (mut row, mut col) = (0, 0);
         let (mut fg, mut bg) = ([0; 3], [0; 3]);
+        let mut grounds = HashMap::new();
+        let mut behind: HashMap<_, Behind> = HashMap::new();
         let mut rest = frame;
         while let Some(c) = rest.chars().next() {
             rest = &rest[c.len_utf8()..];
+            if let Some(command) = rest.strip_prefix("_G").filter(|_| c == '\x1b') {
+                let (command, after) = command.split_once("\x1b\\").unwrap();
+                rest = after;
+                if command.starts_with("a=d") {
+                    assert_eq!(command, "a=d,d=z,q=2,z=-1");
+                    assert!(grounds.is_empty() && behind.is_empty());
+                    continue;
+                }
+                let part = Behind::of(command, (row, col));
+                let key = (part.id, part.number);
+                assert!(behind.insert(key, part).is_none(), "{key:?}");
+                continue;
+            }
+            if let Some(command) = rest.strip_prefix("]66;s=2").filter(|_| c == '\x1b') {
+                let (command, after) = command.split_once("\x1b\\").unwrap();
+                rest = after;
+                let (keys, text) = command.split_once(';').unwrap();
+                let count = keys.strip_prefix(":w=").map(|it| it.parse().unwrap());
+                let count = 2 * count.unwrap_or(text.len());
+                for cell in 0..2 * count {
+                    grounds.insert((row + cell / count, col + cell % count), bg);
+                }
+                col += count;
+                continue;
+            }
             if c == '\x1b' {
                 let end = rest.find(|c: char| c.is_ascii_alphabetic()).unwrap();
                 let (command, after) = rest.split_at(end);
                 let command = command.strip_prefix('[').unwrap();
-                if after.starts_with('H') {
-                    let (y, x) = command.split_once(';').unwrap();
-                    (row, col) = (
-                        y.parse::<usize>().unwrap() - 1,
-                        x.parse::<usize>().unwrap() - 1,
-                    );
-                } else if after.starts_with('m') {
-                    let numbers = command.split(';').map(|it| it.parse().unwrap_or(0));
-                    let numbers: Vec<u32> = numbers.collect();
-                    for (at, part) in numbers.windows(5).enumerate() {
-                        let color = [part[2], part[3], part[4]].map(|part| part as u8);
-                        match part[..2] {
-                            [38, 2] if at != 0 => fg = color,
-                            [48, 2] if at != 0 => bg = color,
-                            _ => {}
+                match after.as_bytes()[0] {
+                    b'H' => {
+                        let (y, x) = command.split_once(';').unwrap();
+                        (row, col) = (
+                            y.parse::<usize>().unwrap() - 1,
+                            x.parse::<usize>().unwrap() - 1,
+                        );
+                    }
+                    b'G' => col = command.parse::<usize>().unwrap() - 1,
+                    b'C' => col += command.parse::<usize>().unwrap(),
+                    b'm' => {
+                        let numbers = command.split(';').map(|it| it.parse().unwrap_or(0));
+                        let numbers: Vec<u32> = numbers.collect();
+                        for (at, part) in numbers.windows(5).enumerate() {
+                            let color = [part[2], part[3], part[4]].map(|part| part as u8);
+                            match part[..2] {
+                                [38, 2] if at != 0 => fg = color,
+                                [48, 2] if at != 0 => bg = color,
+                                _ => {}
+                            }
                         }
                     }
+                    _ => {}
                 }
                 rest = &after[1..];
                 continue;
             }
             if c != '\u{10EEEE}' {
-                for x in (col * CELL.0) as u32..((col + char_width(c)) * CELL.0) as u32 {
-                    for y in (row * CELL.1) as u32..((row + 1) * CELL.1) as u32 {
-                        screen.put_pixel(x, y, Rgba([r, g, b, 255]));
-                    }
+                for x in col..col + char_width(c) {
+                    grounds.insert((row, x), bg);
+                    clear(&mut screen, (row, x));
                 }
                 col += char_width(c);
                 continue;
@@ -131,36 +164,101 @@ impl Kitty {
             };
             let [in_row, in_col] = [in_row, in_col].map(|mark| number_of(mark).unwrap());
             let id = u32::from_be_bytes([0, fg[0], fg[1], fg[2]]);
-            let shown = &self.pictures[&id];
-            assert!((in_row as usize) < shown.rows && (in_col as usize) < shown.cols);
-            for y in 0..CELL.1 as u32 {
-                for x in 0..CELL.0 as u32 {
-                    let place = (in_col * CELL.0 as u32 + x, in_row * CELL.1 as u32 + y);
-                    let Rgba([r, g, b, alpha]) = *shown.pixels.get_pixel(place.0, place.1);
-                    let mix = |over: u8, under: u8| {
-                        let alpha = f32::from(alpha) / 255.0;
-                        (f32::from(over) * alpha + f32::from(under) * (1.0 - alpha)).round() as u8
-                    };
-                    let color = [mix(r, bg[0]), mix(g, bg[1]), mix(b, bg[2]), 255];
-                    let place = ((col * CELL.0) as u32 + x, (row * CELL.1) as u32 + y);
-                    screen.put_pixel(place.0, place.1, Rgba(color));
-                }
-            }
+            let place = (in_row as usize, in_col as usize);
+            self.show(&mut screen, id, place, (row, col), bg);
+            grounds.insert((row, col), bg);
             col += 1;
         }
+        for part in behind.values() {
+            for index in 0..part.count {
+                let at = (part.at.0, part.at.1 + index);
+                let place = (part.place.0, part.place.1 + index);
+                self.show(&mut screen, part.id, place, at, grounds[&at]);
+            }
+        }
         screen
+    }
+
+    /// Draws the part of a picture that belongs into a cell.
+    fn show(
+        &self,
+        screen: &mut RgbaImage,
+        id: u32,
+        (in_row, in_col): (usize, usize),
+        (row, col): (usize, usize),
+        ground: [u8; 3],
+    ) {
+        let shown = &self.pictures[&id];
+        assert!(in_row < shown.rows && in_col < shown.cols);
+        for y in 0..CELL.1 {
+            for x in 0..CELL.0 {
+                let place = [in_col * CELL.0 + x, in_row * CELL.1 + y].map(|it| it as u32);
+                let Rgba([r, g, b, alpha]) = *shown.pixels.get_pixel(place[0], place[1]);
+                let mix = |over: u8, under: u8| {
+                    let alpha = f32::from(alpha) / 255.0;
+                    (f32::from(over) * alpha + f32::from(under) * (1.0 - alpha)).round() as u8
+                };
+                let color = [mix(r, ground[0]), mix(g, ground[1]), mix(b, ground[2]), 255];
+                let place = [col * CELL.0 + x, row * CELL.1 + y].map(|it| it as u32);
+                screen.put_pixel(place[0], place[1], Rgba(color));
+            }
+        }
+    }
+}
+
+fn clear(screen: &mut RgbaImage, (row, col): (usize, usize)) {
+    let [r, g, b] = NOTHING;
+    for y in 0..CELL.1 {
+        for x in 0..CELL.0 {
+            let place = [col * CELL.0 + x, row * CELL.1 + y].map(|it| it as u32);
+            screen.put_pixel(place[0], place[1], Rgba([r, g, b, 255]));
+        }
+    }
+}
+
+/// A part of a picture between the background and the letters of some cells in a row.
+struct Behind {
+    id: u32,
+    number: u32,
+    /// The row and column where it starts, and the same in the picture.
+    at: (usize, usize),
+    place: (usize, usize),
+    count: usize,
+}
+
+impl Behind {
+    fn of(command: &str, at: (usize, usize)) -> Self {
+        let keys: HashMap<_, _> = command
+            .split(',')
+            .map(|it| it.split_once('=').unwrap())
+            .collect();
+        assert_eq!(
+            [keys["a"], keys["q"], keys["C"], keys["z"], keys["r"]],
+            ["p", "2", "1", "-1", "1"]
+        );
+        let number = |key: &str| keys[key].parse::<usize>().unwrap();
+        let [x, y, width, height, count] = ["x", "y", "w", "h", "c"].map(number);
+        assert_eq!((width, height), (count * CELL.0, CELL.1));
+        assert!(x % CELL.0 == 0 && y % CELL.1 == 0);
+        Self {
+            id: number("i") as u32,
+            number: number("p") as u32,
+            at,
+            place: (y / CELL.1, x / CELL.0),
+            count,
+        }
     }
 }
 
 /// Uses Ocelot in such a terminal.
-struct Show {
-    session: Session,
+pub struct Show {
+    pub session: Session,
     kitty: Kitty,
 }
 
 impl Show {
     /// Starts with 80x12 cells, where the page has one row less.
-    fn new() -> Self {
+    pub fn new() -> Self {
         let mut viewer = Viewer::new(80, 12, Loader::forgetful());
         viewer.gallery.open_with((CELL.0 as u16, CELL.1 as u16));
         let session = Session {
@@ -174,14 +272,14 @@ impl Show {
     }
 
     /// A page with a body, and with a picture as `/picture`.
-    fn of(body: &str, picture: &RgbaImage) -> Self {
+    pub fn of(body: &str, picture: &RgbaImage) -> Self {
         let mut show = Self::new();
         show.go(&serve_page(body, picture));
         show
     }
 
     /// The same for a page that runs scripts.
-    fn with_scripts(body: &str, picture: &RgbaImage) -> Self {
+    pub fn with_scripts(body: &str, picture: &RgbaImage) -> Self {
         let mut show = Self::new();
         let url = serve_page(body, picture);
         let sites = &show.session.viewer.loader.scripts.sites;
@@ -190,7 +288,21 @@ impl Show {
         show
     }
 
-    fn go(&mut self, url: &Url) {
+    /// The same where titles have large letters.
+    pub fn with_titles(body: &str, picture: &RgbaImage) -> Self {
+        let mut show = Self::new();
+        show.session.viewer.has_large_titles = true;
+        show.go(&serve_page(body, picture));
+        show
+    }
+
+    /// What the page has as text.
+    pub fn text(&self) -> String {
+        let page = self.session.viewer.page().unwrap();
+        page.borrow().painting.grid.to_text()
+    }
+
+    pub fn go(&mut self, url: &Url) {
         let _guard = self.session.runtime.enter();
         self.session.viewer.open(url.clone());
         drop(_guard);
@@ -205,7 +317,7 @@ impl Show {
     }
 
     /// What one sees once everything is there.
-    fn see(&mut self) -> RgbaImage {
+    pub fn see(&mut self) -> RgbaImage {
         loop {
             let hung = self.session.viewer.hang_pictures();
             self.kitty.hear(&self.session.viewer.gallery.take_news());
@@ -224,7 +336,7 @@ impl Show {
     }
 }
 
-fn serve_page(body: &str, picture: &RgbaImage) -> Url {
+pub fn serve_page(body: &str, picture: &RgbaImage) -> Url {
     serve_and_tell(body, picture).0
 }
 
@@ -249,7 +361,7 @@ fn serve_and_tell(body: &str, picture: &RgbaImage) -> (Url, Receiver<String>) {
 }
 
 /// A picture where all pixels near each other are different.
-fn picture(width: u32, height: u32) -> RgbaImage {
+pub fn picture(width: u32, height: u32) -> RgbaImage {
     RgbaImage::from_fn(width, height, |x, y| {
         let mixed = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503).rotate_left(9);
         let [r, g, b, _] = (mixed ^ (mixed >> 13)).to_be_bytes();
@@ -259,7 +371,7 @@ fn picture(width: u32, height: u32) -> RgbaImage {
 
 /// Compares a part of the screen with a picture that has its corner at the given pixel. Both can be out of sight.
 #[track_caller]
-fn assert_shows(
+pub fn assert_shows(
     screen: &RgbaImage,
     picture: &RgbaImage,
     (left, top): (i64, i64),

@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use rustc_hash::FxHashMap;
 
-use super::{Grid, Look, MARK, PAD, REST, Rgb, Row, Run, blend};
+use super::{Grid, Look, MARK, PAD, REST, Rgb, Row, Run, Sharp, blend};
 use crate::cell_font::char_width;
 use crate::colors::{Behind, stay_apart};
 use crate::corners::Corners;
@@ -255,8 +255,10 @@ impl<'a> Seen<'a> {
         if look.frame.is_some() || opacity >= 1.0 {
             return (self.pattern, look);
         }
-        // The terminal does not know what is under it.
-        look.sharp = None;
+        let is_even = share
+            .iter()
+            .all(|share| (share - opacity).abs() < LEAST_TO_SEE);
+        look.sharp = self.sharp_over(under, opacity).filter(|_| is_even);
         let mix = |color, under| mix(color, under, opacity);
         let below = under.look;
         let style = &mut look.style;
@@ -273,6 +275,10 @@ impl<'a> Seen<'a> {
                 style.fg = mix(style.fg, under.mean());
             }
             if is_on_picture || look.behind.makes_room() {
+                let veil = Behind::Picture.veil(style.fg, &[style.bg]);
+                if let Some((sharp, veil)) = look.sharp.as_mut().zip(veil) {
+                    sharp.tint(veil);
+                }
                 (style.fg, style.bg) = Behind::Picture.set_apart(style.fg, style.bg);
             } else {
                 style.fg = stay_apart(full, [style.fg, style.bg]);
@@ -282,9 +288,6 @@ impl<'a> Seen<'a> {
         if opacity < LEAST_TO_SEE && below.piece.is_none() {
             return (under.pattern, self.tint(under, 0.0));
         }
-        let is_even = share
-            .iter()
-            .all(|share| (share - opacity).abs() < LEAST_TO_SEE);
         if !is_even {
             if opacity <= LEAST_THAT_HIDES {
                 look.action = look.action.or(below.action);
@@ -294,7 +297,14 @@ impl<'a> Seen<'a> {
         }
         match (self.pattern, under.pattern) {
             (' ', pattern) if below.piece.is_none() && opacity <= LEAST_THAT_HIDES => {
-                (pattern, self.tint(under, opacity))
+                let sharp = look.sharp;
+                (
+                    pattern,
+                    Look {
+                        sharp,
+                        ..self.tint(under, opacity)
+                    },
+                )
             }
             (' ', pattern) if is_on_picture => {
                 style.fg = mix(style.bg, below.style.fg);
@@ -312,6 +322,27 @@ impl<'a> Seen<'a> {
                 (' ', look)
             }
             _ => (self.mix_blocks(under, share, &mut look), look),
+        }
+    }
+
+    /// What the terminal can draw if this lets through a part of what is under it. It can only mix a picture with
+    /// a color.
+    fn sharp_over(&self, under: &Self, opacity: f32) -> Option<Sharp> {
+        let with_color = |mut sharp: Sharp, color: Rgb, alpha: f32| {
+            let [r, g, b] = color.map(|value| f32::from(value) / 255.0);
+            sharp.tint([r, g, b, alpha]);
+            sharp
+        };
+        let (own, below) = (self.look, under.look);
+        match (own.sharp, below.sharp) {
+            (Some(own), Some(below)) => own.mixed(below, opacity),
+            (Some(sharp), None) if under.pattern == ' ' => {
+                Some(with_color(sharp, below.style.bg, 1.0 - opacity))
+            }
+            (None, Some(sharp)) if self.pattern == ' ' && opacity < MOST_OF_PICTURES => {
+                Some(with_color(sharp, own.style.bg, opacity))
+            }
+            _ => None,
         }
     }
 

@@ -4,6 +4,7 @@
 //! so its six blocks are divided into the two groups that change the picture the least.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::hash::Hasher;
 use std::ops::Range;
 
@@ -16,6 +17,7 @@ use crate::colors::{Behind, fades_in_the_dark};
 use crate::filters::Filter;
 use crate::grid::{Grid, Id, Rgb, Sharp};
 use crate::layer::Color4;
+use crate::wash::Wash;
 
 pub const BLOCK_COLS: usize = 2;
 pub const BLOCK_ROWS: usize = 3;
@@ -26,6 +28,9 @@ const MAX_SAMPLES: usize = 8;
 const MAX_SVG_SIZE: f64 = 2048.0;
 /// Parts of a picture that are less opaque than this cannot be seen.
 pub const LEAST_ALPHA: f32 = 0.02;
+/// How much a picture fades behind its own texts. These are larger here than in the picture, so lines that were
+/// beside them can be behind them.
+const HAZE: f32 = 0.6;
 /// Into how many parts a picture is divided in each direction to find out whether it has the same color
 /// everywhere, and how much they can differ from the mean, out of 255.
 const PARTS: usize = 32;
@@ -39,6 +44,8 @@ pub struct Picture<'a> {
     is_multiplied: bool,
     /// Whether it may have thin lines that matter, as charts do.
     has_lines: bool,
+    /// What [`Self::digest`] has found.
+    digest: OnceCell<u64>,
 }
 
 /// Where a picture goes on the grid, and which part of it.
@@ -71,6 +78,7 @@ impl<'a> Picture<'a> {
             rgba: Cow::Borrowed(image.data.as_ref()),
             is_multiplied: false,
             has_lines: false,
+            digest: OnceCell::new(),
         }
     }
 
@@ -81,6 +89,7 @@ impl<'a> Picture<'a> {
             rgba: Cow::Borrowed(drawing.data()),
             is_multiplied: true,
             has_lines: true,
+            digest: OnceCell::new(),
         }
     }
 
@@ -103,6 +112,7 @@ impl<'a> Picture<'a> {
             rgba: Cow::Owned(pixmap.take()),
             is_multiplied: true,
             has_lines: true,
+            digest: OnceCell::new(),
         })
     }
 
@@ -121,6 +131,7 @@ impl<'a> Picture<'a> {
             rgba: Cow::Owned(pixmap.take()),
             is_multiplied: true,
             has_lines: true,
+            digest: OnceCell::new(),
         })
     }
 
@@ -143,10 +154,12 @@ impl<'a> Picture<'a> {
 
     /// Stands for all of its pixels.
     pub fn digest(&self) -> u64 {
-        let mut hasher = FxHasher::default();
-        hasher.write_usize(self.width);
-        hasher.write(&self.rgba);
-        hasher.finish()
+        *self.digest.get_or_init(|| {
+            let mut hasher = FxHasher::default();
+            hasher.write_usize(self.width);
+            hasher.write(&self.rgba);
+            hasher.finish()
+        })
     }
 
     /// The colors of the pixels in some columns and rows, if `part` of the picture fills an area with the size
@@ -397,13 +410,19 @@ impl<'a> Picture<'a> {
                 let under = under.unwrap_or([grid.background(col, row).map(f32::from); BLOCKS]);
                 let is_opaque = blocks.iter().all(|[.., alpha]| *alpha > 1.0 - LEAST_ALPHA);
                 // The terminal can only have a single color behind it.
-                let can_be_sharp =
-                    look == Look::Full && (is_opaque || under.iter().all(|it| *it == under[0]));
+                let can_be_sharp = is_opaque || under.iter().all(|it| *it == under[0]);
+                let blocks = over(&blocks, &under);
                 let sharp = print.filter(|_| can_be_sharp).map(|print| Sharp {
                     print,
                     under: (!is_opaque).then(|| under[0].map(|part| part.round() as u8)),
+                    wash: match look {
+                        Look::Behind => {
+                            let [r, g, b] = main_color(&blocks).map(|part| f32::from(part) / 255.0);
+                            Wash::default().behind([r, g, b, HAZE])
+                        }
+                        _ => Wash::default(),
+                    },
                 });
-                let blocks = over(&blocks, &under);
                 let (c, fg, bg) = match look {
                     Look::Behind => {
                         let color = main_color(&blocks);
@@ -749,6 +768,7 @@ mod tests {
             rgba: Cow::Borrowed(&[200, 100, 0, 255, 255, 255, 255, 0]),
             is_multiplied: false,
             has_lines: false,
+            digest: OnceCell::new(),
         };
         let all = Rect::new(0.0, 0.0, 2.0, 1.0);
         assert_eq!(picture.average(all), [100.0, 50.0, 0.0, 0.5]);

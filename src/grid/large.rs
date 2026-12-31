@@ -9,8 +9,11 @@ use std::borrow::Cow;
 use std::fmt::Write;
 use std::ops::Range;
 
-use super::{COVERED, Grid, Half, Look, MARK, Marked, Marks, PAD, Pen, Piece, REST, Row, Style};
+use super::{
+    COVERED, Grid, Half, Id, Look, MARK, Marked, Marks, PAD, Pen, Piece, REST, Row, Style,
+};
 use crate::cell_font::char_width;
+use crate::gallery::Seat;
 
 /// More marks than this do not belong to any language, and the terminal only takes short texts.
 const MOST_MARKS: usize = 16;
@@ -101,6 +104,7 @@ impl Grid {
         &self,
         index: usize,
         marks: &Marks<'a>,
+        seat: &impl Fn(Id, usize) -> Option<Seat>,
     ) -> Option<(Cow<'_, Row>, Parts<'a>)> {
         let row = self.rows.get(index)?;
         let (mut shown, mut parts) = (Cow::Borrowed(row), Parts::new());
@@ -116,7 +120,9 @@ impl Grid {
                 Half::Upper => (Some(index), [marks.own, marks.below]),
                 Half::Lower => (index.checked_sub(1), [marks.above, marks.own]),
             };
-            let whole = upper.and_then(|upper| self.whole_letter(upper, col, marked));
+            let sharp = row.look(col).and_then(|look| look.sharp);
+            let has_picture = sharp.is_some_and(|sharp| seat(sharp.print, col).is_some());
+            let whole = upper.and_then(|upper| self.whole_letter(upper, col, marked, has_picture));
             if let Some((cols, letter)) = whole {
                 let part = match half {
                     Half::Upper => letter,
@@ -145,12 +151,14 @@ impl Grid {
         Some((shown, parts))
     }
 
-    /// The cells and the text of a large letter that starts in a cell, if all of it can be seen.
+    /// The cells and the text of a large letter that starts in a cell, if all of it can be seen. `has_picture` says
+    /// that the terminal draws what is behind it.
     fn whole_letter<'a>(
         &self,
         upper: usize,
         col: usize,
         marked: [Option<&Marked<'a>>; 2],
+        has_picture: bool,
     ) -> Option<(Range<usize>, Part<'a>)> {
         let rows = [self.rows.get(upper)?, self.rows.get(upper + 1)?];
         let marked = [marked[0]?, marked[1]?];
@@ -179,14 +187,17 @@ impl Grid {
                 let marks = if at == col { own_marks } else { &[] };
                 let look = row.look(at)?;
                 let is_right = look.piece == piece
-                    && look.sharp.is_none()
                     && row.letter(at) == wanted
                     && row.marks(at) == marks
                     && marked.color_of(at) == color;
                 if !is_right {
                     return None;
                 }
-                styles.push(look.style);
+                let under = look.sharp.and_then(|sharp| sharp.under);
+                styles.push(Style {
+                    bg: under.filter(|_| has_picture).unwrap_or(look.style.bg),
+                    ..look.style
+                });
             }
         }
         // The background can change a little from cell to cell, but the letter only has one.

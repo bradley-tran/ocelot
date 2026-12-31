@@ -28,7 +28,7 @@ use crate::external::{self, Exports, Programs};
 use crate::files;
 use crate::find::{Found, PageText};
 use crate::forms::{self, Choice, Control};
-use crate::gallery::{Gallery, Hung};
+use crate::gallery::{Gallery, Hung, clear_behind_texts};
 use crate::grid::{Id, Marked, Marks, Spot};
 use crate::icons;
 use crate::keys::{Command, Keys};
@@ -2039,7 +2039,7 @@ impl Viewer {
                 }
             }
             FromPage::Post(post) => self.deliver(self.tab.id, frame, post),
-            FromPage::Developed { tile, pixels } => self.take_pixels(&page, frame, tile, &pixels),
+            FromPage::Developed { tile, pixels } => self.take_pixels(&page, frame, tile, pixels),
             FromPage::Close(window) => self.close_window(self.tab.id, frame, &window),
             FromPage::Go(steps) => {
                 let target = self.tab.current.checked_add_signed(steps as isize);
@@ -2751,6 +2751,10 @@ impl Viewer {
     /// Everything on screen, as text and terminal commands.
     fn frame_with(&self, hung: &Hung) -> String {
         let mut out = String::from("\x1b[?25l\x1b[0m");
+        if self.gallery.cell().is_some() {
+            // Each row brings its own.
+            out.push_str(&clear_behind_texts());
+        }
         let entry = self.tab.history.get(self.tab.current);
         let page = self.page();
         let list = self.list_rows().or_else(|| self.file_rows());
@@ -3244,6 +3248,8 @@ mod videos;
 
 #[cfg(test)]
 mod article_tests;
+#[cfg(test)]
+mod behind_tests;
 #[cfg(test)]
 mod frame_tests;
 #[cfg(test)]

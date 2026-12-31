@@ -10,13 +10,13 @@ impl Viewer {
     /// Finds out which of the pictures on screen the terminal has, and asks the page for the pixels of the
     /// others.
     pub(super) fn hang_pictures(&mut self) -> Hung {
-        let mut hung = Hung::default();
         let hides_page = matches!(self.mode, Mode::List(_) | Mode::Files(..));
         let page = self.page().filter(|_| !hides_page);
         let entry = self.tab.history.get(self.tab.current);
         let (Some(cell), Some(page), Some(entry)) = (self.gallery.cell(), page, entry) else {
-            return hung;
+            return Hung::default();
         };
+        let mut hung = Hung::new(cell);
         self.gallery.start_round();
         let mut wanted = Vec::new();
         let mut page = page.borrow_mut();
@@ -36,16 +36,19 @@ impl Viewer {
             let Some(part) = page.part(frame) else {
                 continue;
             };
-            let tile = Tile {
+            let mut tile = Tile {
                 key: print.key,
                 place,
                 cell,
+                wash: 0,
             };
+            let washes = page.painting.grid.washes(id, print, &tile);
+            tile.wash = washes.digest();
             let mut is_wanted = false;
             let name = (part.id, tile);
             let found = self
                 .gallery
-                .find(name, print, part.drawings, &mut is_wanted);
+                .find(name, print, washes, part.drawings, &mut is_wanted);
             if let Some(number) = found {
                 hung.add(id, place, number);
             }
@@ -65,7 +68,7 @@ impl Viewer {
         page: &Rc<RefCell<Page>>,
         frame: FrameId,
         tile: Tile,
-        pixels: &[u8],
+        pixels: Vec<u8>,
     ) {
         if let Some(part) = page.borrow().part(frame) {
             self.gallery.take((part.id, tile), pixels, part.drawings);

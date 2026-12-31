@@ -12,10 +12,12 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::cell_font::{char_width, is_layout_control, is_private_use};
-use crate::colors::{Behind, darkened, darkened_text, is_dark, is_readable};
+use crate::colors::{Behind, darkened, darkened_text, fades_on, is_dark, is_readable};
 use crate::gallery::Seat;
 use crate::picture::blocks_of;
+use crate::prints::{Print, Tile};
 use crate::screen::width;
+use crate::wash::{Wash, Washes};
 use groups::{Group, Sight, shines_through};
 use lines::{Lines, is_line};
 
@@ -57,6 +59,31 @@ pub struct Sharp {
     pub print: Id,
     /// What can be seen where the picture is clear. Nothing if it is not clear anywhere in the cell.
     pub under: Option<Rgb>,
+    /// What lies over the picture, but not over what is under it.
+    pub wash: Wash,
+}
+
+impl Sharp {
+    /// Puts a color over all that can be seen.
+    fn tint(&mut self, color: [f32; 4]) {
+        self.wash = self.wash.behind(color);
+        self.under = self.under.map(|under| blend(color, under));
+    }
+
+    /// What this looks like if only `share` of it is seen, and `other` in the rest. Nothing if that is another
+    /// picture.
+    fn mixed(self, other: Self, share: f32) -> Option<Self> {
+        let under = match (self.under, other.under) {
+            (Some(own), Some(other)) => Some(mix(own, other, share)),
+            (None, None) => None,
+            _ => return None,
+        };
+        (self.print == other.print).then(|| Self {
+            under,
+            wash: self.wash.mixed(other.wash, share),
+            ..self
+        })
+    }
 }
 
 impl Look {
@@ -75,8 +102,8 @@ impl Look {
 
     /// Changes the background. Texts keep their color as long as they can be read.
     fn tint(&mut self, color: [f32; 4]) {
-        if color[3] > 0.0 {
-            self.sharp = None;
+        if let Some(sharp) = &mut self.sharp {
+            sharp.tint(color);
         }
         let style = &mut self.style;
         style.bg = blend(color, style.bg);
@@ -553,7 +580,11 @@ impl Grid {
     /// Makes a cell belong to a picture, whether that is on the list or not.
     #[cfg(test)]
     pub fn refer_to_print(&mut self, print: Id) {
-        let sharp = Sharp { print, under: None };
+        let sharp = Sharp {
+            print,
+            under: None,
+            wash: Wash::default(),
+        };
         self.change(0..1, 0..1, |look| look.sharp = Some(sharp));
     }
 
@@ -951,6 +982,59 @@ impl Grid {
         })
     }
 
+    /// What lies over a tile of a picture in the page.
+    pub fn washes(&self, id: Id, print: &Print, tile: &Tile) -> Washes {
+        let (cols, rows) = tile.cells(print.size);
+        let on_page = |cells: &Range<u32>, start: i64| {
+            let [first, end] = [cells.start, cells.end].map(|cell| start + i64::from(cell));
+            first..end
+        };
+        let (left, top) = print.corner;
+        let (own_cols, own_rows) = self.inside(on_page(&cols, left), on_page(&rows, top));
+        let from_start =
+            |cell: usize, corner: i64, start: u32| (cell as i64 - corner - i64::from(start)) as u32;
+        let mut washes = Washes::default();
+        for index in own_rows {
+            let row = from_start(index, top, rows.start);
+            for (part, look) in self.rows[index].runs(own_cols.clone()) {
+                if let Some(sharp) = look.sharp.filter(|sharp| sharp.print == id) {
+                    let start = from_start(part.start, left, cols.start);
+                    washes.add(row, start..start + part.len() as u32, sharp.wash);
+                }
+            }
+        }
+        washes
+    }
+
+    /// Puts black or white over the pictures of the terminal in some cells, as much as a text of this color needs
+    /// there. All cells get the same, or it would look like a chessboard.
+    pub fn veil(&mut self, cols: Range<i64>, rows: Range<i64>, text: [f32; 4]) {
+        let (places, lines) = self.inside(cols.clone(), rows.clone());
+        let mut strongest: Option<[f32; 4]> = None;
+        for row in &self.rows[lines] {
+            let sharp = row
+                .runs(places.clone())
+                .filter(|(_, look)| look.sharp.is_some());
+            for (col, look) in sharp.flat_map(|(cols, look)| cols.map(move |col| (col, look))) {
+                let Style { fg, bg, .. } = look.style;
+                // A letter or an empty cell only has one color behind it.
+                let is_even = look.piece.is_some() || row.letter(col) == ' ';
+                let colors = [bg, if is_even { bg } else { fg }];
+                let veil = look.behind.veil(blend(text, bg), &colors);
+                if veil.is_some_and(|veil| strongest.is_none_or(|other| veil[3] > other[3])) {
+                    strongest = veil;
+                }
+            }
+        }
+        if let Some(veil) = strongest {
+            self.change(cols, rows, |look| {
+                if look.sharp.is_some() && look.behind.makes_room() {
+                    look.tint(veil);
+                }
+            });
+        }
+    }
+
     /// Draws one cell of a picture. If it hides what was there, that cannot be picked anymore.
     pub fn put_picture(
         &mut self,
@@ -1019,10 +1103,16 @@ impl Grid {
         if col + count > self.cols {
             return;
         }
+        let cols = col..col + count;
+        let is_sharp = |look: &Look| look.sharp.is_some();
+        if !c.is_whitespace() && self.rows[row].look(col).is_some_and(is_sharp) {
+            let [r, g, b] = style.fg.map(|part| f32::from(part) / 255.0);
+            let (col, row) = (col as i64, row as i64);
+            self.veil(col..col + count as i64, row..row + 1, [r, g, b, 1.0]);
+        }
         let blank = self.blank;
         let mut collisions = self.collisions;
         let row = self.row_mut(row);
-        let cols = col..col + count;
         let is_after_all = row.ends_before(col);
         let under = match is_after_all {
             true => blank,
@@ -1056,7 +1146,13 @@ impl Grid {
         if is_after_all {
             row.add_run(cols, blank, look);
         } else {
-            row.change(cols, blank, |it| *it = look);
+            // Each cell shows another part of a picture.
+            row.change(cols, blank, |it| {
+                *it = Look {
+                    sharp: it.sharp,
+                    ..look
+                };
+            });
         }
         self.collisions = collisions;
     }
@@ -1158,7 +1254,8 @@ impl Grid {
         marks: &Marks<'_>,
         seat: impl Fn(Id, usize) -> Option<Seat>,
     ) {
-        let Some((row, large)) = self.with_large_letters(row, marks) else {
+        let index = row;
+        let Some((row, large)) = self.with_large_letters(row, marks, &seat) else {
             write_style(out, &self.blank.style);
             out.extend(std::iter::repeat_n(' ', self.cols));
             out.push_str("\x1b[0m");
@@ -1166,23 +1263,34 @@ impl Grid {
         };
         let mut pen = Pen { out, style: None };
         let write_plain = |pen: &mut Pen<'_>, cols: Range<usize>, look: &Look| {
-            let Some(Sharp { print, under }) = look.sharp else {
+            let Some(Sharp { print, under, .. }) = look.sharp else {
                 if !cols.is_empty() {
                     pen.take(look.style);
                 }
                 return row.write(pen.out, cols);
             };
             for col in cols {
-                if let Some(seat) = seat(print, col) {
-                    pen.take(Style {
-                        fg: seat.color(),
-                        bg: under.unwrap_or(look.style.bg),
-                        ..self.blank.style
-                    });
-                    seat.write(pen.out);
-                } else {
+                let Some(seat) = seat(print, col) else {
                     pen.take(look.style);
                     row.write(pen.out, col..col + 1);
+                    continue;
+                };
+                if look.piece.is_some() {
+                    let style = look.style;
+                    match under {
+                        Some(bg) => pen.take(Style { bg, ..style }),
+                        None => pen.take_letters(style),
+                    }
+                    row.write(pen.out, col..col + 1);
+                } else {
+                    // Nobody sees what is behind an opaque part, and it takes less to say if it is always the same.
+                    let blank = self.blank.style;
+                    pen.take(Style {
+                        fg: seat.color(),
+                        bg: under.unwrap_or(blank.bg),
+                        ..blank
+                    });
+                    seat.write(pen.out);
                 }
             }
         };
@@ -1212,6 +1320,39 @@ impl Grid {
         }
         write(&mut pen, start..self.cols);
         out.push_str("\x1b[0m");
+        self.lay_pictures(out, index, marks, &seat);
+    }
+
+    /// Has the terminal draw its pictures behind the texts of a row. A cell can only have either a letter or a
+    /// part of a picture, so these lie over the background of the cells. What the user has found or selected
+    /// has a color of its own, and so has everything that is drawn over the page.
+    fn lay_pictures(
+        &self,
+        out: &mut String,
+        index: usize,
+        marks: &Marks<'_>,
+        seat: &impl Fn(Id, usize) -> Option<Seat>,
+    ) {
+        let is_plain = |col: &usize| marks.own.is_none_or(|own| own.color_of(*col).is_none());
+        let runs = self.rows[index].runs(0..self.cols);
+        let texts = runs.filter(|(_, look)| look.piece.is_some());
+        let sharp = texts.filter_map(|(cols, look)| Some((cols, look.sharp?.print)));
+        let cells = sharp.flat_map(|(cols, print)| cols.map(move |col| (col, print)));
+        let seats = cells
+            .filter(|(col, _)| is_plain(col))
+            .filter_map(|(col, print)| Some((col, seat(print, col)?)));
+        let mut parts: Vec<(Range<usize>, Seat)> = Vec::new();
+        for (col, seat) in seats {
+            match parts.last_mut() {
+                Some((cols, first)) if cols.end == col && first.after(cols.len()) == seat => {
+                    cols.end += 1;
+                }
+                _ => parts.push((col..col + 1, seat)),
+            }
+        }
+        for (cols, seat) in parts {
+            seat.lie_behind(out, cols, index);
+        }
     }
 
     /// How much of the text is on a light background, from 0 to 1. Without a text, it is about the page itself.
@@ -1254,16 +1395,23 @@ impl Grid {
             let runs = std::mem::take(&mut row.runs);
             let mut start = 0;
             for Run { end, mut look } in runs {
-                if let Some(Sharp {
-                    print,
-                    under: Some(under),
-                }) = &mut look.sharp
-                    && !is_dark(*print)
-                {
-                    *under = darkened(*under);
-                }
                 let cols = std::mem::replace(&mut start, end as usize)..end as usize;
-                if look.behind.makes_room() {
+                let is_on_picture = look.behind.makes_room();
+                let mut keeps_ground = false;
+                if let Some(sharp) = &mut look.sharp {
+                    // A text on a picture keeps its color, which can need the ground that it is for.
+                    let is_text = is_on_picture && look.piece.is_some();
+                    let fades = |under| fades_on(look.style.fg, under, darkened(under));
+                    keeps_ground = is_dark(sharp.print)
+                        || sharp.under.is_none_or(|under| is_text && fades(under));
+                    if !keeps_ground {
+                        sharp.under = sharp.under.map(darkened);
+                    }
+                    if !keeps_ground && !is_on_picture {
+                        sharp.wash = sharp.wash.with_color(darkened);
+                    }
+                }
+                if is_on_picture || keeps_ground {
                     row.add_run(cols, self.blank, look);
                     continue;
                 }
@@ -1329,6 +1477,14 @@ impl Pen<'_> {
             write_style(self.out, &style);
             self.style = Some(style);
         }
+    }
+
+    /// The same if nobody can see the background, which is only there in case that something goes wrong.
+    fn take_letters(&mut self, style: Style) {
+        let last = self.style.map_or(style.bg, |last| last.bg);
+        let as_before = Style { bg: last, ..style };
+        let is_same = self.style == Some(as_before);
+        self.take(if is_same { as_before } else { style });
     }
 
     fn take_color(&mut self, color: &str) {

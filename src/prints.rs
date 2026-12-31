@@ -65,6 +65,8 @@ pub struct Tile {
     pub place: (u32, u32),
     /// How wide and high a cell is, in pixels.
     pub cell: (u16, u16),
+    /// Stands for the colors that lie over it. The page only gives this back.
+    pub wash: u64,
 }
 
 impl Tile {
@@ -88,6 +90,40 @@ impl Tile {
     }
 }
 
+/// A picture as the terminal could draw it.
+pub struct Original {
+    source: Source,
+    /// Stands for its content.
+    content: u64,
+    pub is_dark: bool,
+}
+
+impl Original {
+    /// `drawn` is what the page has just drawn of it. `is_dark` is for [`Print::is_dark`].
+    pub fn new(source: Source, drawn: &Picture<'_>, is_dark: bool) -> Self {
+        let content = match &source {
+            Source::Raster(image) => image.data.id(),
+            // These can be made anew for each drawing of the page.
+            Source::Vector(_) | Source::Canvas(..) => drawn.digest(),
+        };
+        Self {
+            source,
+            content,
+            is_dark,
+        }
+    }
+
+    /// How large it is, in its own coordinates.
+    pub fn size(&self) -> Size {
+        self.source.size()
+    }
+
+    /// Whether scripts can change it.
+    pub fn is_drawn(&self) -> bool {
+        !matches!(self.source, Source::Raster(_))
+    }
+}
+
 /// What the pixels of a picture come from.
 #[derive(Clone)]
 pub enum Source {
@@ -99,7 +135,7 @@ pub enum Source {
 
 impl Source {
     /// How large the picture is, in its own coordinates.
-    pub fn size(&self) -> Size {
+    fn size(&self) -> Size {
         match self {
             Self::Raster(image) => Size::new(image.width.into(), image.height.into()),
             Self::Vector(svg) => {
@@ -107,15 +143,6 @@ impl Source {
                 Size::new(size.width().into(), size.height().into())
             }
             Self::Canvas(_, size) => *size,
-        }
-    }
-
-    /// Stands for the content of the picture. `drawn` is what the page has just drawn of it.
-    fn content(&self, drawn: &Picture<'_>) -> u64 {
-        match self {
-            Self::Raster(image) => image.data.id(),
-            // These can be made anew for each drawing of the page.
-            Self::Vector(_) | Self::Canvas(..) => drawn.digest(),
         }
     }
 }
@@ -130,24 +157,25 @@ pub struct Negative {
     filter: Filter,
     /// The round corners that cut something off, with columns and rows of the picture.
     corners: Vec<Corners>,
-    /// What [`Source::content`] says about it.
+    /// The same as in [`Original`].
     content: u64,
 }
 
 impl Negative {
     /// Gives it a key that is the same whenever the pixels are.
     pub fn new(
-        source: Source,
-        drawn: &Picture<'_>,
+        original: &Original,
         part: Rect,
         size: (u32, u32),
         filter: &Filter,
         corners: Vec<Corners>,
     ) -> (u64, Self) {
+        let Original {
+            source, content, ..
+        } = original;
         // The numbers that this gives are the same in all processes.
         let mut hasher = DefaultHasher::new();
-        std::mem::discriminant(&source).hash(&mut hasher);
-        let content = source.content(drawn);
+        std::mem::discriminant(source).hash(&mut hasher);
         content.hash(&mut hasher);
         [part.x0, part.y0, part.x1, part.y1]
             .map(f64::to_bits)
@@ -156,12 +184,12 @@ impl Negative {
         filter.hash(&mut hasher);
         corners.hash(&mut hasher);
         let negative = Self {
-            source,
+            source: source.clone(),
             part,
             size,
             filter: filter.clone(),
             corners,
-            content,
+            content: *content,
         };
         (hasher.finish(), negative)
     }

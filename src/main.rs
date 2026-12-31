@@ -75,6 +75,7 @@ mod uploads;
 mod vector;
 mod viewer;
 mod visited;
+mod wash;
 mod wire;
 
 use std::future::poll_fn;

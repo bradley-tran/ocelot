@@ -49,6 +49,15 @@ impl Behind {
         }
     }
 
+    /// The color that has to lie over a picture with these colors, so that a text can be read there. The last value
+    /// is alpha. Nothing if the text can be read already.
+    pub fn veil(self, text: Rgb, colors: &[Rgb]) -> Option<[f32; 4]> {
+        if !self.makes_room() {
+            return None;
+        }
+        cover_for(colors, text, LEAST_ON_PICTURE)
+    }
+
     pub fn is_picture(self) -> bool {
         matches!(self, Self::Picture | Self::Emblem)
     }
@@ -110,11 +119,18 @@ pub fn stay_apart([full, behind]: [Rgb; 2], [text, under]: [Rgb; 2]) -> Rgb {
 
 /// A darker or lighter color, if the given one is too much like another one.
 fn move_away(color: Rgb, from: Rgb, least: f32) -> Rgb {
-    let is_enough = |color: &Rgb| contrast(*color, from) >= least;
-    if is_enough(&color) {
-        return color;
+    cover_for(&[color], from, least).map_or(color, |cover| blend(cover, color))
+}
+
+/// How much black or white has to lie over some colors, if one of them is too much like another color. The last
+/// value is alpha.
+fn cover_for(colors: &[Rgb], from: Rgb, least: f32) -> Option<[f32; 4]> {
+    let is_enough = |color: Rgb| contrast(color, from) >= least;
+    if colors.iter().all(|color| is_enough(*color)) {
+        return None;
     }
-    let (near, far) = if brightness(from) > brightness(color) {
+    let all: f32 = colors.iter().map(|color| brightness(*color)).sum();
+    let (near, far) = if brightness(from) * colors.len() as f32 > all {
         (BLACK, WHITE)
     } else {
         (WHITE, BLACK)
@@ -125,9 +141,9 @@ fn move_away(color: Rgb, from: Rgb, least: f32) -> Rgb {
         far
     };
     let [r, g, b] = end.map(|value| f32::from(value) / 255.0);
-    let mut steps =
-        (1..STEPS).map(|step| blend([r, g, b, f32::from(step) / f32::from(STEPS)], color));
-    steps.find(is_enough).unwrap_or(end)
+    let mut steps = (1..STEPS).map(|step| [r, g, b, f32::from(step) / f32::from(STEPS)]);
+    let cover = steps.find(|cover| colors.iter().all(|color| is_enough(blend(*cover, *color))));
+    Some(cover.unwrap_or([r, g, b, 1.0]))
 }
 
 /// Backgrounds that are lighter than this are for dark texts, from 0 to 1.
@@ -155,7 +171,13 @@ pub fn fades_in_the_dark(color: Rgb) -> bool {
     contrast(color, darkened(WHITE)) < LEAST
 }
 
-/// The same for a text, or a line, and what is behind it. The text can be read as well as before.
+/// Whether a text would be harder to read if what is behind it became another color.
+pub fn fades_on(text: Rgb, under: Rgb, new: Rgb) -> bool {
+    contrast(text, new) < contrast(text, under).min(LEAST_ON_PICTURE)
+}
+
+/// The colors of a text, or a line, and of what is behind it on a page that is made dark. The text can be read as
+/// well as before.
 pub fn darkened_text(text: Rgb, under: Rgb) -> (Rgb, Rgb) {
     let new = darkened(under);
     if new == under {

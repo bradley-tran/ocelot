@@ -652,9 +652,14 @@ if they belong to the same site. If such a page is not loaded yet, it gets its m
 give each other direct lines (message channels), which embedded logins and payment forms often use.
 
 In [Kitty](https://sw.kovidgoyal.net/kitty/), from version 0.28 on, pictures have all of their pixels. Ocelot sends it
-only what is on screen, and you see blocks until that is there. A picture still consists of blocks behind a text, under a
-color that one can see through, and where a page has it in the background, because a cell holds either a letter or a part of
-a picture. What scripts draw consists of blocks as long as it moves. If you like blocks better, write `pictures = blocks` into the [settings](#settings).
+only what is on screen, and you see blocks until that is there. This also goes for pictures behind a text, for those that
+a page has in the background, and for those with a see-through color or gradient in front of them. The terminal cannot mix
+colors like that, so Ocelot does it before it sends the picture. If a script changes such a color, the picture follows a
+moment later. The lines of a chart are faint behind its words, because these are larger here than in the chart.
+
+A picture still consists of blocks where one can see another picture through it, and at the edges of masks and of shapes
+that are not round. What scripts draw consists of blocks as long as it moves. If you like blocks better, write
+`pictures = blocks` into the [settings](#settings).
 
 In other terminals, images are drawn with block characters, six blocks to a cell, so they work without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws
@@ -710,8 +715,8 @@ A border can also consist of a picture or a gradient (`border-image`). It is dra
 on all sides that it has. Pages also use these to give a text a color that goes from one side of the window to the
 other. `--dump` only shows borders, lines and round corners with `--color`.
 
-The pictures that pages have behind their text are drawn as well. A text keeps its color, and the picture gets a little
-darker or lighter behind it, so that you can read it. If the picture is missing, Ocelot makes the text black or white
+The pictures that pages have behind their text are drawn as well. A text keeps its color, and the picture gets as much
+darker or lighter behind it as you need to read it. If the picture is missing, Ocelot makes the text black or white
 where it could not be read otherwise. What a page hides on purpose, such as white text in a white box, stays hidden.
 In other browsers, some of them stay in place while the page moves. Here, they are repeated on each screen instead.
 A small one that says less than words, such as a logo in a link, is replaced by the name of the link, and even smaller

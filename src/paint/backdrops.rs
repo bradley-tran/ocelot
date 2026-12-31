@@ -16,7 +16,8 @@ use style::values::specified::background::BackgroundOrigin;
 use taffy::Layout;
 
 use super::{
-    Area, Painter, background_color, border_box, cells, filled_cells, is_page, place_of, srgb,
+    Area, Painter, background_color, border_box, cells, filled_cells, is_page, natural_size,
+    place_of, srgb,
 };
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::colors::stand_out;
@@ -24,6 +25,7 @@ use crate::dom::{shown_around, tag};
 use crate::grid::{Grid, Rgb, blend, mix};
 use crate::layer::{Layer, Natural, Placing};
 use crate::picture::{Look, Picture};
+use crate::prints::{Original, Source};
 
 /// How many cells of a page can have colors of their own from gradients and pictures. In what is drawn after
 /// that, all cells of a row have the same, which takes much less memory.
@@ -432,8 +434,22 @@ impl<'a> Painter<'a> {
         // Boxes can be much larger than what the user sees of them.
         let (width, height) = (self.grid.cols as f64, self.grid.height() as f64);
         let place = place.intersect(Rect::new(0.0, 0.0, width * CELL_W, height * CELL_H));
+        let svg = match part.picture {
+            Some(ImageData::Svg(svg)) => Some(svg),
+            _ => None,
+        };
+        let source = match part.picture {
+            Some(ImageData::Raster(image)) => Some(Source::Raster(image.clone())),
+            _ => svg.map(|svg| Source::Vector(svg.clone())),
+        };
+        // What is around it on the page is what it was made for.
+        let original = (source.filter(|_| self.ground.has_prints))
+            .map(|source| Original::new(source, &picture, true));
         for whole in layer.places(place) {
-            self.picture(&picture, whole, whole.intersect(place), None, |_| look);
+            let shown = whole.intersect(place);
+            let drawn = svg.map_or(whole, |svg| area_of(svg, whole));
+            let print = (original.as_ref()).and_then(|it| self.print(it, drawn, shown));
+            self.picture(&picture, whole, shown, print, |_| look);
         }
         true
     }
@@ -618,6 +634,18 @@ pub(super) fn natural_of(svg: &SvgImageData, density: f64) -> Natural {
         height: height.map(|height| f64::from(height) / density),
         ratio: ratio.map(f64::from),
     }
+}
+
+/// Where all of a vector picture goes that belongs into an area. It can have another shape than that.
+pub(super) fn area_of(svg: &SvgImageData, view: Rect) -> Rect {
+    let to_view = svg.viewport_transform(view.width() as f32, view.height() as f32);
+    let corner = view.origin() + Vec2::new(to_view.tx.into(), to_view.ty.into());
+    let size = natural_size(svg);
+    let size = Size::new(
+        size.width * f64::from(to_view.sx),
+        size.height * f64::from(to_view.sy),
+    );
+    Rect::from_origin_size(corner, size)
 }
 
 /// The screens in which the user sees an area. What stays in the window while the page moves looks as if it

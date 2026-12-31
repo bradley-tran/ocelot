@@ -40,7 +40,7 @@ use crate::media::{self, Media, is_media};
 use crate::overlays::Lifts;
 use crate::page::frames::FrameId;
 use crate::picture::{Look, Picture, part_of};
-use crate::prints::{Negative, Negatives, Print, Source};
+use crate::prints::{Negative, Negatives, Original, Print, Source};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
 use crate::shapes::{Cut, Rest, Shape};
@@ -58,7 +58,7 @@ mod pieces;
 mod shadows;
 mod turned;
 
-use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, color_behind, letter_color};
+use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, area_of, color_behind, letter_color};
 pub use backdrops::{has_mask, has_picture};
 use lines::is_underlined;
 use pieces::Bit;
@@ -1859,6 +1859,9 @@ impl<'a> Painter<'a> {
                 let mut letters = stretch.letters(row, clip);
                 letters.any(|(col, _)| self.grid.behind(col, row).0.is_picture())
             });
+        if color[3] > 0.0 && !has_ink && !self.prints.is_empty() {
+            self.veil(stretch, clip, color);
+        }
         let (mut shows, mut below) = (false, None);
         let letters = rows.clone().flat_map(|row| {
             let letters = stretch.letters(row, clip);
@@ -1905,6 +1908,18 @@ impl<'a> Painter<'a> {
         }
         self.end_groups(groups);
         self.filter = filter;
+    }
+
+    /// Makes a text readable that is on a picture of the terminal.
+    fn veil(&mut self, stretch: &Stretch<'_, '_>, clip: Rect, color: [f32; 4]) {
+        let rows = stretch.rows();
+        let letters = rows.clone().flat_map(|row| stretch.letters(row, clip));
+        let letters = letters.filter(|(_, c)| !c.is_whitespace());
+        let ends = letters.map(|(col, c)| (col, col + char_width(c) as i64 * stretch.size));
+        let cols = ends.reduce(|all, new| (all.0.min(new.0), all.1.max(new.1)));
+        if let Some((start, end)) = cols {
+            self.grid.veil(start..end, rows, color);
+        }
     }
 
     /// The picture that a description stands for. The user can still try to open it.
@@ -2132,14 +2147,8 @@ impl<'a> Painter<'a> {
             .then(|| self.doc.svg_in(node.id, width, height))
             .flatten();
         let svg = fitted.unwrap_or_else(|| svg.clone());
-        let size = natural_size(&svg);
-        let to_view = svg.viewport_transform(width, height);
-        let corner = view.origin() + Vec2::new(to_view.tx.into(), to_view.ty.into());
-        let size = Size::new(
-            size.width * f64::from(to_view.sx),
-            size.height * f64::from(to_view.sy),
-        );
-        (svg, Rect::from_origin_size(corner, size))
+        let area = area_of(&svg, view);
+        (svg, area)
     }
 
     /// Writes texts over the picture that they belong to.
@@ -2185,7 +2194,9 @@ impl<'a> Painter<'a> {
         let spots = texts.iter().flat_map(|text| &text.cells);
         let behind: FxHashSet<_> = spots.flat_map(Spot::cells).collect();
         let (cols, rows) = cells(shown.intersect(clip));
-        let print = self.print(picture, source, whole, shown);
+        let part = picture.placement(whole, shown, cells).source;
+        let original = self.original(source, picture, part);
+        let print = original.and_then(|original| self.print(&original, whole, shown));
         self.picture(picture, whole, shown, print, |(col, row)| {
             if !cols.contains(&col) || !rows.contains(&row) {
                 Look::Hidden
@@ -2197,34 +2208,28 @@ impl<'a> Painter<'a> {
         });
     }
 
+    /// What the terminal needs to draw a picture itself, if it can do that. `part` is what the page shows of it.
+    fn original(&self, source: Source, picture: &Picture<'_>, part: Rect) -> Option<Original> {
+        let is_dark = || picture.is_dark(part, &self.filter);
+        (self.ground.has_prints).then(|| Original::new(source, picture, is_dark()))
+    }
+
     /// Notes that the terminal can draw a picture itself, and gives its place in the list of those.
-    fn print(
-        &mut self,
-        picture: &Picture<'_>,
-        source: Source,
-        whole: Rect,
-        shown: Rect,
-    ) -> Option<Id> {
-        if !self.ground.has_prints {
-            return None;
-        }
+    fn print(&mut self, original: &Original, whole: Rect, shown: Rect) -> Option<Id> {
         let (cols, rows) = cells(shown);
         let count = |range: &Range<i64>| u32::try_from(range.end - range.start).ok();
         let size = (count(&cols)?, count(&rows)?);
-        let part = part_of(source.size(), whole, shown);
-        let is_lively = self.scripted.is_some() && !matches!(source, Source::Raster(_));
+        let part = part_of(original.size(), whole, shown);
         let corner = (cols.start, rows.start);
         let corners = self.grid.corners(corner);
-        let is_dark = picture.is_dark(picture.placement(whole, shown, cells).source, &self.filter);
-        let filter = &self.filter;
-        let (key, negative) = Negative::new(source, picture, part, size, filter, corners);
+        let (key, negative) = Negative::new(original, part, size, &self.filter, corners);
         self.negatives.keep(key, negative);
         self.prints.push(Print {
             key,
             corner,
             size,
-            is_lively,
-            is_dark,
+            is_lively: self.scripted.is_some() && original.is_drawn(),
+            is_dark: original.is_dark,
         });
         Some(self.prints.len() as Id - 1)
     }

@@ -457,3 +457,57 @@ fn pages_can_have_the_same_attributes() {
         assert_eq!(wide("", &page, 20).last().unwrap(), "end", "{parts}");
     }
 }
+
+#[test]
+fn cells_fill_their_columns() {
+    // How wide they are at most only says how the columns share the room.
+    let cell = |style: &str, text: &str| {
+        format!(
+            "<td style='{style}'><div style='overflow: hidden; white-space: nowrap'>{text}</div>"
+        )
+    };
+    let row = |style: &str| {
+        let text = cell(style, "one two three four five six seven eight");
+        format!(
+            "<table style='width: 100%'><tr>{}{text}</table>",
+            cell("", "name")
+        )
+    };
+    for style in [
+        "max-width: 80px",
+        "max-width: 0",
+        "max-width: 80px; width: 66%",
+    ] {
+        let rows = wide("", &row(style), 40);
+        assert!(
+            rows.len() == 1 && rows[0].contains("one two three"),
+            "{style}: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn columns_get_the_part_of_a_table_that_they_ask_for() {
+    let page = |style: &str, cells: &str| {
+        let rows = format!("<table style='{style}'><tr><td colspan=3>title<tr>{cells}</table>");
+        wide("td { padding: 0 }", &rows, 41)[1].clone()
+    };
+    let parts = "<td style='width: 25%'>a<td style='width: 75%'>b<td>c";
+    // The last one only gets what it needs.
+    let wanted = format!("a{}b{}c", " ".repeat(9), " ".repeat(29));
+    assert_eq!(page("width: 100%", parts), wanted);
+    let all = "<td>one<td style='width: 100%'>two<td>three";
+    let wanted = format!("onetwo{}three", " ".repeat(30));
+    assert_eq!(page("width: 100%", all), wanted);
+    // Without a width, the table is as wide as its content.
+    assert_eq!(page("", all).replace(' ', ""), "onetwothree");
+    assert!(page("", all).len() < 20);
+    let columns =
+        format!("</table><table style='width: 100%'><col><col style='width: 100%'><tr>{all}");
+    let rows = wide(
+        "td { padding: 0 }",
+        &format!("<table>{columns}</table>"),
+        41,
+    );
+    assert_eq!(rows, [format!("onetwo{}three", " ".repeat(30))]);
+}

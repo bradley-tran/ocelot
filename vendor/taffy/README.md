@@ -21,8 +21,10 @@ What is different from the original:
 - `src/compute/grid/subgrid.rs` is new. A grid can use the columns and the rows of the grid around it (`subgrid`), with
   the names of the lines there. The original has no subgrids. `LayoutGridContainer` asks for what the styles say about
   that, and keeps the tracks that such a grid gets.
+- `Style::item_is_cell` is new, for the cells of tables. Such a grid item always fills its columns, and its maximum width
+  only matters for how wide these are. `src/compute/grid/alignment.rs` leaves that width out.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. It is no longer needed once Taffy
 does this itself. The tests `boxes_below_floats_do_not_cover_text`, `pages_are_as_wide_as_the_window`,
 `updated_layouts_look_like_new_ones`, `containers_keep_floats_and_margins_inside` `boxes_keep_their_proportions` and
-those in `src/script/tests/subgrids.rs` fail without it.
+those in `src/script/tests/subgrids.rs` fail without it, and `cells_fill_their_columns`.

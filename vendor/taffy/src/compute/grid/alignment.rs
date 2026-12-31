@@ -168,6 +168,8 @@ pub(super) fn align_and_position_item(
         .maybe_resolve(containing_block_size, |val, basis| tree.calc(val, basis))
         .maybe_apply_aspect_ratio(aspect_ratio)
         .maybe_add(box_sizing_adjustment);
+    // Cells of tables always fill their columns.
+    let max_size = Size { width: max_size.width.filter(|_| !style.is_cell()), ..max_size };
 
     // Resolve `normal` alignment (the default if alignment is set on neither the parent or the node itself)
     // Note: if the child has a preferred aspect ratio but neither width or height are set, then the width is stretched

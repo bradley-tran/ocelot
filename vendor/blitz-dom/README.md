@@ -42,6 +42,8 @@ What is different from the original:
   what is in it, as in other browsers.
 - `ColumnCursor` in `src/layout/table.rs` counts the rows of a cell with `rowspan` right. In the original,
   the rows after the first one could be in the wrong columns.
+- A cell or `<col>` with a percentage as its width gets that much of the table, if the table says how wide it is. In the
+  original, only tables with `table-layout: fixed` did that. See `share` in `src/layout/table.rs`.
 - `Parts` in `src/layout/table.rs` puts a table that is too wide into parts below each other, like on
   paper. The attribute `ocelot-parts` says how, and `src/mutator.rs` notices when it changes. Cells that
   are in more than one part have `SpecialElementData::CopyOf` in `src/node/element.rs`, and Ocelot draws
@@ -172,7 +174,7 @@ What is different from the original:
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a new
 copy with the same changes, unless it does this itself. These tests fail without them: `tables_have_captions`,
-`captions_leave_the_columns_of_a_table_alone`, `everything_in_a_table_is_shown`,
+`captions_leave_the_columns_of_a_table_alone`, `columns_get_the_part_of_a_table_that_they_ask_for`, `everything_in_a_table_is_shown`,
 `pictures_in_frames_are_shown`, `boxes_that_float_can_have_labels`, `scripts_can_change_tables`,
 `photos_are_shown_upright`, `what_boxes_cut_off_does_not_make_pages_longer`,
 `the_height_of_a_page_follows_what_boxes_cut_off`, `boxes_that_wait_below_the_window_are_not_there`,

@@ -291,6 +291,12 @@ pub trait GridContainerStyle: CoreStyle {
 
 /// The set of styles required for a CSS Grid item (child of a CSS Grid container)
 pub trait GridItemStyle: CoreStyle {
+    /// Whether it is a cell of a table, see `Style::item_is_cell`
+    #[inline(always)]
+    fn is_cell(&self) -> bool {
+        false
+    }
+
     /// Defines which row in the grid the item should start and end at
     #[inline(always)]
     fn grid_row(&self) -> Line<GridPlacement<Self::CustomIdent>> {

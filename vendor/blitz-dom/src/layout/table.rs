@@ -394,16 +394,25 @@ pub(crate) fn build_table_context(
     for child_id in children.iter().copied() {
         collect_columns(doc, child_id, wm, &mut columns, &mut column_sizes);
     }
-    // Percentage column widths only take effect in the fixed table layout algorithm
+    // Otherwise, a column gets as much as a percentage says once the others have what they need. This is only
+    // so if the table says how wide it is, because the percentages of the others make them wider.
+    let has_shares = !is_fixed && !style.size.width.is_auto();
+    let share = |percent: f32| -> TrackSizingFunction {
+        match has_shares {
+            true => style_helpers::minmax(style_helpers::auto(), style_helpers::percent(percent)),
+            false => style_helpers::auto(),
+        }
+    };
     if !is_fixed {
         for column in column_sizes.iter_mut() {
             if column.max.into_raw().tag() == taffy::CompactLength::PERCENT_TAG {
-                *column = style_helpers::auto();
+                *column = share(column.max.into_raw().value());
             }
         }
     }
     let mut first_cell_border: Option<ServoArc<Border>> = None;
-    // Percentage widths set on first-row cells: (column index, percentage, padding + border)
+    // Percentage widths set on cells: (column index, percentage, padding + border). In the fixed table
+    // layout algorithm, these are only those in the first row.
     let mut percent_columns: Vec<(u16, f32, f32)> = Vec::new();
     let mut calc_values: Vec<LengthPercentage> = Vec::new();
     // Header row groups are laid out before other rows, and footer row groups after
@@ -510,6 +519,16 @@ pub(crate) fn build_table_context(
         for (col_idx, percent, extra) in percent_columns {
             if let Some(column) = column_sizes.get_mut(col_idx as usize) {
                 *column = percent_track(percent, extra);
+            }
+        }
+    } else {
+        percent_columns.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (col_idx, percent, _) in percent_columns {
+            if let Some(column) = column_sizes.get_mut(col_idx as usize)
+                && (column.max.is_auto()
+                    || column.max.into_raw().tag() == taffy::CompactLength::PERCENT_TAG)
+            {
+                *column = share(percent);
             }
         }
     }
@@ -1070,6 +1089,13 @@ fn collect_table_cells(
                 style.min_size.width = style_helpers::length(0.0);
             }
 
+            if !is_fixed
+                && colspan == 1
+                && style.size.width.tag() == taffy::CompactLength::PERCENT_TAG
+            {
+                percent_columns.push((col, style.size.width.value(), 0.0));
+            }
+
             // Column widths from `<col>` elements take precedence over cell widths
             let col_needs_width =
                 (col as usize) >= columns.len() || columns[col as usize].max.is_auto();
@@ -1144,6 +1170,7 @@ fn collect_table_cells(
             }
 
             style.size.width = style_helpers::auto();
+            style.item_is_cell = true;
             cells.push(TableCell {
                 node_id,
                 row: row.saturating_sub(1),

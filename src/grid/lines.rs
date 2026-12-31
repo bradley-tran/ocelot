@@ -537,6 +537,7 @@ impl Grid {
                 ..blank.style
             };
             look.piece = None;
+            look.sharp = None;
         });
     }
 }

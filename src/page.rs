@@ -55,6 +55,7 @@ use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock,
 use crate::overlays::{Lifts, Overlays};
 use crate::paint::{self, Field, Ground, Painting, Start};
 use crate::policy::{Asker, Gate, Stance, Ties};
+use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
 use crate::refresh::{Next, Refresh, may_refresh, of_markup};
 use crate::slots::{self, Slots};
@@ -576,6 +577,8 @@ struct Still {
     /// How tall its frames were then.
     rows: FrameRows,
     redraw: Option<Redraw>,
+    /// The parts of pictures that are being worked out.
+    tiles: Vec<(Tile, Answer<Vec<u8>>)>,
 }
 
 /// What a page without scripts is laid out for.
@@ -619,6 +622,8 @@ struct Sheet {
     unfolded: Unfolded,
     overlays: Overlays,
     ground: Ground,
+    /// The pictures in the last drawing, if the terminal can draw them.
+    negatives: Negatives,
     /// Set if it only shows its article.
     reading: Option<Reading>,
     counts: Arc<Counts>,
@@ -632,6 +637,27 @@ struct Opened {
     has_scripts: bool,
 }
 
+impl Still {
+    /// Has the pixels of a tile worked out.
+    fn develop(&mut self, tile: Tile) {
+        let answer = self
+            .workshop
+            .ask(move |sheet| sheet.negatives.develop(tile));
+        self.tiles.push((tile, answer));
+    }
+
+    fn poll_tiles(&mut self, cx: &mut Context) -> Poll<FromPage> {
+        for (index, (tile, answer)) in self.tiles.iter_mut().enumerate() {
+            if let Poll::Ready(pixels) = Pin::new(answer).poll(cx) {
+                let (tile, pixels) = (*tile, pixels.unwrap_or_default());
+                self.tiles.remove(index);
+                return Poll::Ready(FromPage::Developed { tile, pixels });
+            }
+        }
+        Poll::Pending
+    }
+}
+
 impl Sheet {
     fn new(doc: BaseDocument, ground: Ground, counts: Arc<Counts>, has_pictures: bool) -> Self {
         let mut sheet = Self {
@@ -643,6 +669,7 @@ impl Sheet {
             unfolded: Unfolded::default(),
             overlays: Overlays::default(),
             ground,
+            negatives: Negatives::default(),
             reading: None,
             counts,
         };
@@ -690,8 +717,11 @@ impl Sheet {
         }
     }
 
-    fn draw(&self) -> Painting {
-        paint::paint(&self.doc, &self.entered, None, &self.unfolded, self.ground)
+    fn draw(&mut self) -> Painting {
+        let mut painting =
+            paint::paint(&self.doc, &self.entered, None, &self.unfolded, self.ground);
+        self.negatives = std::mem::take(&mut painting.negatives);
+        painting
     }
 
     /// Opens the areas of the page and draws it. Takes the row at the top of the screen, and gives the one that
@@ -795,6 +825,7 @@ impl Page {
                 height: rows,
                 rows: FrameRows::default(),
                 redraw: None,
+                tiles: Vec::new(),
             })),
             has_view: true,
             is_settled: true,
@@ -1526,6 +1557,8 @@ pub struct Manner {
     pub is_dark: bool,
     /// Whether to give dark colors to those that have none.
     pub darkens: bool,
+    /// Whether the terminal can draw pictures itself.
+    pub has_prints: bool,
 }
 
 impl Manner {
@@ -1822,7 +1855,10 @@ impl Loader {
             }
             let ties = html.ties;
             let world = World::new(self.clone(), html.asker.clone(), manner, None);
-            let ground = Ground::white(manner.cols, manner.has_backdrops);
+            let ground = Ground {
+                has_prints: manner.has_prints,
+                ..Ground::white(manner.cols, manner.has_backdrops)
+            };
             let started = self.start(html, manner, ground, is_on, None, &mut trail);
             let mut page = match started.await? {
                 Started::Page(page) => page,

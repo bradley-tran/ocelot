@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cell_font::{char_width, is_layout_control, is_private_use};
 use crate::colors::{Behind, darkened, darkened_text, is_dark, is_readable};
+use crate::gallery::Seat;
 use crate::picture::blocks_of;
 use crate::screen::width;
 use groups::{Group, Sight, shines_through};
@@ -44,6 +45,17 @@ struct Look {
     piece: Option<Piece>,
     /// Counts while the page is drawn, and when it is [made dark](Grid::darken) afterwards.
     behind: Behind,
+    /// Set if the terminal can draw this part of a picture better than the cell does.
+    sharp: Option<Sharp>,
+}
+
+/// A cell of a picture that is on the list of `prints.rs`.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Sharp {
+    /// Its place on that list.
+    pub print: Id,
+    /// What can be seen where the picture is clear.
+    pub under: Rgb,
 }
 
 impl Look {
@@ -57,10 +69,14 @@ impl Look {
         self.frame = None;
         self.piece = None;
         self.behind = Behind::Color;
+        self.sharp = None;
     }
 
     /// Changes the background. Texts keep their color as long as they can be read.
     fn tint(&mut self, color: [f32; 4]) {
+        if color[3] > 0.0 {
+            self.sharp = None;
+        }
         let style = &mut self.style;
         style.bg = blend(color, style.bg);
         // Pictures consist of both colors of their cells.
@@ -414,6 +430,7 @@ pub struct Shift {
     pub action: Id,
     pub image: Id,
     pub piece: Id,
+    pub print: Id,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -448,6 +465,7 @@ impl Grid {
             frame: None,
             piece: None,
             behind: Behind::Color,
+            sharp: None,
         };
         Self {
             cols,
@@ -471,6 +489,16 @@ impl Grid {
     #[cfg(test)]
     pub fn smuggle(&mut self, text: &str) {
         self.rows[0].set_text(0, text);
+    }
+
+    /// Makes a cell belong to a picture, whether that is on the list or not.
+    #[cfg(test)]
+    pub fn refer_to_print(&mut self, print: Id) {
+        let sharp = Sharp {
+            print,
+            under: [0; 3],
+        };
+        self.change(0..1, 0..1, |look| look.sharp = Some(sharp));
     }
 
     pub fn height(&self) -> usize {
@@ -672,6 +700,7 @@ impl Grid {
                 ..blank.style
             };
             look.behind = Behind::Color;
+            look.sharp = None;
         });
     }
 
@@ -798,6 +827,9 @@ impl Grid {
                     if let Some(piece) = &mut look.piece {
                         piece.id += shift.piece;
                     }
+                    if let Some(sharp) = &mut look.sharp {
+                        sharp.print += shift.print;
+                    }
                     look.frame = Some(frame);
                     *place = Cell { text, look };
                 }
@@ -836,6 +868,22 @@ impl Grid {
         frames.all(|frame| (frame as usize) < count)
     }
 
+    /// Whether cells only refer to this many pictures that the terminal can draw.
+    pub fn has_prints(&self, count: usize) -> bool {
+        let mut prints = self.looks().filter_map(|look| look.sharp);
+        prints.all(|sharp| (sharp.print as usize) < count)
+    }
+
+    /// The cells in the given rows that the terminal can draw better, with the picture that each belongs to.
+    pub fn sharp_cells(&self, rows: Range<usize>) -> impl Iterator<Item = (usize, usize, Id)> {
+        let visible = self.rows.iter().enumerate().take(rows.end).skip(rows.start);
+        visible.flat_map(|(index, row)| {
+            let runs = row.runs(0..self.cols);
+            let sharp = runs.filter_map(|(cols, look)| Some((cols, look.sharp?.print)));
+            sharp.flat_map(move |(cols, print)| cols.map(move |col| (col, index, print)))
+        })
+    }
+
     /// Draws one cell of a picture. If it hides what was there, that cannot be picked anymore.
     pub fn put_picture(
         &mut self,
@@ -844,6 +892,7 @@ impl Grid {
         [fg, bg]: [Rgb; 2],
         behind: Behind,
         hides: bool,
+        sharp: Option<Sharp>,
     ) {
         if let Some((col, row)) = self.index(col, row) {
             let blank = self.blank;
@@ -854,6 +903,7 @@ impl Grid {
                 look.frame = None;
                 look.piece = None;
                 look.behind = behind;
+                look.sharp = sharp;
                 if hides {
                     look.action = None;
                     look.image = None;
@@ -927,6 +977,7 @@ impl Grid {
             frame: None,
             piece: Some(piece),
             behind: under.behind,
+            sharp: None,
         };
         if is_after_all {
             row.add_run(cols, blank, look);
@@ -1015,6 +1066,17 @@ impl Grid {
 
     /// Writes one row with its colors. Rows below the end of the page are empty.
     pub fn write_row(&self, out: &mut String, row: usize) {
+        self.write_row_with(out, row, |_, _| None);
+    }
+
+    /// The same if the terminal can draw pictures itself. `seat` tells which part of which one it has for a
+    /// column, or nothing if that is not there yet.
+    pub fn write_row_with(
+        &self,
+        out: &mut String,
+        row: usize,
+        seat: impl Fn(Id, usize) -> Option<Seat>,
+    ) {
         let Some(row) = self.rows.get(row) else {
             write_style(out, &self.blank.style);
             out.extend(std::iter::repeat_n(' ', self.cols));
@@ -1022,13 +1084,34 @@ impl Grid {
             return;
         };
         let mut current = None;
+        let mut set_style = |out: &mut String, style: Style| {
+            if current != Some(style) {
+                write_style(out, &style);
+                current = Some(style);
+            }
+        };
         let mut end = 0;
         let mut write = |cols: Range<usize>, look: &Look| {
-            if !cols.is_empty() && current != Some(look.style) {
-                write_style(out, &look.style);
-                current = Some(look.style);
+            let Some(Sharp { print, under }) = look.sharp else {
+                if !cols.is_empty() {
+                    set_style(out, look.style);
+                }
+                return row.write(out, cols);
+            };
+            for col in cols {
+                if let Some(seat) = seat(print, col) {
+                    let style = Style {
+                        fg: seat.color(),
+                        bg: under,
+                        ..self.blank.style
+                    };
+                    set_style(out, style);
+                    seat.write(out);
+                } else {
+                    set_style(out, look.style);
+                    row.write(out, col..col + 1);
+                }
             }
-            row.write(out, cols);
         };
         for (cols, look) in row.runs(0..self.cols) {
             end = cols.end;

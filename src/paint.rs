@@ -37,7 +37,8 @@ use crate::grid::{Grid, Id, Mask, Piece, Rgb, Shift, Style, blend};
 use crate::media::{self, Media, is_media};
 use crate::overlays::Lifts;
 use crate::page::frames::FrameId;
-use crate::picture::{Look, Picture};
+use crate::picture::{Look, Picture, part_of};
+use crate::prints::{Negative, Negatives, Print, Source};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
 use crate::shapes::{Cut, Rest, Shape};
@@ -109,6 +110,11 @@ pub struct Painting {
     pub rows: Vec<Start>,
     /// Where the page has left room for frames. Cells refer to these by position.
     pub openings: Vec<Opening>,
+    /// The pictures that the terminal can draw itself. Cells refer to these by position.
+    pub prints: Vec<Print>,
+    /// What these are made from. The page keeps it for itself.
+    #[serde(skip)]
+    pub negatives: Negatives,
     /// The frames that have been drawn in there, with those that are in other frames.
     #[serde(skip)]
     parts: Vec<Part>,
@@ -160,6 +166,7 @@ struct Part {
     images: usize,
     fields: usize,
     media: usize,
+    prints: usize,
 }
 
 /// How many things in a [`Painting`] do not belong to a frame.
@@ -169,6 +176,7 @@ struct Own {
     images: usize,
     fields: usize,
     media: usize,
+    prints: usize,
     pieces: Id,
 }
 
@@ -190,6 +198,8 @@ impl Painting {
             anchors: HashMap::new(),
             rows: Vec::new(),
             openings: Vec::new(),
+            prints: Vec::new(),
+            negatives: Negatives::default(),
             parts: Vec::new(),
             own: None,
         }
@@ -203,6 +213,7 @@ impl Painting {
             images: self.images.len(),
             fields: self.fields.len(),
             media: self.media.len(),
+            prints: self.prints.len(),
             pieces: self.grid.last_piece(),
         });
         self.parts.clear();
@@ -210,6 +221,7 @@ impl Painting {
         self.images.truncate(own.images);
         self.fields.truncate(own.fields);
         self.media.truncate(own.media);
+        self.prints.truncate(own.prints);
         let mut pieces = own.pieces;
         for (index, opening) in self.openings.iter().enumerate() {
             let Area { cols, rows } = &opening.area;
@@ -219,19 +231,27 @@ impl Painting {
             let Some(opening) = self.openings.get(index) else {
                 continue;
             };
-            let start = |frame, inner: [usize; 4]| Part {
+            let start = |frame, inner: [usize; 5]| Part {
                 frame,
                 actions: self.actions.len() + inner[0],
                 images: self.images.len() + inner[1],
                 fields: self.fields.len() + inner[2],
                 media: self.media.len() + inner[3],
+                prints: self.prints.len() + inner[4],
             };
             let inner = content.parts.iter();
             let inner = inner.map(|part| {
-                let starts = [part.actions, part.images, part.fields, part.media];
-                (part.frame, starts)
+                let Part {
+                    actions,
+                    images,
+                    fields,
+                    media,
+                    prints,
+                    ..
+                } = *part;
+                (part.frame, [actions, images, fields, media, prints])
             });
-            let parts: Vec<_> = std::iter::once((frame, [0; 4]))
+            let parts: Vec<_> = std::iter::once((frame, [0; 5]))
                 .chain(inner)
                 .map(|(frame, inner)| start(frame, inner))
                 .collect();
@@ -239,6 +259,7 @@ impl Painting {
                 action: self.actions.len() as Id,
                 image: self.images.len() as Id,
                 piece: pieces,
+                print: self.prints.len() as Id,
             };
             let Opening { corner, area, .. } = opening;
             let place = (&area.cols, &area.rows);
@@ -258,6 +279,11 @@ impl Painting {
                 }
             });
             self.media.extend(media);
+            let prints = content.prints.iter().map(|print| Print {
+                corner: (print.corner.0 + corner.0, print.corner.1 + corner.1),
+                ..*print
+            });
+            self.prints.extend(prints);
             self.actions.extend(content.actions.iter().cloned());
             self.images.extend(content.images.iter().cloned());
             self.parts.extend(parts);
@@ -284,6 +310,13 @@ impl Painting {
         let index = id as usize;
         let image = self.images.get(index)?;
         Some((self.owner(index, |part| part.images), image))
+    }
+
+    /// A picture that the terminal can draw, and the frame that it is in.
+    pub fn print(&self, id: Id) -> Option<(FrameId, &Print)> {
+        let index = id as usize;
+        let print = self.prints.get(index)?;
+        Some((self.owner(index, |part| part.prints), print))
     }
 
     /// Everything to play, with the frame that it is in.
@@ -323,6 +356,8 @@ impl Painting {
                 let area = media.area.as_ref();
                 area.is_none_or(|it| fits(&it.cols, self.grid.cols) && fits(&it.rows, height))
             })
+            && self.grid.has_prints(self.prints.len())
+            && self.prints.iter().all(Print::is_valid)
             && self.openings.len() <= MOST_OPENINGS
             && self.grid.has_frames(self.openings.len())
             && self.openings.iter().all(|opening| {
@@ -385,6 +420,8 @@ pub struct Ground {
     pub is_dark: bool,
     /// Whether to show the pictures that the page has behind its texts.
     pub has_backdrops: bool,
+    /// Whether to say what the terminal can draw itself.
+    pub has_prints: bool,
 }
 
 impl Ground {
@@ -394,6 +431,7 @@ impl Ground {
             color: WHITE,
             is_dark: false,
             has_backdrops,
+            has_prints: false,
         }
     }
 }
@@ -489,6 +527,8 @@ pub fn paint(
         emblems: Vec::new(),
         inks: FxHashMap::default(),
         openings: Vec::new(),
+        prints: Vec::new(),
+        negatives: Negatives::default(),
         markers: Vec::new(),
         actions: Vec::new(),
         action_nodes: FxHashMap::default(),
@@ -534,6 +574,8 @@ pub fn paint(
         anchors: painter.anchors,
         rows: painter.rows,
         openings: painter.openings,
+        prints: painter.prints,
+        negatives: painter.negatives,
         parts: Vec::new(),
         own: None,
     }
@@ -908,6 +950,8 @@ struct Painter<'a> {
     /// The backgrounds that are only shown in the letters in front of them.
     inks: FxHashMap<NodeId, Ink<'a>>,
     openings: Vec<Opening>,
+    prints: Vec<Print>,
+    negatives: Negatives,
     /// List markers waiting for the first line of text in their item, which sets their row.
     markers: Vec<ListMarker>,
     actions: Vec<Action>,
@@ -1893,12 +1937,18 @@ impl<'a> Painter<'a> {
         } else {
             let texts = drawing::place(&labels, natural, whole, &cols, &rows);
             let picture = match (data, &svg) {
-                (Some(ImageData::Raster(image)), _) => Some(Picture::from_raster(image)),
-                (_, Some((svg, _))) => Picture::from_svg(svg, whole.width(), whole.height()),
+                (Some(ImageData::Raster(image)), _) => {
+                    let source = Source::Raster(image.clone());
+                    Some((Picture::from_raster(image), source))
+                }
+                (_, Some((svg, _))) => {
+                    let picture = Picture::from_svg(svg, whole.width(), whole.height());
+                    picture.map(|picture| (picture, Source::Vector(svg.clone())))
+                }
                 _ => None,
             };
-            if let Some(picture) = picture {
-                self.image_with(&picture, &texts, whole, shown, clip);
+            if let Some((picture, source)) = picture {
+                self.image_with(&picture, Some(source), &texts, whole, shown, clip);
                 self.texts(texts, shown.intersect(clip), computed);
             } else {
                 self.fill(shown.intersect(clip), IMAGE_COLOR);
@@ -2049,6 +2099,7 @@ impl<'a> Painter<'a> {
     fn image_with(
         &mut self,
         picture: &Picture<'_>,
+        source: Option<Source>,
         texts: &[Placed<'_>],
         whole: Rect,
         shown: Rect,
@@ -2057,7 +2108,8 @@ impl<'a> Painter<'a> {
         let spots = texts.iter().flat_map(|text| &text.cells);
         let behind: FxHashSet<_> = spots.flat_map(Spot::cells).collect();
         let (cols, rows) = cells(shown.intersect(clip));
-        self.picture(picture, whole, shown, |(col, row)| {
+        let print = source.and_then(|source| self.print(picture, source, whole, shown));
+        self.picture(picture, whole, shown, print, |(col, row)| {
             if !cols.contains(&col) || !rows.contains(&row) {
                 Look::Hidden
             } else if behind.contains(&(col, row)) {
@@ -2068,16 +2120,43 @@ impl<'a> Painter<'a> {
         });
     }
 
-    /// Draws the part of a picture that is shown. `look` tells what each cell is for.
+    /// Notes that the terminal can draw a picture itself, and gives its place in the list of those.
+    fn print(
+        &mut self,
+        picture: &Picture<'_>,
+        source: Source,
+        whole: Rect,
+        shown: Rect,
+    ) -> Option<Id> {
+        if !self.ground.has_prints {
+            return None;
+        }
+        let (cols, rows) = cells(shown);
+        let count = |range: &Range<i64>| u32::try_from(range.end - range.start).ok();
+        let size = (count(&cols)?, count(&rows)?);
+        let part = part_of(source.size(), whole, shown);
+        let (key, negative) = Negative::new(source, picture, part, size, &self.filter);
+        self.negatives.keep(key, negative);
+        self.prints.push(Print {
+            key,
+            corner: (cols.start, rows.start),
+            size,
+        });
+        Some(self.prints.len() as Id - 1)
+    }
+
+    /// Draws the part of a picture that is shown. `look` tells what each cell is for, and `print` is what
+    /// [`Self::print`] says.
     fn picture(
         &mut self,
         picture: &Picture<'_>,
         whole: Rect,
         shown: Rect,
+        print: Option<Id>,
         look: impl Fn((i64, i64)) -> Look,
     ) {
         let place = picture.placement(whole, shown, cells);
-        picture.draw(&mut self.grid, &place, &self.filter, |col, row| {
+        picture.draw(&mut self.grid, &place, &self.filter, print, |col, row| {
             look((col, row))
         });
     }
@@ -2108,7 +2187,7 @@ impl<'a> Painter<'a> {
         let texts = drawing::place(&drawing.labels, drawing.size(), whole, &cols, &rows);
         if let Some(picture) = drawing.picture() {
             let picture = Picture::from_drawing(picture);
-            self.image_with(&picture, &texts, whole, shown, clip);
+            self.image_with(&picture, None, &texts, whole, shown, clip);
         }
         self.texts(texts, shown.intersect(clip), computed);
         if let Some(action) = self.action_of(node) {

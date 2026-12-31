@@ -244,6 +244,8 @@ impl<'a> Seen<'a> {
         if look.frame.is_some() || opacity >= 1.0 {
             return (self.pattern, look);
         }
+        // The terminal does not know what is under it.
+        look.sharp = None;
         let mix = |color, under| mix(color, under, opacity);
         let below = under.look;
         let style = &mut look.style;
@@ -326,6 +328,7 @@ impl<'a> Seen<'a> {
             return (under.pattern, *under.look);
         }
         let mut look = *self.look;
+        look.sharp = None;
         let own = (self.pattern == ' ').then_some(look.style.bg);
         let (pattern, fg, bg) = two_colors_for(&self.blocks_over(under, share), &share, own);
         look.style.bg = bg;

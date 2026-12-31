@@ -4,15 +4,17 @@
 //! so its six blocks are divided into the two groups that change the picture the least.
 
 use std::borrow::Cow;
+use std::hash::Hasher;
 use std::ops::Range;
 
 use blitz_dom::node::{RasterImageData, SvgImageData};
 use kurbo::{Point, Rect, Size, Vec2};
 use resvg::tiny_skia::{Pixmap, Transform};
+use rustc_hash::FxHasher;
 
 use crate::colors::Behind;
 use crate::filters::Filter;
-use crate::grid::{Grid, Rgb};
+use crate::grid::{Grid, Id, Rgb, Sharp};
 use crate::layer::Color4;
 
 pub const BLOCK_COLS: usize = 2;
@@ -130,19 +132,65 @@ impl<'a> Picture<'a> {
         shown: Rect,
         cells: impl Fn(Rect) -> (Range<i64>, Range<i64>),
     ) -> Placement {
-        let across = self.width as f64 / whole.width();
-        let down = self.height as f64 / whole.height();
         let (cols, rows) = cells(shown);
+        let size = Size::new(self.width as f64, self.height as f64);
         Placement {
             cols,
             rows,
-            source: Rect::new(
-                (shown.x0 - whole.x0) * across,
-                (shown.y0 - whole.y0) * down,
-                (shown.x1 - whole.x0) * across,
-                (shown.y1 - whole.y0) * down,
-            ),
+            source: part_of(size, whole, shown),
         }
+    }
+
+    /// Stands for all of its pixels.
+    pub fn digest(&self) -> u64 {
+        let mut hasher = FxHasher::default();
+        hasher.write_usize(self.width);
+        hasher.write(&self.rgba);
+        hasher.finish()
+    }
+
+    /// The colors of the pixels in some columns and rows, if `part` of the picture fills an area with the size
+    /// `whole`. Red, green and blue are already multiplied by alpha.
+    pub fn pixels(
+        &self,
+        part: Rect,
+        whole: Size,
+        cols: Range<u32>,
+        rows: Range<u32>,
+    ) -> Vec<[f32; 4]> {
+        let across = Spread::new(part.x0, part.width() / whole.width, cols, self.width);
+        let down = Spread::new(part.y0, part.height() / whole.height, rows, self.height);
+        let known = across.range();
+        let mut colors = Vec::with_capacity(across.0.len() * down.0.len());
+        // What a row of the new pixels gets from all rows of the picture that count for it.
+        let mut row = vec![[0.0; 4]; known.len()];
+        for (first, weights) in &down.0 {
+            row.fill([0.0; 4]);
+            for (y, weight) in (*first..).zip(weights) {
+                let start = y * self.width;
+                let from = (start + known.start) * 4..(start + known.end) * 4;
+                let from = self.rgba.get(from).unwrap_or_default().as_chunks::<4>().0;
+                for (sum, color) in row.iter_mut().zip(from) {
+                    let [r, g, b, alpha] = color.map(f32::from);
+                    let alpha = alpha / 255.0;
+                    let factor = if self.is_multiplied { 1.0 } else { alpha };
+                    let color = [r * factor, g * factor, b * factor, alpha];
+                    for (sum, part) in sum.iter_mut().zip(color) {
+                        *sum += part * weight;
+                    }
+                }
+            }
+            colors.extend(across.0.iter().map(|(first, weights)| {
+                let mut color = [0.0; 4];
+                for (from, weight) in row[first - known.start..].iter().zip(weights) {
+                    for (sum, part) in color.iter_mut().zip(from) {
+                        *sum += part * weight;
+                    }
+                }
+                color
+            }));
+        }
+        colors
     }
 
     /// How much memory it needs of its own, in bytes.
@@ -288,12 +336,14 @@ impl<'a> Picture<'a> {
         }
     }
 
-    /// Draws the picture over what is in the grid. `look` tells what each cell is for.
+    /// Draws the picture over what is in the grid. `look` tells what each cell is for. If it is on the list of
+    /// those that the terminal can draw itself, `print` is its place there.
     pub fn draw(
         &self,
         grid: &mut Grid,
         place: &Placement,
         filter: &Filter,
+        print: Option<Id>,
         look: impl Fn(i64, i64) -> Look,
     ) {
         // Rows outside the grid cost nothing, however tall the picture is.
@@ -324,6 +374,14 @@ impl<'a> Picture<'a> {
                 }
                 let under = grid.blocks(col, row);
                 let under = under.unwrap_or([grid.background(col, row).map(f32::from); BLOCKS]);
+                let is_opaque = blocks.iter().all(|[.., alpha]| *alpha > 1.0 - LEAST_ALPHA);
+                // The terminal can only have a single color behind it.
+                let can_be_sharp =
+                    look == Look::Full && (is_opaque || under.iter().all(|it| *it == under[0]));
+                let sharp = print.filter(|_| can_be_sharp).map(|print| Sharp {
+                    print,
+                    under: under[0].map(|part| part.round() as u8),
+                });
                 let blocks = over(&blocks, &under);
                 let (c, fg, bg) = match look {
                     Look::Behind => {
@@ -340,9 +398,56 @@ impl<'a> Picture<'a> {
                     } => Behind::Emblem,
                     _ => Behind::Picture,
                 };
-                grid.put_picture((col, row), c, [fg, bg], behind, hides);
+                grid.put_picture((col, row), c, [fg, bg], behind, hides, sharp);
             }
         }
+    }
+}
+
+/// The part of a picture with the given size that is seen in the area `shown`, if all of it fills `whole`.
+pub fn part_of(size: Size, whole: Rect, shown: Rect) -> Rect {
+    let (across, down) = (size.width / whole.width(), size.height / whole.height());
+    Rect::new(
+        (shown.x0 - whole.x0) * across,
+        (shown.y0 - whole.y0) * down,
+        (shown.x1 - whole.x0) * across,
+        (shown.y1 - whole.y0) * down,
+    )
+}
+
+/// For each new pixel along one side, the first of the old ones that count for it, and how much each does.
+struct Spread(Vec<(usize, Vec<f32>)>);
+
+impl Spread {
+    /// The new pixels are `step` old ones apart, and the first of all starts at `start`. There are `limit` old ones.
+    fn new(start: f64, step: f64, places: Range<u32>, limit: usize) -> Self {
+        // Smaller pictures use all pixels, and larger ones have no edges between them.
+        let reach = step.max(1.0);
+        let spread = places.map(|place| {
+            let middle = start + (f64::from(place) + 0.5) * step;
+            let first = ((middle - reach).max(0.0) as usize).min(limit.saturating_sub(1));
+            let end =
+                ((middle + reach).ceil().max(0.0) as usize).clamp(first + 1, limit.max(first + 1));
+            let weight = |old: usize| 1.0 - (old as f64 + 0.5 - middle).abs() / reach;
+            let mut weights: Vec<_> = (first..end)
+                .map(|old| weight(old).max(0.0) as f32)
+                .collect();
+            let sum: f32 = weights.iter().sum();
+            if sum > 0.0 {
+                weights.iter_mut().for_each(|weight| *weight /= sum);
+            } else {
+                weights[0] = 1.0;
+            }
+            (first, weights)
+        });
+        Self(spread.collect())
+    }
+
+    /// All old pixels that count for any of the new ones.
+    fn range(&self) -> Range<usize> {
+        let start = self.0.iter().map(|(first, _)| *first).min();
+        let end = self.0.iter().map(|(first, weights)| first + weights.len());
+        start.unwrap_or(0)..end.max().unwrap_or(0)
     }
 }
 

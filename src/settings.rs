@@ -31,6 +31,8 @@ pub struct Settings {
     /// Whether to keep a list of the pages that the user has been to.
     pub history: bool,
     pub colors: Colors,
+    /// Whether the terminal draws pictures itself if it can. If not, they consist of blocks everywhere.
+    pub sharp_pictures: bool,
 }
 
 impl Settings {
@@ -53,6 +55,7 @@ impl Settings {
             remember: true,
             history: true,
             colors: Colors::Terminal,
+            sharp_pictures: true,
         };
         for (index, line) in content.lines().enumerate() {
             let line = line.trim();
@@ -78,6 +81,9 @@ impl Settings {
                 ("colors", "light") => settings.colors = Colors::Light,
                 ("colors", "dark") => settings.colors = Colors::Dark,
                 ("colors", _) => return Err(explain("colors can be terminal, light or dark")),
+                ("pictures", "sharp") => settings.sharp_pictures = true,
+                ("pictures", "blocks") => settings.sharp_pictures = false,
+                ("pictures", _) => return Err(explain("pictures can be sharp or blocks")),
                 _ => return Err(explain("there is no such setting")),
             }
             if settings.search_for("x").is_err() || !settings.search.contains("%s") {
@@ -178,6 +184,16 @@ mod tests {
         assert_eq!(colors("colors = dark\ncolors = light"), Ok(Colors::Light));
         let problem = "colors can be terminal, light or dark in line 1".to_owned();
         assert_eq!(colors("colors = blue"), Err(problem));
+    }
+
+    #[test]
+    fn pictures_can_consist_of_blocks() {
+        let are_sharp = |content| Settings::parse(content).map(|it| it.sharp_pictures);
+        assert_eq!(are_sharp(""), Ok(true));
+        assert_eq!(are_sharp("pictures = blocks"), Ok(false));
+        assert_eq!(are_sharp("pictures = blocks\npictures = sharp"), Ok(true));
+        let problem = "pictures can be sharp or blocks in line 1".to_owned();
+        assert_eq!(are_sharp("pictures = off"), Err(problem));
     }
 
     #[test]

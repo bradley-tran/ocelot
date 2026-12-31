@@ -56,6 +56,13 @@ impl Screen {
         out.flush()
     }
 
+    /// Tells the terminal something that does not change what is on screen.
+    pub fn send(&self, commands: &str) -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        out.write_all(commands.as_bytes())?;
+        out.flush()
+    }
+
     /// Asks the terminal to put a text on the clipboard. It does not say whether it has done so.
     pub fn copy(&self, text: &str) -> io::Result<()> {
         let mut out = io::stdout().lock();

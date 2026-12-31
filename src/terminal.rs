@@ -6,14 +6,19 @@
 use crate::colors::is_dark;
 use crate::grid::Rgb;
 
-/// Asks for the color of the background, and then for something that all terminals answer.
-const QUESTIONS: &[u8] = b"\x1b]11;?\x1b\\\x1b[c";
+/// Asks for the color of the background, for the name of the terminal, and then for something that all
+/// terminals answer.
+const QUESTIONS: &[u8] = b"\x1b]11;?\x1b\\\x1b[>q\x1b[c";
+/// The first version of Kitty where letters can stand for the parts of a picture.
+const LEAST_KITTY: (u32, u32) = (0, 28);
 
 /// What is known about the terminal.
 #[derive(Clone, PartialEq, Default, Debug)]
 pub struct Terminal {
     /// Nothing if it does not say.
     background: Option<Rgb>,
+    /// The version of Kitty, if it is that.
+    kitty: Option<(u32, u32)>,
 }
 
 impl Terminal {
@@ -26,12 +31,19 @@ impl Terminal {
         self.background.is_some_and(is_dark)
     }
 
+    /// Whether it can draw pictures in the way that `gallery.rs` needs. Others that know the same commands do not
+    /// know everything about them.
+    pub fn draws_pictures(&self) -> bool {
+        self.kitty.is_some_and(|version| version >= LEAST_KITTY)
+    }
+
     fn parse(answers: &[u8]) -> Self {
         let text = String::from_utf8_lossy(answers);
-        let commands = text.split('\x1b');
-        let background = commands.filter_map(|command| command.strip_prefix("]11;"));
+        let commands = || text.split('\x1b');
+        let background = commands().filter_map(|command| command.strip_prefix("]11;"));
         Self {
             background: background.filter_map(color).last(),
+            kitty: commands().find_map(kitty_version),
         }
     }
 }
@@ -48,6 +60,23 @@ fn color(text: &str) -> Option<Rgb> {
     let mut parts = parts.split('/').map(part);
     // Some also say how opaque it is.
     Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+/// Reads an answer like `P>|kitty(0.51.1)`.
+fn kitty_version(answer: &str) -> Option<(u32, u32)> {
+    let version = answer.strip_prefix("P>|kitty(")?;
+    let mut parts = version.split(['.', ')']).map(|part| part.parse().ok());
+    Some((parts.next()??, parts.next()??))
+}
+
+/// How wide and high a cell is in pixels, if the terminal says so.
+pub fn cell_size() -> Option<(u16, u16)> {
+    let size = crossterm::terminal::window_size().ok()?;
+    let cell = (
+        size.width.checked_div(size.columns)?,
+        size.height.checked_div(size.rows)?,
+    );
+    (cell.0 > 0 && cell.1 > 0).then_some(cell)
 }
 
 /// Whether the last question is answered, with `ESC [ ? … c`.
@@ -128,5 +157,28 @@ mod tests {
         assert!(is_complete(b"\x1b]11;rgb:0/0/0\x1b\\\x1b[?62;52;c"));
         assert!(!is_complete(b"\x1b]11;rgb:cc/cc/cc\x1b\\"));
         assert!(!is_complete(b"\x1b[?62;"));
+    }
+
+    #[test]
+    fn only_new_versions_of_kitty_draw_pictures() {
+        let draws = |answers: &str| Terminal::parse(answers.as_bytes()).draws_pictures();
+        assert!(draws(
+            "\x1b]11;rgb:0/0/0\x1b\\\x1bP>|kitty(0.51.1)\x1b\\\x1b[?62;52;c"
+        ));
+        assert!(draws("\x1bP>|kitty(1.0)\x1b\\\x1b[?62;c"));
+        assert!(draws("\x1bP>|kitty(0.28.0)\x1b\\\x1b[?62;c"));
+        for other in [
+            "kitty(0.27.9)",
+            "WezTerm 20240203",
+            "tmux 3.5a",
+            "kitty",
+            "kitty(x.y)",
+        ] {
+            assert!(
+                !draws(&format!("\x1bP>|{other}\x1b\\\x1b[?62;c")),
+                "{other}"
+            );
+        }
+        assert!(!draws(""));
     }
 }

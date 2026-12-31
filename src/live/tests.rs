@@ -118,11 +118,14 @@ fn drawings_that_would_harm_the_terminal_are_refused() {
     let mut page = Hostage::new("https://a.test/");
     page.say(&painting(|_| {}));
     page.say(&painting(|p| p.grid.smuggle("é")));
-    let bad: [fn(&mut Painting); 8] = [
+    let bad: [fn(&mut Painting); 10] = [
         |p| p.grid.smuggle("\x1b"),
         |p| p.grid.smuggle("\u{9b}"),
         |p| p.grid.smuggle("\u{202e}x"),
         |p| p.grid.smuggle("wide"),
+        // This would show any picture that the terminal has.
+        |p| p.grid.smuggle("\u{10EEEE}"),
+        |p| p.grid.refer_to_print(0),
         |p| p.grid.smuggle(""),
         |p| p.grid = Grid::new(1 << 16, 0, [0; 3]),
         |p| {

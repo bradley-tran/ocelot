@@ -28,6 +28,7 @@ use crate::external::{self, Exports, Programs};
 use crate::files;
 use crate::find::{Found, PageText};
 use crate::forms::{self, Choice, Control};
+use crate::gallery::{Gallery, Hung};
 use crate::grid::{Id, Spot};
 use crate::icons;
 use crate::labels::{self, Label};
@@ -156,6 +157,8 @@ pub struct Viewer {
     patience: Option<Duration>,
     /// Whether the user prefers dark pages.
     is_dark: bool,
+    /// The pictures that the terminal draws itself.
+    gallery: Gallery,
     cols: usize,
     /// All rows of the terminal.
     height: usize,
@@ -365,6 +368,12 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
         Ok(Colors::Dark) => true,
         Ok(Colors::Terminal) | Err(_) => terminal.is_dark(),
     };
+    let wants_blocks = settings
+        .as_ref()
+        .is_ok_and(|settings| !settings.sharp_pictures);
+    if terminal.draws_pictures() && !wants_blocks {
+        viewer.gallery.open();
+    }
     if !settings.as_ref().is_ok_and(|settings| !settings.mouse) {
         screen.listen_to_mouse().map_err(explain)?;
     }
@@ -380,6 +389,8 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     viewer.unread = settings.err();
     viewer.start(url);
     let result = browse(&mut viewer, &screen, &mut events).await;
+    // There may be nobody left to tell.
+    let _ = screen.send(&viewer.gallery.close());
     viewer.remember();
     viewer.visited.finish();
     result
@@ -403,11 +414,16 @@ async fn browse(
         viewer.give_news();
         viewer.tell_scroll();
         viewer.go_on_finding();
-        let frame = viewer.frame();
+        let hung = viewer.hang_pictures();
+        let frame = viewer.frame_with(&hung);
         let news = match has_only_moved {
             true => viewer.news_in(&frame, &shown_frame),
             false => &frame,
         };
+        let pictures = viewer.gallery.take_news();
+        if !pictures.is_empty() {
+            screen.send(&pictures).map_err(explain)?;
+        }
         if !news.is_empty() {
             screen.show(news).map_err(explain)?;
         }
@@ -438,7 +454,9 @@ async fn browse(
                 // or dragging the window's edge does not fall behind.
                 let mut event = Some(event.ok_or("the terminal was closed")?);
                 has_only_moved = true;
+                let mut has_new_size = false;
                 while let Some(next) = event {
+                    has_new_size |= matches!(next, Event::Resize(..));
                     has_only_moved &= mouse::is_move(&next);
                     let flow = viewer.event(next);
                     if let Some(text) = viewer.copied.take() {
@@ -448,6 +466,9 @@ async fn browse(
                         return Ok(());
                     }
                     event = events.try_recv().ok();
+                }
+                if has_new_size {
+                    viewer.gallery.measure();
                 }
                 viewer.fit_page();
             }
@@ -637,6 +658,7 @@ impl Viewer {
             questions: 0,
             patience: None,
             is_dark: false,
+            gallery: Gallery::default(),
             cols: 0,
             height: 0,
             rows: 0,
@@ -1718,6 +1740,7 @@ impl Viewer {
             has_backdrops: true,
             is_dark: self.is_dark,
             darkens: self.is_dark,
+            has_prints: self.gallery.cell().is_some(),
         }
     }
 
@@ -1946,6 +1969,7 @@ impl Viewer {
                 }
             }
             FromPage::Post(post) => self.deliver(self.tab.id, frame, post),
+            FromPage::Developed { tile, pixels } => self.take_pixels(&page, frame, tile, &pixels),
             FromPage::Close(window) => self.close_window(self.tab.id, frame, &window),
             FromPage::Go(steps) => {
                 let target = self.tab.current.checked_add_signed(steps as isize);
@@ -2569,8 +2593,14 @@ impl Viewer {
         }
     }
 
-    /// Everything on screen, as text and terminal commands.
+    /// Everything on screen, as text and terminal commands, without the pictures that the terminal draws.
+    #[cfg(test)]
     fn frame(&self) -> String {
+        self.frame_with(&Hung::default())
+    }
+
+    /// Everything on screen, as text and terminal commands.
+    fn frame_with(&self, hung: &Hung) -> String {
         let mut out = String::from("\x1b[?25l\x1b[0m");
         let entry = self.tab.history.get(self.tab.current);
         let page = self.page();
@@ -2583,7 +2613,11 @@ impl Viewer {
                 }
                 (Some(page), Some(entry)) => {
                     let page = page.borrow();
-                    page.painting.grid.write_row(&mut out, entry.scroll + row);
+                    let (painting, row) = (&page.painting, entry.scroll + row);
+                    painting.grid.write_row_with(&mut out, row, |id, col| {
+                        let (_, print) = painting.print(id)?;
+                        hung.seat(id, print.place(col, row)?)
+                    });
                 }
                 _ => out.push_str("\x1b[K"),
             }
@@ -3009,6 +3043,7 @@ fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
 
 mod leads;
 mod mouse;
+mod pictures;
 mod saving;
 mod suggestions;
 mod tabs;
@@ -3025,6 +3060,8 @@ mod layout_tests;
 mod live_tests;
 #[cfg(test)]
 mod peer_tests;
+#[cfg(test)]
+mod picture_tests;
 #[cfg(test)]
 mod refresh_tests;
 #[cfg(test)]

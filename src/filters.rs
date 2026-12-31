@@ -1,6 +1,7 @@
 //! What the property `filter` does to the colors of an element, such as a logo that is white on a dark bar.
 
-use std::rc::Rc;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use style::properties::ComputedValues;
 use style::values::computed::effects::Filter as Kind;
@@ -83,7 +84,15 @@ impl Step {
 /// All that happens to the colors of something, also by the elements around it. Most have nothing of that.
 #[derive(Clone, Default)]
 pub struct Filter {
-    steps: Option<Rc<[Step]>>,
+    steps: Option<Arc<[Step]>>,
+}
+
+impl Hash for Filter {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for Step { parts, more } in self.steps.iter().flat_map(|steps| steps.iter()) {
+            (parts.map(|part| part.map(f32::to_bits)), more.to_bits()).hash(state);
+        }
+    }
 }
 
 impl Filter {

@@ -150,7 +150,7 @@ impl<'a> Painter<'a> {
         let own = is_plain.then_some(own);
         let (letter, fg, bg) = two_colors_for(&over(blocks, &under), &left, own);
         self.grid
-            .put_picture((col, row), letter, [fg, bg], Behind::Shades, false);
+            .put_picture((col, row), letter, [fg, bg], Behind::Shades, false, None);
     }
 
     /// The middle of a border image, if it is to be shown, and what is around it. Nothing if there is nothing

@@ -116,6 +116,7 @@ pub fn run(
         color: start.background,
         is_dark: start.is_ground_dark,
         has_backdrops: start.has_backdrops,
+        has_prints: false,
     };
     let is_framed = start.framing.is_some();
     let stage = Rc::new(Stage::new(

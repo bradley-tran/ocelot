@@ -213,7 +213,7 @@ fn storing_little_changes_nothing_about_the_cells() {
                 }
                 5 => {
                     let (fg, bg) = ([id as u8; 3], [9; 3]);
-                    grid.put_picture((col, row), '▌', [fg, bg], Behind::Picture, false);
+                    grid.put_picture((col, row), '▌', [fg, bg], Behind::Picture, false, None);
                     for cell in plain.area(&(col..col + 1), &(row..row + 1), true) {
                         let style = Style {
                             fg,
@@ -300,7 +300,7 @@ fn draw(grid: &mut Grid, dice: &mut Dice) {
             let c = ['▌', '\u{1fb0a}', ' '][id as usize % 3];
             let colors = [[id as u8; 3], [9, 99, 200 - id as u8]];
             let behind = [Behind::Picture, Behind::Emblem][id as usize % 2];
-            grid.put_picture((col, row), c, colors, behind, id % 5 == 0);
+            grid.put_picture((col, row), c, colors, behind, id % 5 == 0, None);
         }
         _ => {
             let (mut col, piece) = (col, Piece { id, goes_on: false });
@@ -479,7 +479,7 @@ fn blocks_that_are_text_are_no_picture() {
             goes_on: false,
         },
     );
-    grid.put_picture((0, 0), '▌', colors, Behind::Picture, true);
+    grid.put_picture((0, 0), '▌', colors, Behind::Picture, true, None);
     grid.put(1, 0, '▌', style(&grid), None, piece);
     grid.put(2, 0, ' ', style(&grid), None, piece);
     let blocks = grid.blocks(0, 0).unwrap();
@@ -526,7 +526,7 @@ fn pictures_behind_colors_are_still_uneven() {
     for col in 0..4 {
         let shade = 100 + 4 * col as u8;
         let colors = [[shade; 3], [shade + 8; 3]];
-        grid.put_picture((col, 0), '▌', colors, Behind::Picture, true);
+        grid.put_picture((col, 0), '▌', colors, Behind::Picture, true, None);
     }
     grid.fill(0..3, 0..1, [0.0, 0.0, 0.0, 0.6]);
     assert_eq!(grid.text_in(0, 0..4), "▌▌▌▌");
@@ -559,7 +559,7 @@ fn small_pictures_can_be_taken_away_from_around_texts() {
         (1, Behind::Emblem),
         (2, Behind::Picture),
     ] {
-        grid.put_picture((col, 0), '▌', [red, [0; 3]], behind, true);
+        grid.put_picture((col, 0), '▌', [red, [0; 3]], behind, true, None);
     }
     write(&mut grid, 1, 0, "a");
     for col in 0..4 {

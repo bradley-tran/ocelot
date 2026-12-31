@@ -36,6 +36,7 @@ use crate::live;
 use crate::net::{Jar, Response, decode_data, essence};
 use crate::paint::{Action, Area, Content, Field, Ground, Opening, Painting};
 use crate::policy::{Asker, BLOCKED, Ties, is_same_site};
+use crate::prints::Tile;
 use crate::screen::shorten_middle;
 use crate::unfold::FrameRows;
 use crate::wire::{
@@ -444,6 +445,7 @@ impl Frame {
             color: self.opening.background,
             is_dark: self.opening.is_dark,
             has_backdrops: manner.has_backdrops,
+            has_prints: manner.has_prints,
         };
         self.arrived = None;
         self.loading = Some(Box::pin(order.clone().load(manner, ground)));
@@ -1049,6 +1051,15 @@ impl Page {
         }
     }
 
+    /// Has the page in a frame work out a part of a picture. The answer comes as [`FromPage::Developed`].
+    pub fn develop(&mut self, frame: FrameId, tile: Tile) {
+        if let Some(page) = self.part_mut(frame)
+            && let Source::Still(still) = &mut page.source
+        {
+            still.develop(tile);
+        }
+    }
+
     /// Whether the user has just used the page in a frame, and how much of what they have done its
     /// scripts have been told of. Nothing if it has none.
     pub fn live_state(&mut self, frame: FrameId) -> Option<(bool, u32)> {
@@ -1139,7 +1150,7 @@ impl Page {
                 let message = live.poll_message(cx);
                 message.map(|message| message.map_or(News::Crashed, News::Message))
             }
-            Source::Still(_) => Poll::Pending,
+            Source::Still(still) => still.poll_tiles(cx).map(News::Message),
         }
     }
 

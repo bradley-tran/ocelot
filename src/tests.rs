@@ -1201,6 +1201,7 @@ fn manner(cols: usize) -> page::Manner {
         has_backdrops: true,
         is_dark: false,
         darkens: false,
+        has_prints: false,
     }
 }
 

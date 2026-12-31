@@ -1,0 +1,468 @@
+//! The pictures that the terminal has got to draw itself.
+//!
+//! This is the graphics protocol of Kitty with its placeholders: the terminal gets the pixels of a picture and a
+//! number for it. After that, ordinary cells with a certain letter stand for the parts of the picture. So these can
+//! scroll and be covered like any others.
+
+use std::fmt::Write;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use rustc_hash::FxHashMap;
+
+use crate::grid::{Id, Rgb};
+use crate::page::PageId;
+use crate::prints::Tile;
+use crate::terminal;
+
+/// How many bytes of pictures the terminal gets to keep. Kitty allows 320 MB, and forgets some of them by itself
+/// if there are more.
+pub const MOST: usize = if cfg!(test) { 1 << 20 } else { 128 << 20 };
+/// How many base64 letters a command can have.
+const CHUNK: usize = 4096;
+/// A page that has not answered after this time has forgotten about it.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// How many tiles are remembered that the terminal does not have.
+const MOST_NOTES: usize = 4096;
+
+/// The letter that stands for a part of a picture. No page can have this as text.
+const PLACEHOLDER: char = '\u{10EEEE}';
+/// The marks that stand for the numbers from zero on, in ranges with a first one and a count. This is the file
+/// `rowcolumn-diacritics.txt` of Kitty.
+const MARKS: [(u32, u32); 86] = [
+    (0x305, 1),
+    (0x30D, 2),
+    (0x310, 1),
+    (0x312, 1),
+    (0x33D, 3),
+    (0x346, 1),
+    (0x34A, 3),
+    (0x350, 3),
+    (0x357, 1),
+    (0x35B, 1),
+    (0x363, 13),
+    (0x483, 5),
+    (0x592, 4),
+    (0x597, 3),
+    (0x59C, 6),
+    (0x5A8, 2),
+    (0x5AB, 2),
+    (0x5AF, 1),
+    (0x5C4, 1),
+    (0x610, 8),
+    (0x657, 5),
+    (0x65D, 2),
+    (0x6D6, 7),
+    (0x6DF, 4),
+    (0x6E4, 1),
+    (0x6E7, 2),
+    (0x6EB, 2),
+    (0x730, 1),
+    (0x732, 2),
+    (0x735, 2),
+    (0x73A, 1),
+    (0x73D, 1),
+    (0x73F, 3),
+    (0x743, 1),
+    (0x745, 1),
+    (0x747, 1),
+    (0x749, 2),
+    (0x7EB, 7),
+    (0x7F3, 1),
+    (0x816, 4),
+    (0x81B, 9),
+    (0x825, 3),
+    (0x829, 5),
+    (0x951, 1),
+    (0x953, 2),
+    (0xF82, 2),
+    (0xF86, 2),
+    (0x135D, 3),
+    (0x17DD, 1),
+    (0x193A, 1),
+    (0x1A17, 1),
+    (0x1A75, 8),
+    (0x1B6B, 1),
+    (0x1B6D, 7),
+    (0x1CD0, 3),
+    (0x1CDA, 2),
+    (0x1CE0, 1),
+    (0x1DC0, 2),
+    (0x1DC3, 7),
+    (0x1DCB, 2),
+    (0x1DD1, 22),
+    (0x1DFE, 1),
+    (0x20D0, 2),
+    (0x20D4, 4),
+    (0x20DB, 2),
+    (0x20E1, 1),
+    (0x20E7, 1),
+    (0x20E9, 1),
+    (0x20F0, 1),
+    (0x2CEF, 3),
+    (0x2DE0, 32),
+    (0xA66F, 1),
+    (0xA67C, 2),
+    (0xA6F0, 2),
+    (0xA8E0, 18),
+    (0xAAB0, 1),
+    (0xAAB2, 2),
+    (0xAAB7, 2),
+    (0xAABE, 2),
+    (0xAAC1, 1),
+    (0xFE20, 7),
+    (0x10A0F, 1),
+    (0x10A38, 1),
+    (0x1D185, 5),
+    (0x1D1AA, 4),
+    (0x1D242, 3),
+];
+
+fn mark(number: u32) -> char {
+    let mut left = number;
+    for (first, count) in MARKS {
+        if left < count {
+            return char::from_u32(first + left).unwrap_or(' ');
+        }
+        left -= count;
+    }
+    // Tiles do not have as many columns.
+    ' '
+}
+
+/// What a cell needs to show a part of a picture.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Seat {
+    /// What the terminal knows the picture by.
+    id: u32,
+    col: u32,
+    row: u32,
+}
+
+impl Seat {
+    /// The text color that says which picture it is.
+    pub fn color(self) -> Rgb {
+        let [_, r, g, b] = self.id.to_be_bytes();
+        [r, g, b]
+    }
+
+    /// Writes the text of the cell. A terminal could also take the column from the cell to the left, but there can
+    /// be something else.
+    pub fn write(self, out: &mut String) {
+        out.extend([PLACEHOLDER, mark(self.row), mark(self.col)]);
+    }
+}
+
+/// Where the pictures of a page are that are on screen.
+#[derive(Default)]
+pub struct Hung(FxHashMap<(Id, (u32, u32)), u32>);
+
+impl Hung {
+    /// Notes that the terminal has a tile of a picture, by the position of that in the list of the page.
+    pub fn add(&mut self, print: Id, tile: (u32, u32), id: u32) {
+        self.0.insert((print, tile), id);
+    }
+
+    /// What to write for a column and row of a picture, if the terminal has it.
+    pub fn seat(&self, print: Id, (col, row): (u32, u32)) -> Option<Seat> {
+        let (cols, rows) = crate::prints::TILE;
+        let id = *self.0.get(&(print, (col / cols, row / rows)))?;
+        Some(Seat {
+            id,
+            col: col % cols,
+            row: row % rows,
+        })
+    }
+}
+
+/// What has become of a tile.
+enum State {
+    /// The page has been asked for its pixels.
+    Asked { at: Instant, size: (u32, u32) },
+    /// The page did not have it, in the given one of its drawings.
+    Missing { drawing: usize },
+    /// The terminal has it.
+    Here {
+        id: u32,
+        weight: usize,
+        /// When it was last on screen, in the count of [`Gallery::round`].
+        seen: u64,
+    },
+}
+
+type Name = (PageId, Tile);
+
+/// Knows what the terminal has.
+#[derive(Default)]
+pub struct Gallery {
+    /// How wide and high a cell is in pixels. Nothing if the terminal does not draw pictures.
+    cell: Option<(u16, u16)>,
+    tiles: FxHashMap<Name, State>,
+    /// How many bytes the terminal has.
+    weight: usize,
+    last_id: u32,
+    /// Counts how often something was shown.
+    round: u64,
+    /// What to tell the terminal before the next frame.
+    news: String,
+    /// How many tiles have arrived.
+    #[cfg(test)]
+    arrived: usize,
+}
+
+impl Gallery {
+    /// Starts to have the terminal draw pictures, if that says how large its cells are.
+    pub fn open(&mut self) {
+        self.cell = terminal::cell_size();
+    }
+
+    /// Finds out whether cells have another size now.
+    pub fn measure(&mut self) {
+        if self.cell.is_some() {
+            self.cell = terminal::cell_size().or(self.cell);
+        }
+    }
+
+    /// Has the terminal draw pictures without asking it about anything.
+    #[cfg(test)]
+    pub fn open_with(&mut self, cell: (u16, u16)) {
+        self.cell = Some(cell);
+    }
+
+    pub fn cell(&self) -> Option<(u16, u16)> {
+        self.cell
+    }
+
+    /// Starts to look for what is on screen.
+    pub fn start_round(&mut self) {
+        self.round += 1;
+        if self.tiles.len() > MOST_NOTES {
+            let is_here = |state: &State| matches!(state, State::Here { .. });
+            self.tiles.retain(|_, state| is_here(state));
+        }
+    }
+
+    /// The number of a tile that is on screen, if the terminal has it. If the page has to be asked for it,
+    /// `is_wanted` gets true. `size` is how many columns and rows the whole picture has, and `drawing` says which
+    /// drawing of the page this is about.
+    pub fn find(
+        &mut self,
+        name: Name,
+        size: (u32, u32),
+        drawing: usize,
+        is_wanted: &mut bool,
+    ) -> Option<u32> {
+        let round = self.round;
+        match self.tiles.get_mut(&name) {
+            Some(State::Here { id, seen, .. }) => {
+                *seen = round;
+                return Some(*id);
+            }
+            Some(State::Asked { at, .. }) if at.elapsed() < PATIENCE => return None,
+            Some(State::Missing { drawing: last }) if *last == drawing => return None,
+            _ => {}
+        }
+        // What does not fit at all stays as it is.
+        if name.1.weight(size) <= MOST {
+            let at = Instant::now();
+            self.tiles.insert(name, State::Asked { at, size });
+            *is_wanted = true;
+        }
+        None
+    }
+
+    /// Takes the pixels of a tile. The process of a page could send anything, so this only takes what was asked
+    /// for. `drawing` is the one that the page shows now.
+    pub fn take(&mut self, name: Name, pixels: &[u8], drawing: usize) {
+        let Some(State::Asked { size, .. }) = self.tiles.get(&name) else {
+            return;
+        };
+        let size = *size;
+        #[cfg(test)]
+        {
+            self.arrived += 1;
+        }
+        let weight = name.1.weight(size);
+        let is_right = weight > 0 && pixels.len() == weight;
+        if !is_right || !self.make_room(weight) {
+            self.tiles.insert(name, State::Missing { drawing });
+            return;
+        }
+        // The color of a cell has room for 24 bits, and zero is no picture.
+        self.last_id = self.last_id % 0xFF_FFFF + 1;
+        let id = self.last_id;
+        self.send(id, name.1, size, pixels);
+        self.weight += weight;
+        let seen = self.round;
+        self.tiles.insert(name, State::Here { id, weight, seen });
+    }
+
+    /// Has the terminal forget what was not on screen for the longest time, until there is enough room. Tells
+    /// whether there is.
+    fn make_room(&mut self, weight: usize) -> bool {
+        if self.weight + weight <= MOST {
+            return true;
+        }
+        let round = self.round;
+        let here = self.tiles.iter().filter_map(|(name, state)| match state {
+            State::Here { seen, .. } if *seen < round => Some((*seen, *name)),
+            _ => None,
+        });
+        let mut old: Vec<_> = here.collect();
+        old.sort_unstable_by_key(|(seen, _)| *seen);
+        for (_, name) in old {
+            if self.weight + weight <= MOST {
+                break;
+            }
+            self.forget(name);
+        }
+        self.weight + weight <= MOST
+    }
+
+    fn forget(&mut self, name: Name) {
+        if let Some(State::Here { id, weight, .. }) = self.tiles.remove(&name) {
+            self.weight -= weight;
+            self.news.push_str(&removal(id));
+        }
+    }
+
+    /// Writes the commands that give a picture to the terminal. They ask it not to answer.
+    fn send(&mut self, id: u32, tile: Tile, size: (u32, u32), pixels: &[u8]) {
+        let (cols, rows) = tile.cells(size);
+        let (cols, rows) = (cols.len(), rows.len());
+        let (width, height) = tile.cell;
+        let (width, height) = (cols * usize::from(width), rows * usize::from(height));
+        let text = BASE64.encode(pixels);
+        let mut start = 0;
+        while start < text.len() {
+            let end = (start + CHUNK).min(text.len());
+            let more = u8::from(end < text.len());
+            self.news.push_str("\x1b_G");
+            if start == 0 {
+                let _ = write!(
+                    self.news,
+                    "a=T,U=1,q=2,f=32,i={id},s={width},v={height},c={cols},r={rows},"
+                );
+            }
+            let _ = write!(self.news, "m={more};{}\x1b\\", &text[start..end]);
+            start = end;
+        }
+    }
+
+    /// What the terminal has to know before the next frame.
+    pub fn take_news(&mut self) -> String {
+        std::mem::take(&mut self.news)
+    }
+
+    #[cfg(test)]
+    pub fn arrived(&self) -> usize {
+        self.arrived
+    }
+
+    /// Whether a page still has to answer.
+    #[cfg(test)]
+    pub fn is_waiting(&self) -> bool {
+        let mut states = self.tiles.values();
+        states.any(|state| matches!(state, State::Asked { .. }))
+    }
+
+    /// Has the terminal forget everything.
+    pub fn close(&mut self) -> String {
+        let names: Vec<_> = self.tiles.keys().copied().collect();
+        for name in names {
+            self.forget(name);
+        }
+        self.tiles.clear();
+        self.take_news()
+    }
+}
+
+/// The number that a mark stands for.
+#[cfg(test)]
+pub fn number_of(letter: char) -> Option<u32> {
+    (0..297).find(|number| mark(*number) == letter)
+}
+
+/// Removes a picture and its pixels.
+fn removal(id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,q=2,i={id}\x1b\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: (u32, u32) = (4, 3);
+
+    fn tile(key: u64) -> Tile {
+        Tile {
+            key,
+            place: (0, 0),
+            cell: (2, 5),
+        }
+    }
+
+    fn ask(
+        gallery: &mut Gallery,
+        name: Name,
+        size: (u32, u32),
+        drawing: usize,
+    ) -> (Option<u32>, bool) {
+        let mut is_wanted = false;
+        let found = gallery.find(name, size, drawing, &mut is_wanted);
+        (found, is_wanted)
+    }
+
+    #[test]
+    fn marks_stand_for_numbers() {
+        let count: u32 = MARKS.iter().map(|(_, count)| count).sum();
+        assert_eq!(count, 297);
+        assert!(crate::prints::TILE.0 <= count && crate::prints::TILE.1 <= count);
+        assert_eq!(
+            [0, 1, 2, 296].map(mark),
+            ['\u{305}', '\u{30D}', '\u{30E}', '\u{1D244}']
+        );
+        assert!(MARKS.is_sorted());
+    }
+
+    #[test]
+    fn only_what_was_asked_for_gets_to_the_terminal() {
+        let mut gallery = Gallery::default();
+        let pixels = vec![7; 4 * 2 * 3 * 5 * 4];
+        gallery.take((1, tile(1)), &pixels, 1);
+        assert_eq!(gallery.take_news(), "");
+        assert_eq!(ask(&mut gallery, (1, tile(1)), SIZE, 1), (None, true));
+        assert_eq!(ask(&mut gallery, (1, tile(1)), SIZE, 1), (None, false));
+        // Another page cannot answer, and neither can one with the wrong number of pixels.
+        gallery.take((2, tile(1)), &pixels, 1);
+        assert_eq!(gallery.take_news(), "");
+        gallery.take((1, tile(1)), &pixels[4..], 1);
+        assert_eq!(gallery.take_news(), "");
+        // The page gets another chance when it has changed.
+        assert_eq!(ask(&mut gallery, (1, tile(1)), SIZE, 1), (None, false));
+        assert_eq!(ask(&mut gallery, (1, tile(1)), SIZE, 2), (None, true));
+        gallery.take((1, tile(1)), &pixels, 2);
+        let news = gallery.take_news();
+        assert!(
+            news.starts_with("\x1b_Ga=T,U=1,q=2,f=32,i=1,s=8,v=15,c=4,r=3,m=0;"),
+            "{news:?}"
+        );
+        assert_eq!(ask(&mut gallery, (1, tile(1)), SIZE, 3), (Some(1), false));
+        assert_eq!(ask(&mut gallery, (2, tile(1)), SIZE, 3), (None, true));
+        assert_eq!(gallery.close(), "\x1b_Ga=d,d=I,q=2,i=1\x1b\\");
+    }
+
+    #[test]
+    fn pictures_with_impossible_sizes_are_left_out() {
+        let mut gallery = Gallery::default();
+        let huge = (u32::MAX, u32::MAX);
+        let mut far = tile(1);
+        far.cell = (200, 200);
+        assert_eq!(ask(&mut gallery, (1, far), huge, 1), (None, false));
+        far.place = huge;
+        assert_eq!(ask(&mut gallery, (1, far), huge, 1), (None, true));
+        gallery.take((1, far), &[], 1);
+        assert_eq!(gallery.take_news(), "");
+    }
+}

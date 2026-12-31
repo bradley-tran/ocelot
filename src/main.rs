@@ -21,6 +21,7 @@ mod fit;
 mod fixes;
 mod forms;
 mod formulas;
+mod gallery;
 mod gradient;
 mod grid;
 mod hiding;
@@ -41,6 +42,7 @@ mod picture;
 mod player;
 mod policy;
 mod ports;
+mod prints;
 mod prompt;
 mod raised;
 mod reach;
@@ -276,6 +278,7 @@ fn printed(args: &Args) -> Manner {
         // Without colors, they would only be odd characters around the text.
         has_backdrops: args.color,
         is_dark: false,
+        has_prints: false,
         darkens: false,
     }
 }

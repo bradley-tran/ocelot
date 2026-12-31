@@ -241,6 +241,9 @@ impl Viewer {
                     tab.enter(&page, entry, &url, is_replacement);
                 }
                 FromPage::Post(post) => self.deliver(id, frame, post),
+                FromPage::Developed { tile, pixels } => {
+                    self.take_pixels(&page, frame, tile, &pixels);
+                }
                 FromPage::Close(window) => self.close_window(id, frame, &window),
                 FromPage::View(_) | FromPage::Ask { .. } | FromPage::Say(_) => {
                     page.borrow_mut().hold(frame, message);

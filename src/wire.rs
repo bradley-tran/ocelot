@@ -10,6 +10,7 @@ use crate::crypto::Secret;
 use crate::grid::Rgb;
 use crate::page::Markup;
 use crate::paint::Painting;
+use crate::prints::Tile;
 use crate::refresh::Refresh;
 
 /// No message is larger than this. A page that asks for more is broken or up to no good.
@@ -425,6 +426,12 @@ pub enum FromPage {
     Pick(FileWish),
     /// Wants to play a video or sound.
     Play,
+    /// The pixels of a part of a picture that the page was asked for. None if it does not have that anymore.
+    Developed {
+        tile: Tile,
+        #[serde(with = "bytes")]
+        pixels: Vec<u8>,
+    },
     /// Something went wrong in a script. Only people who write pages want to know.
     Report(String),
 }

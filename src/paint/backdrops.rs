@@ -433,7 +433,7 @@ impl<'a> Painter<'a> {
         let (width, height) = (self.grid.cols as f64, self.grid.height() as f64);
         let place = place.intersect(Rect::new(0.0, 0.0, width * CELL_W, height * CELL_H));
         for whole in layer.places(place) {
-            self.picture(&picture, whole, whole.intersect(place), |_| look);
+            self.picture(&picture, whole, whole.intersect(place), None, |_| look);
         }
         true
     }

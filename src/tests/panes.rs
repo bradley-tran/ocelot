@@ -345,3 +345,159 @@ fn impossible_areas_are_refused() {
         }
     }
 }
+
+/// Some texts, boxes and areas, many of which stay in sight.
+fn random_sticky_boxes(dice: &mut Dice, depth: usize, count: &mut usize, html: &mut String) {
+    for _ in 0..3 + dice.below(3) {
+        *count += 1;
+        let color = dice.one(&["#fdf", "#dff", "#ffd", "#8f8"]);
+        let index = dice.one(&["", "", "z-index: 1; ", "z-index: 3; "]);
+        // Letters that stick out would have another color around them.
+        let width = 8 * (8 + dice.below(40));
+        let top = 16 * dice.below(3);
+        let place = match dice.below(6) {
+            0 | 1 => format!("position: sticky; top: {top}px; {index}"),
+            2 => format!("position: relative; {index}"),
+            3 => {
+                let (top, left) = (16 * dice.below(20), 8 * dice.below(30));
+                format!("position: absolute; top: {top}px; left: {left}px; {index}")
+            }
+            4 if depth > 0 => {
+                let height = 16 * (4 + dice.below(5));
+                format!("overflow: auto; height: {height}px; ")
+            }
+            _ => String::new(),
+        };
+        let is_area = place.starts_with("overflow");
+        *html += &format!("<div style='background: {color}; width: {width}px; {place}'>");
+        for _ in 0..1 + dice.below(if is_area { 24 } else { 3 }) {
+            *count += 1;
+            *html += &format!("<p style='margin: 0; white-space: nowrap'>text{count}</p>");
+        }
+        if depth > 0 && !place.contains("sticky") {
+            *html += "<section>";
+            random_sticky_boxes(dice, depth - 1, count, html);
+            *html += "</section>";
+        }
+        *html += "</div>";
+    }
+}
+
+/// Compares what is put together for the screen with what the painter makes of the same boxes further down.
+#[test]
+fn boxes_that_stay_in_sight_look_as_if_they_were_there() {
+    let (mut moved, mut inner, mut failed) = (0, 0, Vec::new());
+    let only = std::env::var("SEED").ok().and_then(|it| it.parse().ok());
+    for seed in only.map_or(1..=200, |it: u64| it..=it) {
+        let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut html = String::new();
+        random_sticky_boxes(&mut dice, 2, &mut 0, &mut html);
+        let mut doc = parse(&html);
+        let unfolded = unfold(&mut doc);
+        if !unfolded.areas.is_empty() || unfolded.pins.is_empty() {
+            continue;
+        }
+        let mut painting = draw(&doc, &unfolded);
+        // A tall screen has room for more of them.
+        let rows = 40;
+        let mut without = Unfolded::default();
+        without.panes.clone_from(&unfolded.panes);
+        let mut starts = std::collections::HashMap::new();
+        for _ in 0..5 {
+            painting.look_at(dice.below(painting.height()), rows);
+            let areas = painting.panes.iter().filter(|it| it.pin.is_none()).count();
+            for index in 0..painting.panes.len() {
+                if areas > 0 && painting.panes[index].pin.is_none() {
+                    let last = painting.panes[index].last();
+                    painting.scroll_pane(index, dice.below(last + 2));
+                }
+            }
+            let shifts = painting.shifts();
+            for (pane, shift) in painting.panes.iter().zip(&shifts) {
+                if pane.pin.is_some() {
+                    moved += usize::from(*shift > 0);
+                    inner += usize::from(*shift > 0 && pane.outer.is_some());
+                    let node = doc.get_node_mut(pane.node).unwrap();
+                    let place = &mut node.unrounded_layout_mut().location.y;
+                    let start = *starts.entry(pane.node).or_insert(*place);
+                    *place = start + *shift as f32 * 16.0;
+                }
+            }
+            let mut other = paint::paint(
+                &doc,
+                &Default::default(),
+                None,
+                &without,
+                Ground::white(COLS, true),
+            );
+            other.scroll_like(&painting, |_| true);
+            other.arrange();
+            let (own, expected) = (look_of(&painting), look_of(&other));
+            let height = own.len().min(expected.len());
+            if own[..height] != expected[..height] {
+                let mut rows = own.iter().zip(&expected).enumerate();
+                let (row, (one, two)) = rows.find(|(_, (own, other))| own != other).unwrap();
+                println!("page {seed}, row {row}\n{one:?}\n{two:?}");
+                if only.is_some() {
+                    let top = painting.view.top;
+                    println!(
+                        "{html}\n{shifts:?} {top}\n{}\n---\n{}",
+                        painting.grid.to_text(),
+                        other.grid.to_text()
+                    );
+                }
+                failed.push(seed);
+                break;
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(moved > 200 && inner > 20, "{moved} {inner}");
+}
+
+#[test]
+fn impossible_boxes_that_stay_in_sight_are_refused() {
+    let html = format!(
+        "<h2 style='position: sticky; top: 0; font-size: 16px; margin: 0'>Name</h2>{}",
+        lines(30)
+    );
+    let mut doc = parse(&html);
+    let unfolded = unfold(&mut doc);
+    let ground = Ground::white(COLS, true);
+    let paint = || paint::paint(&doc, &Default::default(), None, &unfolded, ground);
+    assert!(paint().is_valid() && paint().panes.len() == 1);
+    let changes: &[fn(&mut Painting)] = &[
+        |it| it.panes[0].pin.as_mut().unwrap().above = usize::MAX,
+        |it| it.panes[0].pin.as_mut().unwrap().above = 0,
+        |it| it.panes[0].pin.as_mut().unwrap().inset = usize::MAX,
+        |it| it.panes[0].top = 5,
+        |it| it.panes[0].rows.end = it.panes[0].rows.start,
+        |it| it.panes[0].outer = Some(0),
+        |it| it.panes[0].area.rows.end = usize::MAX,
+        |it| it.panes = vec![it.panes[0].clone(); 301],
+    ];
+    for (index, change) in changes.iter().enumerate() {
+        let mut painting = paint();
+        change(&mut painting);
+        assert!(!painting.is_valid(), "{index}");
+    }
+    // These can be there, and do no harm.
+    for (limit, inset) in [
+        (usize::MAX, 0),
+        (0, 0),
+        (usize::MAX, u32::MAX as usize),
+        (3, 2),
+    ] {
+        let mut painting = paint();
+        let pin = painting.panes[0].pin.as_mut().unwrap();
+        (pin.limit, pin.inset) = (limit, inset);
+        assert!(painting.is_valid());
+        painting.arrange();
+        for (top, rows) in [(0, 10), (15, 10), (usize::MAX / 4, 10), (30, 0), (5, 400)] {
+            painting.look_at(top, rows);
+            let row = painting.whole().height() - 2;
+            let _ = (painting.reveal(row..row + 1), painting.show_at_top(row));
+            let _ = (painting.is_ahead(row, top), painting.source(20, 0));
+        }
+    }
+}

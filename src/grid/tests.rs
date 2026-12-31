@@ -252,7 +252,7 @@ fn storing_little_changes_nothing_about_the_cells() {
                     for (col, cell) in inside.zip(plain.area(&cols, &rows, hides)) {
                         if hides {
                             cell.text = " ".into();
-                            cell.look.cover(color(col));
+                            cell.look.cover(color(col), None);
                         } else {
                             cell.look.tint(color(col));
                         }

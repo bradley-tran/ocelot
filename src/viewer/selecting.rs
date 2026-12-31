@@ -230,8 +230,12 @@ impl Viewer {
         let start = page.borrow_mut().painting.reveal(rows.clone());
         let end = start + rows.len();
         let top = self.top();
-        if start < top {
-            self.scroll_to(start);
+        if page.borrow().painting.is_stuck(rows.start) && self.sees_drawn(rows.start) {
+            return;
+        }
+        if start < top + self.hidden_rows() {
+            self.scroll_to(self.clear_top(start));
+            self.show_headers(false);
         } else if end > top + self.rows {
             self.scroll_to(end - self.rows);
         }

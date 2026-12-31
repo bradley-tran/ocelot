@@ -124,7 +124,14 @@ the page again, or open Ocelot the next time, the main area of the page is where
 
 These areas scroll by themselves: those beside the text, the main part of a page, and those that would be longer than the
 screen otherwise. All others show everything that is in them, and so do dialogs, menus, the [reading view](#reading-view)
-and `--dump`. If you would rather have all of them open, write `areas = open` into the [settings](#settings).
+and `--dump`.
+
+Boxes that stay in the window in other browsers do so here too: lists beside the text, the names of columns above a long
+table, and the names of sections. A header that is there for all of the page only comes when you scroll up, and leaves
+again when you scroll down, so that there is more room for the text. All that is at the top takes at most a quarter of the
+screen, and the rest scrolls away. What you search for and where links lead is never behind any of it.
+
+If you would rather have all areas open and nothing that stays, write `areas = open` into the [settings](#settings).
 
 ### Selecting text
 
@@ -651,7 +658,7 @@ code, is as long as all that is in it instead, so that you can read on without a
 Scripts still measure what other browsers show, and they notice how far you have got in an area, so lists that load more
 as you go on work.
 
-Some boxes stay in the window while a page scrolls. Here, a header like that is only at the top of the page. A
+Some boxes that stay in the window hide what is behind them, and those are only at one place here. A
 dialog, menu or message that opens because of something you did is drawn where you are, and stays there until it
 closes. You can scroll through a dialog that is taller than the screen, and get back to where you were when it
 closes. What opens by itself later on, such as a question about cookies, is on the first screen of the page. A

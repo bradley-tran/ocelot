@@ -11,12 +11,31 @@ use crate::cell_font::char_width;
 /// What the numbers of these areas have in [`Look::frame`], unlike those of frames.
 const HOLE: Id = 1 << 31;
 
+/// Where a box that stays in sight has nothing, so that the page can be seen beside it.
+const CLEAR: Id = !0;
+
 impl Look {
     /// The area that is seen here.
     pub(super) fn hole(&self) -> Option<usize> {
-        let frame = self.frame.filter(|frame| frame & HOLE != 0)?;
+        let is_hole = |frame: &Id| frame & HOLE != 0 && *frame != CLEAR;
+        let frame = self.frame.filter(is_hole)?;
         Some((frame & !HOLE) as usize)
     }
+
+    /// Whether this belongs to a frame and not to an area.
+    pub(super) fn own_frame(&self) -> Option<Id> {
+        self.frame.filter(|frame| frame & HOLE == 0)
+    }
+}
+
+/// Where the areas of a page and the boxes that stay in sight are.
+pub trait Places {
+    /// The row that is seen in the hole for an area, where that is in a given row.
+    fn source(&self, area: usize, row: usize) -> Option<usize>;
+
+    /// The boxes that stay in sight in a row of the page or of an area, with their own row there. What is in front
+    /// comes first.
+    fn over(&self, outer: Option<usize>, row: usize) -> Vec<(usize, usize)>;
 }
 
 impl Grid {
@@ -29,7 +48,11 @@ impl Grid {
 
     /// Leaves room for an area that scrolls by itself.
     pub fn set_hole(&mut self, cols: Range<usize>, rows: Range<usize>, area: usize, color: Rgb) {
-        self.set_frame(cols.clone(), rows.clone(), HOLE | area as Id);
+        self.leave(cols, rows, HOLE | area as Id, color);
+    }
+
+    fn leave(&mut self, cols: Range<usize>, rows: Range<usize>, frame: Id, color: Rgb) {
+        self.set_frame(cols.clone(), rows.clone(), frame);
         let blank = self.blank;
         for row in rows {
             let change = |look: &mut Look| look.style.bg = color;
@@ -48,6 +71,28 @@ impl Grid {
                 });
             }
         }
+    }
+
+    /// Lets everything be seen that is behind some rows, until something is drawn there.
+    /// The color is only seen around letters.
+    pub fn set_clear(&mut self, rows: Range<usize>, color: Rgb) {
+        self.leave(0..self.cols, rows, CLEAR, color);
+    }
+
+    /// Whether what is behind a cell can be seen there.
+    pub(super) fn is_clear(&self, row: usize, col: usize) -> bool {
+        let look = self.rows.get(row).and_then(|row| row.look(col));
+        look.is_some_and(|look| look.frame == Some(CLEAR))
+    }
+
+    /// Which of the boxes that stay in sight is seen in a cell, and its row. They are given as [`Places::over`] does.
+    pub fn over(&self, row: usize, col: usize, boxes: &[(usize, usize)]) -> Option<(usize, usize)> {
+        let under = self.rows.get(row).and_then(|row| row.look(col));
+        let under = under.unwrap_or(&self.blank);
+        let is_seen = |(area, row): &&(usize, usize)| {
+            usize::from(under.layer) <= *area && !self.is_clear(*row, col)
+        };
+        boxes.iter().find(is_seen).copied()
     }
 
     /// The area that is seen in a cell.
@@ -83,25 +128,21 @@ impl Grid {
             groups: Vec::new(),
             lines: super::Lines::default(),
             outer_groups: 0,
+            layer: self.layer,
         }
     }
 
-    /// Takes some rows from another grid, and fills their holes. `source` tells which row is seen in the hole for
-    /// an area, where that is in a given row.
-    pub fn assemble(
-        &mut self,
-        from: &Self,
-        rows: Range<usize>,
-        source: &impl Fn(usize, usize) -> Option<usize>,
-    ) {
+    /// Takes some rows from another grid, and puts all that is seen there in its place.
+    pub fn assemble(&mut self, from: &Self, rows: Range<usize>, places: &impl Places) {
         for index in rows.start..rows.end.min(self.rows.len()) {
             let Some(row) = from.rows.get(index) else {
                 break;
             };
-            let has_holes = row.runs.iter().any(|run| run.look.hole().is_some());
-            self.rows[index] = if has_holes {
+            let is_plain = |look: &Look| look.frame.is_none_or(|frame| frame & HOLE == 0);
+            let is_plain = row.runs.iter().all(|run| is_plain(&run.look));
+            self.rows[index] = if !is_plain || !places.over(None, index).is_empty() {
                 let mut whole = Row::default();
-                from.copy(&mut whole, index, 0..from.cols, 0, source);
+                from.copy(&mut whole, index, 0..from.cols, None, places);
                 whole.runs.pop_if(|run| run.look == from.blank);
                 whole.mend();
                 whole
@@ -111,14 +152,43 @@ impl Grid {
         }
     }
 
-    /// Adds some cells of a row to one that ends before them. Areas can only be in those with a smaller number.
+    /// Adds some cells of a row to one that ends before them, with all that is in front of them. The row belongs to an
+    /// area or to the page. Areas can only be in those with a smaller number.
     fn copy(
         &self,
         to: &mut Row,
         index: usize,
         cols: Range<usize>,
-        least: usize,
-        source: &impl Fn(usize, usize) -> Option<usize>,
+        outer: Option<usize>,
+        places: &impl Places,
+    ) {
+        let mut boxes = places.over(outer, index);
+        boxes.retain(|(area, _)| outer.is_none_or(|outer| *area > outer));
+        if boxes.is_empty() {
+            return self.copy_own(to, index, cols, outer, places);
+        }
+        let mut start = cols.start;
+        while start < cols.end {
+            let seen = self.over(index, start, &boxes);
+            let mut others = start + 1..cols.end;
+            let end = others.find(|col| self.over(index, *col, &boxes) != seen);
+            let part = start..end.unwrap_or(cols.end);
+            start = part.end;
+            match seen {
+                Some((area, row)) => self.copy(to, row, part, Some(area), places),
+                None => self.copy_own(to, index, part, outer, places),
+            }
+        }
+    }
+
+    /// The same without what is in front of them.
+    fn copy_own(
+        &self,
+        to: &mut Row,
+        index: usize,
+        cols: Range<usize>,
+        outer: Option<usize>,
+        places: &impl Places,
     ) {
         let Some(row) = self.rows.get(index) else {
             return;
@@ -128,10 +198,18 @@ impl Grid {
         let mut parts: Vec<_> = seen.inspect(|(cols, _)| start = cols.end).collect();
         parts.push((start..cols.end, self.blank));
         for (cols, look) in parts.into_iter().filter(|(cols, _)| !cols.is_empty()) {
-            if let Some(area) = look.hole() {
-                match source(area, index).filter(|_| area >= least) {
-                    Some(row) => self.copy(to, row, cols, area + 1, source),
-                    None => to.add_run(cols, self.blank, self.blank),
+            if look.frame.is_some() && look.own_frame().is_none() {
+                let area = look.hole();
+                let area = area.filter(|area| outer.is_none_or(|outer| *area > outer));
+                match area.and_then(|area| Some((area, places.source(area, index)?))) {
+                    Some((area, row)) => self.copy(to, row, cols, Some(area), places),
+                    None => {
+                        let empty = Look {
+                            frame: None,
+                            ..look
+                        };
+                        to.add_run(cols, self.blank, empty);
+                    }
                 }
                 continue;
             }

@@ -36,6 +36,7 @@ use crate::overlays::{Lifts, Overlays};
 use crate::page::{self, NO_TRANSITIONS, guarded, lay_out};
 use crate::paint::{self, Ground, Painting, Scripted};
 use crate::panes::Pane;
+use crate::pins;
 use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
 use crate::slots::{self, SHADOW, Slots};
@@ -127,6 +128,8 @@ pub struct Document {
     areas: Areas,
     /// Those that scroll by themselves in it.
     panes: Vec<Pane>,
+    /// Whether boxes stay in sight while others scroll, see `pins.rs`.
+    has_pins: bool,
     /// The ones that scripts have scrolled since.
     moved_panes: HashSet<NodeId>,
     /// The boxes that stay at their place in the window.
@@ -183,6 +186,7 @@ impl Document {
             has_scrolled: false,
             areas: Areas::default(),
             panes: Vec::new(),
+            has_pins: false,
             moved_panes: HashSet::new(),
             overlays: Overlays::default(),
             reads: false,
@@ -404,6 +408,7 @@ impl Document {
                 page.find_overlays()
             };
             let has_panes = ground.has_panes && reading.is_none();
+            page.has_pins = has_panes;
             let mut unfolded =
                 Unfolded::with_panes(&mut page.doc, &page.frame_rows, lifts, has_panes);
             let back = page.overlays.put(&page.doc, &mut unfolded);
@@ -1251,9 +1256,14 @@ impl Document {
             let scroll = node.scroll_offset();
             Vec2::new(scroll.x, scroll.y)
         });
+        let stuck = match self.has_pins {
+            true => pins::shift_of(&self.doc, id.0, self.scroll),
+            false => 0.0,
+        };
+        let top = own.y + stuck;
         let rects = rects.into_iter();
         rects
-            .flat_map(|rect| [rect.x + own.x, rect.y + own.y, rect.width, rect.height])
+            .flat_map(|rect| [rect.x + own.x, rect.y + top, rect.width, rect.height])
             .collect()
     }
 

@@ -88,7 +88,8 @@ impl Viewer {
         let page = self.page()?;
         let page = page.borrow();
         let panes = page.painting.panes.iter().enumerate();
-        let mut panes = panes.filter(|(_, pane)| pane.last() > 0 && pane.outer.is_none());
+        let mut panes =
+            panes.filter(|(index, pane)| pane.last() > 0 && page.painting.is_outermost(*index));
         match (panes.next(), panes.next()) {
             (Some((only, _)), None) => Some(only),
             _ => page.painting.main_pane(),
@@ -116,6 +117,31 @@ impl Viewer {
         if !has_moved && !is_chosen {
             self.scroll_by(rows);
         }
+        self.show_headers(rows < 0);
+    }
+
+    /// Scrolls by about a screen, but shows everything that has been behind a header until now.
+    pub(super) fn move_screen(&mut self, rows: isize) {
+        let area = self.moving_area();
+        let Some(page) = self.page() else { return };
+        let hidden = {
+            let painting = &page.borrow().painting;
+            let top = area.map_or(self.top(), |area| painting.panes[area].scroll);
+            match rows < 0 {
+                true => painting.hidden_at(area, top, painting.view.shows_headers),
+                false => painting.hidden_at(area, top.saturating_add_signed(rows), false),
+            }
+        };
+        let rows = match area {
+            Some(area) => {
+                let height = page.borrow().painting.panes[area].height;
+                let least = height.saturating_sub(1).max(1) as isize;
+                rows.clamp(-least, least)
+            }
+            None => rows,
+        };
+        let length = rows.unsigned_abs().saturating_sub(hidden).max(1) as isize;
+        self.move_by(length * rows.signum());
     }
 
     /// Goes to the start or the end of it.
@@ -136,6 +162,7 @@ impl Viewer {
         if !areas.iter().any(|area| self.scroll_area(*area, rows)) {
             self.scroll_by(rows);
         }
+        self.show_headers(rows < 0);
     }
 
     /// The areas that a place on the screen is in, from the innermost one.
@@ -235,8 +262,12 @@ impl Viewer {
     pub(super) fn show_drawn(&mut self, rows: Range<usize>) {
         let Some(page) = self.page() else { return };
         let count = rows.len();
+        let first = rows.start;
         let start = page.borrow_mut().painting.reveal(rows);
-        self.show_rows(start..start + count);
+        let is_stuck = page.borrow().painting.is_stuck(first);
+        if !is_stuck || !self.sees_drawn(first) {
+            self.show_rows(start..start + count);
+        }
     }
 
     /// Whether the user can see some of a row of the drawing.
@@ -275,7 +306,8 @@ impl Viewer {
                 };
                 let is_covered =
                     |(at, cols): &(usize, Range<usize>)| *at == line && cols.contains(&col);
-                if !area.rows.contains(&row) || covered.iter().any(is_covered) {
+                let is_ours = || painting.pane_of(painting.source(row, col)) == Some(index);
+                if !area.rows.contains(&row) || covered.iter().any(is_covered) || !is_ours() {
                     continue;
                 }
                 let is_chosen = chosen == Some(index);

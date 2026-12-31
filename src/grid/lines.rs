@@ -450,7 +450,11 @@ impl Grid {
             [Some(place), _] | [None, Some(place)] => Some(place),
             [None, None] => {
                 // Such as a word in the middle of a line, or a cell of a table with more text than the others.
-                if !is_flat && run.frames.iter().all(|frame| *frame == run.frames[0]) {
+                let is_single = run.frames.iter().all(|frame| *frame == run.frames[0]);
+                // A box that stays in sight never has room below it, because the page scrolls there.
+                let is_clear = |place: &(usize, Edge)| self.is_clear(place.0, run.along.start);
+                let has_page_beside = places.iter().flatten().any(is_clear);
+                if !is_flat && is_single && (frame.is_closed() || !has_page_beside) {
                     return None;
                 }
                 let is_around_text = |place: &(usize, Edge)| {

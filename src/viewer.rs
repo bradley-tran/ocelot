@@ -893,8 +893,8 @@ impl Viewer {
             Command::LineUp => self.move_by(-1),
             Command::HalfDown => self.move_by(self.rows as isize / 2),
             Command::HalfUp => self.move_by(self.rows as isize / -2),
-            Command::ScreenDown => self.move_by(page),
-            Command::ScreenUp => self.move_by(-page),
+            Command::ScreenDown => self.move_screen(page),
+            Command::ScreenUp => self.move_screen(-page),
             Command::Article => self.toggle_article(),
             Command::Top => self.move_to(0),
             Command::Bottom => self.move_to(usize::MAX),
@@ -2748,12 +2748,34 @@ impl Viewer {
         let Some(entry) = self.tab.history.get(self.tab.current) else {
             return;
         };
-        let is_visible = rows.start >= entry.scroll
-            && (rows.end <= entry.scroll + self.rows || rows.start == entry.scroll);
+        let first = entry.scroll + self.hidden_rows();
+        let is_visible =
+            rows.start >= first && (rows.end <= entry.scroll + self.rows || rows.start == first);
         if !is_visible {
             // Leave some of what comes before it, such as its label.
             let above = self.rows.saturating_sub(rows.len()) / 3;
-            self.scroll_to(rows.start.saturating_sub(above));
+            let top = rows.start.saturating_sub(above);
+            self.scroll_to(top.min(self.clear_top(rows.start)));
+            self.show_headers(false);
+        }
+    }
+
+    /// How many rows at the top of the screen show headers instead of what is there on the page.
+    fn hidden_rows(&self) -> usize {
+        let page = self.page();
+        page.map_or(0, |page| page.borrow().painting.hidden_rows())
+    }
+
+    /// The closest row above the given one that can be at the top of the screen without a header hiding that one.
+    fn clear_top(&self, row: usize) -> usize {
+        let page = self.page();
+        page.map_or(row, |page| page.borrow().painting.clear_top(None, row))
+    }
+
+    /// Lets headers take room or not, depending on which way the user scrolls.
+    fn show_headers(&self, is_shown: bool) {
+        if let Some(page) = self.page() {
+            page.borrow_mut().painting.show_headers(is_shown);
         }
     }
 
@@ -2763,7 +2785,12 @@ impl Viewer {
     }
 
     fn page(&self) -> Option<Rc<RefCell<Page>>> {
-        self.tab.page()
+        let page = self.tab.page()?;
+        // Whoever uses it already has asked for it here before.
+        if let Ok(mut page) = page.try_borrow_mut() {
+            page.painting.look_at(self.top(), self.rows);
+        }
+        Some(page)
     }
 
     fn last_scroll(&self) -> usize {
@@ -2787,9 +2814,13 @@ impl Viewer {
             // This is where the user was when the page was here the last time.
             return;
         }
-        let last = self.last_scroll();
+        let row = row.min(self.last_scroll());
+        if row != self.top() {
+            // They come back when the user scrolls up, and not because of anything else.
+            self.show_headers(false);
+        }
         if let Some(entry) = self.tab.history.get_mut(self.tab.current) {
-            entry.scroll = row.min(last);
+            entry.scroll = row;
         }
     }
 
@@ -3335,6 +3366,8 @@ mod login_tests;
 mod peer_tests;
 #[cfg(test)]
 mod picture_tests;
+#[cfg(test)]
+mod pin_tests;
 #[cfg(test)]
 mod refresh_tests;
 #[cfg(test)]

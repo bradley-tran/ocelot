@@ -98,6 +98,11 @@ struct Marks {
     room: u32,
 }
 
+/// Whether a table is in parts below each other, because it is too wide.
+pub fn is_in_parts(table: &Node) -> bool {
+    attr(table, PARTS).is_some()
+}
+
 /// How the columns of a table are shared out among its parts.
 #[derive(Clone, PartialEq)]
 struct Parts {

@@ -418,7 +418,7 @@ impl Live {
 
     /// Tells the page how far its areas have scrolled.
     pub fn scroll_panes(&mut self, panes: &[Pane]) {
-        for pane in panes {
+        for pane in panes.iter().filter(|pane| pane.pin.is_none()) {
             if self.panes.insert(pane.node, pane.scroll) != Some(pane.scroll) {
                 self.scrolls = self.scrolls.wrapping_add(1);
                 self.tell(ToPage::ScrollPane {

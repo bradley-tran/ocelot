@@ -33,6 +33,7 @@ use crate::paint::{
     self, Sight, border_box, has_mask, is_turned, look, look_through, look_with, text_place,
 };
 use crate::panes::MOST_PANES;
+use crate::pins::{self, Stuck};
 
 /// Marks everything that is taller than the page wants it. The styles in `page.rs` use it.
 const FULL: &str = "ocelot-full";
@@ -67,6 +68,8 @@ pub struct Unfolded {
     placed: Vec<(NodeId, NodeId)>,
     /// The areas that scroll by themselves, see `panes.rs`.
     pub panes: Vec<NodeId>,
+    /// The boxes that stay in sight while others scroll, see `pins.rs`.
+    pub pins: HashMap<NodeId, Stuck>,
     /// Boxes that do not grow by themselves with one that is placed freely in them, which comes first.
     around: Vec<(NodeId, NodeId)>,
 }
@@ -157,11 +160,35 @@ impl Unfolded {
             this.add_moved(doc);
             let covering = this.covering(doc);
             if covering.is_empty() {
+                if has_panes {
+                    this.pins = pins::find(doc, &this);
+                    this.isolate_cells(doc);
+                }
                 return this;
             }
             refused.extend(covering);
             this.undo(doc);
         }
+    }
+
+    /// Cells stay in sight together with their row, but are not in a layer of their own like other such boxes. All that
+    /// is in them has to be drawn together with them.
+    fn isolate_cells(&self, doc: &mut BaseDocument) {
+        let is_cell = |id: &NodeId| {
+            let node = doc.get_node(*id);
+            node.is_some_and(|node| !matches!(node.position(), Position::Fixed | Position::Sticky))
+        };
+        let mut boxes: Vec<_> = self.pins.keys().copied().filter(is_cell).collect();
+        if !boxes.is_empty() {
+            boxes.sort_unstable();
+            boxes.extend(&self.panes);
+            doc.isolate(&boxes);
+        }
+    }
+
+    /// Whether what is in a box scrolls with it and not with what is around it, or did so before the box was opened.
+    pub fn scrolls(&self, node: &Node) -> bool {
+        node.is_scroll_container() || self.areas.iter().any(|area| area.id == node.id)
     }
 
     /// Changes everything back, lays the page out again and scrolls its areas to where they were.
@@ -677,7 +704,7 @@ pub fn is_in_flow(doc: &BaseDocument, node: &Node, areas: &[Area]) -> bool {
 }
 
 /// The boxes that something is placed in, starting with its own.
-fn around_box(doc: &BaseDocument, id: NodeId) -> impl Iterator<Item = &Node> {
+pub fn around_box(doc: &BaseDocument, id: NodeId) -> impl Iterator<Item = &Node> {
     std::iter::successors(doc.get_node(id), |node| {
         node.containing_block().and_then(|id| doc.get_node(id))
     })
@@ -695,7 +722,7 @@ fn can_open(doc: &BaseDocument, area: NodeId) -> bool {
 }
 
 /// Whether an element is in a dialog or menu, which goes away again.
-fn is_in_dialog(doc: &BaseDocument, node: &Node) -> bool {
+pub fn is_in_dialog(doc: &BaseDocument, node: &Node) -> bool {
     let is_dialog = |node: &Node| {
         let role = attr(node, "role").unwrap_or_default();
         let is_open = attr(node, "popover").is_some() || tag(node) == "dialog";
@@ -707,7 +734,7 @@ fn is_in_dialog(doc: &BaseDocument, node: &Node) -> bool {
 }
 
 /// Whether areas in an element can scroll by themselves. They cannot where all of it is drawn as a whole first.
-fn can_have_panes(node: &Node) -> bool {
+pub fn can_have_panes(node: &Node) -> bool {
     let Some(style) = node.primary_styles() else {
         return true;
     };

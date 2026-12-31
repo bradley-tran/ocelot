@@ -365,6 +365,13 @@ impl Lifts {
     }
 }
 
+/// The boxes at a place of the window that are drawn there, on the first screen.
+pub fn first_screen<'a>(doc: &'a BaseDocument, lifts: &Lifts) -> impl Iterator<Item = &'a Node> {
+    let seen = find_all(doc).filter(|found| found.is_seen);
+    let seen = seen.filter(|found| lifts.of(found.id).is_none() && !lifts.hides(found.id));
+    seen.filter_map(|found| doc.get_node(found.id))
+}
+
 /// The boxes that something is placed in, starting with its own.
 fn boxes_around(doc: &BaseDocument, id: NodeId) -> impl Iterator<Item = &Node> {
     std::iter::successors(doc.get_node(id), |node| {

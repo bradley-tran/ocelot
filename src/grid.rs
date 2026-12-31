@@ -1,7 +1,7 @@
 //! A page drawn as terminal cells.
 
 mod groups;
-mod holes;
+pub mod holes;
 mod large;
 mod lines;
 
@@ -51,6 +51,9 @@ struct Look {
     behind: Behind,
     /// Set if the terminal can draw this part of a picture better than the cell does.
     sharp: Option<Sharp>,
+    /// How many areas and boxes that stay in sight were there already when this was put in front of what they are in.
+    /// It lies over those.
+    layer: u16,
 }
 
 /// A cell of a picture that is on the list of `prints.rs`.
@@ -89,7 +92,7 @@ impl Sharp {
 
 impl Look {
     /// Hides everything behind a color.
-    fn cover(&mut self, color: [f32; 4]) {
+    fn cover(&mut self, color: [f32; 4], layer: Option<u16>) {
         self.style.bg = blend(color, self.style.bg);
         self.style.underline = false;
         self.style.strike = false;
@@ -99,6 +102,7 @@ impl Look {
         self.piece = None;
         self.behind = Behind::Color;
         self.sharp = None;
+        self.layer = layer.unwrap_or(self.layer);
     }
 
     /// Changes the background. Texts keep their color as long as they can be read.
@@ -536,6 +540,8 @@ pub struct Grid {
     /// How many of the groups do not matter, because something is drawn that is not beside what is in them.
     #[serde(skip)]
     pub outer_groups: usize,
+    /// What gets a place in front of others from now on, see [`Look::layer`]. If this is nothing, all stays as it is.
+    pub layer: Option<u16>,
 }
 
 impl Grid {
@@ -556,6 +562,7 @@ impl Grid {
             piece: None,
             behind: Behind::Color,
             sharp: None,
+            layer: 0,
         };
         Self {
             cols,
@@ -565,6 +572,7 @@ impl Grid {
             groups: Vec::new(),
             lines: Lines::default(),
             outer_groups: 0,
+            layer: Some(0),
         }
     }
 
@@ -615,7 +623,7 @@ impl Grid {
         if color[3] <= 0.5 {
             return self.color(cols, rows, color);
         }
-        let blank = self.blank;
+        let (blank, layer) = (self.blank, self.layer);
         let (cols, rows) = self.inside(cols, rows);
         self.lines.cover(&cols, &rows);
         let [r, g, b, alpha] = color;
@@ -627,7 +635,7 @@ impl Grid {
             let color = if shows_picture { [r, g, b, 1.0] } else { color };
             row.cut(cols.clone());
             row.clear(cols.clone());
-            row.change(cols.clone(), blank, |look| look.cover(color));
+            row.change(cols.clone(), blank, |look| look.cover(color, layer));
             if let Some(before) = before {
                 row.let_through(&before, Sight::even(alpha), blank);
             }
@@ -648,14 +656,15 @@ impl Grid {
         hides: bool,
         color: impl Fn(usize) -> [f32; 4],
     ) {
-        let (blank, row) = (self.blank, self.row_mut(row));
+        let (blank, layer) = (self.blank, self.layer);
+        let row = self.row_mut(row);
         if hides {
             row.cut(cols.clone());
             row.clear(cols.clone());
         }
         row.change_each(cols, blank, |col, look| {
             match hides {
-                true => look.cover(color(col)),
+                true => look.cover(color(col), layer),
                 false => look.tint(color(col)),
             }
             if look.behind == Behind::Color {
@@ -855,7 +864,7 @@ impl Grid {
 
     /// Leaves room for a frame.
     pub fn set_frame(&mut self, cols: Range<usize>, rows: Range<usize>, frame: Id) {
-        let blank = self.blank;
+        let (blank, layer) = (self.blank, self.layer);
         self.lines.cover(&cols, &rows);
         for row in rows {
             let row = self.row_mut(row);
@@ -864,6 +873,7 @@ impl Grid {
             row.change(cols.clone(), blank, |look| {
                 *look = Look {
                     frame: Some(frame),
+                    layer: layer.unwrap_or(look.layer),
                     ..blank
                 };
             });
@@ -883,7 +893,9 @@ impl Grid {
             self.edit(row, |cells| {
                 let cells = cells.iter_mut().take(cols.end).skip(cols.start);
                 for cell in cells.filter(|cell| cell.look.frame == Some(frame)) {
+                    let layer = cell.look.layer;
                     *cell = blank.clone();
+                    cell.look.layer = layer;
                 }
             });
         }
@@ -955,7 +967,7 @@ impl Grid {
                     if let Some(sharp) = &mut look.sharp {
                         sharp.print += shift.print;
                     }
-                    look.frame = Some(frame);
+                    (look.frame, look.layer) = (Some(frame), place.look.layer);
                     *place = Cell { text, look };
                 }
                 // Something can cover a half of a wide letter.
@@ -999,8 +1011,7 @@ impl Grid {
 
     /// Whether cells only refer to this many frames.
     pub fn has_frames(&self, count: usize) -> bool {
-        let frames = self.looks().filter(|look| look.hole().is_none());
-        let mut frames = frames.filter_map(|look| look.frame);
+        let mut frames = self.looks().filter_map(Look::own_frame);
         frames.all(|frame| (frame as usize) < count)
     }
 
@@ -1098,7 +1109,7 @@ impl Grid {
         sharp: Option<Sharp>,
     ) {
         if let Some((col, row)) = self.index(col, row) {
-            let blank = self.blank;
+            let (blank, layer) = (self.blank, self.layer);
             let row = self.row_mut(row);
             row.cut(col..col + 1);
             row.set_text(col, c.encode_utf8(&mut [0; 4]));
@@ -1107,6 +1118,7 @@ impl Grid {
                 look.piece = None;
                 look.behind = behind;
                 look.sharp = sharp;
+                look.layer = layer.unwrap_or(look.layer);
                 if hides {
                     look.action = None;
                     look.image = None;
@@ -1184,7 +1196,7 @@ impl Grid {
             let (col, row) = (col as i64, row as i64);
             self.veil(col..col + count as i64, row..row + 1, [r, g, b, 1.0]);
         }
-        let blank = self.blank;
+        let (blank, layer) = (self.blank, self.layer);
         let mut collisions = self.collisions;
         let row = self.row_mut(row);
         let is_after_all = row.ends_before(col);
@@ -1216,6 +1228,7 @@ impl Grid {
             piece: Some(piece),
             behind: under.behind,
             sharp: None,
+            layer: layer.unwrap_or(under.layer),
         };
         if is_after_all {
             row.add_run(cols, blank, look);

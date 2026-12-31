@@ -8,13 +8,13 @@ use crate::viewer::live_tests::{Session, screen};
 use crate::viewer::tests::{press, press_key, rows, scroll};
 
 /// Shows a page on a screen that has nine rows for it.
-fn show(html: &str) -> Viewer {
+pub fn show(html: &str) -> Viewer {
     let mut viewer = Viewer::new(80, 10, Loader::forgetful());
     add(&mut viewer, "https://a.test/", html);
     viewer
 }
 
-fn add(viewer: &mut Viewer, url: &str, html: &str) {
+pub fn add(viewer: &mut Viewer, url: &str, html: &str) {
     viewer.has_panes = true;
     let url = Url::parse(url).unwrap();
     viewer.load(Request::get(url.clone()), Target::New, Reuse::Allowed);
@@ -23,7 +23,7 @@ fn add(viewer: &mut Viewer, url: &str, html: &str) {
     viewer.loaded(Ok(Visit::Page(Box::new(page))));
 }
 
-fn lines(name: &str, count: usize) -> String {
+pub fn lines(name: &str, count: usize) -> String {
     let lines = (1..=count).map(|line| format!("<p id={name}{line}>{name} {line}</p>"));
     lines.collect()
 }
@@ -47,7 +47,7 @@ fn app() -> String {
     )
 }
 
-fn mouse(viewer: &mut Viewer, kind: MouseEventKind, (col, row): (u16, u16)) {
+pub fn mouse(viewer: &mut Viewer, kind: MouseEventKind, (col, row): (u16, u16)) {
     let event = MouseEvent {
         kind,
         column: col,
@@ -57,12 +57,12 @@ fn mouse(viewer: &mut Viewer, kind: MouseEventKind, (col, row): (u16, u16)) {
     viewer.event(Event::Mouse(event));
 }
 
-fn click(viewer: &mut Viewer, place: (u16, u16)) {
+pub fn click(viewer: &mut Viewer, place: (u16, u16)) {
     mouse(viewer, MouseEventKind::Down(MouseButton::Left), place);
     mouse(viewer, MouseEventKind::Up(MouseButton::Left), place);
 }
 
-fn areas(viewer: &Viewer) -> Vec<usize> {
+pub fn areas(viewer: &Viewer) -> Vec<usize> {
     let page = viewer.page().unwrap();
     let page = page.borrow();
     page.painting.panes.iter().map(|pane| pane.scroll).collect()
@@ -357,7 +357,7 @@ fn dark_pages_stay_dark_while_areas_scroll() {
 }
 
 /// A page with scripts that has areas.
-fn live(html: &'static str) -> Session {
+pub fn live(html: &'static str) -> Session {
     let page: &'static [(&str, &str)] = Box::leak(Box::new([("/", html)]));
     let server = serve_pages(page);
     let mut session = Session::empty();

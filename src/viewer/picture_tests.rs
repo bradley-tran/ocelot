@@ -553,6 +553,26 @@ fn pictures_in_areas_stay_sharp_while_these_scroll() {
     assert_eq!(show.session.viewer.gallery.arrived(), 1);
 }
 
+/// The part of a picture that is behind a header is still there, so the terminal does not need it again.
+#[test]
+fn headers_can_be_in_front_of_pictures() {
+    let source = picture(80, 20 * 16);
+    let body = "<header style='position: sticky; top: 0; background: white'>Head</header>\
+        <img src=/picture><div style='height: 640px'></div>";
+    let mut show = Show::new();
+    show.session.viewer.has_panes = true;
+    show.go(&serve_page(body, &source));
+    show.see();
+    for step in 1..12 {
+        show.session.press(if step % 3 == 0 { "k" } else { "jj" });
+        let top = show.session.viewer.top() as i64;
+        let screen = show.see();
+        assert_eq!(is_nothing(&screen, 0, 0), step % 3 == 0, "{step}");
+        assert_shows(&screen, &source, (0, (1 - top) * 16), 1..5);
+    }
+    assert_eq!(show.session.viewer.gallery.arrived(), 1);
+}
+
 #[test]
 fn texts_and_menus_can_cover_pictures() {
     let source = picture(160, 96);

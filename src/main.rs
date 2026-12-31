@@ -44,6 +44,7 @@ mod panes;
 mod peers;
 mod picker;
 mod picture;
+mod pins;
 mod player;
 mod policy;
 mod ports;

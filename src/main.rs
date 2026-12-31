@@ -126,6 +126,7 @@ Keys:
   r R                Load the page again, or load everything again without reusing any files
   s                  Turn scripts on or off for this site, and load the page again
   t                  Allow or block ads and trackers on this site, and load the page again
+  w                  Show this site in light or dark colors, and load the page again
   m                  Save the page as a bookmark, or remove its bookmark
   M                  Show the bookmarks: type to search, Enter to open, Delete to remove
   D                  Forget which pages you have been to
@@ -275,6 +276,7 @@ fn printed(args: &Args) -> Manner {
         // Without colors, they would only be odd characters around the text.
         has_backdrops: args.color,
         is_dark: false,
+        darkens: false,
     }
 }
 

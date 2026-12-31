@@ -1024,3 +1024,29 @@ fn text_shows_up_while_it_arrives() {
     page.borrow_mut().as_live().unwrap().crash();
     assert_eq!(server.told(), "gone");
 }
+
+#[test]
+fn a_site_can_stay_light_in_the_dark() {
+    let (server, _) = serve_with(|_| {
+        "200 OK\r\nContent-Type: text/html\r\n\r\n<!doctype html><p>text</p>\
+         <script>document.write(matchMedia('(prefers-color-scheme: dark)').matches)</script>"
+    });
+    let mut session = Session::open(&server);
+    session.press("w");
+    let message = session.viewer.message.clone().unwrap();
+    assert!(message.starts_with("Pages are light"), "{message}");
+    session.viewer.is_dark = true;
+    let ground = |session: &Session| {
+        let page = session.viewer.page().unwrap();
+        page.borrow().painting.grid.background(0, 0)
+    };
+    session.viewer.open(server.clone());
+    session.until_shown("true");
+    assert_eq!(ground(&session), [30; 3]);
+    session.press("w");
+    session.until_shown("false");
+    assert_eq!(ground(&session), [255; 3]);
+    session.press("w");
+    session.until_shown("true");
+    assert_eq!(ground(&session), [30; 3]);
+}

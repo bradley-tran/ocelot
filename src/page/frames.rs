@@ -320,6 +320,13 @@ impl Later {
 }
 
 impl Frames {
+    /// Whether the page gets dark colors if it has none. Nobody knows this before it is in its place.
+    pub(super) fn darkens(&self) -> bool {
+        self.world
+            .as_ref()
+            .is_some_and(|world| world.manner.darkens)
+    }
+
     fn at(&self, node: NodeId) -> Option<&Frame> {
         self.list.iter().find(|frame| frame.opening.node == node)
     }
@@ -570,6 +577,7 @@ impl Order {
                 runs_scripts: page.is_live(),
                 ..world
             });
+            page.darken();
             return Ok(Visit::Page(page));
         }
         Err("The pages keep sending each other on".into())
@@ -632,6 +640,7 @@ impl Loader {
             gate: self.gate.clone(),
             scripts: Arc::new(self.scripts.stranger()),
             session: Arc::default(),
+            light_sites: self.light_sites.clone(),
         }
     }
 
@@ -726,6 +735,7 @@ impl Page {
     pub(super) fn settle_in(&mut self, mut world: World) {
         world.runs_scripts = self.is_live();
         self.frames.world = Some(world);
+        self.darken();
         self.place_frames();
     }
 
@@ -996,6 +1006,16 @@ impl Page {
             live.tell(ToPage::Frames(list.collect()));
             self.frames.told = rows;
             self.is_settled = false;
+        }
+        if self.is_darkened == Some(true) {
+            let notices = self
+                .frames
+                .list
+                .iter_mut()
+                .filter_map(|it| it.notice.as_mut());
+            for notice in notices.filter(|notice| notice.grid.lightness() > 0.5) {
+                notice.grid.darken();
+            }
         }
         let nodes: Vec<_> = self.painting.openings.iter().map(|it| it.node).collect();
         let shown = nodes.into_iter().enumerate().filter_map(|(index, node)| {

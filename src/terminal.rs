@@ -61,8 +61,8 @@ fn answers(questions: &[u8]) -> Vec<u8> {
     use std::io::Write;
     use std::time::{Duration, Instant};
 
-    /// Terminals answer at once, unless they are at the other end of a slow connection.
-    const PATIENCE: Duration = Duration::from_millis(200);
+    /// Almost all terminals answer the last question, but those that have only just started take a while.
+    const PATIENCE: Duration = Duration::from_secs(1);
     let mut out = std::io::stdout().lock();
     let mut found = Vec::new();
     if out.write_all(questions).and_then(|()| out.flush()).is_err() {

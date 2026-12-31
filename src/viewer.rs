@@ -596,6 +596,7 @@ fn read_events() -> UnboundedReceiver<Event> {
 enum Switch {
     Scripts,
     Trackers,
+    Light,
 }
 
 impl Viewer {
@@ -772,6 +773,10 @@ impl Viewer {
             KeyCode::Char('R') => self.reload(Reuse::Renewed),
             KeyCode::Char('s') if !control => self.toggle(Switch::Scripts),
             KeyCode::Char('t') if !control => self.toggle(Switch::Trackers),
+            KeyCode::Char('w') if !control && self.is_dark => self.toggle(Switch::Light),
+            KeyCode::Char('w') if !control => {
+                self.message = Some("Pages are light everywhere. Settings can change that".into());
+            }
             KeyCode::Char('o') => self.ask_address(Prompt::default(), false),
             KeyCode::Char('T') => self.ask_address(Prompt::default(), true),
             KeyCode::Char('J') => self.step_tab(false),
@@ -1712,6 +1717,7 @@ impl Viewer {
             has_pictures: true,
             has_backdrops: true,
             is_dark: self.is_dark,
+            darkens: self.is_dark,
         }
     }
 
@@ -1768,6 +1774,7 @@ impl Viewer {
             let mut sites = lock(match switch {
                 Switch::Scripts => &self.loader.scripts.sites,
                 Switch::Trackers => self.loader.tracker_sites(),
+                Switch::Light => &self.loader.light_sites,
             });
             let is_on = !sites.contains(&url);
             sites.set(&url, is_on).map(|()| is_on)
@@ -1782,6 +1789,8 @@ impl Viewer {
                 (Switch::Scripts, false) => "Scripts are off",
                 (Switch::Trackers, true) => "Ads and trackers are allowed",
                 (Switch::Trackers, false) => "Ads and trackers are blocked",
+                (Switch::Light, true) => "Pages are light",
+                (Switch::Light, false) => "Pages are dark",
             };
             self.message = Some(format!(
                 "{what} for {} from the next page on. This one answers a form",
@@ -1797,6 +1806,8 @@ impl Viewer {
                 (Switch::Scripts, false) => "Loading without scripts:",
                 (Switch::Trackers, true) => "Loading with ads and trackers:",
                 (Switch::Trackers, false) => "Loading without ads and trackers:",
+                (Switch::Light, true) => "Loading in light colors:",
+                (Switch::Light, false) => "Loading in dark colors:",
             };
         }
     }

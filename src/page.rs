@@ -535,6 +535,8 @@ pub struct Page {
     asked_at: Option<Instant>,
     /// The row of the article that has to be at the top of the screen when it comes.
     starts_at: Option<usize>,
+    /// Whether it has got dark colors, as far as that is decided.
+    is_darkened: Option<bool>,
     frames: Frames,
 }
 
@@ -800,6 +802,7 @@ impl Page {
             extent: Extent::Whole,
             asked_at: None,
             starts_at: None,
+            is_darkened: None,
             frames: Frames::default(),
         })
     }
@@ -826,6 +829,7 @@ impl Page {
             extent: Extent::Whole,
             asked_at: None,
             starts_at: None,
+            is_darkened: None,
             frames: Frames::default(),
         }
     }
@@ -1152,8 +1156,27 @@ impl Page {
 
     fn set_painting(&mut self, painting: Painting) {
         self.painting = painting;
+        self.darken();
         self.drawings += 1;
         self.place_frames();
+    }
+
+    /// Gives the page dark colors if it should have some and is light. What is in its frames comes later.
+    fn darken(&mut self) {
+        if !self.frames.darkens() {
+            return;
+        }
+        // A page that is almost as dark as light should not change all the time.
+        let least = match self.is_darkened {
+            None => 0.5,
+            Some(true) => 0.35,
+            Some(false) => 0.65,
+        };
+        let is_light = self.painting.grid.lightness() >= least;
+        self.is_darkened = Some(is_light);
+        if is_light {
+            self.painting.grid.darken();
+        }
     }
 
     /// Draws the page again without changing its layout, to show what the user has entered.
@@ -1471,6 +1494,8 @@ pub struct Loader {
     pub scripts: Arc<Scripts>,
     /// What the pages of the tab have stored.
     session: Arc<Memory>,
+    /// Where the user does not want dark colors.
+    pub light_sites: Arc<Mutex<Sites>>,
 }
 
 /// Which pages may run scripts.
@@ -1499,6 +1524,8 @@ pub struct Manner {
     pub has_backdrops: bool,
     /// Whether the user prefers dark pages.
     pub is_dark: bool,
+    /// Whether to give dark colors to those that have none.
+    pub darkens: bool,
 }
 
 impl Manner {
@@ -1641,7 +1668,9 @@ impl Loader {
         let storage = file("storage").map_or_else(Storage::default, Storage::open);
         let databases = file("databases").map_or_else(Databases::default, Databases::open);
         let sites = Sites::open(file("script-sites"));
-        Ok(Self::new(gate, storage, databases, sites))
+        let mut loader = Self::new(gate, storage, databases, sites);
+        loader.light_sites = Arc::new(Mutex::new(Sites::open(file("light-sites"))));
+        Ok(loader)
     }
 
     fn new(gate: Gate, storage: Storage, databases: Databases, sites: Sites) -> Self {
@@ -1650,6 +1679,7 @@ impl Loader {
             scripts: Arc::new(Scripts::new(gate.clone(), storage, databases, sites)),
             gate,
             session: Arc::default(),
+            light_sites: Arc::new(Mutex::new(Sites::open(None))),
         }
     }
 
@@ -1786,6 +1816,10 @@ impl Loader {
                 Allow::None => false,
                 Allow::All => true,
             };
+            let mut manner = manner;
+            if lock(&self.light_sites).contains(&html.asker.page) {
+                (manner.is_dark, manner.darkens) = (false, false);
+            }
             let ties = html.ties;
             let world = World::new(self.clone(), html.asker.clone(), manner, None);
             let ground = Ground::white(manner.cols, manner.has_backdrops);

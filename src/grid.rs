@@ -7,10 +7,12 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::ops::Range;
 
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::cell_font::{char_width, is_layout_control, is_private_use};
-use crate::colors::{Behind, is_readable};
+use crate::colors::{Behind, darkened, darkened_text, is_dark, is_readable};
+use crate::picture::blocks_of;
 use crate::screen::width;
 use groups::{Group, Sight, shines_through};
 use lines::{Lines, is_line};
@@ -40,8 +42,7 @@ struct Look {
     frame: Option<Id>,
     /// Nothing if the cell has no text, or only had it before something covered it.
     piece: Option<Piece>,
-    /// Only counts while the page is drawn.
-    #[serde(skip)]
+    /// Counts while the page is drawn, and when it is [made dark](Grid::darken) afterwards.
     behind: Behind,
 }
 
@@ -1035,6 +1036,69 @@ impl Grid {
         }
         write(end..self.cols, &self.blank);
         out.push_str("\x1b[0m");
+    }
+
+    /// How much of the text is on a light background, from 0 to 1. Without a text, it is about the page itself.
+    pub fn lightness(&self) -> f32 {
+        /// What comes after these rows looks alike.
+        const ROWS: usize = 1000;
+        let (mut light, mut all) = (0_usize, 0_usize);
+        for row in self.rows.iter().take(ROWS) {
+            for (cols, look) in row.runs(0..self.cols) {
+                if look.piece.is_none() || look.behind.makes_room() {
+                    continue;
+                }
+                let texts = cols.filter(|col| row.is_text(*col)).count();
+                all += texts;
+                light += if is_dark(look.style.bg) { 0 } else { texts };
+            }
+        }
+        match all {
+            0 => f32::from(u8::from(!is_dark(self.blank.style.bg))),
+            _ => light as f32 / all as f32,
+        }
+    }
+
+    /// Gives a light page dark colors. Pictures stay as they are, and so does the text on them.
+    pub fn darken(&mut self) {
+        // Most pages only have a few colors.
+        let mut known = FxHashMap::default();
+        let mut darken = |style: &mut Style, are_blocks: bool| {
+            let new = known
+                .entry((style.fg, style.bg, are_blocks))
+                .or_insert_with(|| match are_blocks {
+                    true => (darkened(style.fg), darkened(style.bg)),
+                    false => darkened_text(style.fg, style.bg),
+                });
+            (style.fg, style.bg) = *new;
+        };
+        darken(&mut self.blank.style, false);
+        for row in &mut self.rows {
+            let runs = std::mem::take(&mut row.runs);
+            let mut start = 0;
+            for Run { end, look } in runs {
+                let cols = std::mem::replace(&mut start, end as usize)..end as usize;
+                if look.behind.makes_room() {
+                    row.add_run(cols, self.blank, look);
+                    continue;
+                }
+                // Round corners consist of blocks. Both of their colors are backgrounds.
+                let is_block = |col: usize| {
+                    let letter = row.letter(col);
+                    look.piece.is_none()
+                        && letter != ' '
+                        && blocks_of(letter, [[0; 3]; 2]).is_some()
+                };
+                let blocks: Vec<_> = cols.clone().map(is_block).collect();
+                let mut from = cols.start;
+                for part in blocks.chunk_by(|a, b| a == b) {
+                    let mut look = look;
+                    darken(&mut look.style, part[0]);
+                    row.add_run(from..from + part.len(), self.blank, look);
+                    from += part.len();
+                }
+            }
+        }
     }
 
     /// What can be picked at a place.

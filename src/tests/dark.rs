@@ -128,3 +128,84 @@ fn frames_have_colors_of_their_own() {
     assert_eq!(show(meta, ""), LIGHT);
     assert_eq!(show("", meta), DARK);
 }
+
+fn darkened(cols: usize) -> page::Manner {
+    page::Manner {
+        darkens: true,
+        ..dark(cols)
+    }
+}
+
+#[test]
+fn pages_without_dark_colors_get_some() {
+    let page = |html: &str| load_as(html, darkened(40)).painting.grid;
+    let color_of = |html: &str| color(&page(html), "word");
+    assert_eq!(color_of("word"), DARK);
+    assert_eq!(
+        color_of("<body style='background: #fff; color: #000'>word"),
+        DARK
+    );
+    // What fits already stays, and so do dark pages.
+    for html in [
+        "<p>light</p><p style='background: #123; color: #eee'>word",
+        "<body style='background: #123; color: #eee'>word",
+        "<body style='background: #123; color: #eee'>word word<p style='background: #fff; color: #000'>a",
+    ] {
+        assert_eq!(color_of(html), "eeeeee on 112233", "{html}");
+    }
+    let meta = "<meta name=color-scheme content='light dark'>";
+    assert_eq!(color_of(&format!("{meta}word")), DARK);
+    // The rest of the window is dark as well.
+    assert_eq!(page("word").background(39, 0), [30; 3]);
+}
+
+#[test]
+fn pictures_keep_their_colors_in_the_dark() {
+    let html = format!(
+        "<p>text</p><img src=\"{}\"><div style='background: url(\"{0}\"); width: 80px'>word</div>",
+        red_and_blue().replace('\'', "%27")
+    );
+    let [light, dark] =
+        [manner(12), darkened(12)].map(|manner| load_as(&html, manner).painting.grid);
+    assert_eq!(color(&dark, "text"), DARK);
+    let red: Vec<_> = (0..light.height() as i64)
+        .filter(|row| light.background(0, *row) == [255, 0, 0])
+        .collect();
+    assert!(!red.is_empty());
+    for row in red {
+        assert_eq!(dark.background(0, row), [255, 0, 0]);
+    }
+    assert_eq!(color(&dark, "word"), color(&light, "word"));
+}
+
+#[test]
+fn pages_in_frames_become_dark_like_others() {
+    let (server, _) = serve_with(|request| {
+        let body = match request.split(' ').nth(1).unwrap_or_default() {
+            "/" => {
+                "around<iframe src=/light></iframe><iframe src=/dark></iframe><iframe src=/none></iframe>"
+            }
+            "/light" => "light",
+            "/dark" => "<body style='background: #123; color: #eee'>dark",
+            _ => return "500 Error\r\nX-Frame-Options: DENY\r\n\r\n".into(),
+        };
+        format!("200 OK\r\nContent-Type: text/html\r\n\r\n<!doctype html>{body}")
+    });
+    let runtime = Runtime::new().unwrap();
+    let page = runtime.block_on(async {
+        let load = page::Loader::forgetful().load(Request::get(server), darkened(40));
+        let mut page = load.await.unwrap();
+        assert!(crate::finish(&mut page).await.unwrap().is_none());
+        page
+    });
+    let grid = &page.painting.grid;
+    assert_eq!(color(grid, "around"), DARK);
+    assert_eq!(color(grid, "light"), DARK);
+    assert_eq!(color(grid, "dark"), "eeeeee on 112233");
+    // The link in the place of a frame that cannot be shown.
+    assert!(
+        color(grid, "127.0.0.1").ends_with("on 1e1e1e"),
+        "{}",
+        grid.to_text()
+    );
+}

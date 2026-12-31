@@ -131,6 +131,91 @@ fn move_away(color: Rgb, from: Rgb, least: f32) -> Rgb {
 }
 
 /// How different two colors are for the eye, from 1 to 21.
+/// Backgrounds that are lighter than this are for dark texts, from 0 to 1.
+const LIGHT: f32 = 0.72;
+/// What black and white become when a page is made dark. Pure ones would be too strong for longer texts.
+const DARKEST: f32 = 0.235;
+const LIGHTEST: f32 = 0.93;
+/// The least contrast of a small text according to the rules for accessible pages.
+const LEAST_FOR_TEXTS: f32 = 4.5;
+
+/// The color of a background on a page that is made dark. What is dark already stays, and so does what has
+/// a strong color, like most buttons. All of these have a text that fits.
+pub fn darkened(under: Rgb) -> Rgb {
+    let [lightness, ..] = to_lab(under);
+    if lightness > LIGHT {
+        turned(under)
+    } else {
+        under
+    }
+}
+
+/// The same for a text, or a line, and what is behind it. The text can be read as well as before.
+pub fn darkened_text(text: Rgb, under: Rgb) -> (Rgb, Rgb) {
+    let new = darkened(under);
+    if new == under {
+        return (text, under);
+    }
+    let least = contrast(text, under).min(LEAST_FOR_TEXTS);
+    (move_away(turned(text), new, least), new)
+}
+
+/// Makes a dark color light and the other way around. It stays the same kind of color, such as blue.
+fn turned(color: Rgb) -> Rgb {
+    let [lightness, a, b] = to_lab(color);
+    let lightness = LIGHTEST - (LIGHTEST - DARKEST) * lightness;
+    // Not every light blue is as strong as a dark one can be.
+    let mut strengths = (0..=STEPS).map(|step| 1.0 - f32::from(step) / f32::from(STEPS));
+    let found = strengths.find_map(|share| from_lab([lightness, a * share, b * share]));
+    found.unwrap_or(color)
+}
+
+/// A color as Oklab has it: how light it is, from 0 to 1, and how far it is from gray in two directions. Unlike
+/// in other systems, colors that are equally light there also look like that.
+fn to_lab(color: Rgb) -> [f32; 3] {
+    let [r, g, b] = color.map(|value| {
+        let value = f32::from(value) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
+/// Nothing if no screen can show such a color.
+fn from_lab([lightness, a, b]: [f32; 3]) -> Option<Rgb> {
+    const TOLERANCE: f32 = 0.002;
+    let l = (lightness + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
+    let m = (lightness - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
+    let s = (lightness - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
+    let color = [
+        4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s,
+        -1.268_438 * l + 2.609_757_4 * m - 0.341_319_4 * s,
+        -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s,
+    ];
+    let can_be = |value: &f32| (-TOLERANCE..=1.0 + TOLERANCE).contains(value);
+    color.iter().all(can_be).then(|| {
+        color.map(|value| {
+            let value = value.clamp(0.0, 1.0);
+            let value = if value <= 0.003_130_8 {
+                value * 12.92
+            } else {
+                1.055 * value.powf(1.0 / 2.4) - 0.055
+            };
+            (value * 255.0).round() as u8
+        })
+    })
+}
+
 fn contrast(a: Rgb, b: Rgb) -> f32 {
     let (a, b) = (brightness(a), brightness(b));
     (a / b).max(b / a)
@@ -146,6 +231,42 @@ mod tests {
     use super::*;
 
     const GRAY: Rgb = [128; 3];
+
+    #[test]
+    fn light_colors_become_dark_ones() {
+        assert_eq!(darkened_text(BLACK, WHITE), ([232; 3], [30; 3]));
+        let ([r, g, b], under) = darkened_text([0, 0, 238], WHITE);
+        assert!(b > r.max(g) + 60, "{r} {g} {b}");
+        assert_eq!(under, [30; 3]);
+        // Gray areas can still be told apart from white ones.
+        let grays = [255, 245, 230, 215].map(|gray| darkened([gray; 3])[0]);
+        assert!(grays.is_sorted() && grays[0] + 4 < grays[1], "{grays:?}");
+        // These have a text that fits already.
+        for under in [BLACK, [34; 3], [26, 115, 232], [200, 30, 30]] {
+            assert_eq!(darkened_text(WHITE, under), (WHITE, under));
+        }
+        // Colors stay what they are, and texts are as easy to read as before.
+        let parts = [0, 60, 120, 180, 240, 255];
+        let colors = parts
+            .iter()
+            .flat_map(|r| parts.iter().map(move |g| [*r, *g]));
+        let colors = colors.flat_map(|[r, g]| parts.iter().map(move |b| [r, g, *b]));
+        for color in colors {
+            let near = from_lab(to_lab(color)).unwrap();
+            assert!(
+                near.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 1),
+                "{color:?}"
+            );
+            for under in [WHITE, [240, 240, 220], YELLOW, [200; 3]] {
+                let (text, new) = darkened_text(color, under);
+                let least = contrast(color, under).min(LEAST_FOR_TEXTS);
+                assert!(
+                    contrast(text, new) >= least - 0.01,
+                    "{color:?} on {under:?}"
+                );
+            }
+        }
+    }
     const YELLOW: Rgb = [250, 220, 0];
 
     #[test]

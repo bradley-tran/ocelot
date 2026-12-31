@@ -42,6 +42,7 @@ cargo run -- news.ycombinator.com
 | `R` | Load the page and all of its files again, without reusing any |
 | `s` | Turn scripts on or off for this site, and load the page again |
 | `t` | Allow or block ads and trackers on this site, and load the page again |
+| `w` | Show this site in light or in [dark colors](#dark-pages), and load the page again |
 | `m` | Save the page as a bookmark, or remove its bookmark |
 | `M` | Show the bookmarks |
 | `D` | Forget which pages you have been to |
@@ -230,6 +231,13 @@ Another search engine is used at once. The rest changes the next time you start 
 
 If your terminal has a dark background, Ocelot tells pages that you prefer dark ones. Many have a dark design for
 that. To decide this yourself, write `colors = dark` or `colors = light` into the [settings](#settings).
+
+Ocelot gives all other pages dark colors itself. Light backgrounds become dark, and the texts on them light. What is
+dark already or has a strong color stays as it is, and so do pictures. A logo that one can see through keeps a light
+area behind it, because a black one would disappear.
+
+If a site looks wrong like that, press `w`. Ocelot remembers this for the whole site, and tells it that you prefer light
+pages.
 
 ### Formulas
 
@@ -430,6 +438,7 @@ you can read them, and you can delete them at any time while Ocelot is not runni
 | `cookies.json` | Logins and other cookies |
 | `history` | The pages that you have been to, one per line: when you were there last in seconds since 1970, how often, the address and the title |
 | `databases/` | The databases of each site (IndexedDB), up to 100 MB per site, and a `secret` that locks up the keys in them |
+| `light-sites` | The sites that are light although others are dark, one per line |
 | `script-sites` | The sites where scripts are on, one per line |
 | `tracker-sites` | The sites where ads and trackers are allowed, one per line |
 | `storage/` | What the scripts of each site have stored |

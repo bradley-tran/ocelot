@@ -405,12 +405,13 @@ fn pictures_in_frames_are_sharp() {
     let body = "<p>Out<img src=/picture><iframe width=320 height=128 srcdoc=\"<style>* { margin: 0 }</style>\
         <p>In<p><img src=/picture>\"></iframe>";
     let mut show = Show::of(body, &source);
+    // The frame becomes as high as what is in it, so the page ends with the picture.
     show.session.until("the frame", |viewer| {
         let page = viewer.page().unwrap();
         let page = page.borrow();
-        page.painting.prints.len() == 2
+        page.painting.prints.len() == 2 && page.painting.grid.height() == 14
     });
-    for top in [0, 4] {
+    for top in [0, 3] {
         let screen = show.see();
         assert_shows(&screen, &source, (0, (1 - top) * 16), 0..7 - top);
         assert_shows(&screen, &source, (0, (8 - top) * 16), 8 - top..11);

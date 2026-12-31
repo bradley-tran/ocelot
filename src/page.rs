@@ -55,7 +55,7 @@ use crate::live::{self, Live, Scripts};
 use crate::logins::{Demand, Logins};
 use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time};
 use crate::overlays::{Lifts, Overlays};
-use crate::paint::{self, Field, Ground, Painting, Start};
+use crate::paint::{self, Field, Ground, Painting};
 use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
@@ -531,6 +531,8 @@ pub struct Page {
     source: Source,
     /// Whether there is something to see. A page with scripts has to send it first.
     has_view: bool,
+    /// How far the area should scroll that the page is about, once that is possible.
+    main_start: usize,
     /// Whether the page has stopped changing.
     is_settled: bool,
     /// Whether the user wants to see only its article, and what they see.
@@ -784,10 +786,10 @@ impl Sheet {
             overlays.leave(top);
         }
         let lifts = overlays.find(doc, top, None);
-        self.unfolded = Unfolded::new(doc, frames, lifts);
+        self.unfolded = Unfolded::with_panes(doc, frames, lifts, self.ground.has_panes);
         let back = overlays.put(doc, &mut self.unfolded);
         let painting = self.draw();
-        self.overlays.remember(&self.doc, &painting.rows);
+        self.overlays.remember(&self.doc, painting.own_rows());
         let back = back.map(|back| (back / CELL_H).round() as usize);
         (painting, back)
     }
@@ -834,15 +836,36 @@ impl Page {
     pub fn with_titles(
         url: Url,
         html: String,
+        size: (usize, usize),
+        are_large: bool,
+    ) -> Result<Self, String> {
+        Self::drawn_on(url, html, size, are_large, Ground::white(size.0, true))
+    }
+
+    /// The same with areas that scroll by themselves.
+    #[cfg(test)]
+    pub fn with_areas(url: Url, html: String, cols: usize, rows: usize) -> Result<Self, String> {
+        let ground = Ground {
+            has_panes: true,
+            ..Ground::white(cols, true)
+        };
+        Self::drawn_on(url, html, (cols, rows), false, ground)
+    }
+
+    #[cfg(test)]
+    fn drawn_on(
+        url: Url,
+        html: String,
         (cols, rows): (usize, usize),
         are_large: bool,
+        ground: Ground,
     ) -> Result<Self, String> {
         let base = Some(url.to_string());
         let part = url.fragment().map(str::to_owned);
         let make = move || {
             let pane = Pane::new(viewport(cols, rows), None, are_large);
             let doc = parse_still(&html.into(), pane, base, None, "");
-            let mut sheet = Sheet::new(doc, Ground::white(cols, true), Arc::default(), true);
+            let mut sheet = Sheet::new(doc, ground, Arc::default(), true);
             sheet.aim(part.as_deref());
             sheet.doc.resolve_at_time_origin();
             sheet
@@ -854,7 +877,8 @@ impl Page {
     /// A page that does not run scripts.
     async fn still_on(workshop: Workshop<Sheet>, url: Url, rows: usize) -> Result<Self, String> {
         let open = |sheet: &mut Sheet| (sheet.open(), sheet.counts.clone());
-        let (opened, counts) = workshop.ask(open).await?;
+        let (mut opened, counts) = workshop.ask(open).await?;
+        opened.painting.arrange();
         let part = url.fragment().map(str::to_owned);
         Ok(Self {
             id: next_id(),
@@ -886,6 +910,7 @@ impl Page {
                 films: Vec::new(),
             })),
             has_view: true,
+            main_start: 0,
             is_settled: true,
             wants_article: false,
             extent: Extent::Whole,
@@ -914,6 +939,7 @@ impl Page {
             ties: Ties::Any,
             source: Source::Live(Box::new(live)),
             has_view: false,
+            main_start: 0,
             is_settled: false,
             wants_article: false,
             extent: Extent::Whole,
@@ -965,7 +991,7 @@ impl Page {
     pub fn needs_scripts(&self) -> bool {
         /// A page with fewer letters than this has nothing to read.
         const LITTLE: usize = 250;
-        let letters = self.painting.grid.text_cells();
+        let letters = self.painting.whole().text_cells();
         let letters = letters.flat_map(|shown| shown.text().collect::<Vec<_>>());
         let letters = letters.filter(|c| c.is_alphanumeric());
         self.still().is_some_and(|still| still.has_scripts) && letters.take(LITTLE).count() < LITTLE
@@ -1013,15 +1039,22 @@ impl Page {
 
     /// Shows what a page with scripts looks like now. Takes the row at the top of the screen, and
     /// gives the row that should be there afterwards.
-    pub fn show(&mut self, view: View, top: usize) -> usize {
+    pub fn show(&mut self, mut view: View, top: usize) -> usize {
         // At its start, a page stays there even if something is added above.
         let is_start = view.extent.is_article() && self.starts_at.take() == Some(top);
+        let has_other_rows = view.extent.is_article() != self.shows_article();
+        let (panes, scrolls) = (&view.painting.panes, view.scrolls);
+        let live = self.as_live();
+        let knows_all = live.is_none_or(|live| live.note_panes(panes, scrolls));
+        // What the user has done since counts more than what scripts have done.
+        let is_kept = |pane: &crate::panes::Pane| !pane.is_moved || !knows_all;
+        view.painting.scroll_like(&self.painting, is_kept);
+        let has_started = top == 0 && self.painting.main_scroll() == 0;
         let row = view.scroll.unwrap_or_else(|| match top {
             _ if is_start => top,
-            0 => 0,
-            _ => self.follow_row(top, &view.painting, view.extent),
+            0 if has_started || !has_other_rows => 0,
+            _ => (self.painting).follow(top, &mut view.painting, has_other_rows),
         });
-        let has_other_rows = view.extent.is_article() != self.shows_article();
         self.title = view.title;
         self.extent = view.extent;
         self.asked_at.get_or_insert_with(Instant::now);
@@ -1191,7 +1224,7 @@ impl Page {
             let Redraw {
                 fit, round, drawn, ..
             } = still.redraw.take()?;
-            let drawn = match drawn? {
+            let mut drawn = match drawn? {
                 Ok(drawn) => drawn,
                 Err(message) => {
                     // There is no use in trying again until something else arrives.
@@ -1204,10 +1237,12 @@ impl Page {
                 picture.rows = fit.rows;
             }
             let is_start = drawn.extent.is_article() && self.starts_at.take() == Some(top);
+            drawn.painting.scroll_like(&self.painting, |_| true);
             if let Some(back) = drawn.back {
                 top = back;
             } else if !is_start {
-                top = self.follow_row(top, &drawn.painting, drawn.extent);
+                let has_other_rows = drawn.extent.is_article() != self.extent.is_article();
+                top = (self.painting).follow(top, &mut drawn.painting, has_other_rows);
             }
             self.extent = drawn.extent;
             self.set_painting(drawn.painting);
@@ -1223,18 +1258,21 @@ impl Page {
     }
 
     /// Whether the page is laid out for this terminal size and shows what the user wants to see, or will be
-    /// soon. Only pictures depend on the height.
+    /// soon. Only pictures and areas that scroll by themselves depend on the height.
     pub fn fits(&self, cols: usize, rows: usize) -> bool {
         let picture = self.picture.as_ref();
         if let Some(redraw) = self.still().and_then(|still| still.redraw.as_ref()) {
-            let has_rows = picture.is_none() || redraw.fit.rows == rows;
+            let has_areas = !self.painting.panes.is_empty();
+            let has_rows = (picture.is_none() && !has_areas) || redraw.fit.rows == rows;
             return redraw.fit.cols == cols
                 && has_rows
                 && redraw.fit.is_article == self.wants_article;
         }
         let is_right = self.is_live() || self.wants_article == self.shows_article();
         let is_right = is_right && !self.has_new_states();
-        let has_rows = picture.is_none_or(|picture| picture.rows == rows);
+        let height = self.still().map(|still| still.height);
+        let has_rows = picture.is_none_or(|picture| picture.rows == rows)
+            && (self.painting.panes.is_empty() || height.is_none_or(|height| height == rows));
         self.painting.grid.cols == cols && has_rows && is_right
     }
 
@@ -1247,15 +1285,40 @@ impl Page {
     fn set_painting(&mut self, painting: Painting) {
         self.painting = painting;
         self.darken();
+        self.start_in_main(self.main_start);
         self.drawings += 1;
         self.place_frames();
     }
 
-    /// Gives the page dark colors if it should have some and is light. What is in its frames comes later.
-    fn darken(&mut self) {
-        if !self.frames.darkens() {
-            return;
+    /// Scrolls the area that the page is about to where it was when the page was here the last time. If scripts still
+    /// have to fill it, this happens later.
+    pub fn start_in_main(&mut self, row: usize) {
+        self.main_start = row;
+        if row > 0
+            && let Some(main) = self.painting.main_pane()
+        {
+            let is_there = self.painting.panes[main].last() >= row;
+            let has_started = self.painting.panes[main].scroll > 0;
+            if is_there && !has_started {
+                self.painting.scroll_pane(main, row);
+            }
+            if is_there || has_started {
+                self.main_start = 0;
+            }
         }
+    }
+
+    /// Gives the page dark colors if it should have some and is light, and puts it together. What is in its frames comes
+    /// later.
+    fn darken(&mut self) {
+        if self.frames.darkens() {
+            self.painting.take_apart();
+            self.darken_drawing();
+        }
+        self.painting.arrange();
+    }
+
+    fn darken_drawing(&mut self) {
         // A page that is almost as dark as light should not change all the time.
         let least = match self.is_darkened {
             None => 0.5,
@@ -1275,7 +1338,8 @@ impl Page {
         // What is on its way does not show it yet, and must not come later.
         let _ = self.show_refit(0, None);
         if let Source::Still(still) = &self.source {
-            let painting = still.workshop.ask(|sheet| sheet.draw()).wait()?;
+            let mut painting = still.workshop.ask(|sheet| sheet.draw()).wait()?;
+            painting.scroll_like(&self.painting, |_| true);
             self.set_painting(painting);
         }
         Ok(())
@@ -1458,36 +1522,6 @@ impl Page {
         window.and_then(Result::ok).unwrap_or_default()
     }
 
-    /// Finds the row in a new painting that shows what is in the given row now.
-    fn follow_row(&self, row: usize, new: &Painting, extent: Extent) -> usize {
-        let new_rows = new.rows.iter().map(|start| (start.node, start));
-        let new_rows: HashMap<NodeId, &Start> = new_rows.collect();
-        // Boxes that open and close can go far, but what is behind them stays.
-        let moved = self.painting.rows.iter().filter_map(|old| {
-            let new = new_rows.get(&old.node)?;
-            (old.is_lifted == new.is_lifted).then_some((old.row, new.row))
-        });
-        // The last element that starts at this row or above it.
-        let (old, new_row) = moved
-            .clone()
-            .filter(|(old, _)| *old <= row)
-            .max_by_key(|(old, _)| *old)
-            .unwrap_or((0, 0));
-        let inside = row - old;
-        let has_same_width = extent.is_article() == self.shows_article();
-        if has_same_width && new.grid.cols == self.painting.grid.cols {
-            return new_row + inside;
-        }
-        // Text has wrapped differently, so go equally far towards the next element.
-        let end = (self.painting.grid.height(), new.grid.height());
-        let next = moved
-            .filter(|(old, _)| *old > row)
-            .min_by_key(|(old, _)| *old)
-            .unwrap_or(end);
-        let old_length = next.0.saturating_sub(old).max(1);
-        new_row + inside * next.1.saturating_sub(new_row) / old_length
-    }
-
     /// Whether resources are still on their way.
     pub fn is_waiting(&self) -> bool {
         let is_waiting = |still: &Still| still.counts.pending() > 0;
@@ -1628,6 +1662,8 @@ pub struct Manner {
     pub density: Option<f32>,
     /// Whether the terminal can draw large letters, for titles.
     pub has_large_titles: bool,
+    /// Whether some areas of the page scroll by themselves.
+    pub has_panes: bool,
 }
 
 impl Manner {
@@ -1932,6 +1968,7 @@ impl Loader {
             let world = World::new(self.clone(), html.asker.clone(), manner, None);
             let ground = Ground {
                 has_prints: manner.density.is_some(),
+                has_panes: manner.has_panes,
                 ..Ground::white(manner.cols, manner.has_backdrops)
             };
             let started = self.start(html, manner, ground, is_on, None, &mut trail);

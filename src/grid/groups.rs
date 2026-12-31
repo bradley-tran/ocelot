@@ -162,7 +162,8 @@ impl Grid {
 
     /// What everything that is being drawn loses at its edges, as seen from a cell.
     pub fn cuts(&self, from: (i64, i64)) -> Vec<Cut> {
-        let cuts = self.groups.iter().filter_map(|group| group.cut.as_ref());
+        let groups = self.groups.iter().skip(self.outer_groups);
+        let cuts = groups.filter_map(|group| group.cut.as_ref());
         cuts.map(|cut| cut.seen_from(from)).collect()
     }
 

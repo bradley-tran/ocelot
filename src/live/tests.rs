@@ -95,6 +95,7 @@ fn view(painting: Painting) -> FromPage {
         focus: Focus::Same,
         scroll: None,
         handled: 0,
+        scrolls: 0,
         extent: Extent::Whole,
     }))
 }

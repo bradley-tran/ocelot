@@ -110,7 +110,7 @@ impl Tab {
     }
 
     /// A tab that the user had open the last time. Its page is loaded when they go there.
-    fn from_saved(saved: SavedTab) -> Self {
+    pub(super) fn from_saved(saved: SavedTab) -> Self {
         let places = saved.places.into_iter();
         let history = places.map(|place| Entry {
             url: place.url,
@@ -120,6 +120,7 @@ impl Tab {
             is_noted: true,
             state: 0,
             frames: Vec::new(),
+            areas: Places::of_main(place.main),
             is_article: place.is_article,
         });
         Self {
@@ -131,7 +132,7 @@ impl Tab {
     }
 
     /// What is needed to load the pages again. Gives nothing if there is nothing to load.
-    fn to_saved(&self) -> Option<SavedTab> {
+    pub(super) fn to_saved(&self) -> Option<SavedTab> {
         let mut places: Vec<SavedPlace> = Vec::new();
         let mut current = 0;
         for (index, entry) in self.history.iter().enumerate() {
@@ -152,6 +153,10 @@ impl Tab {
             places.push(SavedPlace {
                 url: entry.url.clone(),
                 row: entry.scroll,
+                main: match &entry.page {
+                    Some(page) if index == self.current => page.borrow().painting.main_scroll(),
+                    _ => entry.areas.main,
+                },
                 is_article: entry.is_article,
             });
         }
@@ -164,6 +169,7 @@ impl Tab {
             places.push(SavedPlace {
                 url: loading.url.clone(),
                 row: 0,
+                main: 0,
                 is_article: false,
             });
         }
@@ -193,19 +199,24 @@ impl Tab {
         self.history.is_empty() && self.loading.is_none()
     }
 
-    /// Notes where the frames of the current page are, so that the user can come back to that.
-    pub fn note_frames(&mut self) {
+    /// Notes where the frames and areas of the current page are, so that the user can come back to that.
+    pub fn note_places(&mut self) {
         if let Some(page) = self.page() {
-            self.history[self.current].frames = page.borrow().frame_places();
+            let page = page.borrow();
+            let entry = &mut self.history[self.current];
+            entry.frames = page.frame_places();
+            entry.areas = Places::of(&page);
         }
     }
 
     /// Puts a page that has loaded into the history.
-    pub fn take_in(&mut self, page: Page, target: Target) {
+    pub fn take_in(&mut self, mut page: Page, target: Target) {
         let is_running = self.presence != Presence::Asleep;
         let came = (is_running && !page.is_finished()).then(Instant::now);
         let (url, is_answer) = (page.url.clone(), page.is_answer);
-        let row = fragment_row(&page, &url).unwrap_or(0);
+        let row = fragment_row(&page, &url);
+        let row = row.map_or(0, |row| page.painting.show_at_top(row));
+        let areas = Places::of(&page);
         let mut entry = Entry {
             url,
             page: Some(Rc::new(RefCell::new(page))),
@@ -214,6 +225,7 @@ impl Tab {
             is_noted: false,
             state: 0,
             frames: Vec::new(),
+            areas,
             is_article: false,
         };
         match target {
@@ -222,9 +234,17 @@ impl Tab {
                 self.visit(self.current);
             }
             Target::Existing(index) if index < self.history.len() => {
+                if index == self.current {
+                    self.note_places();
+                }
                 let old = &self.history[index];
                 if old.url == entry.url {
                     entry.scroll = old.scroll;
+                    let main = old.areas.main;
+                    if let Some(page) = &entry.page {
+                        page.borrow_mut().start_in_main(main);
+                    }
+                    entry.areas = Places::of_main(main);
                 }
                 let is_same = is_same_place(&old.url, &entry.url);
                 entry.is_noted = old.is_noted && is_same;
@@ -322,6 +342,7 @@ impl Tab {
             (entry.url, entry.state) = (url, state);
             return false;
         }
+        let areas = Places::of(&page.borrow());
         let before = &self.history[self.current];
         self.push(Entry {
             is_noted: before.is_noted && is_same_place(&before.url, &url),
@@ -331,6 +352,7 @@ impl Tab {
             is_answer: false,
             state,
             frames: Vec::new(),
+            areas,
             is_article: before.is_article,
         });
         true
@@ -349,7 +371,7 @@ impl Tab {
 
     /// Adds an entry after the current one, replacing everything that came after it.
     pub fn push(&mut self, entry: Entry) {
-        self.note_frames();
+        self.note_places();
         self.history.truncate(self.current + 1);
         self.history.push(entry);
         self.visit(self.history.len() - 1);

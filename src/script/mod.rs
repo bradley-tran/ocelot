@@ -118,6 +118,7 @@ pub fn run(
         is_dark: start.is_ground_dark,
         has_backdrops: start.has_backdrops,
         has_prints: start.density.is_some(),
+        has_panes: start.has_panes,
     };
     let is_framed = start.framing.is_some();
     let stage = Rc::new(Stage::new(
@@ -150,6 +151,7 @@ pub fn run(
         was_settled: false,
         has_view: false,
         handled: 0,
+        scrolls: 0,
         heard: 0,
         last_view: Instant::now(),
         view_pause: VIEW_PAUSE,
@@ -182,6 +184,8 @@ struct Running {
     has_view: bool,
     /// How many things that the user did have been handled.
     handled: u32,
+    /// How often they have scrolled an area.
+    scrolls: u32,
     /// The same for what has happened in frames.
     heard: u32,
     last_view: Instant,
@@ -334,6 +338,19 @@ impl Running {
                     self.engine.call::<_, ()>("scrolled", |ctx| {
                         let areas: Vec<_> = areas.iter().map(|id| id.as_u64() as f64).collect();
                         Ok(vec![areas.into_js(ctx)?, has_page.into_js(ctx)?])
+                    });
+                }
+                return;
+            }
+            ToPage::ScrollPane { node, row, is_end } => {
+                self.scrolls = self.scrolls.wrapping_add(1);
+                let mut page = self.stage.page.borrow_mut();
+                let has_moved = page.follow_pane(node, row, is_end);
+                drop(page);
+                if has_moved {
+                    self.engine.call::<_, ()>("scrolled", |ctx| {
+                        let areas = vec![node.as_u64() as f64];
+                        Ok(vec![areas.into_js(ctx)?, false.into_js(ctx)?])
                     });
                 }
                 return;
@@ -578,6 +595,7 @@ impl Running {
             }),
             scroll,
             handled: self.handled,
+            scrolls: self.scrolls,
             extent: page.extent,
         };
         drop(page);

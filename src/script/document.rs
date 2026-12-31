@@ -35,12 +35,13 @@ use crate::html;
 use crate::overlays::{Lifts, Overlays};
 use crate::page::{self, NO_TRANSITIONS, guarded, lay_out};
 use crate::paint::{self, Ground, Painting, Scripted};
+use crate::panes::Pane;
 use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
 use crate::slots::{self, SHADOW, Slots};
 use crate::states::{self, Places};
 use crate::toggles::Said;
-use crate::unfold::{FrameRows, Unfolded, place};
+use crate::unfold::{FrameRows, Unfolded, place, reach};
 use crate::wire::{Extent, FileWish, Upload};
 
 use super::canvas::Sheet;
@@ -124,6 +125,10 @@ pub struct Document {
     has_scrolled: bool,
     /// The areas that are open in the last drawing.
     areas: Areas,
+    /// Those that scroll by themselves in it.
+    panes: Vec<Pane>,
+    /// The ones that scripts have scrolled since.
+    moved_panes: HashSet<NodeId>,
     /// The boxes that stay at their place in the window.
     overlays: Overlays,
     /// Whether the user wants to see only the article.
@@ -177,6 +182,8 @@ impl Document {
             scroll: 0.0,
             has_scrolled: false,
             areas: Areas::default(),
+            panes: Vec::new(),
+            moved_panes: HashSet::new(),
             overlays: Overlays::default(),
             reads: false,
             extent: Extent::Whole,
@@ -396,7 +403,9 @@ impl Document {
             } else {
                 page.find_overlays()
             };
-            let mut unfolded = Unfolded::new(&mut page.doc, &page.frame_rows, lifts);
+            let has_panes = ground.has_panes && reading.is_none();
+            let mut unfolded =
+                Unfolded::with_panes(&mut page.doc, &page.frame_rows, lifts, has_panes);
             let back = page.overlays.put(&page.doc, &mut unfolded);
             let mut clickable = HashSet::new();
             if let Some(root) = page.doc.try_root_element() {
@@ -411,6 +420,11 @@ impl Document {
             let (doc, entered) = (&page.doc, &page.entered);
             let mut painting = paint::paint(doc, entered, Some(scripted), &unfolded, ground);
             page.negatives = std::mem::take(&mut painting.negatives);
+            for pane in &mut painting.panes {
+                pane.is_moved = page.moved_panes.contains(&pane.node);
+            }
+            page.moved_panes.clear();
+            page.panes.clone_from(&painting.panes);
             let extent = match reading {
                 Some(_) => Extent::Article,
                 None if page.reads => Extent::NoArticle,
@@ -428,8 +442,8 @@ impl Document {
             } else {
                 unfolded.undo(&mut page.doc);
                 page.excerpt = None;
-                page.overlays.remember(&page.doc, &painting.rows);
-                let row = page.find_row(unfolded, painting.grid.height());
+                page.overlays.remember(&page.doc, painting.own_rows());
+                let row = page.find_row(unfolded, painting.height());
                 let row = row.or(back.map(|back| (back / CELL_H).round() as usize));
                 if let Some(row) = row {
                     page.overlays.follow(&page.doc, row as f64 * CELL_H);
@@ -545,6 +559,39 @@ impl Document {
             }
         }
         Some((moved, self.scroll != before))
+    }
+
+    /// Scrolls an area that does so by itself to one of its rows, as the user has done. Tells whether that has moved
+    /// it.
+    pub fn follow_pane(&mut self, node: NodeId, row: usize, is_end: bool) -> bool {
+        if let Some(pane) = self.panes.iter_mut().find(|pane| pane.node == node) {
+            pane.scroll = row.min(pane.last());
+        }
+        self.has_new_drawing |= self.has_hidden_drawing;
+        self.lay_out();
+        let Some(area) = self
+            .doc
+            .get_node(node)
+            .filter(|it| it.is_scroll_container())
+        else {
+            return false;
+        };
+        let (above, _) = reach(area);
+        let before = *area.scroll_offset();
+        // What is there does not always end with a whole row.
+        let wanted = match is_end {
+            true => f64::MAX,
+            false => (row as f64 - (above / CELL_H).ceil()) * CELL_H,
+        };
+        if !is_end && ((before.y / CELL_H).round() * CELL_H - wanted).abs() < 1.0 {
+            // Scripts have put it between two rows.
+            return false;
+        }
+        self.doc
+            .scroll_to(node, before.x, wanted, ScrollBehavior::Instant);
+        self.doc
+            .get_node(node)
+            .is_some_and(|area| *area.scroll_offset() != before)
     }
 
     /// Scrolls the page and the areas around an element so that a place in it is as far up as it can be.
@@ -730,8 +777,13 @@ impl Document {
     pub fn notice_drawings(&mut self) -> bool {
         // The user can scroll before the next drawing is there.
         let rows = f64::from(self.doc.viewport().window_size.1) / CELL_H;
-        let (top, rows) = (self.row as i64, rows as i64);
-        let near = top - rows..top + rows * 2;
+        let near = |start: i64| {
+            let mut panes = self.panes.iter();
+            let pane = panes.find(|pane| pane.rows.contains(&usize::try_from(start).unwrap_or(0)));
+            let top = pane.map_or(self.row, |pane| pane.rows.start + pane.scroll);
+            let (top, rows) = (top as i64, rows as i64);
+            top - rows..top + rows * 2
+        };
         let mut is_seen = false;
         for (id, drawing) in &self.drawings {
             let mut drawing = drawing.borrow_mut();
@@ -739,10 +791,10 @@ impl Document {
                 continue;
             }
             // If it has not been shown yet, nobody knows where it will be.
-            let is_near = drawing
-                .rows
-                .get()
-                .is_none_or(|(start, end)| start < near.end && end > near.start);
+            let is_near = drawing.rows.get().is_none_or(|(start, end)| {
+                let near = near(start);
+                start < near.end && end > near.start
+            });
             is_seen |= is_near;
             self.has_hidden_drawing |= !is_near;
         }
@@ -1246,6 +1298,9 @@ impl Document {
             .node(id)
             .is_some_and(|node| *node.scroll_offset() != before);
         self.has_changed |= has_moved;
+        if has_moved {
+            self.moved_panes.insert(id.0);
+        }
         // Those in the article do not move it.
         let article = self.excerpt.as_ref().map(|excerpt| excerpt.article);
         if let Some(article) = article.filter(|_| has_moved) {

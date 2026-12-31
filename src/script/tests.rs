@@ -139,6 +139,7 @@ impl Running {
             has_backdrops: true,
             density: None,
             has_large_titles: false,
+            has_panes: false,
             is_dark,
             is_ground_dark: false,
             framing: None,

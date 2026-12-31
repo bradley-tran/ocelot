@@ -122,10 +122,11 @@ impl Viewer {
             Mode::Hints(_) => self.mode = Mode::Normal,
             _ => self.message = None,
         }
-        self.scroll_by(match direction {
+        let rows = match direction {
             KeyCode::Up => -(WHEEL as isize),
             _ => WHEEL as isize,
-        });
+        };
+        self.scroll_at(place, rows);
         // Something else has come under the mouse.
         self.pointer = None;
         self.hover(place);
@@ -173,6 +174,9 @@ impl Viewer {
     }
 
     fn click_page(&mut self, place: Place, in_tab: bool) {
+        if !in_tab {
+            self.choose_at(place);
+        }
         let Some(spot) = self.spot_at(place) else {
             return;
         };

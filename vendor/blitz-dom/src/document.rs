@@ -392,6 +392,8 @@ pub struct BaseDocument {
     // TODO: collapse animating state into a bitflags
     /// Whether there are active CSS animations/transitions (so we should re-render every frame)
     pub(crate) has_active_animations: bool,
+    /// Ocelot: the boxes that draw all that is in them themselves, see [`Self::isolate`].
+    pub(crate) isolated: Vec<NodeId>,
     /// Whether there is a `<canvas>` element in the DOM (so we should re-render every frame)
     pub(crate) has_canvas: bool,
     /// Whether there are subdocuments that are animating (so we should re-render every frame)
@@ -510,6 +512,8 @@ bitflags! {
         /// only of the damaged ones. Both are kept in device pixels, so a scale
         /// change makes them stale throughout the tree.
         const RESOLVE_ALL_TRANSFORMS = 0b0000_0001;
+        /// Ocelot: build all paint lists again, not only those of damaged subtrees.
+        const REBUILD_PAINT_TREE = 0b0000_0010;
     }
 }
 
@@ -622,6 +626,7 @@ impl BaseDocument {
             active_node_id: None,
             mousedown_node_id: None,
             has_active_animations: false,
+            isolated: Vec::new(),
             subdoc_is_animating: false,
             has_canvas: false,
             sub_document_nodes: HashSet::new(),

@@ -35,6 +35,7 @@ mod media;
 mod opacity;
 mod order;
 mod overlays;
+mod panes;
 mod pictures;
 mod pieces;
 mod scopes;
@@ -1204,6 +1205,7 @@ fn manner(cols: usize) -> page::Manner {
         darkens: false,
         density: None,
         has_large_titles: false,
+        has_panes: false,
     }
 }
 

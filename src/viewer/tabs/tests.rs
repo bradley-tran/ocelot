@@ -1072,6 +1072,7 @@ fn quitting_only_asks_if_something_is_lost() {
 #[test]
 fn only_what_can_be_loaded_again_is_remembered() {
     let entry = |path: &str, scroll| Entry {
+        areas: Places::default(),
         url: Url::parse("https://a.test/").unwrap().join(path).unwrap(),
         page: None,
         scroll,

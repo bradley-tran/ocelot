@@ -90,6 +90,10 @@ impl Areas {
         let page = start.map_or(top, |start| start.max(top - grown));
         let page = page.min(self.last).max(0.0);
         for (index, area) in self.list.iter().enumerate() {
+            if area.is_in_pane {
+                scrolls.push(area.scroll);
+                continue;
+            }
             let scroll = (top - area.now + self.on_screen(index, page, &scrolls)).max(0.0);
             // The end of the drawing is not always the end of a row.
             let is_end = scroll > 0.0 && scroll > area.hidden - CELL_H;
@@ -120,7 +124,7 @@ impl Areas {
                 // New areas show their start, even if the user was far down in the old ones.
                 None => area.scroll - expected[index],
             };
-            area.is_main && distance.abs() >= 1.0
+            area.is_main && !area.is_in_pane && distance.abs() >= 1.0
         };
         let index = self.list.iter().enumerate().position(has_moved)?;
         let scrolls: Vec<_> = self.list.iter().map(|area| area.scroll).collect();
@@ -133,7 +137,7 @@ impl Areas {
     /// window do not.
     fn flow(&self) -> impl Iterator<Item = (f64, f64)> {
         let areas = self.list.iter();
-        let areas = areas.filter(|area| area.outer.is_none() && !area.is_stuck);
+        let areas = areas.filter(|area| area.outer.is_none() && !area.is_stuck && !area.is_in_pane);
         let moved = self.moved.iter().map(|moved| (moved.before, moved.now));
         areas.map(|area| (area.before, area.now)).chain(moved)
     }

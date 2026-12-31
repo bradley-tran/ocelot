@@ -58,7 +58,13 @@ impl Viewer {
                 let reading = &selection.reading;
                 reading.nearest((*row, cols.start), None)
             });
-            let Some(cursor) = found.or_else(|| selection.reading.first_in(rows)) else {
+            let first = || {
+                let page = self.page()?;
+                let page = page.borrow();
+                let reading = &selection.reading;
+                reading.first_in(|row| page.painting.sees(row, &rows))
+            };
+            let Some(cursor) = found.or_else(first) else {
                 self.message = Some("There is no text on this screen".into());
                 return;
             };
@@ -73,7 +79,7 @@ impl Viewer {
         let page = self.page()?;
         let (drawing, reading) = {
             let page = page.borrow();
-            (page.drawings, Reading::new(&page.painting.grid))
+            (page.drawings, Reading::new(page.painting.whole()))
         };
         (!reading.is_empty()).then(|| Selection {
             page: Rc::downgrade(&page),
@@ -104,14 +110,13 @@ impl Viewer {
         }
         let Some(page) = self.page() else { return };
         let drawing = page.borrow().drawings;
-        let rows = self.rows;
-        let top = self.top();
+        let (top, rows) = (self.top(), self.rows);
         let Some(selection) = self.selection.as_mut().filter(|it| it.drawing != drawing) else {
             return;
         };
         let old = std::mem::replace(
             &mut selection.reading,
-            Reading::new(&page.borrow().painting.grid),
+            Reading::new(page.borrow().painting.whole()),
         );
         selection.drawing = drawing;
         let find = |letter| selection.reading.find_again(&old, letter);
@@ -122,7 +127,11 @@ impl Viewer {
                 (selection.cursor, selection.start) = (cursor, Some(start));
             }
             // Nothing is lost yet, so the user can start somewhere else.
-            (None, None) if let Some(cursor) = selection.reading.first_in(top..top + rows) => {
+            (None, None)
+                if let Some(cursor) = selection
+                    .reading
+                    .first_in(|row| page.borrow().painting.sees(row, &(top..top + rows))) =>
+            {
                 selection.go_to(cursor);
             }
             _ => {
@@ -217,11 +226,14 @@ impl Viewer {
             return;
         };
         let rows = selection.reading.rows(selection.cursor);
+        let Some(page) = self.page() else { return };
+        let start = page.borrow_mut().painting.reveal(rows.clone());
+        let end = start + rows.len();
         let top = self.top();
-        if rows.start < top {
-            self.scroll_to(rows.start);
-        } else if rows.end > top + self.rows {
-            self.scroll_to(rows.end - self.rows);
+        if start < top {
+            self.scroll_to(start);
+        } else if end > top + self.rows {
+            self.scroll_to(end - self.rows);
         }
     }
 
@@ -231,6 +243,8 @@ impl Viewer {
             .selected()
             .filter(|_| matches!(self.mode, Mode::Select))?;
         let (row, col) = selection.reading.place(selection.cursor);
+        let page = self.page()?;
+        let (row, _) = page.borrow().painting.seen(row, col..col + 1)?;
         let row = row.checked_sub(self.top()).filter(|row| *row < self.rows)?;
         Some((row, col))
     }
@@ -292,7 +306,7 @@ impl Viewer {
             let Some(mut selection) = self.read_page() else {
                 return;
             };
-            let from = (self.top() + from.row, from.col);
+            let from = self.drawn_place(from, None);
             let Some(start) = selection.reading.nearest(from, None) else {
                 return;
             };
@@ -323,16 +337,58 @@ impl Viewer {
     }
 
     fn select_to(&mut self, place: Place) {
-        let row = self.top() + place.row.min(self.rows.saturating_sub(1));
+        let place = self.drawn_place(place, self.dragged_area());
         if let Some(selection) = &mut self.selection
-            && let Some(letter) = selection.reading.nearest((row, place.col), selection.start)
+            && let Some(letter) = selection.reading.nearest(place, selection.start)
         {
             selection.go_to(letter);
         }
     }
 
+    /// The area that the user has started to select text in with the mouse.
+    fn dragged_area(&self) -> Option<usize> {
+        let selection = self.selection.as_ref()?;
+        let (row, _) = selection.reading.place(selection.start?);
+        self.page()?.borrow().painting.pane_of(row)
+    }
+
+    /// The row and column of the drawing at a place on the screen. If an area is given, it is the closest place
+    /// in that.
+    fn drawn_place(&self, place: Place, area: Option<usize>) -> (usize, usize) {
+        let mut row = self.top() + place.row.min(self.rows.saturating_sub(1));
+        let mut col = place.col;
+        let Some(page) = self.page() else {
+            return (row, col);
+        };
+        let page = page.borrow();
+        let window = area.and_then(|area| page.painting.window(area));
+        if let Some(window) = window.filter(|window| !window.is_empty()) {
+            row = row.clamp(window.rows.start, window.rows.end - 1);
+            col = col.clamp(window.cols.start, window.cols.end - 1);
+        }
+        (page.painting.source(row, col), col)
+    }
+
+    /// Which way the area has to scroll that the user selects text in, because they have dragged the mouse to its
+    /// edge or beyond.
+    fn area_direction(&self) -> Option<(usize, isize)> {
+        let row = self.top() + self.drag?.row;
+        let area = self.dragged_area()?;
+        let page = self.page()?;
+        let painting = &page.borrow().painting;
+        let (window, pane) = (painting.window(area)?, &painting.panes[area]);
+        match pane.scroll {
+            scroll if row <= window.rows.start && scroll > 0 => Some((area, -1)),
+            scroll if row + 1 >= window.rows.end && scroll < pane.last() => Some((area, 1)),
+            _ => None,
+        }
+    }
+
     /// The direction to scroll in because the user has dragged the mouse to the edge of the page.
     pub(super) fn drag_direction(&self) -> Option<isize> {
+        if let Some((_, direction)) = self.area_direction() {
+            return Some(direction);
+        }
         let Place { row, .. } = self.drag?;
         let last = self.last_scroll();
         match self.top() {
@@ -344,7 +400,12 @@ impl Viewer {
 
     pub(super) fn scroll_for_drag(&mut self) {
         if let (Some(direction), Some(place)) = (self.drag_direction(), self.drag) {
-            self.scroll_by(direction);
+            match self.area_direction() {
+                Some((area, _)) => {
+                    self.scroll_area(area, direction);
+                }
+                None => self.scroll_by(direction),
+            }
             self.select_to(place);
         }
     }

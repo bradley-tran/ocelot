@@ -25,10 +25,22 @@ impl Session {
         let viewer = Viewer::new(80, 12, loader);
         let runtime = Runtime::new().unwrap();
         let mut session = Self { runtime, viewer };
-        let sites = &session.viewer.loader.scripts.sites;
-        lock(sites).set(url, true).unwrap();
-        session.viewer.open(url.clone());
+        session.go(url);
         session
+    }
+
+    /// A browser that shows nothing yet.
+    pub fn empty() -> Self {
+        let viewer = Viewer::new(80, 12, Loader::forgetful());
+        let runtime = Runtime::new().unwrap();
+        Self { runtime, viewer }
+    }
+
+    /// Goes to a page of a server where scripts are on.
+    pub fn go(&mut self, url: &Url) {
+        let sites = &self.viewer.loader.scripts.sites;
+        lock(sites).set(url, true).unwrap();
+        self.viewer.open(url.clone());
     }
 
     /// Runs the browser until something is true.

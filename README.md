@@ -20,6 +20,7 @@ cargo run -- news.ycombinator.com
 | `d` `u` | Scroll by half a screen | `half screen down`, `half screen up` |
 | `space` `b` | Scroll by a screen | `screen down`, `screen up` |
 | `g` `G` | Go to the top or bottom | `top`, `bottom` |
+| `e` | Let the keys scroll the next [area](#areas-that-scroll) on screen. `Esc` goes back to the page | `next area` |
 | `/` | Search for text on the page | `find` |
 | `n` `N` | Go to the next or previous place that has the text | `find next`, `find previous` |
 | `a` | Show [only the article](#reading-view) of the page, or the whole page again | `article` |
@@ -98,17 +99,32 @@ downloads those if the page's scripts run. If it finds no article, it says so an
 
 | Mouse | Action |
 |---|---|
-| Click | Follow a link, use a button or menu, or type in a field from there on |
+| Click | Follow a link, use a button or menu, or type in a field from there on. The keys scroll the area that you click in |
 | Middle click, `Ctrl` and click | Open a link in a new tab behind the page |
 | Click on a tab | Go to it. A middle click closes it |
 | Click on the status bar | Change the address, or do what it says there, such as `H:back` or `y: yes` |
 | Click on a suggested page | Open it. A middle click opens it in a new tab behind the page |
-| Wheel | Scroll, or move in a list |
-| Drag | [Select text](#selecting-text). At the edge of the page, it scrolls |
+| Wheel | Scroll what is under the mouse, or move in a list |
+| Drag | [Select text](#selecting-text). At the edge of the page or of an area, that scrolls |
 | Rest on a link | See in the status bar where it leads |
 
 If you hold `Shift`, the terminal selects text itself, as in any program that uses the mouse. That takes whole
 rows, also what is beside the text. You can also turn the mouse off in the [settings](#settings).
+
+### Areas that scroll
+
+A list of chapters beside the text, or everything between a header and a footer, often scrolls by itself. The wheel
+scrolls the area under the mouse, and once that is at its end, what is around it. `e` lets the keys scroll the next area
+on screen, and a click does the same for the one that you click in. The status bar tells you when they do, and `Esc`
+gives them back to the page. If a page has nothing to scroll but one area, the keys do that right away.
+
+A thin mark at the right edge of an area shows how far you are, unless there is text. Searching, selecting text and links
+to a part of the page look into all areas, also at what is out of sight, and scroll them as needed. When you go back, load
+the page again, or open Ocelot the next time, the main area of the page is where it was.
+
+These areas scroll by themselves: those beside the text, the main part of a page, and those that would be longer than the
+screen otherwise. All others show everything that is in them, and so do dialogs, menus, the [reading view](#reading-view)
+and `--dump`. If you would rather have all of them open, write `areas = open` into the [settings](#settings).
 
 ### Selecting text
 
@@ -268,6 +284,9 @@ titles = small
 
 # Has GIFs and other pictures that move stand still until you press v.
 motion = off
+
+# Shows all that is in the areas of a page, instead of letting them scroll by themselves.
+areas = open
 
 # Everything goes through this proxy.
 proxy = socks5h://127.0.0.1:9050
@@ -627,12 +646,10 @@ ticker, stays at its start. Ocelot also tells pages that you prefer less motion,
 Some sites hide all of a page for up to five seconds, while a service picks a variant of it or fonts load.
 Ocelot shows the page right away. If a script changes the text later, you see that as well.
 
-Many sites have areas that scroll by themselves, such as a list of chapters beside the text, a box with
-code, or everything between a header and a footer. Here only the page as a whole scrolls. Such an area is
-as long as all that is in it, and what comes after it moves down. Some stay as they are, so that you only
-see their start: those that would cover other text, such as an open menu, and lists of more than 10,000
-rows. Scripts still measure what other browsers show, and they notice when you get to the end of an area,
-so lists that load more as you go on work.
+Many sites have [areas that scroll by themselves](#areas-that-scroll). A short one in the text, such as a box with
+code, is as long as all that is in it instead, so that you can read on without a stop. What comes after it moves down.
+Scripts still measure what other browsers show, and they notice how far you have got in an area, so lists that load more
+as you go on work.
 
 Some boxes stay in the window while a page scrolls. Here, a header like that is only at the top of the page. A
 dialog, menu or message that opens because of something you did is drawn where you are, and stays there until it

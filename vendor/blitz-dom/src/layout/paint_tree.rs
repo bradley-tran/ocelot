@@ -15,7 +15,9 @@ use std::range::Range;
 use stylo_taffy::CopyStyleGetters;
 use thin_vec::ThinVec;
 
+use crate::document::DocumentFlags;
 use crate::layout::damage::ALL_DAMAGE;
+use crate::node::NodeFlags;
 use crate::tree::NodeTree;
 use crate::{BaseDocument, Node};
 use style::properties::generated::longhands::position::computed_value::T as Position;
@@ -225,6 +227,28 @@ impl BaseDocument {
         self.build_paint_tree_impl(root_id, None);
     }
 
+    /// Added for Ocelot: has these boxes draw all that is in them themselves, also what has a layer of its
+    /// own. Unlike the root of a stacking context, they stay in the layer that they are in. All others stop
+    /// to do this.
+    pub fn isolate(&mut self, boxes: &[NodeId]) {
+        if self.isolated == boxes {
+            return;
+        }
+        let before = std::mem::replace(&mut self.isolated, boxes.to_vec());
+        for (ids, is_isolated) in [(&before[..], false), (boxes, true)] {
+            for id in ids {
+                if let Some(node) = self.nodes.get_mut(*id) {
+                    node.flags.set(NodeFlags::IS_ISOLATED, is_isolated);
+                }
+            }
+        }
+        if let Some(root) = self.try_root_element().map(|root| root.id) {
+            self.flags.insert(DocumentFlags::REBUILD_PAINT_TREE);
+            self.build_paint_tree(root);
+            self.flags.remove(DocumentFlags::REBUILD_PAINT_TREE);
+        }
+    }
+
     /// `stacking_context` is the entry list of the nearest ancestor stacking
     /// context, or `None` when `node_id` is itself a stacking-context root.
     fn build_paint_tree_impl(
@@ -246,7 +270,9 @@ impl BaseDocument {
             // node itself, so the role the caller resolved must match the one
             // this node was last built with.
             let role_unchanged = node.stacking_context.is_some() == stacking_context.is_none();
+            let is_forced = self.flags.contains(DocumentFlags::REBUILD_PAINT_TREE);
             let clean = role_unchanged
+                && !is_forced
                 && !node
                     .damage()
                     .unwrap_or(ALL_DAMAGE)
@@ -338,10 +364,11 @@ impl BaseDocument {
                 let first_hoisted = next_hoisted;
                 if owned_here(self, child_id) {
                     let is_sc_root = self.nodes[child_id].is_stacking_context_root(is_flex_or_grid);
+                    let is_isolated = self.nodes[child_id].flags.is_isolated();
                     let first_entry = entries.len();
                     self.build_paint_tree_impl(
                         child_id,
-                        match is_sc_root {
+                        match is_sc_root || is_isolated {
                             true => None,
                             false => Some(&mut entries),
                         },
@@ -468,9 +495,11 @@ impl BaseDocument {
         is_flex_or_grid: bool,
         entries: &mut ThinVec<HoistedPaintChild>,
     ) {
+        let child = &self.nodes[child_id];
+        let is_isolated = child.flags.is_isolated();
         self.build_paint_tree_impl(
             child_id,
-            match self.nodes[child_id].is_stacking_context_root(false) {
+            match child.is_stacking_context_root(false) || is_isolated {
                 true => None,
                 false => Some(entries),
             },

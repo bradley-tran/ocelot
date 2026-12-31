@@ -35,6 +35,8 @@ pub struct SavedPlace {
     pub url: Url,
     /// The one that was at the top.
     pub row: usize,
+    /// How far the area had scrolled that the page is about.
+    pub main: usize,
     /// Whether the user saw only the article of the page, which has other rows.
     pub is_article: bool,
 }
@@ -42,15 +44,21 @@ pub struct SavedPlace {
 impl SavedPlace {
     fn to_text(&self) -> String {
         let article = if self.is_article { "article " } else { "" };
-        format!("{article}{} {}", self.row, self.url)
+        let main = match self.main {
+            0 => String::new(),
+            main => format!("+{main}"),
+        };
+        format!("{article}{}{main} {}", self.row, self.url)
     }
 
     fn parse(text: &str) -> Option<Self> {
         let article = text.strip_prefix("article ");
-        let (row, url) = article.unwrap_or(text).split_once(' ')?;
+        let (rows, url) = article.unwrap_or(text).split_once(' ')?;
+        let (row, main) = rows.split_once('+').unwrap_or((rows, "0"));
         Some(Self {
             url: Url::parse(url).ok()?,
             row: row.parse::<u32>().ok()? as usize,
+            main: main.parse::<u32>().ok()? as usize,
             is_article: article.is_some(),
         })
     }
@@ -275,6 +283,7 @@ mod tests {
                 .map(|(index, url)| SavedPlace {
                     url: Url::parse(url).unwrap(),
                     row: index * 7,
+                    main: index * 3,
                     is_article: index == 1,
                 })
                 .collect(),
@@ -306,7 +315,7 @@ mod tests {
                 tab("", &["file:///tmp/x"], 0),
             ],
         };
-        let text = "tab Hà Nội\npage 0 https://a.test/\nhere article 7 https://a.test/b#c\n\
+        let text = "tab Hà Nội\npage 0 https://a.test/\nhere article 7+3 https://a.test/b#c\n\
                     front\nhere 0 file:///tmp/x\n";
         assert_eq!(saved.to_text(), text);
         assert_eq!(Saved::parse(text), saved);

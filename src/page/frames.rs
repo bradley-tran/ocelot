@@ -447,6 +447,7 @@ impl Frame {
             is_dark: self.opening.is_dark,
             has_backdrops: manner.has_backdrops,
             has_prints: manner.density.is_some(),
+            has_panes: false,
         };
         self.arrived = None;
         self.loading = Some(Box::pin(order.clone().load(manner, ground)));
@@ -1115,16 +1116,25 @@ impl Page {
 
     /// The row where a frame starts, which can be above the page.
     pub fn row_of(&self, frame: FrameId) -> Option<i64> {
+        self.row_in(&self.painting.openings, frame)
+    }
+
+    /// The same in the drawing, even if it is out of sight in its area.
+    pub fn drawn_row_of(&self, frame: FrameId) -> Option<i64> {
+        self.row_in(self.painting.whole_openings(), frame)
+    }
+
+    fn row_in(&self, openings: &[Opening], frame: FrameId) -> Option<i64> {
         if frame == 0 {
             return Some(0);
         }
-        let openings = &self.painting.openings;
         self.frames.list.iter().find_map(|it| {
             let opening = openings
                 .iter()
                 .find(|other| other.node == it.opening.node)?;
             let inner = match it.id == frame {
                 true => 0,
+                // Pages in frames have no areas.
                 false => it.page.as_ref()?.row_of(frame)?,
             };
             Some(opening.corner.1 + inner)
@@ -1380,8 +1390,12 @@ impl Page {
             return self.show(view, top);
         }
         let start = self.row_of(frame).unwrap_or(0);
+        let drawn = self.drawn_row_of(frame);
+        let drawn = drawn.and_then(|row| usize::try_from(row).ok());
+        let area = drawn.and_then(|row| Some((self.painting.pane_of(row)?, row)));
+        let first = self.painting.first_seen(area.map(|(area, _)| area), top);
         let wanted = view.scroll.take();
-        let inner = usize::try_from(top as i64 - start).unwrap_or(0);
+        let inner = usize::try_from(first as i64 - start).unwrap_or(0);
         let shown = self.within(frame, |page| {
             let height = page.painting.grid.height();
             let is_touched = page.as_live().is_some_and(|live| live.is_touched());
@@ -1393,6 +1407,7 @@ impl Page {
             }
         });
         match shown.flatten() {
+            Some(row) if let Some((_, start)) = area => self.painting.show_at_top(start + row),
             Some(row) => usize::try_from(start + row as i64).unwrap_or(0),
             None => top,
         }
@@ -1402,11 +1417,16 @@ impl Page {
     fn scroll(&mut self, row: usize) {
         if let Source::Live(live) = &mut self.source {
             live.scroll(row);
+            live.scroll_panes(&self.painting.panes);
         }
         for frame in &mut self.frames.list {
             let mut openings = self.painting.openings.iter();
             let opening = openings.find(|it| it.node == frame.opening.node);
+            let drawn = self.painting.whole_openings().iter();
+            let drawn = drawn.into_iter().find(|it| it.node == frame.opening.node);
             if let (Some(opening), Some(page)) = (opening, &mut frame.page) {
+                let area = drawn.and_then(|it| self.painting.pane_of(it.area.rows.start));
+                let row = self.painting.first_seen(area, row);
                 // They know nothing of how much more the user can see.
                 let last = page.painting.grid.height().saturating_sub(opening.size.1);
                 let inner = usize::try_from(row as i64 - opening.corner.1).unwrap_or(0);
@@ -1674,15 +1694,26 @@ impl Page {
         self.seen_field(field).map(|field| &field.area)
     }
 
-    /// The text fields that the user can type in, with the row where they start.
+    /// Which rows of the drawing a text field or menu is in, even if it is out of sight in its area.
+    pub fn drawn_field(&self, field: Element) -> Option<Range<usize>> {
+        let fields = self.painting.all_fields().map(|(_, field)| field.id);
+        let mut fields = fields.zip(self.painting.whole_fields());
+        let area = fields.find(|(node, (frame, _))| *node == field.node && *frame == field.frame);
+        area.map(|(_, (_, area))| area.rows.clone())
+    }
+
+    /// The text fields that the user can type in, with the row of the page where they start.
     pub fn text_fields(&self) -> Vec<(Element, usize)> {
-        let fields = self.painting.all_fields().filter(|(_, field)| {
+        let fields = self.painting.all_fields();
+        let fields = fields.zip(self.painting.whole_fields().map(|(_, area)| area));
+        let fields = fields.filter(|((_, field), area)| {
             let is_text = matches!(field.control, Control::Text { .. });
-            field.is_usable && is_text && !field.area.is_empty()
+            field.is_usable && is_text && !area.is_empty()
         });
-        let fields = fields.map(|(frame, field)| {
+        let fields = fields.map(|((frame, field), area)| {
             let node = field.id;
-            (Element { frame, node }, field.area.rows.start)
+            let row = self.painting.place_of(area.rows.start);
+            (Element { frame, node }, usize::try_from(row).unwrap_or(0))
         });
         let mut fields: Vec<_> = fields.collect();
         if fields.iter().any(|(field, _)| field.frame != 0) {

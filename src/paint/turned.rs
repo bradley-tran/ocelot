@@ -101,6 +101,13 @@ pub(super) fn is_tilted(node: &Node) -> bool {
     own_transform(node).as_ref().is_some_and(is_slanted)
 }
 
+/// Whether a page shows an element in another way than upright and as large as it is.
+pub fn is_turned(node: &Node) -> bool {
+    own_transform(node)
+        .as_ref()
+        .is_some_and(|own| !only_moves(own))
+}
+
 /// Whether the sides of a box are still level and upright after this.
 fn is_square(transform: &Affine) -> bool {
     let [across, along, over, down, ..] = transform.as_coeffs();

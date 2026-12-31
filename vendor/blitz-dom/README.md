@@ -164,6 +164,8 @@ What is different from the original:
   `border_images` in `src/node/element.rs`. The original does not load it.
 - `src/layout/subgrid.rs` tells the layout which grids use the columns or rows of the grid around them. Taffy works them
   out, also in a way that is new.
+- `isolate` in `src/layout/paint_tree.rs` gives some boxes a list of their own for what is painted in them, as if they had
+  a layer, but they keep their place among the others. Ocelot draws the areas that scroll by themselves with that.
 - With one font for everything, `vertical-align` does not move text, see `style` in
   `src/text/parley/stylo_to_parley.rs`. A raised text would get a row of its own.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
@@ -197,7 +199,7 @@ copy with the same changes, unless it does this itself. These tests fail without
 `tables_have_lines`, `pictures_are_cut_into_borders`, `scripts_can_change_the_picture_of_a_border`,
 `pages_can_offer_several_versions_of_a_picture`, `scripts_can_insert_pictures_with_styles`, most of those in
 `src/tests/inserted.rs` and `src/tests/counters.rs`,
-`rows_of_tables_have_places`, `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
+`rows_of_tables_have_places`, `areas_look_the_same_however_they_are_drawn`, `updated_layouts_look_like_new_ones`, `changed_components_have_the_styles_of_new_ones`,
 `changed_containers_have_the_styles_of_new_ones`, the tests in `src/tests/containers.rs` and
 `src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, `src/script/tests/rules.rs`,
 `src/script/tests/selectors.rs` and `src/tests/selectors.rs`, and

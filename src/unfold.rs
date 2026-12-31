@@ -19,16 +19,20 @@ use style::computed_values::position::T as Position;
 use style::properties::PropertyDeclarationBlock;
 use style::servo_arc::Arc;
 use style::shared_lock::Locked;
+use style::values::computed::basic_shape::ClipPath;
 use style::values::specified::box_::{DisplayInside, Overflow};
 
 use crate::cell_font::{CELL_H, CELL_W};
-use crate::dom::{is_frame, is_picture, shown_around, shown_inside, tag};
+use crate::dom::{attr, is_frame, is_picture, shown_around, shown_inside, tag};
 use crate::filters::opacity_of;
 use crate::fit::Fitted;
 use crate::forms::Control;
 use crate::overlays::{Lifts, is_lifted};
 use crate::page::lay_out;
-use crate::paint::{self, Sight, border_box, look, look_with, text_place};
+use crate::paint::{
+    self, Sight, border_box, has_mask, is_turned, look, look_through, look_with, text_place,
+};
+use crate::panes::MOST_PANES;
 
 /// Marks everything that is taller than the page wants it. The styles in `page.rs` use it.
 const FULL: &str = "ocelot-full";
@@ -61,6 +65,8 @@ pub struct Unfolded {
     fitted: Fitted,
     /// Boxes that the page has placed freely, with an area that is in them.
     placed: Vec<(NodeId, NodeId)>,
+    /// The areas that scroll by themselves, see `panes.rs`.
+    pub panes: Vec<NodeId>,
     /// Boxes that do not grow by themselves with one that is placed freely in them, which comes first.
     around: Vec<(NodeId, NodeId)>,
 }
@@ -104,6 +110,8 @@ pub struct Area {
     pub is_main: bool,
     /// Whether it stays where it is when the page scrolls.
     pub is_stuck: bool,
+    /// Whether it is in one that scrolls by itself, so that it does not matter where the page is.
+    pub is_in_pane: bool,
 }
 
 /// An element that can grow.
@@ -127,6 +135,17 @@ impl Unfolded {
     /// Opens the areas of a page that has been laid out, and lays it out again. The boxes that open where the
     /// user is get their final places afterwards, see `overlays.rs`.
     pub fn new(doc: &mut BaseDocument, frames: &FrameRows, lifts: Lifts) -> Self {
+        Self::with_panes(doc, frames, lifts, false)
+    }
+
+    /// The same, but if `has_panes` is set, some of the areas scroll by themselves instead: those beside the text,
+    /// what the page is about, and those that would be longer than the window.
+    pub fn with_panes(
+        doc: &mut BaseDocument,
+        frames: &FrameRows,
+        lifts: Lifts,
+        has_panes: bool,
+    ) -> Self {
         let mut refused = HashSet::new();
         loop {
             let mut this = Self {
@@ -134,7 +153,7 @@ impl Unfolded {
                 lifts: lifts.clone(),
                 ..Self::default()
             };
-            this.open_all(doc, frames, &refused);
+            this.open_all(doc, frames, &refused, has_panes);
             this.add_moved(doc);
             let covering = this.covering(doc);
             if covering.is_empty() {
@@ -180,10 +199,29 @@ impl Unfolded {
         self.frames.get(&id).copied()
     }
 
-    fn open_all(&mut self, doc: &mut BaseDocument, frames: &FrameRows, refused: &HashSet<NodeId>) {
+    fn open_all(
+        &mut self,
+        doc: &mut BaseDocument,
+        frames: &FrameRows,
+        refused: &HashSet<NodeId>,
+        has_panes: bool,
+    ) {
+        if !has_panes {
+            doc.isolate(&[]);
+        }
         for round in 0..MAX_ROUNDS {
-            let mut areas = find(doc);
-            areas.retain(|id| !refused.contains(id) && !self.areas.iter().any(|it| it.id == *id));
+            let mut areas = self.find(doc);
+            loop {
+                let is_pane = |area: &NodeId| self.is_pane(doc, *area, refused);
+                let new: Vec<_> = areas.iter().copied().filter(is_pane).collect();
+                if !has_panes || new.is_empty() {
+                    break;
+                }
+                self.panes.extend(new);
+                doc.isolate(&self.panes);
+                areas = self.find(doc);
+            }
+            areas.retain(|id| !refused.contains(id) && can_open(doc, *id));
             let mut unfit = Vec::new();
             if round == 0 {
                 unfit = self.find_frames(doc, frames);
@@ -224,6 +262,65 @@ impl Unfolded {
                 is_in_flow(doc, frame, &self.areas)
             })
         });
+    }
+
+    /// The areas that scroll and have more in them than can be seen, except for those that are known.
+    fn find(&self, doc: &BaseDocument) -> Vec<NodeId> {
+        let mut areas = Vec::new();
+        let root = doc.try_root_element().map(|root| root.id);
+        let mut see = |node: &Node, sight: Sight| {
+            let Sight::Box { place, clip, .. } = sight else {
+                return;
+            };
+            let is_page = Some(node.id) == root || (tag(node) == "body" && node.parent == root);
+            let seen = place.intersect(clip);
+            if !is_page
+                && !node.is_anonymous()
+                && scrolls(node)
+                && Control::of(node).is_none()
+                && seen.width() >= 2.0 * CELL_W
+                && seen.height() >= CELL_H / 2.0
+                && is_too_small(node)
+                && !self.panes.contains(&node.id)
+                && !self.areas.iter().any(|area| area.id == node.id)
+            {
+                areas.push(node.id);
+            }
+        };
+        look(doc, &mut see);
+        for pane in self.panes.iter().filter_map(|id| doc.get_node(*id)) {
+            look_through(doc, pane, &mut see);
+        }
+        areas
+    }
+
+    /// Whether an area should scroll by itself.
+    fn is_pane(&self, doc: &BaseDocument, id: NodeId, refused: &HashSet<NodeId>) -> bool {
+        /// Smaller ones show too little at once, in pixels.
+        const SMALLEST: (f64, f64) = (10.0 * CELL_W, 4.0 * CELL_H);
+        /// Some lists only make what can be seen, and leave room for this much more.
+        const VIRTUAL: f64 = 2.0;
+        let Some(node) = doc.get_node(id).filter(|_| self.panes.len() < MOST_PANES) else {
+            return false;
+        };
+        let (place, length) = (place(doc, node), length(node));
+        let (width, height) = (place.width(), place.height());
+        let window = doc.viewport().window_size;
+        let window = (f64::from(window.0), f64::from(window.1));
+        if width < SMALLEST.0 || height < SMALLEST.1 {
+            return false;
+        }
+        let is_tall = height >= window.1 / 2.0;
+        let is_beside_text = is_tall && width <= window.0 / 2.0;
+        let is_main = is_tall && width >= window.0 / 2.0;
+        let is_wanted = is_beside_text || is_main || length > window.1 || refused.contains(&id);
+        is_wanted
+            && (length > height * VIRTUAL || has_more(doc, node))
+            && !is_lifted(doc, &self.lifts, id)
+            && !is_in_dialog(doc, node)
+            && std::iter::once(node)
+                .chain(shown_around(doc, id))
+                .all(can_have_panes)
     }
 
     /// Finds the frames that are not as tall as what is in them, and how much taller they have to be.
@@ -368,6 +465,7 @@ impl Unfolded {
             is_main: place.width() >= f64::from(window.0) / 2.0
                 && place.height() >= f64::from(window.1) / 2.0,
             is_stuck,
+            is_in_pane: around_box(doc, id).any(|node| node.flags.is_isolated()),
         })
     }
 
@@ -378,6 +476,9 @@ impl Unfolded {
         while let Some(node) = next.and_then(|id| doc.get_node(id)) {
             let id = node.id;
             next = node.containing_block();
+            if self.panes.contains(&id) {
+                break;
+            }
             let Some(style) = node
                 .primary_styles()
                 .filter(|_| node.is_element() && !node.is_anonymous())
@@ -569,41 +670,51 @@ pub fn is_in_flow(doc: &BaseDocument, node: &Node, areas: &[Area]) -> bool {
             )
         })
     };
-    let is_open = |node: &Node| areas.iter().any(|area| area.id == node.id);
-    let mut boxes = std::iter::successors(Some(node), |node| {
-        node.containing_block().and_then(|id| doc.get_node(id))
-    });
+    let is_open =
+        |node: &Node| node.flags.is_isolated() || areas.iter().any(|area| area.id == node.id);
+    let mut boxes = around_box(doc, node.id);
     boxes.all(|node| !is_placed(node) && !is_open(node))
+}
+
+/// The boxes that something is placed in, starting with its own.
+fn around_box(doc: &BaseDocument, id: NodeId) -> impl Iterator<Item = &Node> {
+    std::iter::successors(doc.get_node(id), |node| {
+        node.containing_block().and_then(|id| doc.get_node(id))
+    })
 }
 
 fn name() -> QualName {
     QualName::new(None, ns!(), FULL.into())
 }
 
-/// The areas that scroll and have something to read that cannot be seen without that.
-fn find(doc: &BaseDocument) -> Vec<NodeId> {
-    let mut areas = Vec::new();
-    let root = doc.try_root_element().map(|root| root.id);
-    look(doc, &mut |node, sight| {
-        let Sight::Box { place, clip, .. } = sight else {
-            return;
-        };
-        let is_page = Some(node.id) == root || (tag(node) == "body" && node.parent == root);
-        let seen = place.intersect(clip);
-        if !is_page
-            && !node.is_anonymous()
-            && scrolls(node)
-            && Control::of(node).is_none()
-            && seen.width() >= 2.0 * CELL_W
-            && seen.height() >= CELL_H / 2.0
-            && is_too_small(node)
-            && length(node) <= LONGEST
-            && has_more(doc, node)
-        {
-            areas.push(node.id);
-        }
-    });
-    areas
+/// Whether all that is in an area can be shown at once, and there is something to read that cannot be seen without
+/// that.
+fn can_open(doc: &BaseDocument, area: NodeId) -> bool {
+    doc.get_node(area)
+        .is_some_and(|area| length(area) <= LONGEST && has_more(doc, area))
+}
+
+/// Whether an element is in a dialog or menu, which goes away again.
+fn is_in_dialog(doc: &BaseDocument, node: &Node) -> bool {
+    let is_dialog = |node: &Node| {
+        let role = attr(node, "role").unwrap_or_default();
+        let is_open = attr(node, "popover").is_some() || tag(node) == "dialog";
+        is_open || matches!(role, "dialog" | "alertdialog" | "menu" | "listbox")
+    };
+    std::iter::once(node)
+        .chain(shown_around(doc, node.id))
+        .any(is_dialog)
+}
+
+/// Whether areas in an element can scroll by themselves. They cannot where all of it is drawn as a whole first.
+fn can_have_panes(node: &Node) -> bool {
+    let Some(style) = node.primary_styles() else {
+        return true;
+    };
+    opacity_of(&style) >= 1.0
+        && !has_mask(&style)
+        && matches!(style.get_clip_path(), ClipPath::None)
+        && !is_turned(node)
 }
 
 /// Whether an element has things below each other that share its height.
@@ -633,11 +744,17 @@ fn is_too_small(node: &Node) -> bool {
 
 /// How tall an element is with all that is in it.
 fn length(node: &Node) -> f64 {
+    let (above, below) = reach(node);
+    above + below
+}
+
+/// How far everything in an element goes up and down from its top edge.
+pub fn reach(node: &Node) -> (f64, f64) {
     let all = node.scrollable_overflow();
     // This does not know about the element's own text.
     let text = text_place(node).map_or(0.0, |text| text.y1);
     let above = if is_reversed(node) { -all.y0 } else { 0.0 };
-    all.y1.max(text) + above.max(0.0)
+    (above.max(0.0), all.y1.max(text))
 }
 
 /// Whether an area starts with its end and scrolls up from there, like many chats.

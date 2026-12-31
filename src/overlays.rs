@@ -247,13 +247,13 @@ impl Overlays {
     }
 
     /// Remembers what a drawing looks like.
-    pub fn remember(&mut self, doc: &BaseDocument, rows: &[Start]) {
+    pub fn remember<'a>(&mut self, doc: &BaseDocument, rows: impl Iterator<Item = &'a Start>) {
         self.rows.clear();
         self.rows.extend(rows);
         let open = self.open.values_mut();
         let open = open.filter_map(|open| open.spot.as_mut());
         for spot in open.chain(self.here.as_mut().map(|here| &mut here.spot)) {
-            *spot = Spot::new(doc, rows, spot.top);
+            *spot = Spot::new(doc, &self.rows, spot.top);
         }
     }
 

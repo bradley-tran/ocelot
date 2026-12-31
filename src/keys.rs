@@ -15,6 +15,7 @@ pub enum Command {
     ScreenUp,
     Top,
     Bottom,
+    NextArea,
     Find,
     FindNext,
     FindPrevious,
@@ -66,6 +67,7 @@ const COMMANDS: &[(Command, &str, &[&str])] = &[
     (C::ScreenUp, "screen up", &["b", "pageup", "ctrl-b"]),
     (C::Top, "top", &["g", "home"]),
     (C::Bottom, "bottom", &["G", "end"]),
+    (C::NextArea, "next area", &["e"]),
     (C::Find, "find", &["/"]),
     (C::FindNext, "find next", &["n"]),
     (C::FindPrevious, "find previous", &["N"]),
@@ -110,6 +112,11 @@ const HELP: &[(&[Command], &str, &str)] = &[
     (&[C::HalfDown, C::HalfUp], "", "Scroll by half a screen"),
     (&[C::ScreenDown, C::ScreenUp], "", "Scroll by a screen"),
     (&[C::Top, C::Bottom], "", "Go to the top or bottom"),
+    (
+        &[C::NextArea],
+        "",
+        "Scroll the next area on screen that does so by itself, and with Esc the page again",
+    ),
     (&[C::Find], "", "Search for text on the page"),
     (
         &[C::FindNext, C::FindPrevious],

@@ -59,7 +59,9 @@ impl Viewer {
                 cell,
                 wash: 0,
             };
-            let washes = page.painting.grid.washes(id, print, &tile);
+            let Some(washes) = page.painting.washes(id, &tile) else {
+                continue;
+            };
             tile.wash = washes.digest();
             let mut is_wanted = false;
             let name = (part.id, tile);
@@ -116,7 +118,6 @@ impl Page {
         let (frame, found) = self.painting.print(print)?;
         let part = self.part(frame)?;
         let mover = Mover::of(part.id, found, cell)?;
-        let is_bare = self.painting.grid.is_bare(print, found);
-        is_bare.then_some((part, mover))
+        (self.painting.is_bare(print)).then_some((part, mover))
     }
 }

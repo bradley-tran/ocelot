@@ -102,6 +102,15 @@ pub enum ToPage {
     Film(Reel),
     /// The user has scrolled, so that this row is the first one on screen.
     Scroll(usize),
+    /// The user has scrolled an area that does so by itself.
+    ScrollPane {
+        #[serde(with = "crate::dom::id")]
+        node: NodeId,
+        /// Its first row that can be seen.
+        row: usize,
+        /// Whether that is as far as it goes.
+        is_end: bool,
+    },
     Click(#[serde(with = "crate::dom::id")] NodeId),
     Type(Typed),
     /// The user has finished typing in a field.
@@ -304,6 +313,8 @@ pub struct Start {
     pub density: Option<f32>,
     /// Whether the terminal can draw large letters, for titles.
     pub has_large_titles: bool,
+    /// Whether some areas of the page scroll by themselves.
+    pub has_panes: bool,
     /// Nothing if the page has the whole window for itself.
     pub framing: Option<Framing>,
     /// Nothing if no script has opened the window.
@@ -472,6 +483,8 @@ pub struct View {
     /// How many things that the user did the page has handled so far. They are the messages for
     /// which [`ToPage::is_input`] says yes.
     pub handled: u32,
+    /// The same for [`ToPage::ScrollPane`].
+    pub scrolls: u32,
     pub extent: Extent,
 }
 

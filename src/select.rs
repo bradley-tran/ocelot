@@ -238,9 +238,9 @@ impl Reading {
         self.piece_of(letter).letters.clone()
     }
 
-    /// The letter in some rows of the page that people read first.
-    pub fn first_in(&self, rows: Range<usize>) -> Option<usize> {
-        let line = self.lines.iter().find(|line| rows.contains(&line.row))?;
+    /// The letter that people read first of those in rows with something in common.
+    pub fn first_in(&self, is_meant: impl Fn(usize) -> bool) -> Option<usize> {
+        let line = self.lines.iter().find(|line| is_meant(line.row))?;
         line.letters.clone().find(|index| !self.is_space(*index))
     }
 

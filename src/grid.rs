@@ -1,6 +1,7 @@
 //! A page drawn as terminal cells.
 
 mod groups;
+mod holes;
 mod large;
 mod lines;
 
@@ -12,7 +13,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::cell_font::{char_width, is_layout_control, is_private_use};
-use crate::colors::{Behind, darkened, darkened_text, fades_on, is_dark, is_readable};
+use crate::colors::{Behind, darkened, darkened_text, fades_on, is_dark, is_readable, plain_on};
 use crate::gallery::Seat;
 use crate::picture::blocks_of;
 use crate::prints::{Print, Tile};
@@ -42,7 +43,7 @@ struct Look {
     style: Style,
     action: Option<Id>,
     image: Option<Id>,
-    /// The frame that is seen here.
+    /// The frame that is seen here, or the area that scrolls by itself.
     frame: Option<Id>,
     /// Nothing if the cell has no text, or only had it before something covered it.
     piece: Option<Piece>,
@@ -532,6 +533,9 @@ pub struct Grid {
     groups: Vec<Group>,
     #[serde(skip)]
     lines: Lines,
+    /// How many of the groups do not matter, because something is drawn that is not beside what is in them.
+    #[serde(skip)]
+    pub outer_groups: usize,
 }
 
 impl Grid {
@@ -560,6 +564,7 @@ impl Grid {
             collisions: 0,
             groups: Vec::new(),
             lines: Lines::default(),
+            outer_groups: 0,
         }
     }
 
@@ -735,6 +740,38 @@ impl Grid {
             let col = row.home(col);
             row.letter(col) == ' ' && row.marks(col).is_empty()
         })
+    }
+
+    /// How to draw a mark in a cell, as a command for the terminal, if the cell shows nothing.
+    pub fn mark_style(&self, row: usize, col: usize, is_strong: bool) -> Option<String> {
+        let (at_col, at_row) = (col as i64, row as i64);
+        let is_free = |row: i64| self.is_space(at_col, row);
+        let has_large_letter = |row: usize| {
+            let look = self.rows.get(row).and_then(|row| row.look(col));
+            look.is_some_and(|look| look.piece.is_some_and(|piece| piece.half.is_some()))
+        };
+        let look = self.rows.get(row)?.look(col);
+        if !is_free(at_row)
+            || look.is_some_and(|look| look.sharp.is_some())
+            || has_large_letter(row)
+            || has_large_letter(row + 1)
+        {
+            return None;
+        }
+        let bg = self.background(at_col, at_row);
+        let share = if is_strong { 0.6 } else { 0.25 };
+        let [r, g, b] = plain_on(bg).map(|part| f32::from(part) / 255.0);
+        let fg = blend([r, g, b, share], bg);
+        let mut out = String::new();
+        write_style(
+            &mut out,
+            &Style {
+                fg,
+                bg,
+                ..self.blank.style
+            },
+        );
+        Some(out)
     }
 
     /// Makes room for something else in spaces that belong to a text.
@@ -962,7 +999,8 @@ impl Grid {
 
     /// Whether cells only refer to this many frames.
     pub fn has_frames(&self, count: usize) -> bool {
-        let mut frames = self.looks().filter_map(|look| look.frame);
+        let frames = self.looks().filter(|look| look.hole().is_none());
+        let mut frames = frames.filter_map(|look| look.frame);
         frames.all(|frame| (frame as usize) < count)
     }
 

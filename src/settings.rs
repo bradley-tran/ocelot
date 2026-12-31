@@ -39,6 +39,8 @@ pub struct Settings {
     pub sharp_pictures: bool,
     /// Whether titles have large letters if the terminal can draw them.
     pub large_titles: bool,
+    /// Whether some areas of a page scroll by themselves. If not, the page shows all that is in them.
+    pub areas_scroll: bool,
     /// Whether pictures with several frames move by themselves.
     pub motion: bool,
     pub keys: Keys,
@@ -94,6 +96,7 @@ impl Settings {
             colors: Colors::Terminal,
             sharp_pictures: true,
             large_titles: true,
+            areas_scroll: true,
             motion: true,
             keys: Keys::default(),
             palette: Palette::default(),
@@ -142,6 +145,9 @@ impl Settings {
                 ("pictures", "sharp") => settings.sharp_pictures = true,
                 ("pictures", "blocks") => settings.sharp_pictures = false,
                 ("pictures", _) => return Err(explain("pictures can be sharp or blocks")),
+                ("areas", "scroll") => settings.areas_scroll = true,
+                ("areas", "open") => settings.areas_scroll = false,
+                ("areas", _) => return Err(explain("areas can be scroll or open")),
                 ("titles", "large") => settings.large_titles = true,
                 ("titles", "small") => settings.large_titles = false,
                 ("titles", _) => return Err(explain("titles can be large or small")),
@@ -269,6 +275,16 @@ mod tests {
         assert_eq!(are_large("titles = small\ntitles = large"), Ok(true));
         let problem = "titles can be large or small in line 1".to_owned();
         assert_eq!(are_large("titles = 2"), Err(problem));
+    }
+
+    #[test]
+    fn areas_can_be_open() {
+        let do_scroll = |content| Settings::parse(content).map(|it| it.areas_scroll);
+        assert_eq!(do_scroll(""), Ok(true));
+        assert_eq!(do_scroll("areas = open"), Ok(false));
+        assert_eq!(do_scroll("areas = open\nareas = scroll"), Ok(true));
+        let problem = "areas can be scroll or open in line 1".to_owned();
+        assert_eq!(do_scroll("areas = closed"), Err(problem));
     }
 
     #[test]

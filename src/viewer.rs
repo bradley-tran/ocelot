@@ -51,6 +51,7 @@ use crate::storage::site_name;
 use crate::terminal::Terminal;
 use crate::visited::Visited;
 use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View, Window};
+use areas::{Chosen, Places};
 use leads::{Hints, Pointer};
 use lists::{List, Listing};
 use mouse::{Place, Press};
@@ -150,6 +151,8 @@ pub struct Viewer {
     moved: Instant,
     press: Option<Press>,
     selection: Option<Selection>,
+    /// The area that the keys scroll. Without one, they scroll the page.
+    chosen: Option<Chosen>,
     /// Where the mouse is while the user selects text with it.
     drag: Option<Place>,
     pointer: Option<Pointer>,
@@ -204,6 +207,8 @@ pub struct Viewer {
     gallery: Gallery,
     /// Whether titles have letters that are two rows high.
     has_large_titles: bool,
+    /// Whether some areas of a page scroll by themselves.
+    has_panes: bool,
     cols: usize,
     /// All rows of the terminal.
     height: usize,
@@ -224,6 +229,8 @@ struct Entry {
     state: u32,
     /// Where the frames of the page were when the user left this entry.
     frames: Vec<FramePlace>,
+    /// The same for the areas that scroll by themselves.
+    areas: Places,
     /// Whether the user wants to see only the article of the page.
     is_article: bool,
 }
@@ -240,8 +247,8 @@ enum Mode {
     /// Typing what to search for on the page.
     Find {
         prompt: Prompt,
-        /// Where the page was before.
-        scroll: usize,
+        /// Where the page and its areas were before.
+        start: (usize, Places),
     },
     /// Moving a cursor over the page to select text.
     Select,
@@ -432,6 +439,9 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
         .as_ref()
         .is_ok_and(|settings| !settings.large_titles);
     viewer.has_large_titles = terminal.draws_large_letters() && !wants_small;
+    viewer.has_panes = !settings
+        .as_ref()
+        .is_ok_and(|settings| !settings.areas_scroll);
     if !settings.as_ref().is_ok_and(|settings| !settings.mouse) {
         screen.listen_to_mouse().map_err(explain)?;
     }
@@ -705,6 +715,7 @@ impl Viewer {
             moved: Instant::now(),
             press: None,
             selection: None,
+            chosen: None,
             drag: None,
             pointer: None,
             export: None,
@@ -734,6 +745,7 @@ impl Viewer {
             palette: Palette::default(),
             gallery: Gallery::default(),
             has_large_titles: false,
+            has_panes: false,
             cols: 0,
             height: 0,
             rows: 0,
@@ -812,7 +824,7 @@ impl Viewer {
                 in_tab,
                 suggestions,
             } => self.address_key(key, prompt, in_tab, suggestions),
-            Mode::Find { prompt, scroll } => self.find_key(key, prompt, scroll),
+            Mode::Find { prompt, start } => self.find_key(key, prompt, start),
             Mode::Select => self.select_key(key),
             Mode::Edit { field, prompt } => self.edit_key(key, field, prompt),
             Mode::Choose(menu) => self.menu_key(key, menu),
@@ -844,6 +856,9 @@ impl Viewer {
                 }
             }
             KeyCode::Esc if self.tab.find.is_none() && self.next(|_| ()).is_some() => self.stay(),
+            KeyCode::Esc if self.tab.find.is_none() && self.chosen_area().is_some() => {
+                self.leave_area();
+            }
             KeyCode::Esc if self.tab.find.is_none() && !self.downloads.is_empty() => {
                 self.mode = Mode::Confirm(Confirm::StopSaving);
             }
@@ -874,15 +889,16 @@ impl Viewer {
                 return Flow::Quit;
             }
             Command::QuitAndForget => self.mode = Mode::Confirm(Confirm::Quit { forgets: true }),
-            Command::LineDown => self.scroll_by(1),
-            Command::LineUp => self.scroll_by(-1),
-            Command::HalfDown => self.scroll_by(self.rows as isize / 2),
-            Command::HalfUp => self.scroll_by(self.rows as isize / -2),
-            Command::ScreenDown => self.scroll_by(page),
-            Command::ScreenUp => self.scroll_by(-page),
+            Command::LineDown => self.move_by(1),
+            Command::LineUp => self.move_by(-1),
+            Command::HalfDown => self.move_by(self.rows as isize / 2),
+            Command::HalfUp => self.move_by(self.rows as isize / -2),
+            Command::ScreenDown => self.move_by(page),
+            Command::ScreenUp => self.move_by(-page),
             Command::Article => self.toggle_article(),
-            Command::Top => self.scroll_to(0),
-            Command::Bottom => self.scroll_to(usize::MAX),
+            Command::Top => self.move_to(0),
+            Command::Bottom => self.move_to(usize::MAX),
+            Command::NextArea => self.next_area(),
             Command::Back => self.go(-1),
             Command::Forward => self.go(1),
             Command::Reload => self.reload(Reuse::Allowed),
@@ -914,9 +930,11 @@ impl Viewer {
             Command::Forget => self.ask_to_forget(),
             Command::Find => {
                 if let Some(entry) = self.tab.history.get(self.tab.current) {
+                    let page = entry.page.as_ref();
+                    let places = page.map(|page| Places::of(&page.borrow()));
                     self.mode = Mode::Find {
                         prompt: Prompt::default(),
-                        scroll: entry.scroll,
+                        start: (entry.scroll, places.unwrap_or_default()),
                     };
                     self.tab.find = None;
                     self.load_all_frames();
@@ -1148,7 +1166,7 @@ impl Viewer {
         let Some(page) = self.page() else { return };
         let entry = &self.tab.history[self.tab.current];
         let mut scroll = entry.scroll;
-        let entry = |scroll| Entry {
+        let entry = |(scroll, areas)| Entry {
             url: entry.url.clone(),
             page: Some(page.clone()),
             scroll,
@@ -1156,28 +1174,33 @@ impl Viewer {
             is_noted: entry.is_noted,
             state: entry.state,
             frames: Vec::new(),
+            areas,
             is_article: entry.is_article,
         };
-        let place = |page: &Page| {
+        let place = |page: &mut Page| {
             let part = page.part(frame).filter(|part| !part.is_live())?;
             let is_there = request.url.fragment().is_some()
                 && part.url[..Position::AfterQuery] == request.url[..Position::AfterQuery];
             let row = is_there
                 .then(|| fragment_row(part, &request.url))
                 .flatten()?;
-            usize::try_from(page.row_of(frame)? + row as i64).ok()
+            let row = usize::try_from(page.drawn_row_of(frame)? + row as i64).ok()?;
+            Some(areas::aim(page, row))
         };
-        let row = place(&page.borrow());
+        let row = place(&mut page.borrow_mut());
         if let Some(row) = row {
             return self.push(entry(row));
         }
         // What follows starts at its top. It can be a long way from the link that leads there.
         let start = page.borrow().row_of(frame);
         let start = usize::try_from(start.unwrap_or(0)).unwrap_or(0);
+        let mut areas = Places::of(&page.borrow());
         if scroll > start || (from != frame && scroll + self.rows / 2 < start) {
-            scroll = start;
+            let drawn = page.borrow().drawn_row_of(frame);
+            let drawn = drawn.and_then(|row| usize::try_from(row).ok());
+            (scroll, areas) = areas::aim(&mut page.borrow_mut(), drawn.unwrap_or(start));
         }
-        let entry = entry(scroll);
+        let entry = entry((scroll, areas));
         self.push(entry);
         page.borrow_mut().send_frame(from, frame, request, true);
     }
@@ -1327,16 +1350,16 @@ impl Viewer {
         }
     }
 
-    fn find_key(&mut self, key: KeyEvent, mut prompt: Prompt, scroll: usize) {
+    fn find_key(&mut self, key: KeyEvent, mut prompt: Prompt, start: (usize, Places)) {
         match key.code {
             KeyCode::Esc => {
                 self.tab.find = None;
-                self.scroll_to(scroll);
+                self.go_back_to(&start);
             }
             KeyCode::Enter => self.keep_found(),
             _ => {
                 prompt.key(key);
-                self.mode = Mode::Find { prompt, scroll };
+                self.mode = Mode::Find { prompt, start };
                 self.find_typed();
             }
         }
@@ -1354,14 +1377,22 @@ impl Viewer {
     /// Goes to the first place that has what the user has typed so far, at or after the row where
     /// the search started.
     fn find_typed(&mut self) {
-        if let Mode::Find { prompt, scroll } = &self.mode {
-            let (text, scroll) = (prompt.text().to_owned(), *scroll);
+        if let Mode::Find { prompt, start } = &self.mode {
+            let (text, start) = (prompt.text().to_owned(), start.clone());
             if self.tab.find.as_ref().map_or("", |find| &find.text) != text {
-                self.scroll_to(scroll);
+                self.go_back_to(&start);
                 self.start_find(text);
                 self.find_step(false);
             }
         }
+    }
+
+    /// Scrolls the page and its areas to where they were.
+    fn go_back_to(&mut self, (row, places): &(usize, Places)) {
+        if let Some(page) = self.page() {
+            places.restore(&mut page.borrow_mut());
+        }
+        self.scroll_to(*row);
     }
 
     /// Goes to the next place that has what the user has searched for, or to the previous one.
@@ -1456,7 +1487,7 @@ impl Viewer {
         };
         // A search that has just started can have the letters from the one before it.
         let page_text = find.page_text.take().filter(|_| find.drawing == 0);
-        let page_text = page_text.unwrap_or_else(|| PageText::new(&page.painting.grid));
+        let page_text = page_text.unwrap_or_else(|| PageText::new(page.painting.whole()));
         let found = page_text.find(&find.text);
         if matches!(self.mode, Mode::Find { .. }) {
             find.page_text = Some(page_text);
@@ -1485,6 +1516,9 @@ impl Viewer {
             return;
         };
         let shows_found = self.shows_found();
+        let Some(page) = self.page() else { return };
+        let page = page.borrow();
+        let is_ahead = |found: &Found| page.painting.is_ahead(found.row(), top);
         let Some(find) = self.tab.find.as_mut().filter(|find| !find.found.is_empty()) else {
             return;
         };
@@ -1494,13 +1528,14 @@ impl Viewer {
         let next = match (current, back) {
             (Some(current), false) => (current + 1) % count,
             (Some(current), true) => (current + count - 1) % count,
-            (None, false) => found.iter().position(|f| f.row() >= top).unwrap_or(0),
+            (None, false) => found.iter().position(is_ahead).unwrap_or(0),
             (None, true) => {
-                let before = found.iter().rposition(|found| found.row() < top);
+                let before = found.iter().rposition(|found| !is_ahead(found));
                 before.unwrap_or(count - 1)
             }
         };
         find.current = Some(next);
+        drop(page);
         self.show_found();
     }
 
@@ -1520,9 +1555,8 @@ impl Viewer {
 
     /// Whether the place that the search has got to is on screen.
     fn shows_found(&self) -> bool {
-        let top = self.top();
         let rows = self.found_rows();
-        rows.is_some_and(|rows| (top..top + self.rows).contains(&rows.start))
+        rows.is_some_and(|rows| self.sees_drawn(rows.start))
     }
 
     /// Goes on with the search after the content of the page has moved. Takes the row that was at the
@@ -1537,7 +1571,7 @@ impl Viewer {
 
     fn show_found(&mut self) {
         if let Some(rows) = self.found_rows() {
-            self.show_rows(rows);
+            self.show_drawn(rows);
         }
     }
 
@@ -1762,7 +1796,11 @@ impl Viewer {
             self.refresh();
             self.catch_up(None);
         }
-        let find = || fragment_row(&page.as_ref()?.borrow(), &url);
+        let find = || {
+            let page = &mut *page.as_ref()?.borrow_mut();
+            let row = fragment_row(page, &url)?;
+            Some(areas::aim(page, row))
+        };
         let mut row = find();
         if row.is_none() && self.shows_article() {
             // It can be in the rest of the page.
@@ -1776,11 +1814,11 @@ impl Viewer {
                 .tab
                 .history
                 .get(self.tab.current)
-                .map(|entry| entry.scroll);
+                .map(|entry| (entry.scroll, Places::default()));
         }
         let wants_article = |page: &Rc<RefCell<Page>>| page.borrow().wants_article();
         match row {
-            Some(row) => self.push(Entry {
+            Some((row, areas)) => self.push(Entry {
                 is_article: page.as_ref().is_some_and(wants_article),
                 url,
                 page,
@@ -1789,6 +1827,7 @@ impl Viewer {
                 is_noted,
                 state: 0,
                 frames: Vec::new(),
+                areas,
             }),
             None => {
                 self.message = Some(format!(
@@ -1812,6 +1851,7 @@ impl Viewer {
             darkens: self.is_dark,
             density: self.gallery.density(),
             has_large_titles: self.has_large_titles,
+            has_panes: self.has_panes,
         }
     }
 
@@ -2484,7 +2524,17 @@ impl Viewer {
 
     fn push(&mut self, entry: Entry) {
         self.tab.push(entry);
+        self.restore_areas();
         self.fit_page();
+    }
+
+    /// Scrolls the areas of the page to where they belong in the current entry.
+    fn restore_areas(&mut self) {
+        if let Some(entry) = self.tab.history.get(self.tab.current)
+            && let Some(page) = &entry.page
+        {
+            entry.areas.restore(&mut page.borrow_mut());
+        }
     }
 
     fn go(&mut self, by: isize) {
@@ -2514,7 +2564,7 @@ impl Viewer {
             if !is_same {
                 self.leave_page();
             }
-            self.tab.note_frames();
+            self.tab.note_places();
             let entry = &self.tab.history[index];
             let mut page = page.borrow_mut();
             if page.url != entry.url
@@ -2526,6 +2576,7 @@ impl Viewer {
             let places = entry.frames.clone();
             drop(page);
             self.visit(index);
+            self.restore_areas();
             if let Some(page) = self.page() {
                 page.borrow_mut().restore_places(&places);
             }
@@ -2683,15 +2734,12 @@ impl Viewer {
 
     /// Scrolls to the field or menu that the user is working in, if it is not on screen.
     fn show_active(&mut self) {
-        let Some(entry) = self.tab.history.get(self.tab.current) else {
-            return;
-        };
         let rows = self.active().and_then(|control| {
-            let page = entry.page.as_ref()?.borrow();
-            Some(page.field_area(control)?.rows.clone())
+            let page = self.page()?;
+            page.borrow().drawn_field(control)
         });
         if let Some(rows) = rows {
-            self.show_rows(rows);
+            self.show_drawn(rows);
         }
     }
 
@@ -2793,6 +2841,9 @@ impl Viewer {
                 _ => out.push_str("\x1b[K"),
             }
         }
+        if list.is_none() {
+            self.write_marks(&mut out);
+        }
         self.write_suggestions(&mut out);
         if let (Mode::Hints(hints), Some(entry)) = (&self.mode, entry) {
             for (index, label) in hints.shown() {
@@ -2857,7 +2908,15 @@ impl Viewer {
     fn marked(&self) -> HashMap<usize, Marked<'_>> {
         let mut marked: HashMap<_, Marked<'_>> = HashMap::new();
         let top = self.top();
+        let page = self.page();
+        let page = page.as_ref().map(|page| page.borrow());
         let mut add = |(row, cols): (usize, Range<usize>), color| {
+            // It may be out of sight in its area, or have something else over it.
+            let seen = page.as_ref().and_then(|page| {
+                let (at, cols) = page.painting.seen(row, cols)?;
+                (page.painting.source(at, cols.start) == row).then_some((at, cols))
+            });
+            let Some((row, cols)) = seen else { return };
             if let Some(row) = row.checked_sub(top).filter(|row| *row < self.rows) {
                 marked.entry(row).or_default().add(cols, color);
             }
@@ -3087,10 +3146,10 @@ impl Viewer {
 
     fn status(&self) -> Status {
         let entry = self.tab.history.get(self.tab.current);
-        let position = match (entry, self.last_scroll()) {
+        let position = match (entry, self.progress()) {
             (None, _) => String::new(),
-            (_, 0) => "All".into(),
-            (Some(entry), last) => format!("{}%", entry.scroll * 100 / last),
+            (_, (_, 0)) => "All".into(),
+            (Some(_), (row, last)) => format!("{}%", row * 100 / last),
         };
         // The keys are only worth showing if they leave enough room for the title.
         let is_live = self.page().is_some_and(|page| page.borrow().is_live());
@@ -3111,7 +3170,11 @@ impl Viewer {
         };
         let pointed = self.pointed();
         // They only do something else while there are labels.
-        let has_room = pointed.is_none() && self.message.is_none() && selection.is_none();
+        let area = self
+            .area_text()
+            .filter(|_| matches!(self.mode, Mode::Normal));
+        let has_room =
+            pointed.is_none() && self.message.is_none() && selection.is_none() && area.is_none();
         let has_keys =
             self.cols >= enough && has_room && !is_asking && !matches!(self.mode, Mode::Hints(_));
         let keys = match has_keys {
@@ -3157,6 +3220,8 @@ impl Viewer {
             "Looking for the article".to_owned() + &key.unwrap_or_default()
         } else if self.leaves_article() {
             "Going back to the whole page".into()
+        } else if let Some(area) = area {
+            area
         } else if let Some(entry) = entry {
             let title = self
                 .page()
@@ -3224,7 +3289,7 @@ fn key_name(key: KeyEvent) -> String {
     name.into()
 }
 
-/// The row that an address's `#fragment` points to.
+/// The row of the drawing that an address's `#fragment` points to.
 fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
     let fragment = url.fragment()?;
     if fragment.is_empty() || fragment == "top" {
@@ -3238,6 +3303,7 @@ fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
         .copied()
 }
 
+mod areas;
 mod leads;
 mod lists;
 mod mouse;
@@ -3249,6 +3315,8 @@ mod tabs;
 mod ties;
 mod videos;
 
+#[cfg(test)]
+mod area_tests;
 #[cfg(test)]
 mod article_tests;
 #[cfg(test)]

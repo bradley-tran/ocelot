@@ -15,6 +15,7 @@ use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use blitz_dom::NodeId;
 use blitz_traits::net::Request;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
@@ -27,6 +28,7 @@ use crate::forms;
 use crate::net::{USER_AGENT, lock};
 use crate::page::{Markup, Place};
 use crate::paint::Ground;
+use crate::panes::Pane;
 use crate::peers::{Mail, Peer, Peers};
 use crate::policy::{Arriving, Asker, Gate};
 use crate::ports::{Berth, Ports};
@@ -107,6 +109,10 @@ pub struct Live {
     size: (usize, usize),
     is_shown: bool,
     row: usize,
+    /// How far the areas have scrolled that do so by themselves, as the page knows it.
+    panes: HashMap<NodeId, usize>,
+    /// How often it has been told that.
+    scrolls: u32,
     /// How many things that the user did the page has been told of.
     pub told: u32,
     /// How much of what has happened in its frames the page knew when it last had nothing left to do.
@@ -210,6 +216,7 @@ impl Live {
             has_backdrops: ground.has_backdrops,
             density,
             has_large_titles,
+            has_panes: ground.has_panes,
             framing,
             opener,
         };
@@ -258,6 +265,8 @@ impl Live {
             size: (cols, rows),
             is_shown: true,
             row: 0,
+            panes: HashMap::new(),
+            scrolls: 0,
             told: 0,
             heard: 0,
             touched: None,
@@ -405,6 +414,31 @@ impl Live {
     pub fn start_at(&mut self, row: usize) {
         self.row = row;
         self.tell(ToPage::Scroll(row));
+    }
+
+    /// Tells the page how far its areas have scrolled.
+    pub fn scroll_panes(&mut self, panes: &[Pane]) {
+        for pane in panes {
+            if self.panes.insert(pane.node, pane.scroll) != Some(pane.scroll) {
+                self.scrolls = self.scrolls.wrapping_add(1);
+                self.tell(ToPage::ScrollPane {
+                    node: pane.node,
+                    row: pane.scroll,
+                    is_end: pane.scroll == pane.last(),
+                });
+            }
+        }
+    }
+
+    /// Learns where the areas are in a new drawing of the page. Tells whether that knows of everything that the
+    /// user has done with them.
+    pub fn note_panes(&mut self, panes: &[Pane], scrolls: u32) -> bool {
+        let is_new = self.scrolls == scrolls;
+        if is_new {
+            let panes = panes.iter().map(|pane| (pane.node, pane.scroll));
+            self.panes = panes.collect();
+        }
+        is_new
     }
 
     /// Goes to an address that the page has added to the history.

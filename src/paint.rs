@@ -39,13 +39,14 @@ use crate::grid::{Grid, Half, Id, LineStart, Mask, Piece, Rgb, Shift, Style, ble
 use crate::media::{self, Media, is_media};
 use crate::overlays::Lifts;
 use crate::page::frames::FrameId;
+use crate::panes::{Laid, MOST_PANES, Pane};
 use crate::picture::{Look, Picture, part_of};
 use crate::prints::{Negative, Negatives, Original, Print, Source};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
 use crate::shapes::{Cut, Rest, Shape};
 use crate::toggles::{Toggle, Toggles};
-use crate::unfold::{Unfolded, place};
+use crate::unfold::{Unfolded, place, reach};
 use crate::vector;
 
 mod backdrops;
@@ -62,6 +63,7 @@ use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, area_of, color_behind, 
 pub use backdrops::{has_mask, has_picture};
 use lines::is_underlined;
 use pieces::Bit;
+pub use turned::is_turned;
 use turned::{clip_shape, flat_box, shift, upright_box};
 
 pub const WHITE: Rgb = [255; 3];
@@ -117,6 +119,13 @@ pub struct Painting {
     /// What these are made from. The page keeps it for itself.
     #[serde(skip)]
     pub negatives: Negatives,
+    /// The areas that scroll by themselves. Those in others come after them.
+    pub panes: Vec<Pane>,
+    /// How many rows belong to the page itself, if there are any of these areas.
+    pub page_rows: Option<usize>,
+    /// What the page is put together from then, see `panes.rs`.
+    #[serde(skip)]
+    pub laid: Option<Box<Laid>>,
     /// The frames that have been drawn in there, with those that are in other frames.
     #[serde(skip)]
     parts: Vec<Part>,
@@ -202,6 +211,9 @@ impl Painting {
             openings: Vec::new(),
             prints: Vec::new(),
             negatives: Negatives::default(),
+            panes: Vec::new(),
+            page_rows: None,
+            laid: None,
             parts: Vec::new(),
             own: None,
         }
@@ -210,6 +222,11 @@ impl Painting {
     /// Draws what frames show, each in the opening with the given position. This takes the place of
     /// what they have shown before.
     pub fn fill<'a>(&mut self, frames: impl Iterator<Item = (usize, FrameId, &'a Self)>) {
+        self.change_whole(|this| this.fill_whole(frames));
+        self.arrange();
+    }
+
+    fn fill_whole<'a>(&mut self, frames: impl Iterator<Item = (usize, FrameId, &'a Self)>) {
         let own = *self.own.get_or_insert_with(|| Own {
             actions: self.actions.len(),
             images: self.images.len(),
@@ -349,6 +366,7 @@ impl Painting {
         let height = self.grid.height();
         let fits = |range: &Range<usize>, end| range.start <= range.end && range.end <= end;
         self.grid.is_valid()
+            && self.has_valid_panes()
             && self.rows.iter().all(|start| start.row <= height)
             && self.anchors.values().all(|row| *row <= height)
             && self.fields.iter().all(|field| {
@@ -424,6 +442,8 @@ pub struct Ground {
     pub has_backdrops: bool,
     /// Whether to say what the terminal can draw itself.
     pub has_prints: bool,
+    /// Whether some areas scroll by themselves. If not, the page shows all that is in them.
+    pub has_panes: bool,
 }
 
 impl Ground {
@@ -434,6 +454,7 @@ impl Ground {
             is_dark: false,
             has_backdrops,
             has_prints: false,
+            has_panes: false,
         }
     }
 }
@@ -489,7 +510,7 @@ pub struct Area {
 
 impl Area {
     /// Where this part of a frame is on the page around it, which can only be seen in `window`.
-    fn seen_through(&self, (left, top): (i64, i64), window: &Self) -> Self {
+    pub fn seen_through(&self, (left, top): (i64, i64), window: &Self) -> Self {
         let place = |range: &Range<usize>, start: i64, window: &Range<usize>| {
             let place = |cell: usize| {
                 let cell = usize::try_from(cell as i64 + start).unwrap_or(0);
@@ -557,16 +578,26 @@ pub fn paint(
         is_copy: false,
         lines: None,
         beside: None,
+        panes: Vec::new(),
+        pane: None,
     };
+    let mut page_rows = 0;
     if let Some(root) = doc.try_root_element() {
         let rows = (drawn_height(doc, &unfolded.lifts) / CELL_H)
             .ceil()
             .clamp(0.0, MAX_ROWS) as usize;
+        page_rows = rows;
         painter.canvas(root, ground.cols, rows, ground_of(doc, root, ground));
-        painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, f64::MAX));
+        let end = match unfolded.panes.is_empty() {
+            true => f64::MAX,
+            // What comes further down is in these.
+            false => rows as f64 * CELL_H,
+        };
+        painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, end));
         painter.name_media();
         painter.mark_toggles();
         painter.name_icons();
+        painter.close_panes();
         painter.grid.draw_lines();
         let numbers = in_reading_order(doc, &painter.owners);
         painter.grid.number_pieces(&numbers);
@@ -583,6 +614,9 @@ pub fn paint(
         openings: painter.openings,
         prints: painter.prints,
         negatives: painter.negatives,
+        page_rows: (!painter.panes.is_empty()).then_some(page_rows),
+        panes: painter.panes,
+        laid: None,
         parts: Vec::new(),
         own: None,
     }
@@ -670,6 +704,23 @@ pub fn look(doc: &BaseDocument, see: &mut impl FnMut(&Node, Sight)) {
 pub fn look_with(doc: &BaseDocument, lifts: &Lifts, see: &mut impl FnMut(&Node, Sight)) {
     if let Some(root) = doc.try_root_element() {
         look_at(doc, lifts, root, Point::ZERO, whole_page(doc), see);
+    }
+}
+
+/// The same for all that is in an area that scrolls by itself, whether it can be seen now or not.
+pub fn look_through(doc: &BaseDocument, area: &Node, see: &mut impl FnMut(&Node, Sight)) {
+    let origin = place(doc, area).origin();
+    let everywhere = Rect {
+        x0: f64::MIN,
+        y0: f64::MIN,
+        ..whole_page(doc)
+    };
+    let lifts = Lifts::default();
+    for level in [Level::Behind, Level::InFront] {
+        each_child(doc, &lifts, area, level, |child| {
+            let origin = origin_of_child(doc, &lifts, child, area, origin);
+            look_at(doc, &lifts, child, origin, everywhere, see);
+        });
     }
 }
 
@@ -1006,6 +1057,9 @@ struct Painter<'a> {
     lines: Option<Rc<Lines>>,
     /// The text that what is being drawn is a part of, such as the button in a sentence.
     beside: Option<Rc<Lines>>,
+    panes: Vec<Pane>,
+    /// Which one of these it is in.
+    pane: Option<usize>,
 }
 
 /// A text with boxes in its lines. What a button in it says belongs to the sentence.
@@ -1173,20 +1227,25 @@ impl<'a> Painter<'a> {
             || is_frame(node)
             || is_media(node);
         let clip = clip_inside(self.doc, node, &style, border_box, clip);
-        if !is_shown_alone && cuts_overflow(&style) && !is_page(self.doc, node) {
+        let is_pane = self.unfolded.panes.contains(&node.id);
+        if !is_shown_alone && !is_pane && cuts_overflow(&style) && !is_page(self.doc, node) {
             self.start_cut(corners);
         }
         let clip = match cuts_overflow(&style) {
             true => clip.intersect(room),
             false => clip,
         };
-        let scrolled = origin_inside(node, flat);
+        let pane = is_pane.then(|| self.open_pane(node, border_box, clip));
+        let (scrolled, inside) = match pane.flatten() {
+            Some((shift, inside)) => (flat.origin() + shift, inside),
+            None => (origin_inside(node, flat), clip),
+        };
         let content = scrolled
             + Vec2::new(
                 (layout.border.left + layout.padding.left).into(),
                 (layout.border.top + layout.padding.top).into(),
             );
-        self.children(node, Level::Behind, scrolled, clip);
+        self.children(node, Level::Behind, scrolled, inside);
 
         if visible {
             let seen = border_box.intersect(clip);
@@ -1245,29 +1304,106 @@ impl<'a> Painter<'a> {
                 text,
                 col,
                 style: self.text_style(&style),
-                clip,
+                clip: inside,
             });
         }
 
-        let inside = element.inline_layout_data.as_deref();
-        let text = inside.filter(|_| node.flags.is_inline_root()).map(|text| {
+        let text = element.inline_layout_data.as_deref();
+        let text = text.filter(|_| node.flags.is_inline_root()).map(|text| {
             let mut start = content + Vec2::new(0.0, text.block_offset.into());
             if self.is_label {
-                start += self.shift_of_label(&text.layout, &text.text, start, clip);
+                start += self.shift_of_label(&text.layout, &text.text, start, inside);
             }
-            let lines = self.text(&text.layout, &text.text, start, node.id, clip);
+            let lines = self.text(&text.layout, &text.text, start, node.id, inside);
             self.lines = Some(lines.clone());
             (text, start, lines)
         });
-        self.children(node, Level::InFront, scrolled, clip);
+        self.children(node, Level::InFront, scrolled, inside);
         if let Some((text, start, lines)) = text {
-            let place = (scrolled, clip);
+            let place = (scrolled, inside);
             self.raise_text(&text.layout, &text.text, start, node, &lines, place);
         }
         // An item without text still shows its marker.
         if self.markers.len() > waiting {
             self.start_piece(Some(node.id));
             self.draw_markers(waiting, cell_row(content.y));
+        }
+    }
+
+    /// Leaves room for an area that scrolls by itself, and makes some below everything else for what is in it.
+    /// Tells how much further down that is, and where it can be seen.
+    fn open_pane(&mut self, node: &Node, border_box: Rect, clip: Rect) -> Option<(Vec2, Rect)> {
+        let border = node.unrounded_layout().border;
+        let (cols, rows) = cells(Rect::new(
+            border_box.x0 + f64::from(border.left),
+            border_box.y0 + f64::from(border.top),
+            border_box.x1 - f64::from(border.right),
+            border_box.y1 - f64::from(border.bottom),
+        ));
+        let height = usize::try_from(rows.end - rows.start).ok()?.max(1);
+        let top = rows.start;
+        let area = self.visible_cells(cols, top..top + height as i64, clip)?;
+        let (above, below) = reach(node);
+        let above = (above / CELL_H).ceil();
+        let length = cell_row(border_box.y0 + below) - top + above as i64;
+        let length = usize::try_from(length).unwrap_or(0).max(height);
+        if self.panes.len() == MOST_PANES || self.grid.height() + length >= MAX_ROWS as usize {
+            return None;
+        }
+        // Something between the parts keeps the lines apart that are around them.
+        let start = self.grid.grow(length + 1) + 1;
+        let middle = |range: &Range<usize>| ((range.start + range.end) / 2) as i64;
+        let color = self.grid.background(middle(&area.cols), middle(&area.rows));
+        let [r, g, b] = color.map(|part| f32::from(part) / 255.0);
+        let rows = start..start + length;
+        let (across, down) = (area.cols.clone(), rows.start as i64..rows.end as i64);
+        let across = across.start as i64..across.end as i64;
+        self.grid.fill(across, down, [r, g, b, 1.0]);
+        let index = self.panes.len();
+        self.grid
+            .set_hole(area.cols.clone(), area.rows.clone(), index, color);
+        let scroll = (node.scroll_offset().y / CELL_H).round() + above;
+        let window = self.doc.viewport().window_size;
+        let inside = place_of(&Area {
+            cols: area.cols.clone(),
+            rows: rows.clone(),
+        });
+        self.panes.push(Pane {
+            node: node.id,
+            outer: self.pane,
+            area,
+            top,
+            rows,
+            height,
+            scroll: (scroll.max(0.0) as usize).min(length - height),
+            is_main: border_box.width() >= f64::from(window.0) / 2.0
+                && border_box.height() >= f64::from(window.1) / 2.0,
+            name: name_of(node),
+            is_moved: false,
+        });
+        self.pane = Some(index);
+        self.shell = None;
+        self.grid.outer_groups = self.groups.len();
+        let shift = (start as i64 - top) as f64 * CELL_H + above * CELL_H;
+        Some((Vec2::new(0.0, shift), inside))
+    }
+
+    /// Makes room for the lines beside areas that scroll by themselves, where these never have a text.
+    fn close_panes(&mut self) {
+        for (index, pane) in self.panes.iter().enumerate() {
+            let Some(node) = self.doc.get_node(pane.node) else {
+                continue;
+            };
+            let border = node.unrounded_layout().border;
+            let Range { start, end } = pane.area.cols;
+            for (width, col) in [(border.left, start), (border.right, end - 1)] {
+                let mut rows = pane.rows.clone().map(|row| row as i64);
+                if width > 0.0 && rows.all(|row| self.grid.is_space(col as i64, row)) {
+                    let color = self.grid.background(col as i64, pane.rows.start as i64);
+                    self.grid
+                        .close_hole(col, pane.area.rows.clone(), index, color);
+                }
+            }
         }
     }
 
@@ -1533,6 +1669,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let around = (self.is_label, self.is_lifted, self.shell, self.turn);
+        let outer = (self.pane, self.grid.outer_groups);
         let (lines, beside) = (self.lines.take(), self.beside.take());
         let filter = self.filter.clone();
         let groups = self.groups.len();
@@ -1547,6 +1684,7 @@ impl<'a> Painter<'a> {
         self.element(node, origin, clip);
         (self.lines, self.beside) = (lines, beside);
         self.end_groups(groups);
+        (self.pane, self.grid.outer_groups) = outer;
         self.filter = filter;
         (self.is_label, self.is_lifted, self.shell, self.turn) = around;
     }
@@ -2542,6 +2680,21 @@ impl<'a> Painter<'a> {
         }
         lines
     }
+}
+
+/// What a page calls one of its areas. Gives nothing if it does not say.
+fn name_of(area: &Node) -> String {
+    /// Nobody needs to read more to know which one it is.
+    const LONGEST: usize = 60;
+    let label = attr(area, "aria-label").map(str::trim);
+    let label = label.filter(|label| !label.is_empty());
+    let own = label.unwrap_or(match (attr(area, "role"), tag(area)) {
+        (Some("navigation"), _) | (_, "nav") => "Menu",
+        (Some("complementary"), _) | (_, "aside") => "Beside the text",
+        (Some("main"), _) | (_, "main") => "Main part",
+        _ => "",
+    });
+    own.chars().take(LONGEST).collect()
 }
 
 /// Moves the top and bottom of a control to the edges of cells, keeping its text in the middle. Its

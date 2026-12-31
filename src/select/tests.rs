@@ -222,10 +222,12 @@ fn places_mean_the_nearest_letter() {
     assert_eq!(at(2, 21, Some(start)), ((2, 21), 'i'));
     assert!(read("", 40).nearest((0, 0), None).is_none());
     assert_eq!(
-        reading.first_in(1..4).map(|at| reading.place(at)),
+        reading
+            .first_in(|row| (1..4).contains(&row))
+            .map(|at| reading.place(at)),
         Some((1, 0))
     );
-    assert_eq!(reading.first_in(4..9), None);
+    assert_eq!(reading.first_in(|row| (4..9).contains(&row)), None);
 }
 
 #[test]

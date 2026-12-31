@@ -40,6 +40,7 @@ mod overlays;
 mod page;
 mod paint;
 mod palette;
+mod panes;
 mod peers;
 mod picker;
 mod picture;
@@ -284,6 +285,7 @@ fn printed(args: &Args) -> Manner {
         is_dark: false,
         density: None,
         has_large_titles: false,
+        has_panes: false,
         darkens: false,
     }
 }

@@ -536,6 +536,24 @@ fn pictures_stay_sharp_while_the_user_scrolls() {
 }
 
 #[test]
+fn pictures_in_areas_stay_sharp_while_these_scroll() {
+    let source = picture(80, 20 * 16);
+    let body = "<div style='height: 100vh'><p>Head<div style='height: 96px; overflow: auto'><p>1<p>2\
+        <img src=/picture><p>3</div><p style='background: #eee'>After</div>";
+    let mut show = Show::new();
+    show.session.viewer.has_panes = true;
+    show.go(&serve_page(body, &source));
+    for scroll in 0..18 {
+        let screen = show.see();
+        assert_shows(&screen, &source, (0, (3 - scroll) * 16), 1..7);
+        assert!(is_nothing(&screen, 0, 0) && is_nothing(&screen, 0, 7));
+        show.session.press("j");
+    }
+    // The terminal has got it once.
+    assert_eq!(show.session.viewer.gallery.arrived(), 1);
+}
+
+#[test]
 fn texts_and_menus_can_cover_pictures() {
     let source = picture(160, 96);
     let body = "<div style='position: relative'><a href=/x><img src=/picture></a>\

@@ -299,7 +299,7 @@ impl Shelf {
 
     /// Opens a file to add the rest, and tells where that goes.
     pub(super) fn take(&self, one: &Unfinished) -> Result<(Place, File), String> {
-        let mut file = lock_part(&one.part())?;
+        let mut file = lock_part_soon(&one.part())?;
         // Another window may have completed it just before it was locked here.
         let all = self.all().unwrap_or_default();
         if !all.iter().any(|other| other.part() == one.part()) {
@@ -339,6 +339,20 @@ fn lock_part(part: &Path) -> Result<File, String> {
         // Some disks in networks know no locks.
         _ => Ok(file),
     }
+}
+
+/// The same, but tries it for a moment. Programs that Ocelot starts have its locks until they really run, even
+/// if Ocelot itself has only looked at the file.
+fn lock_part_soon(part: &Path) -> Result<File, String> {
+    const PAUSE: Duration = Duration::from_millis(5);
+    const TRIES: usize = 20;
+    for _ in 1..TRIES {
+        if let Ok(file) = lock_part(part) {
+            return Ok(file);
+        }
+        std::thread::sleep(PAUSE);
+    }
+    lock_part(part)
 }
 
 /// Where a file goes. It has another name until it is complete.

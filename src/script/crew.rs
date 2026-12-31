@@ -540,6 +540,8 @@ impl Drop for Place {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::sync::Barrier;
+    use std::time::Duration;
 
     use super::*;
     use crate::wire::{Post, Window};
@@ -570,9 +572,11 @@ mod tests {
         };
         let (crew, _inbox) = Crew::new(Box::new(kept.clone()), facts);
         // Another thread talks to each port all the time.
+        let start = Arc::new(Barrier::new(2));
         let talker = {
-            let crew = crew.clone();
+            let (crew, start) = (crew.clone(), start.clone());
             thread::spawn(move || {
+                start.wait();
                 let port = || crew.last_port.load(Ordering::Relaxed);
                 while port() < 2 * ROUNDS {
                     let text = String::new();
@@ -581,7 +585,12 @@ mod tests {
                 }
             })
         };
-        for _ in 0..ROUNDS {
+        start.wait();
+        for round in 0..ROUNDS {
+            if round % 100 == 0 {
+                // A busy computer could run one of the threads after the other.
+                thread::sleep(Duration::from_micros(100));
+            }
             let ports = vec![crew.new_ports(PAGE)];
             let message = FromPage::Post(Post {
                 to: Window::Parent,

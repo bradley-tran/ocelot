@@ -26,7 +26,7 @@ use style::values::computed::{
 };
 use style::values::specified::box_::{AlignmentBaseline, DisplayOutside};
 use style::values::specified::color::{ColorSchemeFlags, SystemColor};
-use style::values::specified::text::TextAlignKeyword;
+use style::values::specified::text::{TextAlignKeyword, TextOverflowSide};
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
 use crate::colors::{is_readable, plain_on, readable};
@@ -1335,6 +1335,7 @@ impl<'a> Painter<'a> {
                 start += self.shift_of_label(&text.layout, &text.text, start, inside);
             }
             let lines = self.text(&text.layout, &text.text, start, node.id, inside);
+            self.elide(node, &style, &text.layout, &lines, border_box, inside);
             self.lines = Some(lines.clone());
             (text, start, lines)
         });
@@ -2012,6 +2013,37 @@ impl<'a> Painter<'a> {
             self.pieces(&bits, layout, inline_root, clip);
         }
         starts
+    }
+
+    /// Ends the lines of an element with `…` that do not fit into it, if the page wants that.
+    fn elide(
+        &mut self,
+        node: &Node,
+        style: &ComputedValues,
+        text: &Layout<TextBrush>,
+        lines: &Lines,
+        border_box: Rect,
+        clip: Rect,
+    ) {
+        let wanted = &style.get_text().text_overflow.second;
+        let is_wanted = !matches!(wanted, TextOverflowSide::Clip) && cuts_overflow(style);
+        if !is_wanted || self.turn.is_some() || text.is_rtl() {
+            return;
+        }
+        let layout = node.unrounded_layout();
+        let inset = layout.border + layout.padding;
+        let start = border_box.x0 + f64::from(inset.left);
+        let end = border_box.x1 - f64::from(inset.right);
+        let left = node.scroll_offset().x;
+        for ((row, _), line) in lines.starts.iter().zip(text.lines()) {
+            let metrics = line.metrics();
+            let width = f64::from(metrics.offset + metrics.advance - metrics.hanging_advance);
+            let is_seen = *row >= cell_row(clip.y0) && *row < cell_row(clip.y1);
+            if is_seen && start - left + width > end + CELL_W / 2.0 {
+                let cols = cell_col(start.max(clip.x0))..cell_col(end.min(clip.x1));
+                self.grid.elide(*row, cols, cell_col(clip.x1));
+            }
+        }
     }
 
     /// Draws the texts of an element again that it has placed in front of the boxes in it, where one of those

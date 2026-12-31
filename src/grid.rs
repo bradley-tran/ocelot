@@ -751,6 +751,41 @@ impl Grid {
         })
     }
 
+    /// Ends a text with `…` that goes on beyond the first ones of these columns. Nothing of it is in the others then.
+    pub fn elide(&mut self, row: i64, cols: Range<i64>, beyond: i64) {
+        let end = cols.end;
+        let (cols, rows) = self.inside(cols.start..beyond.max(end), row..row + 1);
+        let end = (end.max(0) as usize).min(cols.end);
+        let Some(row) = rows.into_iter().next().filter(|_| cols.start < end) else {
+            return;
+        };
+        let blank = self.blank;
+        let row = self.row_mut(row);
+        // The parts of large letters are not worth the trouble.
+        let is_large = |look: &Look| look.piece.is_some_and(|piece| piece.half.is_some());
+        if row.runs(cols.clone()).any(|(_, look)| is_large(look)) {
+            return;
+        }
+        row.cut(end..cols.end);
+        row.clear(end..cols.end);
+        let Some(last) = (cols.start..end).rev().find(|col| row.is_text(*col)) else {
+            return;
+        };
+        let look = row.look(last).copied().unwrap_or(blank);
+        let mut col = last + char_width(row.letter(last)).max(1);
+        if col >= end {
+            // A wide letter makes more room than that.
+            row.clear(last..end);
+            col = last;
+        }
+        row.set_text(col, "…");
+        row.change(col..col + 1, blank, |own| {
+            let bg = own.style.bg;
+            (own.style, own.action, own.piece) = (look.style, look.action, look.piece);
+            own.style.bg = bg;
+        });
+    }
+
     /// How to draw `…` in place of a letter, as a command for the terminal, if there is one that is not wide or large.
     pub fn cut_style(&self, row: usize, col: usize) -> Option<String> {
         let line = self.rows.get(row)?;

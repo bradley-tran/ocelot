@@ -24,6 +24,7 @@ mod containers;
 mod corners;
 mod counters;
 mod dark;
+mod ellipsis;
 mod filters;
 mod frames;
 mod gradients;

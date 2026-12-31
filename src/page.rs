@@ -2798,6 +2798,7 @@ fn parse(
     // Off in Blitz, which does not notice when a change elsewhere makes a difference for it. Pages
     // with scripts take care of that themselves.
     stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
     // Off as well. Charts say with these where their texts go, among other things.
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
     set_up_text(TextSetup {

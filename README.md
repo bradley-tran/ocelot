@@ -679,7 +679,8 @@ sheet that waits below the window until it is needed is not shown before that.
 Nothing scrolls sideways either, unless you [want it to](#wide-code-and-tables). Long lines of code go on in the next line, rows of boxes go on below, and
 wide pictures get smaller. Tables that are too wide get less space between their columns. If that is not
 enough, they are split into parts below each other, like on paper, each with the names of the rows. What
-a page cuts off on purpose stays cut off. Scripts do not notice any of this.
+a page cuts off on purpose stays cut off, with `…` at the end of a line if the page wants that. Scripts do not notice any
+of this.
 
 A page in a frame is as long as everything on it, and what comes after it moves down. If a page consists
 of nothing but frames, they are below each other. Each of them is a page of its own, with a process of its

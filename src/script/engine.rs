@@ -360,7 +360,7 @@ impl Shared {
 
     /// Whether scripts wait for answers. One that has a longer break may never end.
     pub fn is_waiting(&self) -> bool {
-        const BREAK: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
+        const BREAK: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 3_000 });
         let is_coming = |arriving: &Arriving| arriving.last.elapsed() < BREAK;
         !lock(&self.outbox.waiting).is_empty()
             || self.arriving.borrow().values().any(is_coming)

@@ -4,6 +4,7 @@
 //! of titles. Their labels move a little, so that all of them can be read.
 
 use std::fmt::Write;
+use std::ops::Range;
 
 use crate::grid::Spot;
 
@@ -26,9 +27,14 @@ pub struct Label {
 }
 
 impl Label {
+    /// The columns of the page that are under the label. They are in the row of its spot.
+    pub fn cols(&self) -> Range<usize> {
+        self.col..self.col + self.text.len()
+    }
+
     /// Whether a cell of the page is under the label.
     pub fn covers(&self, row: usize, col: usize) -> bool {
-        self.spot.row == row && (self.col..self.col + self.text.len()).contains(&col)
+        self.spot.row == row && self.cols().contains(&col)
     }
 
     /// Draws the label. What the user has typed of it already is faint.

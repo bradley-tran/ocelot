@@ -785,10 +785,22 @@ impl Sheet {
 impl Page {
     #[cfg(test)]
     pub fn new(url: Url, html: String, cols: usize, rows: usize) -> Result<Self, String> {
+        Self::with_titles(url, html, (cols, rows), false)
+    }
+
+    /// The same with large titles, or without.
+    #[cfg(test)]
+    pub fn with_titles(
+        url: Url,
+        html: String,
+        (cols, rows): (usize, usize),
+        are_large: bool,
+    ) -> Result<Self, String> {
         let base = Some(url.to_string());
         let part = url.fragment().map(str::to_owned);
         let make = move || {
-            let doc = parse_still(&html.into(), viewport(cols, rows), base, None, "");
+            let pane = Pane::new(viewport(cols, rows), None, are_large);
+            let doc = parse_still(&html.into(), pane, base, None, "");
             let mut sheet = Sheet::new(doc, Ground::white(cols, true), Arc::default(), true);
             sheet.aim(part.as_deref());
             sheet.doc.resolve_at_time_origin();
@@ -1572,6 +1584,8 @@ pub struct Manner {
     pub darkens: bool,
     /// How many pixels there are for one of the page, if the terminal can draw pictures itself.
     pub density: Option<f32>,
+    /// Whether the terminal can draw large letters, for titles.
+    pub has_large_titles: bool,
 }
 
 impl Manner {
@@ -2000,6 +2014,7 @@ impl Loader {
             has_pictures: manner.has_pictures,
             is_dark: manner.is_dark,
             density: manner.density,
+            has_large_titles: manner.has_large_titles,
             asker: html.asker.clone(),
             session: self.session.clone(),
             ground,
@@ -2100,7 +2115,7 @@ impl Loader {
         let workshop = Workshop::open(move || {
             let resources: Arc<dyn NetProvider> = Arc::new(resources);
             let viewport = viewport_in(cols, rows, manner.is_dark);
-            let pane = Pane::new(viewport, manner.density);
+            let pane = Pane::new(viewport, manner.density, manner.has_large_titles);
             let doc = parse_still(&markup, pane, base, Some(resources), &hiding);
             let mut sheet = Sheet::new(doc, ground, arrived, manner.has_pictures);
             sheet.aim(part.as_deref());
@@ -2553,6 +2568,19 @@ const NO_PICTURES: &str = "
     figcaption { position: static !important; margin: 0 !important }
 ";
 
+/// Lets titles have letters that are two rows high. What else gets this size stays as it is, see
+/// `vendor/stylo/properties/cascade.rs`. Fields have one row for each line, and formulas say with rows what is
+/// above what.
+const TITLES: &str = r#"
+@namespace svg url("http://www.w3.org/2000/svg");
+:not(:root, svg|*, input, select, textarea, button, button *,
+    math, math *, .katex, .katex *, mjx-container, mjx-container *),
+:not(:root, input, select, textarea, button, button *)::before,
+:not(:root, input, select, textarea, button, button *)::after {
+    font-size: 32px !important;
+}
+"#;
+
 /// Browsers that run scripts do not show this, and pages count on that.
 static NO_NOSCRIPT: LazyLock<UserAgentStylesheet> =
     LazyLock::new(|| UserAgentStylesheet::parse("noscript { display: none !important }"));
@@ -2566,21 +2594,23 @@ pub struct Pane {
     viewport: Viewport,
     /// How many pixels of a picture there should be for one of the page.
     density: f32,
+    has_large_titles: bool,
 }
 
 impl Pane {
-    /// Takes the density of a terminal that can draw pictures itself.
-    pub fn new(viewport: Viewport, density: Option<f32>) -> Self {
+    /// Takes the density of a terminal that can draw pictures itself, and whether it can draw large letters.
+    pub fn new(viewport: Viewport, density: Option<f32>, has_large_titles: bool) -> Self {
         Self {
             viewport,
             density: density.unwrap_or(IMAGE_DENSITY),
+            has_large_titles,
         }
     }
 }
 
 impl From<Viewport> for Pane {
     fn from(viewport: Viewport) -> Self {
-        Self::new(viewport, None)
+        Self::new(viewport, None, false)
     }
 }
 
@@ -2609,6 +2639,7 @@ fn parse(
         ua_stylesheets: vec![
             UserAgentStylesheet::default_sheet(),
             UserAgentStylesheet::parse(CELL_CSS),
+            UserAgentStylesheet::parse(if pane.has_large_titles { TITLES } else { "" }),
             UserAgentStylesheet::parse(hiding),
             NO_TRANSITIONS.clone(),
         ],

@@ -43,6 +43,7 @@ mod shadows;
 mod shapes;
 mod sizes;
 mod states;
+mod titles;
 mod toggles;
 mod updates;
 mod vector;
@@ -1202,6 +1203,7 @@ fn manner(cols: usize) -> page::Manner {
         is_dark: false,
         darkens: false,
         density: None,
+        has_large_titles: false,
     }
 }
 

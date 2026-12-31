@@ -11,6 +11,8 @@ use crate::grid::Rgb;
 const QUESTIONS: &[u8] = b"\x1b]11;?\x1b\\\x1b[>q\x1b[c";
 /// The first version of Kitty where letters can stand for the parts of a picture.
 const LEAST_KITTY: (u32, u32) = (0, 28);
+/// The first one that can draw letters over several cells.
+const LEAST_FOR_LARGE_LETTERS: (u32, u32) = (0, 40);
 
 /// What is known about the terminal.
 #[derive(Clone, PartialEq, Default, Debug)]
@@ -35,6 +37,11 @@ impl Terminal {
     /// know everything about them.
     pub fn draws_pictures(&self) -> bool {
         self.kitty.is_some_and(|version| version >= LEAST_KITTY)
+    }
+
+    /// Whether it can draw letters that are two rows high.
+    pub fn draws_large_letters(&self) -> bool {
+        (self.kitty).is_some_and(|version| version >= LEAST_FOR_LARGE_LETTERS)
     }
 
     fn parse(answers: &[u8]) -> Self {
@@ -180,5 +187,17 @@ mod tests {
             );
         }
         assert!(!draws(""));
+    }
+
+    #[test]
+    fn newer_ones_draw_large_letters_too() {
+        let draws = |version: &str| {
+            let answers = format!("\x1bP>|kitty({version})\x1b\\\x1b[?62;c");
+            Terminal::parse(answers.as_bytes()).draws_large_letters()
+        };
+        assert!(draws("0.40.0"));
+        assert!(draws("0.51.1"));
+        assert!(!draws("0.39.1"));
+        assert!(!Terminal::parse(b"\x1b[?62;c").draws_large_letters());
     }
 }

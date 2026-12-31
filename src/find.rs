@@ -32,6 +32,8 @@ struct Letter {
     row: u32,
     col: u32,
     width: u8,
+    /// How many rows it is in. The others are above that one.
+    height: u8,
 }
 
 /// All letters of a page, for finding something in it more than once.
@@ -61,7 +63,8 @@ impl PageText {
                 c,
                 row: shown.row as u32,
                 col: shown.col as u32,
-                width: char_width(shown.letter) as u8,
+                width: shown.width() as u8,
+                height: shown.height as u8,
             };
             let is_new_line = letters
                 .last()
@@ -179,14 +182,19 @@ fn place(letters: &[Letter]) -> Found {
     for letter in letters.iter().filter(|letter| letter.c != ' ') {
         let (row, start) = (letter.row as usize, letter.col as usize);
         let end = start + usize::from(letter.width);
-        match parts.last_mut() {
-            Some((last, cols)) if *last == row => {
-                cols.start = cols.start.min(start);
-                cols.end = cols.end.max(end);
+        for row in row + 1 - usize::from(letter.height)..=row {
+            // The other rows of this line are right before this one.
+            let known = parts.iter_mut().rev().take(2);
+            match known.into_iter().find(|(other, _)| *other == row) {
+                Some((_, cols)) => {
+                    cols.start = cols.start.min(start);
+                    cols.end = cols.end.max(end);
+                }
+                None => parts.push((row, start..end)),
             }
-            _ => parts.push((row, start..end)),
         }
     }
+    parts.sort_by_key(|(row, _)| *row);
     Found { parts }
 }
 

@@ -29,7 +29,7 @@ use crate::files;
 use crate::find::{Found, PageText};
 use crate::forms::{self, Choice, Control};
 use crate::gallery::{Gallery, Hung};
-use crate::grid::{Id, Marked, Spot};
+use crate::grid::{Id, Marked, Marks, Spot};
 use crate::icons;
 use crate::keys::{Command, Keys};
 use crate::labels::{self, Label};
@@ -202,6 +202,8 @@ pub struct Viewer {
     palette: Palette,
     /// The pictures that the terminal draws itself.
     gallery: Gallery,
+    /// Whether titles have letters that are two rows high.
+    has_large_titles: bool,
     cols: usize,
     /// All rows of the terminal.
     height: usize,
@@ -424,6 +426,10 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     if terminal.draws_pictures() && !wants_blocks {
         viewer.gallery.open();
     }
+    let wants_small = settings
+        .as_ref()
+        .is_ok_and(|settings| !settings.large_titles);
+    viewer.has_large_titles = terminal.draws_large_letters() && !wants_small;
     if !settings.as_ref().is_ok_and(|settings| !settings.mouse) {
         screen.listen_to_mouse().map_err(explain)?;
     }
@@ -725,6 +731,7 @@ impl Viewer {
             keys: Keys::default(),
             palette: Palette::default(),
             gallery: Gallery::default(),
+            has_large_titles: false,
             cols: 0,
             height: 0,
             rows: 0,
@@ -1802,6 +1809,7 @@ impl Viewer {
             is_dark: self.is_dark,
             darkens: self.is_dark,
             density: self.gallery.density(),
+            has_large_titles: self.has_large_titles,
         }
     }
 
@@ -2747,6 +2755,10 @@ impl Viewer {
         let page = self.page();
         let list = self.list_rows().or_else(|| self.file_rows());
         let (marked, plain) = (self.marked(), Marked::default());
+        let marks_in = |row: Option<usize>| {
+            let row = row.filter(|row| *row < self.rows)?;
+            Some(marked.get(&row).unwrap_or(&plain))
+        };
         for row in 0..self.rows {
             let _ = write!(out, "\x1b[{};1H", row + 1);
             match (&page, entry) {
@@ -2755,11 +2767,18 @@ impl Viewer {
                 }
                 (Some(page), Some(entry)) => {
                     let page = page.borrow();
+                    let mut marks = Marks {
+                        own: marks_in(Some(row)),
+                        ..Marks::default()
+                    };
+                    if self.has_large_titles {
+                        marks.above = marks_in(row.checked_sub(1));
+                        marks.below = marks_in(Some(row + 1));
+                    }
                     let (painting, row) = (&page.painting, entry.scroll + row);
-                    let marked = marked.get(&(row - entry.scroll)).unwrap_or(&plain);
                     painting
                         .grid
-                        .write_row_with(&mut out, row, marked, |id, col| {
+                        .write_row_with(&mut out, row, &marks, |id, col| {
                             let (_, print) = painting.print(id)?;
                             hung.seat(id, print.place(col, row)?)
                         });
@@ -2849,7 +2868,35 @@ impl Viewer {
             let cells = selection.cells();
             cells.for_each(|cells| add(cells, &self.palette.selected));
         }
+        for (row, cols) in self.covered() {
+            marked.entry(row).or_default().cover(cols);
+        }
         marked
+    }
+
+    /// The cells of the page on screen that something else is drawn over: a row and some of its columns.
+    fn covered(&self) -> Vec<(usize, Range<usize>)> {
+        let top = self.top();
+        let areas = |rows: Range<usize>, cols: Range<usize>| {
+            let areas = rows.map(|row| (row, cols.clone()));
+            areas.collect()
+        };
+        match &self.mode {
+            Mode::Hints(hints) => {
+                let labels = hints.shown().map(|(_, label)| label);
+                let cells = labels.map(|label| (label.spot.row.checked_sub(top), label.cols()));
+                cells.filter_map(|(row, cols)| Some((row?, cols))).collect()
+            }
+            Mode::Edit { .. } => self.active_area().map_or(Vec::new(), |(area, rows)| {
+                areas(rows.start - top..rows.end - top, area.cols)
+            }),
+            Mode::Choose(menu) => self
+                .menu_area(menu)
+                .map_or(Vec::new(), |list| areas(list.rows, list.cols)),
+            _ => self
+                .suggestion_rows()
+                .map_or(Vec::new(), |(rows, _)| areas(rows, 0..self.cols)),
+        }
     }
 
     /// Draws the field or menu that the user is working in over the page. Gives the row and column
@@ -3213,3 +3260,5 @@ mod picture_tests;
 mod refresh_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod title_tests;

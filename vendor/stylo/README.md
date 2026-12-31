@@ -35,7 +35,8 @@ What is different from the original:
   selector is about that element. In the original, it is about the whole page.
 - An important `font-size` in a stylesheet of the browser says how large texts are shown, whatever a page says and also
   where the page uses `zoom`. The size that the page wants still counts for the sizes of the elements inside, and texts
-  that it makes smaller than 2 pixels get no size. In the original, all elements inside would only know the size from
+  that it makes smaller than 2 pixels get no size. If the browser asks for 32 pixels, only texts that the page makes at
+  least 28 pixels large get them, and all others get 16. In the original, all elements inside would only know the size from
   the browser. `apply_font_size` and `show_font_size_if_needed` in `properties/cascade.rs` find out both sizes. All
   other lengths go by the one that is shown, see `resolve` of `FontBaseSize` in `values/specified/length.rs`, and so do
   the answers for scripts in `values/computed/font.rs`, line heights in `device/servo.rs`, and `rule_cache.rs`.

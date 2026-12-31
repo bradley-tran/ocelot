@@ -33,9 +33,12 @@ const LEFT: usize = 3;
 const LEAST_SPACE: f64 = CELL_W / 4.0;
 
 /// The cells of a text in a single style.
+#[derive(Clone)]
 pub(super) struct Bit {
     pub node: NodeId,
-    pub row: i64,
+    /// The index of its line.
+    pub line: usize,
+    pub rows: Range<i64>,
     pub cols: Range<i64>,
 }
 
@@ -92,11 +95,11 @@ impl Look {
     }
 }
 
-/// An element within a line, with the cells of its text in each row.
+/// An element within a line, with the cells of its text in each of its lines.
 struct Piece {
     look: Look,
     node: NodeId,
-    rows: Vec<(i64, Range<i64>)>,
+    lines: Vec<Bit>,
 }
 
 impl Painter<'_> {
@@ -113,7 +116,7 @@ impl Painter<'_> {
         }
         let root = self.doc.get_node(inline_root);
         let mut taken = HashSet::new();
-        for Piece { look, node, rows } in self.pieces_of(bits, layout) {
+        for Piece { look, node, lines } in self.pieces_of(bits, layout) {
             let Some((node, style)) = self
                 .doc
                 .get_node(node)
@@ -132,15 +135,15 @@ impl Painter<'_> {
             }
             let groups = self.groups.len();
             self.start_group(opacity, None);
-            let last = rows.len() - 1;
-            for (index, (row, cols)) in rows.into_iter().enumerate() {
+            let last = lines.len() - 1;
+            for (index, Bit { rows, cols, .. }) in lines.into_iter().enumerate() {
                 // Only the first and last part have an end.
                 let (is_first, is_last) = (index == 0, index == last);
                 let has_end = match look.is_from_right {
                     false => [is_first, is_last],
                     true => [is_last, is_first],
                 };
-                self.ends_in_row(node, &style, &look, (row, cols, has_end), clip, &mut taken);
+                self.ends_in_line(node, &style, &look, (rows, cols, has_end), clip, &mut taken);
             }
             self.end_groups(groups);
             self.filter = filter;
@@ -161,18 +164,20 @@ impl Painter<'_> {
                     pieces.push(Piece {
                         look,
                         node: id,
-                        rows: Vec::new(),
+                        lines: Vec::new(),
                     });
                     Some(pieces.len() - 1)
                 });
                 let Some(piece) = place.map(|place| &mut pieces[place]) else {
                     continue;
                 };
-                match piece.rows.last_mut().filter(|(row, _)| *row == bit.row) {
-                    Some((_, cols)) => {
-                        cols.end = cols.end.max(bit.cols.end);
+                match piece.lines.last_mut().filter(|last| last.line == bit.line) {
+                    Some(last) => {
+                        last.cols.end = last.cols.end.max(bit.cols.end);
+                        last.rows.start = last.rows.start.min(bit.rows.start);
+                        last.rows.end = last.rows.end.max(bit.rows.end);
                     }
-                    None => piece.rows.push((bit.row, bit.cols.clone())),
+                    None => piece.lines.push(bit.clone()),
                 }
             }
         }
@@ -203,13 +208,13 @@ impl Painter<'_> {
         around.map(|node| node.id).collect()
     }
 
-    /// Draws both ends of an element as far as they are in this row.
-    fn ends_in_row(
+    /// Draws both ends of an element as far as they are in this line.
+    fn ends_in_line(
         &mut self,
         node: &Node,
         style: &ComputedValues,
         look: &Look,
-        (row, cols, has_end): (i64, Range<i64>, [bool; 2]),
+        (rows, cols, has_end): (Range<i64>, Range<i64>, [bool; 2]),
         clip: Rect,
         taken: &mut HashSet<(i64, i64)>,
     ) {
@@ -221,7 +226,7 @@ impl Painter<'_> {
             space if has_end[end] => ((space - LEAST_SPACE) / CELL_W).ceil() as i64,
             _ => 0,
         });
-        let is_seen = |col: i64| {
+        let is_seen = |col: i64, row: i64| {
             let (x, y) = ((col as f64 + 0.5) * CELL_W, (row as f64 + 0.5) * CELL_H);
             contains(clip, x, y)
         };
@@ -229,12 +234,15 @@ impl Painter<'_> {
             0 => cols.start - 1 - at,
             _ => cols.end + at,
         };
-        let is_free = |col: i64| is_seen(col) && self.grid.is_space(col, row);
+        let is_free = |col: i64| {
+            let mut rows = rows.clone();
+            rows.all(|row| is_seen(col, row) && self.grid.is_space(col, row))
+        };
         let own = [0, 1].map(|end| {
             // The one before can already have taken the space between them.
             let is_left = |at: &i64| {
                 let col = col(end, *at);
-                is_free(col) && !taken.contains(&(row, col))
+                is_free(col) && !rows.clone().any(|row| taken.contains(&(row, col)))
             };
             (0..own[end]).take_while(is_left).count() as i64
         });
@@ -243,22 +251,23 @@ impl Painter<'_> {
         let is_framed = is_framed && (0..2).all(|end| own[end] > 0 || is_free(col(end, 0)));
         let outer = cols.start - own[0]..cols.end + own[1];
         for beside in [outer.start..cols.start, cols.end..outer.end] {
-            taken.extend(beside.map(|col| (row, col)));
+            let of_row = |row: i64| beside.clone().map(move |col| (row, col));
+            taken.extend(rows.clone().flat_map(of_row));
         }
         let beside = i64::from(is_framed);
         for beside in [
             outer.start.min(cols.start - beside)..cols.start,
             cols.end..outer.end.max(cols.end + beside),
         ] {
-            self.grid.free_up(beside, row);
+            self.grid.free_up(beside, rows.clone());
         }
 
         let place = |cols: &Range<i64>| {
             Rect::new(
                 cols.start as f64 * CELL_W,
-                row as f64 * CELL_H,
+                rows.start as f64 * CELL_H,
                 cols.end as f64 * CELL_W,
-                (row + 1) as f64 * CELL_H,
+                rows.end as f64 * CELL_H,
             )
         };
         let whole = place(&outer);
@@ -275,12 +284,11 @@ impl Painter<'_> {
             };
             let radii = corners::radii(look.radii.each_ref(), exact.size(), exact.size());
             let to_cells = Affine::scale_non_uniform(1.0 / CELL_W, 1.0 / CELL_H);
-            let rows = row..row + 1;
             let shape = Shape::new(
                 &rounded(exact, radii),
                 false,
                 to_cells,
-                &(outer.clone(), rows),
+                &(outer.clone(), rows.clone()),
             );
             self.start_cut(shape.map(Cut::Shape));
         }
@@ -295,7 +303,7 @@ impl Painter<'_> {
         if is_framed {
             let frame = Frame {
                 cols: outer,
-                rows: row..row + 1,
+                rows,
                 sides: look.sides,
                 is_round: false,
                 middle: None,

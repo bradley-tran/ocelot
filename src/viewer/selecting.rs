@@ -216,12 +216,12 @@ impl Viewer {
         let Some(selection) = &self.selection else {
             return;
         };
-        let (row, _) = selection.reading.place(selection.cursor);
+        let rows = selection.reading.rows(selection.cursor);
         let top = self.top();
-        if row < top {
-            self.scroll_to(row);
-        } else if row >= top + self.rows {
-            self.scroll_to(row + 1 - self.rows);
+        if rows.start < top {
+            self.scroll_to(rows.start);
+        } else if rows.end > top + self.rows {
+            self.scroll_to(rows.end - self.rows);
         }
     }
 

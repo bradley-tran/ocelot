@@ -1023,16 +1023,26 @@ impl<'a> Cascade<'a> {
 
     /// Texts have the size that the browser wants. Pages hide some by giving them no size at all, or nearly
     /// none, and those stay hidden.
+    ///
+    /// If the browser wants `LARGE`, this is only for titles. Other texts are half as large.
     #[cfg(feature = "servo")]
     fn show_font_size_if_needed(&self, builder: &mut StyleBuilder) {
         /// Nobody can read what is smaller, in pixels.
         const SMALLEST: f32 = 2.0;
+        const LARGE: f32 = 32.0;
+        /// What a page makes at least this large is a title.
+        const LEAST_TITLE: f32 = 28.0;
         let Some(shown) = self.shown_font_size else {
             return;
         };
         let mut size = builder.get_font().slow_clone_font_size();
-        size.used_size = if size.computed_size().px() < SMALLEST {
+        let own = size.computed_size().px();
+        // If all of a page is larger or smaller because of `zoom`, its texts are no titles.
+        let least = own.min(builder.effective_zoom.unzoom(own));
+        size.used_size = if own < SMALLEST {
             computed::NonNegativeLength::new(0.0)
+        } else if shown.px() == LARGE && least < LEAST_TITLE {
+            computed::NonNegativeLength::new(LARGE / 2.0)
         } else {
             shown
         };

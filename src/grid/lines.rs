@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use rustc_hash::FxHashSet;
 
-use super::{Grid, REST, Rgb, Row, Style, blend};
+use super::{Grid, PAD, REST, Rgb, Row, Style, blend};
 
 /// A shorter line is a part of an icon, or what is left of one that something covers.
 const LEAST_LENGTH: usize = 3;
@@ -633,7 +633,10 @@ impl Row {
         let look = self.look(col);
         // What a frame shows is drawn later.
         let has_other = |it: &super::Look| it.frame.is_some() || it.behind.makes_room();
-        if letter == REST || !self.marks(col).is_empty() || look.is_some_and(has_other) {
+        if matches!(letter, REST | PAD)
+            || !self.marks(col).is_empty()
+            || look.is_some_and(has_other)
+        {
             return Room::Taken;
         }
         let is_written = look.is_some_and(|look| look.piece.is_some());

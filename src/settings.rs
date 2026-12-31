@@ -37,6 +37,8 @@ pub struct Settings {
     pub colors: Colors,
     /// Whether the terminal draws pictures itself if it can. If not, they consist of blocks everywhere.
     pub sharp_pictures: bool,
+    /// Whether titles have large letters if the terminal can draw them.
+    pub large_titles: bool,
     pub keys: Keys,
     pub palette: Palette,
 }
@@ -89,6 +91,7 @@ impl Settings {
             history: true,
             colors: Colors::Terminal,
             sharp_pictures: true,
+            large_titles: true,
             keys: Keys::default(),
             palette: Palette::default(),
         };
@@ -136,6 +139,9 @@ impl Settings {
                 ("pictures", "sharp") => settings.sharp_pictures = true,
                 ("pictures", "blocks") => settings.sharp_pictures = false,
                 ("pictures", _) => return Err(explain("pictures can be sharp or blocks")),
+                ("titles", "large") => settings.large_titles = true,
+                ("titles", "small") => settings.large_titles = false,
+                ("titles", _) => return Err(explain("titles can be large or small")),
                 _ => return Err(explain("there is no such setting")),
             }
             if settings.search_for("x").is_err() || !settings.search.contains("%s") {
@@ -247,6 +253,16 @@ mod tests {
         assert_eq!(are_sharp("pictures = blocks\npictures = sharp"), Ok(true));
         let problem = "pictures can be sharp or blocks in line 1".to_owned();
         assert_eq!(are_sharp("pictures = off"), Err(problem));
+    }
+
+    #[test]
+    fn titles_can_stay_small() {
+        let are_large = |content| Settings::parse(content).map(|it| it.large_titles);
+        assert_eq!(are_large(""), Ok(true));
+        assert_eq!(are_large("titles = small"), Ok(false));
+        assert_eq!(are_large("titles = small\ntitles = large"), Ok(true));
+        let problem = "titles can be large or small in line 1".to_owned();
+        assert_eq!(are_large("titles = 2"), Err(problem));
     }
 
     #[test]

@@ -263,6 +263,9 @@ colors = light
 # Draws pictures with blocks even if the terminal can do better.
 pictures = blocks
 
+# Gives titles the size of all other text.
+titles = small
+
 # Everything goes through this proxy.
 proxy = socks5h://127.0.0.1:9050
 ```
@@ -581,7 +584,11 @@ generated font whose characters are exactly one or two terminal cells wide, so t
 with the terminal's grid.
 
 All text has the size of a cell, whatever size a page gives it. Text that a page hides by giving it no size at all
-stays hidden.
+stays hidden. Only Kitty can do more, from version 0.40 on: what a page makes 28 pixels large or larger has letters that
+are two rows high and twice as wide. These are mostly titles, and also prices or the first letter of a story. All other
+headings are bold. A title that is only partly on screen, or under a label or menu, has small letters there. You can
+search and copy it like any other text. If you like small titles better, write `titles = small` into the
+[settings](#settings).
 
 Icons that a page draws with CSS are replaced by their name, where there is room for it, or by `◆`. A name can have up
 to three rows if the icon is that high. If a page hides a text behind a small picture, such as the stars of a

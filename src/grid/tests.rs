@@ -485,7 +485,7 @@ fn blocks_that_are_text_are_no_picture() {
         [[9; 3], [99; 3]],
         Piece {
             id: 7,
-            line: LineStart::New,
+            ..Piece::default()
         },
     );
     grid.put_picture((0, 0), '▌', colors, Behind::Picture, true, None);

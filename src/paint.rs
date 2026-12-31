@@ -13,7 +13,7 @@ use blitz_dom::node::{
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::{Affine, Point, Rect, Size, Vec2};
 use parley::layout::BreakReason;
-use parley::{GlyphRun, Layout, PositionedLayoutItem};
+use parley::{GlyphRun, Layout, Line as TextLine, PositionedLayoutItem};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use style::color::{AbsoluteColor, ColorSpace};
@@ -35,7 +35,7 @@ use crate::dom::{attr, is_described, is_frame, is_picture, shown_around, tag};
 use crate::drawing::{self, Drawings, Placed, Spot, scale_in};
 use crate::filters::{Filter, opacity_of};
 use crate::forms::{self, Choice, Control, Entered};
-use crate::grid::{Grid, Id, LineStart, Mask, Piece, Rgb, Shift, Style, blend};
+use crate::grid::{Grid, Half, Id, LineStart, Mask, Piece, Rgb, Shift, Style, blend};
 use crate::media::{self, Media, is_media};
 use crate::overlays::Lifts;
 use crate::page::frames::FrameId;
@@ -1011,7 +1011,7 @@ struct Painter<'a> {
 /// A text with boxes in its lines. What a button in it says belongs to the sentence.
 struct Lines {
     piece: Id,
-    /// The row of each line.
+    /// The row that the letters of each line stand on.
     starts: Vec<(i64, LineStart)>,
 }
 
@@ -1022,6 +1022,7 @@ impl Lines {
         Some(Piece {
             id: self.piece,
             line: *line,
+            half: None,
         })
     }
 }
@@ -1638,11 +1639,12 @@ impl<'a> Painter<'a> {
     ) -> Vec2 {
         let mut letters = Vec::new();
         let everywhere = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
-        each_run(layout, text, |_, run, clusters| {
-            let (x, top) = start_of(run, origin);
-            for (col, c) in columns(clusters, x, top, everywhere) {
-                if !c.is_whitespace() && char_width(c) > 0 {
-                    letters.push((col..col + char_width(c) as i64, cell_row(top)));
+        each_run(layout, text, origin, |stretch| {
+            for row in stretch.rows() {
+                for (col, c) in stretch.letters(row, everywhere) {
+                    if !c.is_whitespace() && char_width(c) > 0 {
+                        letters.push((col..col + char_width(c) as i64 * stretch.size, row));
+                    }
                 }
             }
         });
@@ -1693,9 +1695,11 @@ impl<'a> Painter<'a> {
         inline_root: NodeId,
         clip: Rect,
     ) -> Rc<Lines> {
-        let row = |baseline: f32| cell_row(origin.y + f64::from(baseline) - BASELINE);
-        let baselines = layout.lines().map(|line| row(line.metrics().baseline));
-        let mut starts: Vec<_> = baselines.zip(line_starts(layout, text)).collect();
+        let rows = layout.lines().map(|line| {
+            let depth = depth_of(size_of_line(&line), 1);
+            cell_row(origin.y + f64::from(line.metrics().baseline) - depth)
+        });
+        let mut starts: Vec<_> = rows.zip(line_starts(layout, text)).collect();
         // If it has several lines, it is not a part of any sentence.
         let beside = match &starts[..] {
             [(row, _)] => self.beside.as_ref().and_then(|it| it.piece_on(*row)),
@@ -1712,16 +1716,16 @@ impl<'a> Painter<'a> {
             starts,
         });
         let mut bits = Vec::new();
-        each_run(layout, text, |line, run, clusters| {
-            self.piece.line = starts.starts[line].1;
-            self.run(run, clusters, origin, inline_root, clip);
-            let node = run.style().brush.id;
-            if node != inline_root {
-                let (left, top) = start_of(run, origin);
+        each_run(layout, text, origin, |stretch| {
+            self.piece.line = starts.starts[stretch.line].1;
+            self.stretch(stretch, inline_root, clip);
+            if stretch.node != inline_root {
+                let (cols, rows) = cells(stretch.area());
                 bits.push(Bit {
-                    node,
-                    row: cell_row(top),
-                    cols: cell_col(left)..cell_col(left + f64::from(run.advance())),
+                    node: stretch.node,
+                    line: stretch.line,
+                    rows,
+                    cols,
                 });
             }
         });
@@ -1754,41 +1758,38 @@ impl<'a> Painter<'a> {
         if boxes.is_empty() {
             return;
         }
-        each_run(layout, text, |line, run, clusters| {
-            let node = doc.get_node(run.style().brush.id);
+        each_run(layout, text, origin, |stretch| {
+            let node = doc.get_node(stretch.node);
             let Some(height) = node.and_then(|node| height_in(doc, node, inline_root)) else {
                 return;
             };
-            let (left, top) = start_of(run, origin);
-            let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
+            let area = stretch.area();
             let is_below = |(other, place): &(Height, Rect)| {
                 *other > height && !place.intersect(area).is_zero_area()
             };
-            let mut cells = columns(clusters, left, top, clip);
-            let row = cell_row(top);
-            let shows = clusters.iter().any(|(text, _)| !text.trim().is_empty());
-            if shows
-                && !boxes.iter().any(is_below)
-                && !cells.any(|(col, _)| self.grid.has_text(col, row))
-            {
+            let mut clusters = stretch.clusters.iter();
+            let shows = clusters.any(|(text, _)| !text.trim().is_empty());
+            if shows && !boxes.iter().any(is_below) && !self.is_over_text(stretch, clip) {
                 self.piece = Piece {
                     id: lines.piece,
-                    line: lines.starts[line].1,
+                    line: lines.starts[stretch.line].1,
+                    half: None,
                 };
-                self.run(run, clusters, origin, inline_root.id, clip);
+                self.stretch(stretch, inline_root.id, clip);
             }
         });
     }
 
-    fn run(
-        &mut self,
-        run: &GlyphRun<'_, TextBrush>,
-        clusters: &[Cluster<'_>],
-        origin: Point,
-        inline_root: NodeId,
-        clip: Rect,
-    ) {
-        let node_id = run.style().brush.id;
+    /// Whether a part of a text is on top of another text.
+    fn is_over_text(&self, stretch: &Stretch<'_, '_>, clip: Rect) -> bool {
+        stretch.rows().any(|row| {
+            let mut letters = stretch.letters(row, clip);
+            letters.any(|(col, _)| self.grid.has_text(col, row))
+        })
+    }
+
+    fn stretch(&mut self, stretch: &Stretch<'_, '_>, inline_root: NodeId, clip: Rect) {
+        let node_id = stretch.node;
         let Some(node) = self.doc.get_node(node_id) else {
             return;
         };
@@ -1811,21 +1812,19 @@ impl<'a> Painter<'a> {
             return;
         }
 
-        let (left, top) = start_of(run, origin);
-        let row = cell_row(top);
-        self.draw_markers(0, row);
+        let (area, rows) = (stretch.area(), stretch.rows());
+        self.draw_markers(0, rows.end - 1);
 
         let groups = self.groups.len();
         let filter = self.filter.clone();
         if is_part {
-            let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
             self.line_around(node, area, clip);
             self.filter = self.filter.within(&computed);
             self.start_group(opacity, None);
             self.backdrop(node, &computed, Edges::plain(area), clip, Cover::All);
         }
 
-        self.anchor(node, row);
+        self.anchor(node, rows.start);
         let actor = self.actor(node);
         let action = actor.and_then(|actor| self.own_action(actor));
         let mut style = self.text_style(&computed);
@@ -1841,7 +1840,6 @@ impl<'a> Painter<'a> {
             && let Some(source) = self.doc.get_node(source)
             && let Some(style) = source.primary_styles()
         {
-            let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
             own_ink = self.ink(source, &style, Edges::plain(area));
         }
         let has_ink = own_ink.is_some() || source.is_some_and(|id| self.inks.contains_key(&id));
@@ -1853,15 +1851,25 @@ impl<'a> Painter<'a> {
         let (plain, color) = (color, self.filter.color(color));
         let is_description = is_described(node);
         // Such as a second copy of a label.
-        let is_over_text = color[3] == 0.0
-            && columns(clusters, left, top, clip).any(|(col, _)| self.grid.has_text(col, row));
+        let is_over_text = color[3] == 0.0 && self.is_over_text(stretch, clip);
         // The picture shows what a hidden text is about, even if only a part of the text is on it.
         let is_on_picture = color[3] == 0.0
             && !has_ink
-            && columns(clusters, left, top, clip)
-                .any(|(col, _)| self.grid.behind(col, row).0.is_picture());
+            && rows.clone().any(|row| {
+                let mut letters = stretch.letters(row, clip);
+                letters.any(|(col, _)| self.grid.behind(col, row).0.is_picture())
+            });
         let (mut shows, mut below) = (false, None);
-        for (col, mut c) in columns(clusters, left, top, clip) {
+        let letters = rows.clone().flat_map(|row| {
+            let letters = stretch.letters(row, clip);
+            letters.map(move |(col, c)| (row, col, c))
+        });
+        for (row, col, mut c) in letters {
+            self.piece.half = match row == rows.start {
+                _ if stretch.size == 1 => None,
+                true => Some(Half::Upper),
+                false => Some(Half::Lower),
+            };
             let (behind, under) = self.grid.behind(col, row);
             let ink = source
                 .and_then(|id| self.inks.get(&id))
@@ -1887,11 +1895,11 @@ impl<'a> Painter<'a> {
             shows |= !c.is_whitespace() && char_width(c) > 0;
             self.write(col, row, c, style, action);
         }
+        self.piece.half = None;
         if let Some(actor) = actor.filter(|_| shows) {
             self.shown.insert(actor.id);
         }
         if is_description && let Some(image) = self.described_image(node) {
-            let area = Rect::new(left, top, left + f64::from(run.advance()), top + CELL_H);
             let (cols, rows) = cells(area.intersect(clip));
             self.grid.set_image(cols, rows, image);
         }
@@ -1935,7 +1943,7 @@ impl<'a> Painter<'a> {
         self.owners.push(owner.filter(|_| !self.is_copy));
         self.piece = Piece {
             id: self.owners.len() as Id,
-            line: LineStart::New,
+            ..Piece::default()
         };
     }
 
@@ -2654,17 +2662,91 @@ fn in_reading_order(doc: &BaseDocument, owners: &[Option<NodeId>]) -> Vec<Id> {
     numbers
 }
 
-/// Visits the parts of a text that have the same style, with the index of their line.
+/// A part of a text that is in one line and has the same style everywhere.
+struct Stretch<'a, 't> {
+    /// The index of its line.
+    line: usize,
+    /// The element that the text is in.
+    node: NodeId,
+    clusters: &'a [Cluster<'t>],
+    left: f64,
+    top: f64,
+    width: f64,
+    /// How many rows high the letters are. They are so many times as wide as others too.
+    size: i64,
+}
+
+impl Stretch<'_, '_> {
+    fn area(&self) -> Rect {
+        let bottom = self.top + self.size as f64 * CELL_H;
+        Rect::new(self.left, self.top, self.left + self.width, bottom)
+    }
+
+    fn rows(&self) -> Range<i64> {
+        let first = cell_row(self.top);
+        first..first + self.size
+    }
+
+    /// The characters that can be seen in one of the rows, with their columns.
+    fn letters(&self, row: i64, clip: Rect) -> impl Iterator<Item = (i64, char)> {
+        let index = (row - cell_row(self.top)) as f64;
+        let y = self.top + (index + 0.5) * CELL_H;
+        let (mut end, size) = (self.left, self.size);
+        let clusters = self.clusters.iter().filter_map(move |(text, advance)| {
+            let x = end;
+            end += advance;
+            contains(clip, x + advance / 2.0, y).then(|| (cell_col(x), text))
+        });
+        clusters.flat_map(move |(mut end, text)| {
+            text.chars().map(move |c| {
+                let col = end;
+                end += char_width(c) as i64 * size;
+                (col, c)
+            })
+        })
+    }
+}
+
+/// How many rows high the letters of a text are.
+fn size_of(run: &GlyphRun<'_, TextBrush>) -> i64 {
+    let rows = f64::from(run.run().font_size()) / CELL_H;
+    if rows > 1.5 { 2 } else { 1 }
+}
+
+/// The same for the largest ones in a line.
+fn size_of_line(line: &TextLine<'_, TextBrush>) -> i64 {
+    let sizes = line.items().map(|item| match item {
+        PositionedLayoutItem::GlyphRun(run) => size_of(&run),
+        PositionedLayoutItem::InlineBox(_) => 1,
+    });
+    sizes.max().unwrap_or(1)
+}
+
+/// The same for the largest ones in a text.
+pub fn size_of_text(layout: &Layout<TextBrush>) -> i64 {
+    let sizes = layout.lines().map(|line| size_of_line(&line));
+    sizes.max().unwrap_or(1)
+}
+
+/// How far the baseline of a line is below the top of the letters of a size, if this is the size of the largest
+/// ones. Small letters are in the lower row of the large ones beside them, wherever the line is.
+fn depth_of(largest: i64, size: i64) -> f64 {
+    BASELINE * largest as f64 - (largest - size) as f64 * CELL_H
+}
+
+/// Visits the parts of a text, which starts at `origin`.
 fn each_run<'t>(
     layout: &Layout<TextBrush>,
     text: &'t str,
-    mut visit: impl FnMut(usize, &GlyphRun<'_, TextBrush>, &[Cluster<'t>]),
+    origin: Point,
+    mut visit: impl FnMut(&Stretch<'_, 't>),
 ) {
     let (mut clusters, mut styles) = (Vec::new(), Vec::new());
     for (index, line) in layout.lines().enumerate() {
         // Text shaped together is split into one glyph run per style. Each of them only knows
         // the whole shaped run, so count how much of it the previous ones covered.
         let (mut shaped_run, mut covered) = (None, 0);
+        let largest = size_of_line(&line);
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(run) = item else {
                 continue;
@@ -2683,39 +2765,18 @@ fn each_run<'t>(
             let count = others.take_while(|style| **style == run.style_index());
             let start = covered;
             covered += count.count();
-            visit(index, &run, &clusters[start..covered]);
+            let size = size_of(&run);
+            visit(&Stretch {
+                line: index,
+                node: run.style().brush.id,
+                clusters: &clusters[start..covered],
+                left: origin.x + f64::from(run.offset()),
+                top: origin.y + f64::from(run.baseline()) - depth_of(largest, size),
+                width: f64::from(run.advance()),
+                size,
+            });
         }
     }
-}
-
-/// Where the cells of a part of a text start, if the text itself starts at `origin`.
-fn start_of(run: &GlyphRun<'_, TextBrush>, origin: Point) -> (f64, f64) {
-    (
-        origin.x + f64::from(run.offset()),
-        origin.y + f64::from(run.baseline()) - BASELINE,
-    )
-}
-
-/// The characters that can be seen of a part of a text, with their columns.
-fn columns(
-    clusters: &[Cluster<'_>],
-    left: f64,
-    top: f64,
-    clip: Rect,
-) -> impl Iterator<Item = (i64, char)> {
-    let mut end = left;
-    let clusters = clusters.iter().filter_map(move |(text, advance)| {
-        let x = end;
-        end += advance;
-        contains(clip, x + advance / 2.0, top + CELL_H / 2.0).then(|| (cell_col(x), text))
-    });
-    clusters.flat_map(|(mut end, text)| {
-        text.chars().map(move |c| {
-            let col = end;
-            end += char_width(c) as i64;
-            (col, c)
-        })
-    })
 }
 
 /// The columns and rows of an area.

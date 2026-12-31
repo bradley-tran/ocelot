@@ -1,6 +1,7 @@
 //! A page drawn as terminal cells.
 
 mod groups;
+mod large;
 mod lines;
 
 use std::collections::HashSet;
@@ -92,6 +93,15 @@ pub struct Piece {
     /// These are in the order in which people read the page.
     pub id: Id,
     pub line: LineStart,
+    /// Set if the letters are large, which means that they are two rows high and twice as wide as others.
+    pub half: Option<Half>,
+}
+
+/// Which part of a large letter is in a cell.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Half {
+    Upper,
+    Lower,
 }
 
 /// What a line of a text is to the one before it.
@@ -110,6 +120,8 @@ pub enum LineStart {
 const MARK: char = '\0';
 /// What the right half of a wide letter has as its letter. No page can have this as text either.
 const REST: char = '\u{1}';
+/// What the cells of a large letter have that it does not have in the usual size. No page can have this as text.
+const PAD: char = '\u{2}';
 
 /// How much the colors of a gradient or picture can change from one cell to the next, out of 255.
 const SHADE: u8 = 16;
@@ -195,9 +207,18 @@ impl Row {
 
     /// The letter in a cell with its marks. Empty for the right half of a wide letter.
     fn text(&self, col: usize) -> String {
-        let mut text = String::new();
-        self.write(&mut text, col..col + 1);
-        text
+        let letter = Some(self.letter(col)).filter(|letter| *letter != REST);
+        let marks = self.marks(col).iter().map(|(_, mark)| *mark);
+        letter.into_iter().chain(marks).collect()
+    }
+
+    /// The column of the letter that a cell belongs to, if that has several of them.
+    fn home(&self, col: usize) -> usize {
+        /// The last cell of a large and wide letter is so far away from it.
+        const FARTHEST: usize = 3;
+        let mut cols = (col.saturating_sub(FARTHEST)..=col).rev();
+        let home = cols.find(|col| !matches!(self.letter(*col), PAD | REST));
+        home.unwrap_or(col)
     }
 
     fn set_text(&mut self, col: usize, text: &str) {
@@ -211,8 +232,10 @@ impl Row {
         let known = cols.start.min(self.letters.len())..cols.end.min(self.letters.len());
         let spaces = cols.len() - known.len();
         for col in known {
-            if self.letters[col] != REST {
-                out.push(self.letters[col]);
+            match self.letters[col] {
+                REST => {}
+                PAD => out.push(' '),
+                letter => out.push(letter),
             }
             out.extend(self.marks(col).iter().map(|(_, mark)| mark));
         }
@@ -220,8 +243,15 @@ impl Row {
     }
 
     fn is_text(&self, col: usize) -> bool {
+        let is_pad = self.letter(col) == PAD;
+        let col = if is_pad { self.home(col) } else { col };
         // The blocks that pictures are made of are not text.
-        let is_blank = |c| matches!(c, ' ' | MARK | REST | '▌' | '▐' | '\u{1FB00}'..='\u{1FB3B}');
+        let is_blank = |c| {
+            matches!(
+                c,
+                ' ' | MARK | REST | PAD | '▌' | '▐' | '\u{1FB00}'..='\u{1FB3B}'
+            )
+        };
         !is_blank(self.letter(col)) || !self.marks(col).is_empty()
     }
 
@@ -233,8 +263,10 @@ impl Row {
         let is_drawn = |col| self.look(col).is_none_or(|look| look.piece.is_none());
         let mut marks = self.marks.iter();
         let mut runs = self.runs(cols.clone());
-        letters.all(|(col, letter)| {
-            *letter == REST || letter.is_whitespace() || (is_line(*letter) && is_drawn(col))
+        letters.all(|(col, letter)| match *letter {
+            REST => true,
+            PAD => !self.is_text(col),
+            letter => letter.is_whitespace() || (is_line(letter) && is_drawn(col)),
         }) && !marks.any(|(at, _)| cols.contains(&(*at as usize)))
             && runs.all(|(_, look)| look.image.is_none())
     }
@@ -371,12 +403,14 @@ impl Row {
             let is_right = is_rest == needs_rest;
             let width = char_width(*letter);
             needs_rest = !is_rest && width == 2;
-            is_right && (is_rest || (is_text(*letter) && (1..=2).contains(&width)))
+            // The last ones only show something if they belong to a large letter, see `large.rs`.
+            let is_known = is_rest || *letter == PAD;
+            is_right && (is_known || (is_text(*letter) && (1..=2).contains(&width)))
         });
         let has_marks = self.marks.is_sorted_by_key(|(at, _)| at)
             && self.marks.iter().all(|(at, mark)| {
                 let letter = self.letters.get(*at as usize);
-                letter.is_some_and(|letter| *letter != REST)
+                letter.is_some_and(|letter| !matches!(*letter, REST | PAD))
                     && is_text(*mark)
                     && !is_private_use(*mark)
                     && char_width(*mark) == 0
@@ -408,12 +442,15 @@ impl Cell {
     }
 }
 
-/// A cell with text.
+/// A letter of a text.
 pub struct Shown<'a> {
+    /// The one that it stands on, if it is in two.
     pub row: usize,
     pub col: usize,
     pub piece: Piece,
     pub letter: char,
+    /// How many rows it is in.
+    pub height: usize,
     marks: &'a [(u32, char)],
 }
 
@@ -421,6 +458,11 @@ impl Shown<'_> {
     /// The letter and what belongs to it.
     pub fn text(&self) -> impl Iterator<Item = char> {
         std::iter::once(self.letter).chain(self.marks.iter().map(|(_, mark)| *mark))
+    }
+
+    /// How many cells it has beside each other.
+    pub fn width(&self) -> usize {
+        cells_of(self.letter, self.piece.half)
     }
 
     pub fn is_space(&self) -> bool {
@@ -431,6 +473,11 @@ impl Shown<'_> {
     pub fn only_ascii(&self) -> Option<char> {
         (self.letter.is_ascii() && self.marks.is_empty()).then_some(self.letter)
     }
+}
+
+/// How many cells a letter has beside each other.
+fn cells_of(letter: char, half: Option<Half>) -> usize {
+    char_width(letter) * if half.is_some() { 2 } else { 1 }
 }
 
 /// Identifies an action, image or frame by its position in the page's list of them.
@@ -654,13 +701,14 @@ impl Grid {
     pub fn is_space(&self, col: i64, row: i64) -> bool {
         self.index(col, row).is_some_and(|(col, row)| {
             let row = &self.rows[row];
+            let col = row.home(col);
             row.letter(col) == ' ' && row.marks(col).is_empty()
         })
     }
 
     /// Makes room for something else in spaces that belong to a text.
-    pub fn free_up(&mut self, cols: Range<i64>, row: i64) {
-        self.change(cols, row..row + 1, |look| look.piece = None);
+    pub fn free_up(&mut self, cols: Range<i64>, rows: Range<i64>) {
+        self.change(cols, rows, |look| look.piece = None);
     }
 
     pub fn has_text(&self, col: i64, row: i64) -> bool {
@@ -956,21 +1004,25 @@ impl Grid {
                 && let Some((col, row)) = self.index(col - 1, row)
             {
                 let row = self.row_mut(row);
-                let is_rest = row.letter(col) == REST;
-                row.add_mark(col - usize::from(is_rest && col > 0), c);
+                let home = row.home(col);
+                // Something can have covered the letter.
+                if !matches!(row.letter(home), REST | PAD) {
+                    row.add_mark(home, c);
+                }
             }
             return;
         }
         let Some((col, row)) = self.index(col, row) else {
             return;
         };
-        if col + width > self.cols {
+        let count = cells_of(c, piece.half);
+        if col + count > self.cols {
             return;
         }
         let blank = self.blank;
         let mut collisions = self.collisions;
         let row = self.row_mut(row);
-        let cols = col..col + width;
+        let cols = col..col + count;
         let is_after_all = row.ends_before(col);
         let under = match is_after_all {
             true => blank,
@@ -988,6 +1040,9 @@ impl Grid {
         row.set_letter(col, if c == '\u{a0}' { ' ' } else { c });
         if width > 1 {
             row.set_letter(col + 1, REST);
+        }
+        for col in col + width..col + count {
+            row.set_letter(col, PAD);
         }
         let look = Look {
             style,
@@ -1011,21 +1066,27 @@ impl Grid {
         (col < self.cols && row < self.rows.len()).then_some((col, row))
     }
 
-    /// The cells that have text, in reading order.
+    /// The letters of all texts, row by row. Large ones are in the row of the small ones beside them.
     pub fn text_cells(&self) -> impl Iterator<Item = Shown<'_>> {
         self.rows.iter().enumerate().flat_map(move |(row, cells)| {
             let runs = cells.runs(0..self.cols);
             let texts = runs.filter_map(|(cols, look)| Some((cols, look.piece?)));
             let shown = move |(cols, piece): (Range<usize>, Piece)| {
-                cols.map(move |col| Shown {
-                    row,
-                    col,
-                    piece,
-                    letter: cells.letter(col),
-                    marks: cells.marks(col),
+                cols.filter_map(move |col| {
+                    let letter = cells.letter(col);
+                    let is_whole = piece.half.is_some() && self.has_other_half(row, col, piece);
+                    let is_above = is_whole && piece.half == Some(Half::Upper);
+                    (!matches!(letter, REST | PAD) && !is_above).then(|| Shown {
+                        row,
+                        col,
+                        piece,
+                        letter,
+                        height: if is_whole { 2 } else { 1 },
+                        marks: cells.marks(col),
+                    })
                 })
             };
-            texts.flat_map(shown).filter(|shown| shown.letter != REST)
+            texts.flat_map(shown)
         })
     }
 
@@ -1085,7 +1146,7 @@ impl Grid {
 
     /// Writes one row with its colors. Rows below the end of the page are empty.
     pub fn write_row(&self, out: &mut String, row: usize) {
-        self.write_row_with(out, row, &Marked::default(), |_, _| None);
+        self.write_row_with(out, row, &Marks::default(), |_, _| None);
     }
 
     /// The same with other colors for some cells, and if the terminal can draw pictures itself. `seat` tells
@@ -1094,10 +1155,10 @@ impl Grid {
         &self,
         out: &mut String,
         row: usize,
-        marked: &Marked<'_>,
+        marks: &Marks<'_>,
         seat: impl Fn(Id, usize) -> Option<Seat>,
     ) {
-        let Some(row) = self.rows.get(row) else {
+        let Some((row, large)) = self.with_large_letters(row, marks) else {
             write_style(out, &self.blank.style);
             out.extend(std::iter::repeat_n(' ', self.cols));
             out.push_str("\x1b[0m");
@@ -1125,22 +1186,31 @@ impl Grid {
                 }
             }
         };
-        let mut write = |cols: Range<usize>, look: &Look| {
+        let write_marked = |pen: &mut Pen<'_>, cols: Range<usize>, look: &Look| {
             let mut start = cols.start;
-            for (part, color) in marked.within(&cols) {
-                write_plain(&mut pen, start..part.start, look);
+            for (part, color) in marks.own.into_iter().flat_map(|own| own.within(&cols)) {
+                write_plain(pen, start..part.start, look);
                 start = part.end;
                 pen.take_color(color);
                 row.write(pen.out, part);
             }
-            write_plain(&mut pen, start..cols.end, look);
+            write_plain(pen, start..cols.end, look);
         };
-        let mut end = 0;
-        for (cols, look) in row.runs(0..self.cols) {
-            end = cols.end;
-            write(cols, look);
+        let write = |pen: &mut Pen<'_>, cols: Range<usize>| {
+            let mut start = cols.start;
+            for (cols, look) in row.runs(cols.clone()) {
+                start = cols.end;
+                write_marked(pen, cols, look);
+            }
+            write_marked(pen, start..cols.end, &self.blank);
+        };
+        let mut start = 0;
+        for (cols, part) in large {
+            write(&mut pen, start..cols.start);
+            start = cols.end;
+            part.write(&mut pen, cols);
         }
-        write(end..self.cols, &self.blank);
+        write(&mut pen, start..self.cols);
         out.push_str("\x1b[0m");
     }
 
@@ -1267,12 +1337,29 @@ impl Pen<'_> {
     }
 }
 
+/// What is marked in a row of the screen. For large letters, the rows above and below it matter too. Nothing for
+/// one that is not on screen.
+#[derive(Clone, Copy, Default)]
+pub struct Marks<'a> {
+    pub above: Option<&'a Marked<'a>>,
+    pub own: Option<&'a Marked<'a>>,
+    pub below: Option<&'a Marked<'a>>,
+}
+
 /// Cells of a row that have other colors for a while, because the user has found or selected them. Each color
 /// is a command for the terminal.
 #[derive(Default)]
 pub struct Marked<'a>(Vec<(Range<usize>, &'a str)>);
 
+/// What is marked with this gets something else on top of it.
+const COVERED: &str = "";
+
 impl<'a> Marked<'a> {
+    /// Notes that something will be drawn over some cells.
+    pub fn cover(&mut self, cols: Range<usize>) {
+        self.add(cols, COVERED);
+    }
+
     /// Colors some cells, whatever they have been before.
     pub fn add(&mut self, cols: Range<usize>, color: &'a str) {
         let mut parts = Vec::with_capacity(self.0.len() + 2);
@@ -1289,7 +1376,14 @@ impl<'a> Marked<'a> {
     fn within(&self, cols: &Range<usize>) -> impl Iterator<Item = (Range<usize>, &'a str)> {
         let part = |own: &Range<usize>| own.start.max(cols.start)..own.end.min(cols.end);
         let parts = self.0.iter().map(move |(own, color)| (part(own), *color));
-        parts.filter(|(cols, _)| !cols.is_empty())
+        parts.filter(|(cols, color)| !cols.is_empty() && *color != COVERED)
+    }
+
+    fn color_of(&self, col: usize) -> Option<&'a str> {
+        let mut parts = self.0.iter();
+        parts
+            .find(|(cols, _)| cols.contains(&col))
+            .map(|(_, color)| *color)
     }
 }
 

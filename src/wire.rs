@@ -299,6 +299,8 @@ pub struct Start {
     pub has_backdrops: bool,
     /// How many pixels there are for one of the page, if the terminal can draw pictures itself.
     pub density: Option<f32>,
+    /// Whether the terminal can draw large letters, for titles.
+    pub has_large_titles: bool,
     /// Nothing if the page has the whole window for itself.
     pub framing: Option<Framing>,
     /// Nothing if no script has opened the window.

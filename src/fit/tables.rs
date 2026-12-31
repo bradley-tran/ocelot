@@ -12,6 +12,7 @@ use style::values::specified::box_::DisplayInside;
 use super::{BREAK, LEAST_CELLS, NARROW, Parts, Round, TABLE, TIGHT, Wide};
 use crate::cell_font::{CELL_W, char_width};
 use crate::dom::{shown_around, shown_inside, shown_text, tag};
+use crate::paint::size_of_text;
 
 /// Words are only broken if they take up more of the room than this, and are longer than this.
 const LONG_WORD: f64 = 1.0 / 3.0;
@@ -270,16 +271,18 @@ fn has_long_word(doc: &BaseDocument, id: NodeId, limit: f64) -> bool {
         let text = node.element_data()?.inline_layout_data.as_ref()?;
         let mut boxes = shown_around(doc, node.id).take_while(|around| around.id != id);
         let is_own = node.id == id || !(is_part(node) || boxes.any(is_part));
-        (node.flags.is_inline_root() && is_own).then_some(&text.text)
+        (node.flags.is_inline_root() && is_own).then_some(text)
     });
     texts.into_iter().any(|text| {
+        let cell = size_of_text(&text.layout) as f64 * CELL_W;
         // Lines can also end after these, and between the letters of scripts without spaces.
         let words = text
+            .text
             .split(|c: char| c.is_whitespace() || "-/\u{200b}".contains(c) || char_width(c) > 1);
         let longest = words.map(|word| word.chars().map(char_width).sum::<usize>());
         longest
             .max()
-            .is_some_and(|width| width as f64 * CELL_W > limit)
+            .is_some_and(|width| width as f64 * cell > limit)
     })
 }
 

@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use rustc_hash::FxHashMap;
 
-use super::{Grid, Look, MARK, REST, Rgb, Row, Run, blend};
+use super::{Grid, Look, MARK, PAD, REST, Rgb, Row, Run, blend};
 use crate::cell_font::char_width;
 use crate::colors::{Behind, stay_apart};
 use crate::corners::Corners;
@@ -381,7 +381,7 @@ impl Row {
             let is_new = look.piece.is_some() && look.piece != below.piece;
             let letters = &self.letters[cols.start.min(self.letters.len())..];
             let mut letters = letters.iter().take(cols.len());
-            has_words |= is_new && letters.any(|letter| *letter != REST && *letter != ' ');
+            has_words |= is_new && letters.any(|letter| !matches!(*letter, REST | PAD | ' '));
         });
         let purpose = sight.mask.map(|(mask, _)| mask.purpose);
         let is_cut = sight.cut.is_some();

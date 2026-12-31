@@ -147,6 +147,8 @@ pub struct Source {
     pub is_dark: bool,
     /// How many pixels there are for one of the page, if the terminal can draw pictures itself.
     pub density: Option<f32>,
+    /// Whether the terminal can draw large letters, for titles.
+    pub has_large_titles: bool,
     /// The page as others know it.
     pub asker: Asker,
     /// What the pages of the tab have stored.
@@ -168,6 +170,7 @@ impl Live {
             has_pictures,
             is_dark,
             density,
+            has_large_titles,
             asker,
             session,
             ground,
@@ -206,6 +209,7 @@ impl Live {
             is_dark,
             has_backdrops: ground.has_backdrops,
             density,
+            has_large_titles,
             framing,
             opener,
         };

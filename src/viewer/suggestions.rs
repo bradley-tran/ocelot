@@ -133,7 +133,7 @@ impl Viewer {
     }
 
     /// The rows of the screen that have suggestions, and which one is the first.
-    fn suggestion_rows(&self) -> Option<(Range<usize>, usize)> {
+    pub(super) fn suggestion_rows(&self) -> Option<(Range<usize>, usize)> {
         let Mode::Address { suggestions, .. } = &self.mode else {
             return None;
         };

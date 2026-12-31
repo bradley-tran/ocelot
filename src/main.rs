@@ -281,6 +281,7 @@ fn printed(args: &Args) -> Manner {
         has_backdrops: args.color,
         is_dark: false,
         density: None,
+        has_large_titles: false,
         darkens: false,
     }
 }

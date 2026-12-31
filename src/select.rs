@@ -7,7 +7,6 @@ use std::ops::{Range, RangeInclusive};
 
 use rustc_hash::FxHashMap;
 
-use crate::cell_font::char_width;
 use crate::grid::{Grid, LineStart, Shown};
 
 /// All letters of a page.
@@ -25,6 +24,8 @@ struct Letter {
     c: char,
     col: u32,
     width: u8,
+    /// Whether it is in the row above too.
+    is_tall: bool,
     before: Between,
 }
 
@@ -43,8 +44,17 @@ enum Between {
 struct Line {
     letters: Range<usize>,
     cols: Range<usize>,
+    /// The one that the letters stand on.
     row: usize,
+    /// Where it starts, which is another one if it has large letters.
+    top: usize,
     piece: usize,
+}
+
+impl Line {
+    fn is_in(&self, row: usize) -> bool {
+        (self.top..=self.row).contains(&row)
+    }
 }
 
 /// A paragraph or the like.
@@ -120,11 +130,15 @@ impl Reading {
             let (Some(left), Some(right)) = (cells.first(), cells.last()) else {
                 continue;
             };
-            let cols = left.col..right.col + char_width(right.letter);
+            let cols = left.col..right.col + right.width();
+            let height = cells.iter().map(|cell| cell.height).max().unwrap_or(1);
+            let top = line.row + 1 - height;
             let start = self.letters.len();
             let above = self.lines[first.1..].last();
             let before = above.map_or(Between::Nothing, |above| match line.start {
-                LineStart::New => Between::Lines((line.row - above.row).min(999) as u16),
+                LineStart::New => {
+                    Between::Lines(top.saturating_sub(above.row).clamp(1, 999) as u16)
+                }
                 LineStart::Wrapped => Between::Space,
                 LineStart::InWord => Between::Nothing,
             });
@@ -135,6 +149,7 @@ impl Reading {
                 letters: start..self.letters.len(),
                 cols,
                 row: line.row,
+                top,
                 piece: self.pieces.len(),
             });
         }
@@ -147,7 +162,7 @@ impl Reading {
         self.pieces.push(Piece {
             letters: first.0..self.letters.len(),
             cols: left.unwrap_or(0)..right.unwrap_or(0),
-            rows: top.row..=bottom.row,
+            rows: top.top..=bottom.row,
         });
     }
 
@@ -168,7 +183,8 @@ impl Reading {
         self.letters.push(Letter {
             c: c.unwrap_or(' '),
             col: cell.col as u32,
-            width: char_width(cell.letter) as u8,
+            width: cell.width() as u8,
+            is_tall: cell.height > 1,
             before,
         });
         self.marks.extend(text.map(|mark| (index, mark)));
@@ -211,6 +227,12 @@ impl Reading {
         (self.line_of(letter).row, self.letters[letter].col as usize)
     }
 
+    /// The rows of the line that a letter is in. Large letters have more than one.
+    pub fn rows(&self, letter: usize) -> Range<usize> {
+        let line = self.line_of(letter);
+        line.top..line.row + 1
+    }
+
     /// The paragraph or the like that a letter is in.
     pub fn around(&self, letter: usize) -> Range<usize> {
         self.piece_of(letter).letters.clone()
@@ -231,11 +253,19 @@ impl Reading {
         let end = letters.end;
         let lines = lines.take_while(move |line| line.letters.start < end);
         let start = letters.start;
-        lines.map(move |line| {
-            let first = &self.letters[line.letters.start.max(start)];
-            let last = &self.letters[line.letters.end.min(end) - 1];
-            let end = last.col as usize + usize::from(last.width);
-            (line.row, first.col as usize..end)
+        lines.flat_map(move |line| {
+            let letters = &self.letters[line.letters.start.max(start)..line.letters.end.min(end)];
+            let cols = |first: &Letter, last: &Letter| {
+                first.col as usize..last.col as usize + usize::from(last.width)
+            };
+            let mut tall = letters.iter().filter(|letter| letter.is_tall);
+            let above = tall.next().map(|first| {
+                let last = tall.next_back().unwrap_or(first);
+                (line.row - 1, cols(first, last))
+            });
+            let own = letters.first().zip(letters.last());
+            let own = own.map(|(first, last)| (line.row, cols(first, last)));
+            above.into_iter().chain(own)
         })
     }
 
@@ -270,17 +300,20 @@ impl Reading {
     pub fn nearest(&self, (row, col): (usize, usize), start: Option<usize>) -> Option<usize> {
         let column = start.map(|start| &self.piece_of(start).cols);
         let is_meant = |line: &&Line| {
-            let is_there = line.row == row && line.cols.contains(&col);
+            let is_there = line.is_in(row) && line.cols.contains(&col);
             let piece = &self.pieces[line.piece];
             is_there || column.is_none_or(|column| overlap(&piece.cols, column))
         };
         let lines = self.by_row.iter().map(|index| &self.lines[*index]);
-        let far = |line: &&Line| (line.row.abs_diff(row), distance(&line.cols, col));
+        let far = |line: &&Line| {
+            let rows = distance(&(line.top..line.row + 1), row);
+            (rows, distance(&line.cols, col))
+        };
         let line = lines.filter(is_meant).min_by_key(far)?;
-        Some(match line.row.cmp(&row) {
-            std::cmp::Ordering::Less => line.letters.end - 1,
-            std::cmp::Ordering::Equal => self.nearest_in(line, col),
-            std::cmp::Ordering::Greater => line.letters.start,
+        Some(match line.row < row {
+            _ if line.is_in(row) => self.nearest_in(line, col),
+            true => line.letters.end - 1,
+            false => line.letters.start,
         })
     }
 

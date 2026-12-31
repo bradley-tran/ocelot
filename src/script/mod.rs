@@ -104,7 +104,7 @@ pub fn run(
         let viewport = page::viewport_in(start.cols, start.rows, start.is_dark);
         let mut doc = page::parse_live(
             &start.markup,
-            page::Pane::new(viewport, start.density),
+            page::Pane::new(viewport, start.density, start.has_large_titles),
             Some(start.url.clone()),
             Some(resources),
             &start.hiding,

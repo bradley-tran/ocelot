@@ -22,7 +22,7 @@ use style::values::specified::ui::CursorKind;
 use stylo_dom::ElementState;
 use url::Url;
 
-use crate::cell_font::CELL_H;
+use crate::cell_font::{CELL_H, CELL_W};
 use crate::charset::Charset;
 use crate::dom::{DRAWN, around, attr, inside, tag};
 use crate::drawing::{Drawings, Memory, scale_in};
@@ -39,6 +39,7 @@ use crate::panes::Pane;
 use crate::pins;
 use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
+use crate::sliders::Originals;
 use crate::slots::{self, SHADOW, Slots};
 use crate::states::{self, Places};
 use crate::toggles::Said;
@@ -136,6 +137,8 @@ pub struct Document {
     overlays: Overlays,
     /// Whether the user wants to see only the article.
     pub reads: bool,
+    /// The boxes that the user wants in their original width.
+    originals: Originals,
     /// What the last drawing shows, and which parts of the page are in it if that is only the article.
     pub extent: Extent,
     excerpt: Option<Excerpt>,
@@ -190,6 +193,7 @@ impl Document {
             moved_panes: HashSet::new(),
             overlays: Overlays::default(),
             reads: false,
+            originals: Originals::new(),
             extent: Extent::Whole,
             excerpt: None,
             has_other_rows: false,
@@ -409,8 +413,13 @@ impl Document {
             };
             let has_panes = ground.has_panes && reading.is_none();
             page.has_pins = has_panes;
-            let mut unfolded =
-                Unfolded::with_panes(&mut page.doc, &page.frame_rows, lifts, has_panes);
+            let mut unfolded = Unfolded::with_panes(
+                &mut page.doc,
+                &page.frame_rows,
+                lifts,
+                &page.originals,
+                has_panes,
+            );
             let back = page.overlays.put(&page.doc, &mut unfolded);
             let mut clickable = HashSet::new();
             if let Some(root) = page.doc.try_root_element() {
@@ -597,6 +606,36 @@ impl Document {
         self.doc
             .get_node(node)
             .is_some_and(|area| *area.scroll_offset() != before)
+    }
+
+    /// Shows a box in its original width in the next drawing, or no longer.
+    pub fn widen(&mut self, node: NodeId, is_wide: bool) {
+        self.originals.remove(&node);
+        if is_wide && let Some(area) = self.doc.get_node(node) {
+            let col = (area.scroll_offset().x / CELL_W).round().max(0.0);
+            self.originals.insert(node, col as usize);
+        }
+        self.has_changed = true;
+    }
+
+    /// Scrolls such a box sideways. Tells whether scripts can notice that.
+    pub fn slide(&mut self, node: NodeId, col: usize) -> bool {
+        let Some(wanted) = self.originals.get_mut(&node) else {
+            return false;
+        };
+        *wanted = col;
+        self.has_changed = true;
+        self.lay_out();
+        let area = self.doc.get_node(node);
+        let Some(area) = area.filter(|area| area.is_scroll_container()) else {
+            return false;
+        };
+        let before = *area.scroll_offset();
+        let left = col as f64 * CELL_W;
+        self.doc
+            .scroll_to(node, left, before.y, ScrollBehavior::Instant);
+        let area = self.doc.get_node(node);
+        area.is_some_and(|area| *area.scroll_offset() != before)
     }
 
     /// Scrolls the page and the areas around an element so that a place in it is as far up as it can be.
@@ -1309,6 +1348,10 @@ impl Document {
             .is_some_and(|node| *node.scroll_offset() != before);
         self.has_changed |= has_moved;
         if has_moved {
+            let left = self.doc.get_node(id.0).map(|node| node.scroll_offset().x);
+            if let Some((col, left)) = self.originals.get_mut(&id.0).zip(left) {
+                *col = (left / CELL_W).round().max(0.0) as usize;
+            }
             self.moved_panes.insert(id.0);
         }
         // Those in the article do not move it.

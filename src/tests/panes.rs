@@ -4,6 +4,7 @@ use blitz_dom::{BaseDocument, NodeId};
 
 use super::*;
 use crate::paint::{self, Ground, Painting};
+use crate::sliders::Originals;
 use crate::unfold::{FrameRows, Unfolded};
 
 const COLS: usize = 60;
@@ -25,7 +26,13 @@ fn draw(doc: &BaseDocument, unfolded: &Unfolded) -> Painting {
 }
 
 fn unfold(doc: &mut BaseDocument) -> Unfolded {
-    Unfolded::with_panes(doc, &FrameRows::new(), Lifts::default(), true)
+    Unfolded::with_panes(
+        doc,
+        &FrameRows::new(),
+        Lifts::default(),
+        &Originals::new(),
+        true,
+    )
 }
 
 /// The page as someone sees it who has not scrolled yet.
@@ -453,6 +460,34 @@ fn boxes_that_stay_in_sight_look_as_if_they_were_there() {
     }
     assert!(failed.is_empty(), "{failed:?}");
     assert!(moved > 200 && inner > 20, "{moved} {inner}");
+}
+
+#[test]
+fn impossible_boxes_with_another_width_are_refused() {
+    let html = format!(
+        "<div style='height: 64px; overflow: auto'>{}<pre>{}</pre></div>{}",
+        lines(5),
+        "word ".repeat(40),
+        lines(30)
+    );
+    let mut doc = parse(&html);
+    let unfolded = unfold(&mut doc);
+    let ground = Ground::white(COLS, true);
+    let paint = || paint::paint(&doc, &Default::default(), None, &unfolded, ground);
+    assert!(paint().is_valid() && paint().sliders.len() == 1);
+    let changes: &[fn(&mut Painting)] = &[
+        |it| it.sliders[0].area.cols.end = COLS + 1,
+        |it| it.sliders[0].area.rows.end = usize::MAX,
+        |it| it.sliders[0].area.rows.start = usize::MAX,
+        |it| it.sliders[0].col = 1,
+        |it| it.sliders[0].last = usize::MAX,
+        |it| it.sliders = vec![it.sliders[0].clone(); 1001],
+    ];
+    for (index, change) in changes.iter().enumerate() {
+        let mut painting = paint();
+        change(&mut painting);
+        assert!(!painting.is_valid(), "{index}");
+    }
 }
 
 #[test]

@@ -387,12 +387,19 @@ fn areas_stay_scrolled_to_the_side() {
             addEventListener('scroll', left);
         </script>",
     );
-    // The start can be seen too.
+    // The start can be seen too, also if nothing is left on the other side.
     let words = |page: &Running| page.text().matches("word").count();
     assert_eq!(words(&page), 120);
     assert_eq!(click(&mut page, "draw").1, ["160 id"]);
     assert_eq!(words(&page), 120);
     assert_eq!(scroll_to(&mut page, 20), ["160 id"]);
+
+    let mut page =
+        code("<script>first.scrollLeft = 9999; console.log(first.scrollLeft > 160)</script>");
+    assert_eq!(
+        (words(&page), page.log.remove(0)),
+        (120, "log: true".into())
+    );
 }
 
 /// The row that has a text.

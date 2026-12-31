@@ -21,6 +21,8 @@ cargo run -- news.ycombinator.com
 | `space` `b` | Scroll by a screen | `screen down`, `screen up` |
 | `g` `G` | Go to the top or bottom | `top`, `bottom` |
 | `e` | Let the keys scroll the next [area](#areas-that-scroll) on screen. `Esc` goes back to the page | `next area` |
+| `W` | Show code or a table that wraps in its [original width](#wide-code-and-tables), or as before. If there are several on screen, type a label | `width` |
+| `<` `>` | Scroll what has its original width sideways | `left`, `right` |
 | `/` | Search for text on the page | `find` |
 | `n` `N` | Go to the next or previous place that has the text | `find next`, `find previous` |
 | `a` | Show [only the article](#reading-view) of the page, or the whole page again | `article` |
@@ -132,6 +134,16 @@ again when you scroll down, so that there is more room for the text. All that is
 screen, and the rest scrolls away. What you search for and where links lead is never behind any of it.
 
 If you would rather have all areas open and nothing that stays, write `areas = open` into the [settings](#settings).
+
+### Wide code and tables
+
+Lines of code that are too long go on in the next line, and tables that are too wide are split into parts below each other.
+If you would rather see them as they are, press `W`. The box on screen gets the width that it has in other browsers, and `<`
+and `>` scroll it sideways, like a touchpad does for the box under the mouse. If several boxes are too wide, each gets a
+label, and you type the one of the box that you want.
+
+`…` at the edge of the box means that a line goes on there. Searching, selecting text and labels only find what you see of
+it. The box stays like this until you press `W` again or leave the page. What is in frames always wraps.
 
 ### Selecting text
 
@@ -664,7 +676,7 @@ closes. You can scroll through a dialog that is taller than the screen, and get 
 closes. What opens by itself later on, such as a question about cookies, is on the first screen of the page. A
 sheet that waits below the window until it is needed is not shown before that.
 
-Nothing scrolls sideways either. Long lines of code go on in the next line, rows of boxes go on below, and
+Nothing scrolls sideways either, unless you [want it to](#wide-code-and-tables). Long lines of code go on in the next line, rows of boxes go on below, and
 wide pictures get smaller. Tables that are too wide get less space between their columns. If that is not
 enough, they are split into parts below each other, like on paper, each with the names of the rows. What
 a page cuts off on purpose stays cut off. Scripts do not notice any of this.

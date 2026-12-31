@@ -46,6 +46,7 @@ use crate::prints::{Negative, Negatives, Original, Print, Source};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
 use crate::shapes::{Cut, Rest, Shape};
+use crate::sliders::{MOST_SLIDERS, Slider, last_col};
 use crate::toggles::{Toggle, Toggles};
 use crate::unfold::{Unfolded, place, reach};
 use crate::vector;
@@ -122,6 +123,8 @@ pub struct Painting {
     pub negatives: Negatives,
     /// The areas that scroll by themselves. Those in others come after them.
     pub panes: Vec<Pane>,
+    /// The boxes that can have their original width, see `sliders.rs`.
+    pub sliders: Vec<Slider>,
     /// How many rows belong to the page itself, if there are any of these areas.
     pub page_rows: Option<usize>,
     /// What the user sees of it.
@@ -216,6 +219,7 @@ impl Painting {
             prints: Vec::new(),
             negatives: Negatives::default(),
             panes: Vec::new(),
+            sliders: Vec::new(),
             page_rows: None,
             view: View::default(),
             laid: None,
@@ -380,6 +384,11 @@ impl Painting {
             && self.media.iter().all(|media| {
                 let area = media.area.as_ref();
                 area.is_none_or(|it| fits(&it.cols, self.grid.cols) && fits(&it.rows, height))
+            })
+            && self.sliders.len() <= MOST_SLIDERS
+            && self.sliders.iter().all(|slider| {
+                let Area { cols, rows } = &slider.area;
+                slider.is_valid() && fits(cols, self.grid.cols) && fits(rows, height)
             })
             && self.grid.has_prints(self.prints.len())
             && self.prints.iter().all(Print::is_valid)
@@ -584,6 +593,7 @@ pub fn paint(
         lines: None,
         beside: None,
         panes: Vec::new(),
+        sliders: Vec::new(),
         pane: None,
     };
     let mut page_rows = 0;
@@ -622,6 +632,7 @@ pub fn paint(
         negatives: painter.negatives,
         page_rows: (!painter.panes.is_empty()).then_some(page_rows),
         panes: painter.panes,
+        sliders: painter.sliders,
         view: View::default(),
         laid: None,
         parts: Vec::new(),
@@ -1060,6 +1071,7 @@ struct Painter<'a> {
     owners: Vec<Option<NodeId>>,
     /// Whether it is a copy of something else on the page.
     is_copy: bool,
+    sliders: Vec<Slider>,
     /// The text whose boxes are being drawn, if it has any.
     lines: Option<Rc<Lines>>,
     /// The text that what is being drawn is a part of, such as the button in a sentence.
@@ -1234,6 +1246,7 @@ impl<'a> Painter<'a> {
             || is_frame(node)
             || is_media(node);
         let clip = clip_inside(self.doc, node, &style, border_box, clip);
+        self.slider(node, border_box, clip);
         let is_pane = self.unfolded.panes.contains(&node.id);
         if !is_shown_alone && !is_pane && cuts_overflow(&style) && !is_page(self.doc, node) {
             self.start_cut(corners);
@@ -1395,7 +1408,34 @@ impl<'a> Painter<'a> {
         self.shell = None;
         self.grid.outer_groups = self.groups.len();
         let shift = (start as i64 - top) as f64 * CELL_H + above * CELL_H;
-        Some((Vec2::new(0.0, shift), inside))
+        Some((Vec2::new(-node.scroll_offset().x, shift), inside))
+    }
+
+    /// Notes where a box is that can have its original width.
+    fn slider(&mut self, node: &Node, border_box: Rect, clip: Rect) {
+        let Some(is_wide) = self.unfolded.slider(node.id) else {
+            return;
+        };
+        if self.is_copy || self.turn.is_some() || self.sliders.len() >= MOST_SLIDERS {
+            return;
+        }
+        let border = node.unrounded_layout().border;
+        let (cols, rows) = cells(Rect {
+            x0: border_box.x0 + f64::from(border.left),
+            x1: border_box.x1 - f64::from(border.right),
+            ..border_box
+        });
+        if let Some(area) = self.visible_cells(cols, rows, clip) {
+            let last = if is_wide { last_col(node) } else { 0 };
+            let col = (node.scroll_offset().x / CELL_W).round().max(0.0) as usize;
+            self.sliders.push(Slider {
+                node: node.id,
+                area,
+                is_wide,
+                col: col.min(last),
+                last,
+            });
+        }
     }
 
     /// Makes room below everything else for a box that stays in sight. What is behind it stays as it is, because it

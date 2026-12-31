@@ -751,6 +751,35 @@ impl Grid {
         })
     }
 
+    /// How to draw `…` in place of a letter, as a command for the terminal, if there is one that is not wide or large.
+    pub fn cut_style(&self, row: usize, col: usize) -> Option<String> {
+        let line = self.rows.get(row)?;
+        let look = line.look(col)?;
+        // Lines and blocks do not say anything.
+        let is_drawn = |c: char| matches!(c, '\u{2500}'..='\u{259f}' | '\u{1fb00}'..='\u{1fbff}');
+        if line.home(col) != col
+            || matches!(line.letter(col), ' ' | PAD)
+            || is_drawn(line.letter(col))
+            || line.letter(col + 1) == REST
+            || look.piece.is_some_and(|piece| piece.half.is_some())
+            || look.sharp.is_some()
+        {
+            return None;
+        }
+        let bg = self.background(col as i64, row as i64);
+        let [r, g, b] = plain_on(bg).map(|part| f32::from(part) / 255.0);
+        let mut out = String::new();
+        write_style(
+            &mut out,
+            &Style {
+                fg: blend([r, g, b, 0.6], bg),
+                bg,
+                ..self.blank.style
+            },
+        );
+        Some(out)
+    }
+
     /// How to draw a mark in a cell, as a command for the terminal, if the cell shows nothing.
     pub fn mark_style(&self, row: usize, col: usize, is_strong: bool) -> Option<String> {
         let (at_col, at_row) = (col as i64, row as i64);

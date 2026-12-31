@@ -20,13 +20,15 @@ use crate::cell_font::{CELL_H, CELL_W};
 use crate::dom::{around, attr, is_frame, is_picture, tag};
 use crate::filters::opacity_of;
 use crate::page::lay_out;
-use crate::paint::{Sight, border_box, look, measure};
+use crate::paint::{Sight, border_box, is_page, look, measure};
+use crate::sliders::{Originals, last_col};
 use crate::slots;
+use crate::unfold::reach;
 
 /// Says what has changed about an element, in one word for each of [`WORDS`]. The styles in `page.rs`
 /// use it.
 const FIT: &str = "ocelot-fit";
-const WORDS: [(u16, &str); 11] = [
+const WORDS: [(u16, &str); 12] = [
     (TEXT, "text"),
     (NARROW, "narrow"),
     (ROW, "row"),
@@ -38,6 +40,7 @@ const WORDS: [(u16, &str); 11] = [
     (ITEM, "item"),
     (START, "start"),
     (ROOM, "room"),
+    (WIDE, "wide"),
 ];
 /// Its lines wrap.
 const TEXT: u16 = 1;
@@ -61,6 +64,8 @@ const ITEM: u16 = 1 << 8;
 const START: u16 = 1 << 9;
 /// Something that is as wide as its own style says now, because of the space beside it.
 const ROOM: u16 = 1 << 10;
+/// Something that the user wants in its original width, although the page does not let it scroll sideways.
+const WIDE: u16 = 1 << 11;
 
 /// Tells the table layout to put a table into parts below each other, like on paper. Its numbers are
 /// how many columns at the start all of the parts have, how many others there are in each part, the
@@ -85,6 +90,8 @@ struct Wide {
     end: f64,
     /// The boxes around it that the page has placed freely.
     placed: Vec<NodeId>,
+    /// Whether the thing is a box that the user wants in its original width. That box does fit in the end.
+    is_slider: bool,
 }
 
 /// What has changed about an element.
@@ -128,16 +135,24 @@ pub struct Fitted {
     scrolled: HashMap<NodeId, f64>,
     /// Boxes that the page has placed freely, with something in them that has changed.
     placed: HashSet<NodeId>,
+    /// The boxes that would scroll sideways in their original width. Each says whether it has that.
+    sliders: HashMap<NodeId, bool>,
 }
 
 impl Fitted {
-    /// Makes everything fit that can, but nothing in the boxes that are refused. The page has to be
-    /// laid out before, and is laid out afterwards.
-    pub fn new(doc: &mut BaseDocument, refused: &HashSet<NodeId>) -> Self {
+    /// Makes everything fit that can, but nothing in the boxes that are refused, and nothing in those that
+    /// the user wants in their original width. The page has to be laid out before, and is laid out afterwards.
+    pub fn new(doc: &mut BaseDocument, refused: &HashSet<NodeId>, originals: &Originals) -> Self {
         let mut this = Self::default();
+        this.rewind(doc, refused);
+        this.widen(doc, originals);
         for _ in 0..MAX_ROUNDS {
             let mut wide = find(doc);
             wide.retain(|wide| wide.placed.iter().all(|id| !refused.contains(id)));
+            let wide: Vec<_> = wide
+                .into_iter()
+                .filter_map(|wide| this.leave_out(wide))
+                .collect();
             if wide.is_empty() {
                 break;
             }
@@ -148,20 +163,98 @@ impl Fitted {
             }
             for wide in &wide {
                 this.placed.extend(&wide.placed);
-                if let Some(id) = wide.area
-                    && let Some(node) = doc.get_node_mut(id)
-                    && let left = std::mem::take(&mut node.scroll_offset_mut().x)
-                    && left != 0.0
-                {
-                    this.scrolled.insert(id, left);
-                }
             }
             if !this.mark(doc, &wide) {
                 break;
             }
             lay_out(doc);
         }
+        this.slide(doc, originals);
         this
+    }
+
+    /// Scrolls the boxes sideways that have their original width.
+    pub fn slide(&self, doc: &mut BaseDocument, originals: &Originals) {
+        for (id, col) in originals {
+            if self.sliders.get(id) == Some(&true)
+                && let Some(node) = doc.get_node_mut(*id)
+            {
+                let col = last_col(node).min(*col);
+                node.scroll_offset_mut().x = col as f64 * CELL_W;
+            }
+        }
+    }
+
+    /// Shows the start of all lines. What is further to the left would seem to fit otherwise.
+    fn rewind(&mut self, doc: &mut BaseDocument, refused: &HashSet<NodeId>) {
+        let is_refused = |id| {
+            let mut outer = around(doc, id).map(|node| node.id);
+            refused.contains(&id) || outer.any(|id| refused.contains(&id))
+        };
+        let nodes = doc.tree().iter().filter(|(id, node)| {
+            let is_scrolled = node.is_element() && node.scroll_offset().x != 0.0;
+            is_scrolled && node.primary_styles().is_some_and(|it| is_area(&it)) && !is_refused(*id)
+        });
+        for id in nodes.map(|(id, _)| id).collect::<Vec<_>>() {
+            if let Some(node) = doc.get_node_mut(id) {
+                let left = std::mem::take(&mut node.scroll_offset_mut().x);
+                self.scrolled.insert(id, left);
+            }
+        }
+    }
+
+    /// Lets boxes scroll sideways if the page does not.
+    fn widen(&mut self, doc: &mut BaseDocument, originals: &Originals) {
+        for id in originals.keys() {
+            let Some(node) = doc.get_node_mut(*id) else {
+                continue;
+            };
+            let Some(style) = node.primary_styles() else {
+                continue;
+            };
+            let is_area = is_area(&style);
+            drop(style);
+            self.sliders.insert(*id, true);
+            node.scroll_offset_mut().x = 0.0;
+            self.scrolled.entry(*id).or_default();
+            if !is_area {
+                let marks = Marks {
+                    words: WIDE,
+                    ..Marks::default()
+                };
+                self.marks.insert(*id, marks);
+            }
+        }
+        if self.marks.is_empty() {
+            return;
+        }
+        self.height = measure(doc, |node, place| {
+            self.places.insert(node.id, place);
+        });
+        for id in self.marks.keys() {
+            doc.mutate().set_attribute(*id, name(FIT), "wide");
+        }
+        lay_out(doc);
+    }
+
+    /// Leaves out what the user can see by scrolling a box sideways. That box itself has to fit.
+    fn leave_out(&self, mut wide: Wide) -> Option<Wide> {
+        let is_wide = |id: NodeId| self.sliders.get(&id) == Some(&true);
+        if wide.area.is_some_and(is_wide) {
+            return None;
+        }
+        if let Some(index) = wide.chain.iter().position(|(id, _)| is_wide(*id)) {
+            wide.thing = wide.chain[index].1;
+            wide.chain.drain(..index);
+            wide.is_slider = true;
+            return wide.is_out(&wide.thing).then_some(wide);
+        }
+        Some(wide)
+    }
+
+    /// Whether a box has its original width, or nothing if it would be no wider then.
+    pub fn slider(&self, id: NodeId) -> Option<bool> {
+        self.sliders.get(&id).copied()
     }
 
     /// Where an element was on the page before anything has changed, if anything has.
@@ -201,6 +294,7 @@ impl Fitted {
             before: &self.marks,
             next: HashMap::new(),
             layouts: HashMap::new(),
+            sliders: &mut self.sliders,
         };
         for wide in all {
             round.mark(wide);
@@ -245,7 +339,10 @@ impl Fitted {
     /// Changes everything back. The page has to be laid out again afterwards.
     pub fn undo(&mut self, doc: &mut BaseDocument) {
         for (id, marks) in self.marks.drain() {
-            if doc.get_node(id).is_some() {
+            if let Some(node) = doc.get_node_mut(id) {
+                if marks.words & WIDE != 0 {
+                    node.scroll_offset_mut().x = 0.0;
+                }
                 doc.mutate().clear_attribute(id, name(FIT));
                 if marks.parts.is_some() {
                     doc.mutate().clear_attribute(id, name(PARTS));
@@ -306,10 +403,8 @@ impl Wide {
             chain.push((node.id, own));
             if !is_page && clips(node) && part.x1 > width + CELL_W / 2.0 {
                 // Pages use the other kinds for what they do not want to show.
-                let overflow = style.get_box().overflow_x;
                 let end = width - f64::from(layout.border.right + layout.padding.right);
-                let is_area = matches!(overflow, Overflow::Auto | Overflow::Scroll);
-                break is_area.then_some((Some(node.id), end))?;
+                break is_area(&style).then_some((Some(node.id), end))?;
             }
             if node.id == root {
                 // What is all outside is a menu that comes in from there.
@@ -346,6 +441,7 @@ impl Wide {
             chain,
             end,
             placed,
+            is_slider: false,
         })
     }
 
@@ -364,6 +460,8 @@ struct Round<'a> {
     next: HashMap<NodeId, Marks>,
     /// Whether tables only put the parts of the page next to each other.
     layouts: HashMap<NodeId, bool>,
+    /// See [`Fitted::sliders`].
+    sliders: &'a mut HashMap<NodeId, bool>,
 }
 
 impl<'a> Round<'a> {
@@ -431,9 +529,53 @@ impl<'a> Round<'a> {
         words
     }
 
+    /// Notes which box would have to scroll sideways to show something in its original width.
+    fn offer(&mut self, wide: &Wide, tables: &[tables::Table<'_>]) {
+        let ids = wide.chain.iter().map(|(id, _)| *id).chain(wide.area);
+        if wide.is_slider || ids.into_iter().any(|id| self.sliders.contains_key(&id)) {
+            return;
+        }
+        /// What a box that scrolls sideways can have around the code or table in it.
+        const LITTLE: f64 = 4.0 * CELL_H;
+        let is_code = |node: &Node, _: &Rect| tag(node) == "pre";
+        let mut found = self.find_in(wide, is_code).or_else(|| {
+            let table = tables.iter().find(|table| !self.is_layout(table));
+            table.map(|table| table.element)
+        });
+        if let Some(area) = wide.area.and_then(|id| self.doc.get_node(id)) {
+            let inner = wide.chain.iter().find(|(id, _)| Some(*id) == found);
+            let height = inner.map(|(_, place)| place.height());
+            // What the page is about can scroll as well.
+            if height.is_none_or(|height| reach(area).1 <= height + LITTLE) {
+                found = Some(area.id);
+            }
+        }
+        // All of a picture can be seen anyway.
+        let is_drawn = |node: &Node, _: &Rect| is_picture(node) || is_frame(node);
+        if found.is_none() && self.find_in(wide, is_drawn).is_none() {
+            found = self.find_in(wide, |node, place| {
+                !wide.is_out(place) && !is_page(self.doc, node) && !tables::is_part(node)
+            });
+        }
+        if let Some(id) = found {
+            self.sliders.insert(id, false);
+        }
+    }
+
+    /// The innermost element around something, or itself, that is like this.
+    fn find_in(&self, wide: &Wide, is_right: impl Fn(&Node, &Rect) -> bool) -> Option<NodeId> {
+        let mut chain = wide.chain.iter();
+        let found = chain.find(|(id, place)| {
+            let node = self.doc.get_node(*id).filter(|node| node.is_element());
+            node.is_some_and(|node| !node.is_anonymous() && is_right(node, place))
+        });
+        found.map(|(id, _)| *id)
+    }
+
     /// Adds what has to change for something that is too wide.
     fn mark(&mut self, wide: &Wide) {
         let tables = tables::around(self.doc, wide);
+        self.offer(wide, &tables);
         let range = self.fit_tables(&tables);
         let is_in_cell = tables.iter().any(|table| !self.is_layout(table));
         let are_done = tables.iter().all(|table| self.is_done(table));
@@ -452,17 +594,19 @@ impl<'a> Round<'a> {
             }
             let is_end = Some(*id) == wide.area || (wide.area.is_none() && index == last);
             let mut words = 0;
-            if index == 0 {
+            if index == 0 && !wide.is_slider {
                 words |= match is_picture(node) {
                     true => PICTURE,
                     // Here, [`TIGHT`] makes lines wrap.
                     false if is_in_cell || is_frame(node) => 0,
                     false => TEXT,
                 };
-            } else if wide.is_out(match index {
-                1 => &wide.thing,
-                _ => &wide.chain[index - 1].1,
-            }) {
+            } else if index > 0
+                && wide.is_out(match index {
+                    1 => &wide.thing,
+                    _ => &wide.chain[index - 1].1,
+                })
+            {
                 words |= match direction_change(&style) {
                     GRID if self.split_grid(node, wide.end - place.x0) => 0,
                     change => change,
@@ -494,6 +638,14 @@ fn direction_change(style: &ComputedValues) -> u16 {
         DisplayInside::Grid => GRID,
         _ => 0,
     }
+}
+
+/// Whether something scrolls sideways if it is too wide.
+fn is_area(style: &ComputedValues) -> bool {
+    matches!(
+        style.get_box().overflow_x,
+        Overflow::Auto | Overflow::Scroll
+    )
 }
 
 fn clips(node: &Node) -> bool {

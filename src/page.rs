@@ -60,6 +60,7 @@ use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
 use crate::refresh::{Next, Refresh, may_refresh, of_markup};
+use crate::sliders::Originals;
 use crate::slots::{self, Slots};
 use crate::states::{self, Places};
 use crate::storage::{Memory, Sites, Storage};
@@ -449,6 +450,13 @@ pre[ocelot-fit~="text"], pre [ocelot-fit~="text"] {
 [ocelot-fit~="narrow"]:not([ocelot-fit~="room"]) {
     max-width: 100% !important;
 }
+[ocelot-fit~="wide"] {
+    overflow-x: auto !important;
+    max-width: 100% !important;
+}
+table[ocelot-fit~="wide"] {
+    display: block !important;
+}
 [ocelot-fit~="start"] {
     left: 0 !important;
     right: auto !important;
@@ -586,6 +594,10 @@ struct Still {
     /// How tall its frames were then.
     rows: FrameRows,
     redraw: Option<Redraw>,
+    /// The boxes that the user wants in their original width.
+    originals: Originals,
+    /// What the page has been laid out for, unless it still is as it was first.
+    fit: Option<Fit>,
     /// The parts of pictures that are being worked out.
     tiles: Vec<(Tile, Answer<Vec<u8>>)>,
     /// The same for whole pictures that move.
@@ -626,6 +638,8 @@ struct Fit {
     top: usize,
     is_article: bool,
     frame_rows: FrameRows,
+    /// The boxes that the user wants in their original width.
+    originals: Originals,
 }
 
 /// A new layout of a page without scripts that is on its way.
@@ -633,6 +647,8 @@ struct Redraw {
     fit: Fit,
     /// How many layouts there will have been for the same reason.
     round: usize,
+    /// Whether only a box has scrolled sideways.
+    is_slide: bool,
     answer: Answer<Drawn>,
     drawn: Option<Result<Drawn, String>>,
 }
@@ -663,6 +679,9 @@ struct Sheet {
     /// Set if it only shows its article.
     reading: Option<Reading>,
     counts: Arc<Counts>,
+    /// How many resources had arrived at the last layout.
+    used: usize,
+    originals: Originals,
 }
 
 /// What there is to know about a page without scripts when it is shown for the first time.
@@ -721,6 +740,8 @@ impl Sheet {
             negatives: Negatives::default(),
             reading: None,
             counts,
+            used: 0,
+            originals: Originals::new(),
         };
         sheet.settle();
         sheet
@@ -779,7 +800,8 @@ impl Sheet {
         let (doc, overlays) = (&mut self.doc, &mut self.overlays);
         let is_touched = std::mem::take(&mut self.is_touched);
         if self.reading.is_some() {
-            self.unfolded = Unfolded::new(doc, frames, Lifts::default());
+            let (lifts, originals) = (Lifts::default(), &self.originals);
+            self.unfolded = Unfolded::with_panes(doc, frames, lifts, originals, false);
             return (self.draw(), None);
         }
         let top = top as f64 * CELL_H;
@@ -789,7 +811,8 @@ impl Sheet {
             overlays.leave(top);
         }
         let lifts = overlays.find(doc, top, None);
-        self.unfolded = Unfolded::with_panes(doc, frames, lifts, self.ground.has_panes);
+        let (originals, has_panes) = (&self.originals, self.ground.has_panes);
+        self.unfolded = Unfolded::with_panes(doc, frames, lifts, originals, has_panes);
         let back = overlays.put(doc, &mut self.unfolded);
         let painting = self.draw();
         self.overlays.remember(&self.doc, painting.own_rows());
@@ -799,7 +822,8 @@ impl Sheet {
 
     /// Lays the page out again.
     fn refit(&mut self, fit: &Fit) -> Drawn {
-        let used = self.counts.finished();
+        self.used = self.counts.finished();
+        self.originals.clone_from(&fit.originals);
         self.ground.cols = fit.cols;
         let doc = &mut self.doc;
         self.unfolded.fold(doc);
@@ -818,12 +842,28 @@ impl Sheet {
         Drawn {
             painting,
             back,
-            extent: match self.reading {
-                Some(_) => Extent::Article,
-                None if fit.is_article => Extent::NoArticle,
-                None => Extent::Whole,
-            },
-            used,
+            extent: self.extent(fit),
+            used: self.used,
+        }
+    }
+
+    fn extent(&self, fit: &Fit) -> Extent {
+        match self.reading {
+            Some(_) => Extent::Article,
+            None if fit.is_article => Extent::NoArticle,
+            None => Extent::Whole,
+        }
+    }
+
+    /// Only draws the page again, after a box has scrolled sideways.
+    fn slide(&mut self, fit: &Fit) -> Drawn {
+        self.originals.clone_from(&fit.originals);
+        self.unfolded.slide(&mut self.doc, &self.originals);
+        Drawn {
+            painting: self.draw(),
+            back: None,
+            extent: self.extent(fit),
+            used: self.used,
         }
     }
 }
@@ -909,6 +949,8 @@ impl Page {
                 height: rows,
                 rows: FrameRows::default(),
                 redraw: None,
+                originals: Originals::new(),
+                fit: None,
                 tiles: Vec::new(),
                 films: Vec::new(),
             })),
@@ -1133,13 +1175,14 @@ impl Page {
     pub fn begin_refit(&mut self, cols: usize, rows: usize, top: usize) {
         let has_new_frames = self.renew_frames();
         match &mut self.source {
-            Source::Still(_) => {
+            Source::Still(still) => {
                 let fit = Fit {
                     cols,
                     rows,
                     top,
                     is_article: self.wants_article,
                     frame_rows: self.frames.rows(),
+                    originals: still.originals.clone(),
                 };
                 self.begin_round(fit, 1);
             }
@@ -1156,15 +1199,58 @@ impl Page {
         if let Source::Still(still) = &mut self.source {
             still.has_new_states = false;
             let wanted = fit.clone();
+            still.fit = Some(fit.clone());
             let answer = still.workshop.ask(move |sheet| sheet.refit(&wanted));
             // If there is one on its way already, nobody needs that any more.
             still.redraw = Some(Redraw {
                 fit,
                 round,
+                is_slide: false,
                 answer,
                 drawn: None,
             });
         }
+    }
+
+    /// Begins to show a box in its original width, or as it was before.
+    pub fn widen(&mut self, node: NodeId, is_wide: bool, (cols, rows, top): (usize, usize, usize)) {
+        match &mut self.source {
+            Source::Still(still) => {
+                match is_wide {
+                    true => still.originals.insert(node, 0),
+                    false => still.originals.remove(&node),
+                };
+                self.begin_refit(cols, rows, top);
+            }
+            Source::Live(live) => live.tell(ToPage::Widen { node, is_wide }),
+        }
+    }
+
+    /// Begins to scroll a box sideways that has its original width.
+    pub fn slide(&mut self, node: NodeId, col: usize) {
+        self.painting.slide(node, col);
+        let still = match &mut self.source {
+            Source::Still(still) => still,
+            Source::Live(live) => return live.tell(ToPage::Slide { node, col }),
+        };
+        still.originals.insert(node, col);
+        let is_slide = still.redraw.as_ref().is_none_or(|redraw| redraw.is_slide);
+        let Some(fit) = &mut still.fit else { return };
+        fit.originals.clone_from(&still.originals);
+        let (fit, wanted) = (fit.clone(), fit.clone());
+        // A new layout that is on its way comes too early.
+        let answer = still.workshop.ask(move |sheet| match is_slide {
+            true => sheet.slide(&wanted),
+            false => sheet.refit(&wanted),
+        });
+        let round = still.redraw.as_ref().map_or(1, |redraw| redraw.round);
+        still.redraw = Some(Redraw {
+            fit,
+            round,
+            is_slide,
+            answer,
+            drawn: None,
+        });
     }
 
     /// Keeps the page from being laid out until the guard is gone.

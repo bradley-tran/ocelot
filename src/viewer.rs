@@ -59,6 +59,7 @@ use selecting::{DRAG_PAUSE, Selection};
 use suggestions::Suggestions;
 use tabs::{Presence, Tab, unseen_loaded};
 use ties::awake_news;
+use widths::Widened;
 
 /// What the status bar says about keys.
 type KeyList = &'static [(&'static [Command], &'static str)];
@@ -153,6 +154,7 @@ pub struct Viewer {
     selection: Option<Selection>,
     /// The area that the keys scroll. Without one, they scroll the page.
     chosen: Option<Chosen>,
+    widened: Option<Widened>,
     /// Where the mouse is while the user selects text with it.
     drag: Option<Place>,
     pointer: Option<Pointer>,
@@ -384,6 +386,8 @@ enum Hint {
     Image,
     /// Videos and sounds.
     Video,
+    /// Boxes that can have their original width.
+    Width,
 }
 
 /// Where a page goes in the history once it has loaded.
@@ -716,6 +720,7 @@ impl Viewer {
             press: None,
             selection: None,
             chosen: None,
+            widened: None,
             drag: None,
             pointer: None,
             export: None,
@@ -899,6 +904,9 @@ impl Viewer {
             Command::Top => self.move_to(0),
             Command::Bottom => self.move_to(usize::MAX),
             Command::NextArea => self.next_area(),
+            Command::Width => self.switch_width(),
+            Command::Left => self.slide(false),
+            Command::Right => self.slide(true),
             Command::Back => self.go(-1),
             Command::Forward => self.go(1),
             Command::Reload => self.reload(Reuse::Allowed),
@@ -1614,6 +1622,7 @@ impl Viewer {
                 "No images on this screen",
             ),
             Hint::Video => return self.play_here(),
+            Hint::Width => return self.switch_width(),
         };
         if spots.is_empty() {
             self.message = Some(nothing.into());
@@ -1633,6 +1642,7 @@ impl Viewer {
             }
             Hint::Image => self.show_image(spot),
             Hint::Video => self.play_label(spot),
+            Hint::Width => self.switch_at(spot),
         }
     }
 
@@ -2874,6 +2884,7 @@ impl Viewer {
         }
         if list.is_none() {
             self.write_marks(&mut out);
+            self.write_cuts(&mut out);
         }
         self.write_suggestions(&mut out);
         if let (Mode::Hints(hints), Some(entry)) = (&self.mode, entry) {
@@ -3345,6 +3356,7 @@ mod suggestions;
 mod tabs;
 mod ties;
 mod videos;
+mod widths;
 
 #[cfg(test)]
 mod area_tests;
@@ -3374,3 +3386,5 @@ mod refresh_tests;
 mod tests;
 #[cfg(test)]
 mod title_tests;
+#[cfg(test)]
+mod width_tests;

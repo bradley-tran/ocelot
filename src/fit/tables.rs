@@ -32,7 +32,7 @@ const ONE_BY_ONE: Parts = Parts {
 pub struct Table<'a> {
     node: &'a Node,
     /// The element that it belongs to. Boxes without a tag of their own cannot be marked.
-    element: NodeId,
+    pub element: NodeId,
     /// Where it is among everything around the thing that is too wide.
     index: usize,
     /// How wide it can be.

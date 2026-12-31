@@ -111,6 +111,18 @@ pub enum ToPage {
         /// Whether that is as far as it goes.
         is_end: bool,
     },
+    /// The user wants a box in its original width, or no longer.
+    Widen {
+        #[serde(with = "crate::dom::id")]
+        node: NodeId,
+        is_wide: bool,
+    },
+    /// The user has scrolled such a box sideways, to this column.
+    Slide {
+        #[serde(with = "crate::dom::id")]
+        node: NodeId,
+        col: usize,
+    },
     Click(#[serde(with = "crate::dom::id")] NodeId),
     Type(Typed),
     /// The user has finished typing in a field.

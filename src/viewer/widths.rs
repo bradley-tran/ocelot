@@ -1,0 +1,170 @@
+//! Shows boxes in their original width, and scrolls them sideways, see `sliders.rs`.
+
+use blitz_dom::NodeId;
+
+use super::mouse::Place;
+use super::*;
+use crate::sliders::Slider;
+
+/// How many columns the wheel scrolls at once. Touchpads turn it often.
+const WHEEL: isize = 4;
+
+/// The box that the user has chosen last.
+pub struct Widened {
+    page: std::rc::Weak<RefCell<Page>>,
+    node: NodeId,
+}
+
+impl Viewer {
+    /// The boxes on screen that are wider on the page, with their positions in the drawing.
+    fn sliders(&self) -> Vec<(usize, Slider)> {
+        let Some(page) = self.page() else {
+            return Vec::new();
+        };
+        let rows = self.top()..self.top() + self.rows;
+        let is_seen = |(_, slider): &(usize, &Slider)| {
+            let area = &slider.area;
+            !area.is_empty() && area.rows.start < rows.end && area.rows.end > rows.start
+        };
+        let page = page.borrow();
+        let sliders = page.painting.sliders.iter().enumerate().filter(is_seen);
+        sliders
+            .map(|(index, slider)| (index, slider.clone()))
+            .collect()
+    }
+
+    /// Shows the box on screen in its original width, or as it was before. Labels them if there are several.
+    pub(super) fn switch_width(&mut self) {
+        let top = self.top();
+        let sliders = self.sliders();
+        let mut spots = sliders.iter().map(|(index, Slider { area, .. })| Spot {
+            id: *index as u32,
+            col: area.cols.start,
+            row: area.rows.start.max(top),
+        });
+        match spots.len() {
+            0 => self.message = Some("Nothing on this screen has another width on the page".into()),
+            1 => {
+                let spot = spots.next();
+                spot.into_iter().for_each(|spot| self.switch_at(spot));
+            }
+            _ => {
+                let mut spots: Vec<_> = spots.collect();
+                spots.sort_by_key(|spot| (spot.row, spot.col));
+                spots.dedup_by_key(|spot| (spot.row, spot.col));
+                self.mode = Mode::Hints(Hints::new(Hint::Width, &spots, self.cols));
+            }
+        }
+    }
+
+    pub(super) fn slider_of(&self, spot: Spot) -> Option<Slider> {
+        let page = self.page()?;
+        let page = page.borrow();
+        page.painting.sliders.get(spot.id as usize).cloned()
+    }
+
+    /// Does this for the box with a label.
+    pub(super) fn switch_at(&mut self, spot: Spot) {
+        let Some((slider, page)) = self.slider_of(spot).zip(self.page()) else {
+            return;
+        };
+        let is_wide = !slider.is_wide;
+        self.widened = is_wide.then(|| Widened {
+            page: Rc::downgrade(&page),
+            node: slider.node,
+        });
+        let size = (self.cols, self.rows, self.top());
+        page.borrow_mut().widen(slider.node, is_wide, size);
+        if let Some((left, right)) = self
+            .keys
+            .hint(Command::Left)
+            .zip(self.keys.hint(Command::Right))
+            .filter(|_| is_wide)
+        {
+            self.message = Some(format!("{left} and {right} scroll this box sideways"));
+        }
+        self.show_refit(self.patience);
+    }
+
+    /// Scrolls a box sideways that has its original width: the last one that the user has chosen, or the first one on
+    /// screen.
+    pub(super) fn slide(&mut self, is_right: bool) {
+        let sliders = self.sliders();
+        let page = self.page();
+        let is_chosen = |slider: &Slider| {
+            let widened = self.widened.as_ref().zip(page.as_ref());
+            widened.is_some_and(|(it, page)| {
+                it.node == slider.node && std::ptr::eq(it.page.as_ptr(), Rc::as_ptr(page))
+            })
+        };
+        let wide = || sliders.iter().map(|(_, it)| it).filter(|it| it.is_wide);
+        let chosen = wide().find(|it| is_chosen(it)).or_else(|| wide().next());
+        let Some(slider) = chosen else {
+            let key = self.keys.hint(Command::Width);
+            self.message = Some(match key.filter(|_| !sliders.is_empty()) {
+                Some(key) => format!("{key} shows a box in its original width"),
+                None => "Nothing on this screen scrolls sideways".into(),
+            });
+            return;
+        };
+        let cols = (slider.area.cols.len() / 2).max(1) as isize;
+        self.slide_by(slider, if is_right { cols } else { -cols });
+    }
+
+    fn slide_by(&mut self, slider: &Slider, cols: isize) {
+        let col = slider.col.saturating_add_signed(cols).min(slider.last);
+        let Some(page) = self.page().filter(|_| col != slider.col) else {
+            return;
+        };
+        page.borrow_mut().slide(slider.node, col);
+        self.show_refit(self.patience);
+    }
+
+    /// Scrolls the box under the mouse sideways, if it has its original width.
+    pub(super) fn wheel_sideways(&mut self, place: Place, is_right: bool) {
+        if !matches!(self.mode, Mode::Normal | Mode::Edit { .. }) {
+            return;
+        }
+        let row = self.top() + place.row;
+        let mut sliders = self.sliders();
+        sliders.retain(|(_, slider)| {
+            let area = &slider.area;
+            slider.is_wide && area.rows.contains(&row) && area.cols.contains(&place.col)
+        });
+        // The innermost one comes last.
+        if let Some((_, slider)) = sliders.last().filter(|_| place.row < self.rows) {
+            self.slide_by(slider, if is_right { WHEEL } else { -WHEEL });
+        }
+    }
+
+    /// Draws `…` at the edges of boxes that have more there, in the rows where something is cut off.
+    pub(super) fn write_cuts(&self, out: &mut String) {
+        let Some(page) = self.page() else { return };
+        let page = page.borrow();
+        let top = self.top();
+        let covered = self.covered();
+        for (_, slider) in self.sliders() {
+            let (left, right) = slider.has_more();
+            let Range { start, end } = slider.area.cols;
+            let edges = [(left, start), (right, end - 1)];
+            // The drawing can still be for a wider window.
+            let edges = edges
+                .iter()
+                .filter(|(is_cut, col)| *is_cut && *col < self.cols);
+            for col in edges.map(|it| it.1) {
+                let rows =
+                    slider.area.rows.start.max(top)..slider.area.rows.end.min(top + self.rows);
+                for row in rows {
+                    let line = row - top;
+                    let mut over = covered.iter();
+                    if over.any(|(at, cols)| *at == line && cols.contains(&col)) {
+                        continue;
+                    }
+                    if let Some(style) = page.painting.grid.cut_style(row, col) {
+                        let _ = write!(out, "\x1b[{};{}H{style}…", line + 1, col + 1);
+                    }
+                }
+            }
+        }
+    }
+}

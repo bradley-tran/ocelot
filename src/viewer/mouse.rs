@@ -54,6 +54,8 @@ impl Viewer {
         match event.kind {
             MouseEventKind::ScrollUp => self.wheel(KeyCode::Up, place),
             MouseEventKind::ScrollDown => self.wheel(KeyCode::Down, place),
+            MouseEventKind::ScrollLeft => self.wheel_sideways(place, false),
+            MouseEventKind::ScrollRight => self.wheel_sideways(place, true),
             MouseEventKind::Down(button) => {
                 let action = self.action_at(place);
                 self.press = Some(Press {

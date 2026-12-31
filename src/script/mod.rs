@@ -355,6 +355,18 @@ impl Running {
                 }
                 return;
             }
+            ToPage::Widen { node, is_wide } => {
+                self.stage.page.borrow_mut().widen(node, is_wide);
+            }
+            ToPage::Slide { node, col } => {
+                let has_moved = self.stage.page.borrow_mut().slide(node, col);
+                if has_moved {
+                    self.engine.call::<_, ()>("scrolled", |ctx| {
+                        let areas = vec![node.as_u64() as f64];
+                        Ok(vec![areas.into_js(ctx)?, false.into_js(ctx)?])
+                    });
+                }
+            }
             ToPage::Click(node) => {
                 self.engine
                     .call::<_, ()>("click", one(node.as_u64() as f64));

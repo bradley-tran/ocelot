@@ -69,6 +69,7 @@ impl Hints {
             Hint::Copy => "Type a label to copy its address",
             Hint::Image => "Type a label to open its image",
             Hint::Video => "Type a label to play it",
+            Hint::Width => "Type a label to switch the width of its box",
         }
     }
 }
@@ -111,9 +112,12 @@ impl Viewer {
 
     /// What the status bar says while there are labels.
     pub(super) fn hint_text(&self, hints: &Hints, space: usize) -> String {
-        const MORE: &str = "  (Tab: where they lead, Esc to cancel)";
         let Some(spot) = hints.picked() else {
-            return format!("{}{MORE}", hints.help());
+            let more = match hints.kind {
+                Hint::Width => "  (Esc to cancel)",
+                _ => "  (Tab: where they lead, Esc to cancel)",
+            };
+            return format!("{}{more}", hints.help());
         };
         let verb = match hints.kind {
             Hint::Copy => "copy",
@@ -121,6 +125,7 @@ impl Viewer {
                 Some(Playable::Picture(mover)) if self.is_moving(mover) => "stop",
                 _ => "play",
             },
+            Hint::Width => "switch",
             Hint::Action | Hint::Tab | Hint::Image => "open",
         };
         let lead = self.lead(hints.kind, spot);
@@ -207,6 +212,10 @@ impl Viewer {
                     false => "A picture that can move".into(),
                 }),
             },
+            Hint::Width => Some(match self.slider_of(spot)?.is_wide {
+                true => "Something in its original width".into(),
+                false => "Something that wraps".into(),
+            }),
         }
     }
 

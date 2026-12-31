@@ -34,6 +34,7 @@ use crate::paint::{
 };
 use crate::panes::MOST_PANES;
 use crate::pins::{self, Stuck};
+use crate::sliders::Originals;
 
 /// Marks everything that is taller than the page wants it. The styles in `page.rs` use it.
 const FULL: &str = "ocelot-full";
@@ -138,21 +139,23 @@ impl Unfolded {
     /// Opens the areas of a page that has been laid out, and lays it out again. The boxes that open where the
     /// user is get their final places afterwards, see `overlays.rs`.
     pub fn new(doc: &mut BaseDocument, frames: &FrameRows, lifts: Lifts) -> Self {
-        Self::with_panes(doc, frames, lifts, false)
+        Self::with_panes(doc, frames, lifts, &Originals::new(), false)
     }
 
     /// The same, but if `has_panes` is set, some of the areas scroll by themselves instead: those beside the text,
-    /// what the page is about, and those that would be longer than the window.
+    /// what the page is about, and those that would be longer than the window. Boxes that the user wants in their
+    /// original width scroll sideways.
     pub fn with_panes(
         doc: &mut BaseDocument,
         frames: &FrameRows,
         lifts: Lifts,
+        originals: &Originals,
         has_panes: bool,
     ) -> Self {
         let mut refused = HashSet::new();
         loop {
             let mut this = Self {
-                fitted: Fitted::new(doc, &refused),
+                fitted: Fitted::new(doc, &refused, originals),
                 lifts: lifts.clone(),
                 ..Self::default()
             };
@@ -194,6 +197,7 @@ impl Unfolded {
     /// Changes everything back, lays the page out again and scrolls its areas to where they were.
     pub fn undo(&mut self, doc: &mut BaseDocument) {
         if self.opened.is_empty() && self.fitted.is_empty() {
+            self.fitted.restore(doc);
             return;
         }
         self.fold(doc);
@@ -202,6 +206,11 @@ impl Unfolded {
             area.restore(doc);
         }
         self.fitted.restore(doc);
+    }
+
+    /// Scrolls boxes sideways that have their original width.
+    pub fn slide(&self, doc: &mut BaseDocument, originals: &Originals) {
+        self.fitted.slide(doc, originals);
     }
 
     /// Changes everything back. The page has to be laid out again afterwards.
@@ -219,6 +228,11 @@ impl Unfolded {
                 node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
             }
         }
+    }
+
+    /// Whether a box has its original width, or nothing if it would be no wider then.
+    pub fn slider(&self, id: NodeId) -> Option<bool> {
+        self.fitted.slider(id)
     }
 
     /// How tall the page wants a frame to be, if that is not how tall it is now. In pixels.

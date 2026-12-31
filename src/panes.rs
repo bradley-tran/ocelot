@@ -20,6 +20,7 @@ use crate::page::frames::FrameId;
 use crate::paint::{Area, Field, Opening, Painting, Start};
 use crate::pins::{self, MOST_PINS, Pin, View};
 use crate::prints::{Print, Tile};
+use crate::sliders::Slider;
 use crate::wash::Washes;
 
 /// How many areas of a page can scroll by themselves.
@@ -101,6 +102,7 @@ pub struct Laid {
     media: Vec<Media>,
     prints: Vec<Print>,
     openings: Vec<Opening>,
+    sliders: Vec<Slider>,
     /// The areas that the pictures of the terminal are in.
     of_prints: Vec<Option<usize>>,
     /// Where all that is in each area is on the page.
@@ -239,6 +241,7 @@ impl Painting {
                 media: std::mem::take(&mut self.media),
                 prints: std::mem::take(&mut self.prints),
                 openings: std::mem::take(&mut self.openings),
+                sliders: std::mem::take(&mut self.sliders),
                 of_prints: Vec::new(),
                 windows: Vec::new(),
                 shifts: Vec::new(),
@@ -255,6 +258,7 @@ impl Painting {
         self.media.clone_from(&laid.media);
         self.prints.clone_from(&laid.prints);
         self.openings.clone_from(&laid.openings);
+        self.sliders.clone_from(&laid.sliders);
         self.laid = Some(laid);
         self.show_rows(0..self.height());
     }
@@ -422,6 +426,9 @@ impl Painting {
         for (index, field) in laid.fields.iter().enumerate() {
             self.fields[index].area = show(&field.area);
         }
+        for (index, slider) in laid.sliders.iter().enumerate() {
+            self.sliders[index].area = show(&slider.area);
+        }
         for (index, media) in laid.media.iter().enumerate() {
             let area = media.area.as_ref().map(show);
             self.media[index].area = area.filter(|area| !area.is_empty());
@@ -453,6 +460,7 @@ impl Painting {
             std::mem::swap(&mut self.media, &mut laid.media);
             std::mem::swap(&mut self.prints, &mut laid.prints);
             std::mem::swap(&mut self.openings, &mut laid.openings);
+            std::mem::swap(&mut self.sliders, &mut laid.sliders);
         }
     }
 

@@ -293,6 +293,10 @@ impl Viewer {
                 continue;
             }
             let col = area.cols.end - 1;
+            if col >= self.cols {
+                // The drawing is still for a wider window.
+                continue;
+            }
             let length = pane.rows.len();
             let size = (pane.height * pane.height).div_ceil(length).max(1);
             let start = pane.scroll * (pane.height - size.min(pane.height)) / pane.last();

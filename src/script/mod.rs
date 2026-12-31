@@ -119,6 +119,7 @@ pub fn run(
         has_backdrops: start.has_backdrops,
         has_prints: start.density.is_some(),
         has_panes: start.has_panes,
+        playing: None,
     };
     let is_framed = start.framing.is_some();
     let stage = Rc::new(Stage::new(
@@ -357,6 +358,10 @@ impl Running {
             }
             ToPage::Widen { node, is_wide } => {
                 self.stage.page.borrow_mut().widen(node, is_wide);
+            }
+            ToPage::Play { node, is_on } => {
+                self.ground.playing = is_on.then_some(node);
+                self.stage.page.borrow_mut().has_changed = true;
             }
             ToPage::Slide { node, col } => {
                 let has_moved = self.stage.page.borrow_mut().slide(node, col);

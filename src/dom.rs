@@ -197,6 +197,20 @@ pub mod id {
     }
 }
 
+/// Like [`id`], for something that may not be there.
+pub mod maybe_id {
+    use blitz_dom::NodeId;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(id: &Option<NodeId>, to: S) -> Result<S::Ok, S::Error> {
+        id.map(|id| id.as_u64()).serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<NodeId>, D::Error> {
+        Ok(Option::<u64>::deserialize(from)?.map(NodeId::from_u64))
+    }
+}
+
 /// Like [`id`], for lists.
 pub mod ids {
     use blitz_dom::NodeId;

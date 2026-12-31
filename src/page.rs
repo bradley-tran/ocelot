@@ -599,6 +599,8 @@ struct Still {
     redraw: Option<Redraw>,
     /// The boxes that the user wants in their original width.
     originals: Originals,
+    /// The video or sound that Ocelot plays.
+    playing: Option<NodeId>,
     /// What the page has been laid out for, unless it still is as it was first.
     fit: Option<Fit>,
     /// The parts of pictures that are being worked out.
@@ -643,6 +645,7 @@ struct Fit {
     frame_rows: FrameRows,
     /// The boxes that the user wants in their original width.
     originals: Originals,
+    playing: Option<NodeId>,
 }
 
 /// A new layout of a page without scripts that is on its way.
@@ -650,7 +653,7 @@ struct Redraw {
     fit: Fit,
     /// How many layouts there will have been for the same reason.
     round: usize,
-    /// Whether only a box has scrolled sideways.
+    /// Whether everything stays where it is, because only a box has scrolled sideways or a video plays.
     is_slide: bool,
     answer: Answer<Drawn>,
     drawn: Option<Result<Drawn, String>>,
@@ -827,7 +830,7 @@ impl Sheet {
     fn refit(&mut self, fit: &Fit) -> Drawn {
         self.used = self.counts.finished();
         self.originals.clone_from(&fit.originals);
-        self.ground.cols = fit.cols;
+        (self.ground.cols, self.ground.playing) = (fit.cols, fit.playing);
         let doc = &mut self.doc;
         self.unfolded.fold(doc);
         if let Some(reading) = self.reading.take() {
@@ -858,9 +861,10 @@ impl Sheet {
         }
     }
 
-    /// Only draws the page again, after a box has scrolled sideways.
+    /// Only draws the page again, after a box has scrolled sideways or a video has started or ended.
     fn slide(&mut self, fit: &Fit) -> Drawn {
         self.originals.clone_from(&fit.originals);
+        self.ground.playing = fit.playing;
         self.unfolded.slide(&mut self.doc, &self.originals);
         Drawn {
             painting: self.draw(),
@@ -953,6 +957,7 @@ impl Page {
                 rows: FrameRows::default(),
                 redraw: None,
                 originals: Originals::new(),
+                playing: None,
                 fit: None,
                 tiles: Vec::new(),
                 films: Vec::new(),
@@ -1186,6 +1191,7 @@ impl Page {
                     is_article: self.wants_article,
                     frame_rows: self.frames.rows(),
                     originals: still.originals.clone(),
+                    playing: still.playing,
                 };
                 self.begin_round(fit, 1);
             }
@@ -1237,9 +1243,42 @@ impl Page {
             Source::Live(live) => return live.tell(ToPage::Slide { node, col }),
         };
         still.originals.insert(node, col);
+        if still.fit.is_some() {
+            self.redraw(0);
+        }
+    }
+
+    /// Leaves room for a video that plays, in front of the player that the page has for it, or shows that again. Takes
+    /// the row at the top of the screen.
+    #[cfg_attr(not(test), allow(dead_code))] // The viewer does not use this yet.
+    pub fn play(&mut self, node: NodeId, is_on: bool, top: usize) {
+        match &mut self.source {
+            Source::Still(still) => {
+                still.playing = is_on.then_some(node);
+                self.redraw(top);
+            }
+            Source::Live(live) => live.tell(ToPage::Play { node, is_on }),
+        }
+    }
+
+    /// Begins to draw the page again. Everything stays where it is.
+    fn redraw(&mut self, top: usize) {
+        let frame_rows = self.frames.rows();
+        let Source::Still(still) = &mut self.source else {
+            return;
+        };
         let is_slide = still.redraw.as_ref().is_none_or(|redraw| redraw.is_slide);
-        let Some(fit) = &mut still.fit else { return };
+        let fit = still.fit.get_or_insert_with(|| Fit {
+            cols: self.painting.grid.cols,
+            rows: still.height,
+            top,
+            is_article: self.wants_article,
+            frame_rows,
+            originals: Originals::new(),
+            playing: None,
+        });
         fit.originals.clone_from(&still.originals);
+        fit.playing = still.playing;
         let (fit, wanted) = (fit.clone(), fit.clone());
         // A new layout that is on its way comes too early.
         let answer = still.workshop.ask(move |sheet| match is_slide {

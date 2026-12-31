@@ -449,6 +449,7 @@ impl Frame {
             has_backdrops: manner.has_backdrops,
             has_prints: manner.density.is_some(),
             has_panes: false,
+            playing: None,
         };
         self.arrived = None;
         self.loading = Some(Box::pin(order.clone().load(manner, ground)));

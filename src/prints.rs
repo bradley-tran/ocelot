@@ -41,14 +41,32 @@ pub struct Print {
     pub light: Option<u64>,
     /// Stands for its file if the picture can move.
     pub film: Option<u64>,
+    /// Whether this is where the video goes that plays. The page does not know its pixels.
+    pub is_screen: bool,
 }
 
 impl Print {
+    /// The place for the video that plays.
+    pub fn screen(corner: (i64, i64), size: (u32, u32)) -> Self {
+        Self {
+            key: 0,
+            corner,
+            size,
+            is_lively: false,
+            is_dark: true,
+            light: None,
+            film: None,
+            is_screen: true,
+        }
+    }
+
     /// Whether the process of a page may say this.
     pub fn is_valid(&self) -> bool {
         let is_near = |place: i64| place.unsigned_abs() <= u64::from(u32::MAX);
         let is_small = self.size.0 <= film::LARGEST && self.size.1 <= film::LARGEST;
-        is_near(self.corner.0) && is_near(self.corner.1) && (self.film.is_none() || is_small)
+        is_near(self.corner.0)
+            && is_near(self.corner.1)
+            && (is_small || (self.film.is_none() && !self.is_screen))
     }
 
     /// The column and row of the picture that is in a cell of the grid.

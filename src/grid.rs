@@ -590,6 +590,25 @@ impl Grid {
         self.rows[0].set_text(0, text);
     }
 
+    /// Hides everything in an area behind the video that plays, which is on the list of pictures.
+    pub fn show_video(&mut self, cols: Range<i64>, rows: Range<i64>, print: Id) {
+        const DARK: Rgb = [0; 3];
+        let sharp = Sharp {
+            print,
+            under: None,
+            wash: Wash::default(),
+        };
+        let area = self.inside(cols.clone(), rows.clone());
+        self.hide_lines(&area.0, &area.1);
+        for row in rows {
+            for col in cols.clone() {
+                let (place, colors) = ((col, row), [DARK; 2]);
+                // With a space, the cell would be empty, and something else could be written there.
+                self.put_picture(place, '▌', colors, Behind::Picture, true, Some(sharp));
+            }
+        }
+    }
+
     /// Makes a cell belong to a picture, whether that is on the list or not.
     #[cfg(test)]
     pub fn refer_to_print(&mut self, print: Id) {

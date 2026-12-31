@@ -59,12 +59,14 @@ mod masks;
 mod names;
 mod pieces;
 mod shadows;
+mod stage;
 mod turned;
 
 use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, area_of, color_behind, letter_color};
 pub use backdrops::{has_mask, has_picture};
 use lines::is_underlined;
 use pieces::Bit;
+use stage::Stage;
 pub use turned::is_turned;
 use turned::{clip_shape, flat_box, shift, upright_box};
 
@@ -458,6 +460,8 @@ pub struct Ground {
     pub has_prints: bool,
     /// Whether some areas scroll by themselves. If not, the page shows all that is in them.
     pub has_panes: bool,
+    /// The video or sound of the page that Ocelot plays.
+    pub playing: Option<NodeId>,
 }
 
 impl Ground {
@@ -469,6 +473,7 @@ impl Ground {
             has_backdrops,
             has_prints: false,
             has_panes: false,
+            playing: None,
         }
     }
 }
@@ -595,6 +600,7 @@ pub fn paint(
         panes: Vec::new(),
         sliders: Vec::new(),
         pane: None,
+        stage: Stage::new(doc, ground.playing),
     };
     let mut page_rows = 0;
     if let Some(root) = doc.try_root_element() {
@@ -1079,6 +1085,7 @@ struct Painter<'a> {
     panes: Vec<Pane>,
     /// Which one of these it is in.
     pane: Option<usize>,
+    stage: Stage,
 }
 
 /// A text with boxes in its lines. What a button in it says belongs to the sentence.
@@ -1822,10 +1829,14 @@ impl<'a> Painter<'a> {
         }
         let own = self.open_pin(node, origin, clip);
         let (origin, clip) = own.unwrap_or((origin, clip));
+        let has_video = self.stage.enter(node.id);
         self.element(node, origin, clip);
-        self.grid.layer = layer;
         (self.lines, self.beside) = (lines, beside);
         self.end_groups(groups);
+        if has_video {
+            self.raise_video(node, origin, clip);
+        }
+        self.grid.layer = layer;
         (self.pane, self.grid.outer_groups) = outer;
         self.filter = filter;
         (self.is_label, self.is_lifted, self.shell, self.turn) = around;
@@ -2378,6 +2389,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let is_sound = tag(node) == "audio";
+        self.stage.see(node.id, content, clip);
         if !is_sound {
             self.fill(seen, MEDIA_COLOR);
             self.miss_picture(seen);
@@ -2553,6 +2565,7 @@ impl<'a> Painter<'a> {
             is_dark: original.is_dark,
             light,
             film,
+            is_screen: false,
         });
         Some(self.prints.len() as Id - 1)
     }

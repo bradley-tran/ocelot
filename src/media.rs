@@ -13,6 +13,11 @@ use crate::paint::Area;
 /// Something to play.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Media {
+    /// Its element. Nothing if the page only tells others about it.
+    #[serde(with = "crate::dom::maybe_id")]
+    pub node: Option<NodeId>,
+    /// Whether there is nothing to see.
+    pub is_sound: bool,
     /// Where it can be seen. Many pages have a player that is hidden until somebody uses it.
     pub area: Option<Area>,
     /// Its address as the page wrote it. Nothing if only the scripts of the page have what is in there.
@@ -43,6 +48,8 @@ pub fn find(doc: &BaseDocument, mut places: HashMap<NodeId, Vec<Area>>) -> Vec<M
             };
             let source = source(doc, node);
             areas.into_iter().map(move |area| Media {
+                node: Some(node.id),
+                is_sound: tag(node) == "audio",
                 area,
                 source: source.clone(),
             })
@@ -52,6 +59,8 @@ pub fn find(doc: &BaseDocument, mut places: HashMap<NodeId, Vec<Area>>) -> Vec<M
         && let Some(source) = announcing.into_iter().find_map(announced)
     {
         all.push(Media {
+            node: None,
+            is_sound: is_sound_file(&source),
             area: None,
             source: Some(source),
         });
@@ -162,6 +171,11 @@ pub fn is_media_link(link: &Url) -> bool {
 pub fn is_media_file(address: &str) -> bool {
     let kind = files::kind_of(path(address));
     kind.starts_with("video/") || kind.starts_with("audio/") || is_list(address)
+}
+
+/// Whether an address looks like the one of a sound.
+pub fn is_sound_file(address: &str) -> bool {
+    files::kind_of(path(address)).starts_with("audio/")
 }
 
 /// Whether this is a list of small parts, which servers use for long videos.

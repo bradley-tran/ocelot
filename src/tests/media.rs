@@ -204,6 +204,8 @@ fn made_up_players_are_not_shown() {
     let height = page.painting.grid.height();
     for (cols, rows) in [(0..81, 0..1), (0..1, 0..height + 1)] {
         page.painting.media = vec![Media {
+            node: None,
+            is_sound: false,
             area: Some(Area { cols, rows }),
             source: None,
         }];

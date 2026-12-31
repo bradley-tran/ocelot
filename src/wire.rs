@@ -117,6 +117,12 @@ pub enum ToPage {
         node: NodeId,
         is_wide: bool,
     },
+    /// A video or sound of the page plays now, or no longer. Its scripts do not learn about this.
+    Play {
+        #[serde(with = "crate::dom::id")]
+        node: NodeId,
+        is_on: bool,
+    },
     /// The user has scrolled such a box sideways, to this column.
     Slide {
         #[serde(with = "crate::dom::id")]

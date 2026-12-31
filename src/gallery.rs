@@ -546,6 +546,7 @@ mod tests {
         is_dark: false,
         light: None,
         film: None,
+        is_screen: false,
     };
 
     fn tile(key: u64) -> Tile {

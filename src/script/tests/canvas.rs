@@ -51,6 +51,24 @@ fn canvases_follow_the_standard() {
 }
 
 #[test]
+fn empty_sheets_become_dark_like_the_page() {
+    let mut page = drawn(
+        "pen.fillStyle = 'white'; pen.fillRect(0, 0, 160, 96); pen.fillStyle = 'black'; pen.fillText('word', 8, 40)",
+        "pen.fillStyle = 'red'; pen.fillRect(80, 48, 80, 48)",
+    );
+    let corner = |page: &Running| {
+        let mut grid = page.view().painting.grid.clone();
+        grid.darken(|_| false);
+        grid.background(2, 1)
+    };
+    assert_eq!(corner(&page), [30; 3]);
+    assert!(canvas(&page).iter().any(|line| line.contains("word")));
+    // A picture keeps its colors.
+    page.click("more");
+    assert_eq!(corner(&page), [255; 3]);
+}
+
+#[test]
 fn drawings_are_shown() {
     let mut page = drawn(
         "pen.fillStyle = 'red'; pen.fillRect(0, 0, 80, 48)",

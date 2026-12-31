@@ -2590,7 +2590,12 @@ impl<'a> Painter<'a> {
             .rows
             .set(Some((visible_rows.start, visible_rows.end)));
         let texts = drawing::place(&drawing.labels, drawing.size(), whole, &cols, &rows);
-        if let Some(picture) = drawing.picture() {
+        if let Some([r, g, b]) = drawing.sheet() {
+            let [r, g, b] = [r, g, b].map(|part| f32::from(part) / 255.0);
+            let color = self.filter.color([r, g, b, 1.0]);
+            self.grid
+                .fill(visible_cols.clone(), visible_rows.clone(), color);
+        } else if let Some(picture) = drawing.picture() {
             let picture = Picture::from_drawing(picture);
             let source = Source::Canvas(node.id, natural);
             self.image_with(&picture, source, &texts, whole, shown, clip);

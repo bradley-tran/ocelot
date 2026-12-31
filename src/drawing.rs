@@ -158,6 +158,14 @@ impl Drawing {
         self.picture.as_ref().map(|(picture, _)| picture)
     }
 
+    /// The color of an empty sheet, which is all that there is to see. Such a drawing is no picture yet.
+    pub fn sheet(&self) -> Option<[u8; 3]> {
+        let pixels = self.picture()?.pixels();
+        let first = pixels.first().filter(|pixel| pixel.is_opaque())?;
+        let is_even = pixels.iter().all(|pixel| pixel == first);
+        is_even.then(|| [first.red(), first.green(), first.blue()])
+    }
+
     /// The picture to draw on. There is none if it would be empty or if it is too large.
     pub fn canvas(&mut self) -> Option<&mut Pixmap> {
         self.is_new = true;

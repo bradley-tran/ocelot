@@ -34,7 +34,7 @@ use crate::formulas::{self, Drafts, TextWriter};
 use crate::html;
 use crate::overlays::{Lifts, Overlays};
 use crate::page::{self, NO_TRANSITIONS, guarded, lay_out};
-use crate::paint::{self, Ground, Painting, Scripted};
+use crate::paint::{self, Ground, Painting, Scripted, text_place};
 use crate::panes::Pane;
 use crate::pins;
 use crate::prints::{Negatives, Tile};
@@ -1342,6 +1342,16 @@ impl Document {
         let mut height = f64::from(size.height - border.top - border.bottom);
         let all = node.scrollable_overflow();
         let mut whole = (all.x1.max(width), all.y1.max(height));
+        // This does not know about the element's own text.
+        if let Some(text) = text_place(node) {
+            let end = match node.is_scroll_container() {
+                true => layout.padding,
+                false => Default::default(),
+            };
+            let right = text.x1 + f64::from(end.right - border.left);
+            let bottom = text.y1 + f64::from(end.bottom - border.top);
+            whole = (whole.0.max(right), whole.1.max(bottom));
+        }
         if self
             .doc
             .try_root_element()

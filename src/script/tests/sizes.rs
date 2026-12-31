@@ -83,3 +83,22 @@ fn sizes_can_depend_on_a_property_with_a_type() {
     let register = "CSS.registerProperty({ name: '--unit', syntax: '<length>', inherits: true, initialValue: '1px' })";
     assert_eq!(page(register), "text");
 }
+
+#[test]
+fn scripts_notice_that_a_text_is_cut_off() {
+    let page = Running::start(
+        "<style>p { margin: 0; width: 80px; line-height: 16px } .cut { overflow: hidden; white-space: nowrap }
+            .low { overflow: hidden; height: 32px; padding: 8px }</style>
+        <p class=cut>one two three four<p class=cut>one<p class=low>one two three four five six<p>onetwothreefour<script>
+            for (const { clientWidth, scrollWidth, clientHeight, scrollHeight } of document.querySelectorAll('p'))
+                console.log(clientWidth, scrollWidth, clientHeight, scrollHeight);
+        </script>",
+    );
+    let sizes = [
+        "log: 80 144 16 16",
+        "log: 80 80 16 16",
+        "log: 96 96 48 64",
+        "log: 80 120 16 16",
+    ];
+    assert_eq!(page.log, sizes);
+}

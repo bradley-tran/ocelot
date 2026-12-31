@@ -803,7 +803,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
                 }))
             }
 
-            // TODO: Implement subgrid
+            // Ocelot: the grid around it says what its tracks are.
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
         }
     }
@@ -823,7 +823,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
                 }))
             }
 
-            // TODO: Implement subgrid
+            // Ocelot: the grid around it says what its tracks are.
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
         }
     }
@@ -867,7 +867,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
             stylo::GenericGridTemplateComponent::TrackList(list) => {
                 Some(StyloLineNameIter::new(&list.line_names))
             }
-            // TODO: Implement subgrid
+            // Ocelot: the grid around it says what its tracks are.
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
         }
     }
@@ -878,7 +878,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
             stylo::GenericGridTemplateComponent::TrackList(list) => {
                 Some(StyloLineNameIter::new(&list.line_names))
             }
-            // TODO: Implement subgrid
+            // Ocelot: the grid around it says what its tracks are.
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
         }
     }

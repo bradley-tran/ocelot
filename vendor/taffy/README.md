@@ -18,8 +18,11 @@ What is different from the original:
 - In `src/compute/flexbox.rs` and `src/compute/grid/mod.rs`, a box with an `aspect-ratio` gets its height from its width
   if only that is known, as a box in `block.rs` does. It is taller if its content needs that. In the original, such a
   box was only as tall as its content, so areas for pictures collapsed.
+- `src/compute/grid/subgrid.rs` is new. A grid can use the columns and the rows of the grid around it (`subgrid`), with
+  the names of the lines there. The original has no subgrids. `LayoutGridContainer` asks for what the styles say about
+  that, and keeps the tracks that such a grid gets.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. It is no longer needed once Taffy
 does this itself. The tests `boxes_below_floats_do_not_cover_text`, `pages_are_as_wide_as_the_window`,
-`updated_layouts_look_like_new_ones`, `containers_keep_floats_and_margins_inside` and `boxes_keep_their_proportions` fail
-without it.
+`updated_layouts_look_like_new_ones`, `containers_keep_floats_and_margins_inside` `boxes_keep_their_proportions` and
+those in `src/script/tests/subgrids.rs` fail without it.

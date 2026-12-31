@@ -412,6 +412,12 @@ impl BaseDocument {
                 if matches!(
                     display.inside(),
                     DisplayInside::Grid | DisplayInside::GridLanes
+                ) && !matches!(
+                    match property_name {
+                        "grid-template-columns" => &styles.get_position().grid_template_columns,
+                        _ => &styles.get_position().grid_template_rows,
+                    },
+                    GridTemplateComponent::Subgrid(_)
                 ) =>
             {
                 let track_list =

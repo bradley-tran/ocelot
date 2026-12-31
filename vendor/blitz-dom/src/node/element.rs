@@ -144,6 +144,9 @@ pub struct ElementData {
     /// devtools grid inspection and out-of-flow grid-area positioning.
     pub detailed_layout_info: taffy::DetailedLayoutInfo<Atom>,
 
+    /// The columns and rows that a grid takes from the grid around it, see [`crate::layout::subgrid`].
+    pub(crate) subgrid: Option<Box<taffy::Subgrid<Atom>>>,
+
     // Taffy layout data:
     pub display_constructed_as: StyloDisplay,
     /// Layout output state (`None` until layout first writes to this node).
@@ -365,6 +368,7 @@ impl Clone for ElementData {
             before: None,
             after: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
+            subgrid: None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,
             transform: None,
@@ -492,6 +496,7 @@ impl ElementData {
             before: None,
             after: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
+            subgrid: None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,
             transform: None,

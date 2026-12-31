@@ -7,9 +7,9 @@ use crate::{
 use core::{borrow::Borrow, cmp::Ordering, fmt::Debug};
 
 use super::{GridLine, MAX_GRID_TRACKS, OriginZeroLine};
-use crate::geometry::AbsoluteAxis;
+use crate::geometry::{AbsoluteAxis, AbstractAxis};
 use crate::sys::DefaultCheapStr;
-use crate::sys::{Map, Vec};
+use crate::sys::{Map, String, Vec};
 use smallvec::{SmallVec, smallvec};
 
 /// Wrap an `AsRef<str>` type with a type which implements Hash by first
@@ -514,6 +514,55 @@ impl<S: CheapCloneStr> NamedLineResolver<S> {
             column_line_name_pairs,
             row_line_name_pairs,
         }
+    }
+
+    /// Adds names for lines that do not come from the styles of the grid itself, but from the grid around it
+    pub(crate) fn add_line_names(&mut self, axis: AbsoluteAxis, names: &[(u32, S)]) {
+        let (lines, pairs, area_axis) = match axis {
+            AbsoluteAxis::Horizontal => {
+                (&mut self.column_lines, &mut self.column_line_name_pairs, GridAreaAxis::Column)
+            }
+            AbsoluteAxis::Vertical => (&mut self.row_lines, &mut self.row_line_name_pairs, GridAreaAxis::Row),
+        };
+        for (line, name) in names {
+            pairs.push((*line, name.clone()));
+            upsert_line_name_map(lines, &mut self.areas, area_axis, name.clone(), *line);
+        }
+        for lines in lines.values_mut() {
+            lines.sort_unstable();
+            lines.dedup();
+        }
+    }
+
+    /// The names of the lines from one line to another, counted from 1 at the first of them. The edges of areas
+    /// that go beyond these lines are at the first and the last one.
+    pub(crate) fn names_between(&self, axis: AbstractAxis, place: Line<OriginZeroLine>) -> Vec<(u32, S)> {
+        let (first, last) = (place.start.0 as i32 + 1, place.end.0 as i32 + 1);
+        let (pairs, area_axis) = match axis {
+            AbstractAxis::Inline => (&self.column_line_name_pairs, GridAreaAxis::Column),
+            AbstractAxis::Block => (&self.row_line_name_pairs, GridAreaAxis::Row),
+        };
+        let inside = |line: i32| (first..=last).contains(&line).then(|| (line - first + 1) as u32);
+        let mut names: Vec<(u32, S)> =
+            pairs.iter().filter_map(|(line, name)| Some((inside(*line as i32)?, name.clone()))).collect();
+        let mut edges: Vec<(u32, String)> = Vec::new();
+        for (name, area) in self.areas.iter() {
+            let edge = |end| area.line(area_axis, end).map(|line| *line as i32);
+            let (Some(start), Some(end)) = (edge(GridAreaEnd::Start), edge(GridAreaEnd::End)) else {
+                continue;
+            };
+            if start < last && end > first {
+                for (line, end) in [(start.max(first), "-start"), (end.min(last), "-end")] {
+                    let mut name = String::from(name.0.as_ref());
+                    name.push_str(end);
+                    edges.push((inside(line).unwrap_or(1), name));
+                }
+            }
+        }
+        // The areas are in no order
+        edges.sort_unstable();
+        names.extend(edges.iter().map(|(line, name)| (*line, S::from(name.as_str()))));
+        names
     }
 
     /// Build the per-line name groups of the explicit grid in the passed axis as a

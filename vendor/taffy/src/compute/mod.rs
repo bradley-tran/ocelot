@@ -492,7 +492,8 @@ pub fn compute_hidden_layout(tree: &mut (impl LayoutPartialTree + CacheTree), no
 pub mod detailed_info {
     #[cfg(feature = "grid")]
     pub use super::grid::{
-        DetailedGridInfo, DetailedGridItemsInfo, DetailedGridTracksInfo, GridLineNames, GridLineNamesIter,
+        DetailedGridInfo, DetailedGridItemsInfo, DetailedGridTracksInfo, GridLineNames, GridLineNamesIter, Subgrid,
+        SubgridAxis, SubgridTracks,
     };
     #[cfg(feature = "grid_lanes")]
     pub use super::grid::{DetailedGridLanesInfo, DetailedGridLanesItemInfo};

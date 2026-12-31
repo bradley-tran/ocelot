@@ -38,6 +38,7 @@ mod selectors;
 mod shapes;
 mod sizes;
 mod states;
+mod subgrids;
 mod toggles;
 mod workers;
 

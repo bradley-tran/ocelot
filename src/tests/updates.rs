@@ -28,7 +28,7 @@ fn tag_inside(parent: &str, number: usize) -> &'static str {
 }
 
 /// Everything that has a meaning for boxes and texts, except what the stylesheet of all pages fixes.
-const STYLES: [(&str, &[&str]); 61] = [
+const STYLES: [(&str, &[&str]); 64] = [
     (
         "display",
         &[
@@ -157,6 +157,12 @@ const STYLES: [(&str, &[&str]); 61] = [
     ("list-style-position", &["inside", "outside"]),
     ("aspect-ratio", &["auto", "2"]),
     ("table-layout", &["auto", "fixed"]),
+    ("grid-template-columns", &["auto 1fr", "subgrid"]),
+    ("grid-template-rows", &["none", "subgrid"]),
+    (
+        "grid-area",
+        &["auto", "span 2 / span 2", "auto / 1 / auto / -1"],
+    ),
 ];
 
 /// Rules for the classes, some of which depend on what else is there.
@@ -555,7 +561,7 @@ fn difference(html: &str, changes: &[Change]) -> Option<String> {
 }
 
 /// Pages that looked wrong after these changes once.
-const FOUND: [(&str, &[Change]); 23] = [
+const FOUND: [(&str, &[Change]); 24] = [
     // What a picture hides can change until it is shown again.
     (
         "<ol id=e0 class=f></ol><div id=e1><div id=e3>margaywildcats</div></div>",
@@ -663,6 +669,18 @@ const FOUND: [(&str, &[Change]); 23] = [
     (
         "<ul id=e0 class=c><li>one<li id=e1>two</ul>",
         &[Move(1, 0), Class(0, ""), Remove(1)],
+    ),
+    // The columns of a grid can depend on what is in another one inside.
+    (
+        "<div style='display: grid; grid-template-columns: auto 1fr'>\
+         <div style='display: grid; grid-column: span 2; grid-template-columns: subgrid'><b>one</b><i>two</i></div>\
+         <div id=e0 style='display: grid; grid-column: span 2; grid-template-columns: subgrid'><b id=e1>one</b><i>two</i></div></div>",
+        &[
+            Text(1, "ocelots sleep"),
+            Style(0, "grid-template-columns", "none"),
+            Style(0, "grid-template-columns", "subgrid"),
+            Remove(1),
+        ],
     ),
     // The order counts for the box around, and not everything in between has one.
     (

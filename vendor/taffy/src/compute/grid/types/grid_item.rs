@@ -86,6 +86,8 @@ pub(in super::super) struct GridItem {
     pub crosses_intrinsic_row: bool,
     /// Whether the item crosses a intrinsic column
     pub crosses_intrinsic_column: bool,
+    /// Whether the item takes its columns and its rows from this grid
+    pub is_subgrid: Size<bool>,
 
     // Caches for intrinsic size computation. These caches are only valid for a single run of the track-sizing algorithm.
     /// Cache for the known_dimensions input to intrinsic sizing computation
@@ -147,6 +149,7 @@ impl GridItem {
             crosses_flexible_column: false,         // Properly initialised later
             crosses_intrinsic_row: false,           // Properly initialised later
             crosses_intrinsic_column: false,        // Properly initialised later
+            is_subgrid: Size { width: false, height: false },
             grid_area_size_cache: None,
             min_content_contribution_cache: Size::NONE,
             max_content_contribution_cache: Size::NONE,
@@ -326,7 +329,7 @@ impl GridItem {
     /// Compute the known_dimensions to be passed to the child sizing functions
     /// The key thing that is being done here is applying stretch alignment, which is necessary to
     /// allow percentage sizes further down the tree to resolve properly in some cases
-    fn known_dimensions(
+    pub fn known_dimensions(
         &self,
         tree: &mut impl LayoutPartialTree,
         grid_area_size: Size<Option<f32>>,

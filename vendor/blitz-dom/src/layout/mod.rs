@@ -41,6 +41,7 @@ pub(crate) mod paint_tree;
 pub(crate) mod quotes;
 pub(crate) mod replaced;
 pub(crate) mod round;
+mod subgrid;
 pub(crate) mod table;
 #[cfg(feature = "writing-mode")]
 pub(crate) mod writing_mode;
@@ -1029,6 +1030,35 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
 
     fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_> {
         self.child_layout_style(self.node_from_id(child_node_id))
+    }
+
+    fn subgrid_axes(&self, node_id: NodeId) -> taffy::Size<taffy::SubgridAxis> {
+        subgrid::axes(self.node_from_id(node_id))
+    }
+
+    fn subgrid_line_names(
+        &self,
+        node_id: NodeId,
+        axis: taffy::AbstractAxis,
+        count: u16,
+    ) -> Vec<(u32, Atom)> {
+        subgrid::line_names(self.node_from_id(node_id), axis, count)
+    }
+
+    fn get_subgrid(&self, node_id: NodeId) -> Option<&taffy::Subgrid<Atom>> {
+        let node = self.node_from_id(node_id);
+        let subgrid = node.element_data()?.subgrid.as_deref()?;
+        // Without a grid around it, it is one like any other.
+        let parent = self.nodes.get(node.layout_parent.get()?)?;
+        (parent.taffy_display() == Display::Grid).then_some(subgrid)
+    }
+
+    fn set_subgrid(&mut self, node_id: NodeId, subgrid: Option<taffy::Subgrid<Atom>>) {
+        let node = self.node_from_id_mut(node_id);
+        if let Some(element) = node.element_data_mut() {
+            element.subgrid = subgrid.map(Box::new);
+            node.clear_layout_cache();
+        }
     }
 
     fn set_detailed_grid_info(

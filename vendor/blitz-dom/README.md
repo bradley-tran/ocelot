@@ -162,6 +162,8 @@ What is different from the original:
   rows of a terminal, which means that thin ones take no room.
 - The picture of `border-image` is loaded in the same way as those of `background-image` and `mask-image`, see
   `border_images` in `src/node/element.rs`. The original does not load it.
+- `src/layout/subgrid.rs` tells the layout which grids use the columns or rows of the grid around them. Taffy works them
+  out, also in a way that is new.
 - With one font for everything, `vertical-align` does not move text, see `style` in
   `src/text/parley/stylo_to_parley.rs`. A raised text would get a row of its own.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.

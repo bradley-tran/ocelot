@@ -1,7 +1,7 @@
 //! Contains GridTrack used to represent a single grid track (row/column) during layout
 use crate::style::CalcHandle;
 use crate::{
-    prelude::TaffyZero,
+    prelude::{TaffyAuto, TaffyZero},
     style::{LengthPercentage, MaxTrackSizingFunction, MinTrackSizingFunction},
     util::sys::f32_min,
 };
@@ -93,6 +93,14 @@ impl GridTrack {
         max_track_sizing_function: MaxTrackSizingFunction,
     ) -> GridTrack {
         Self::new_with_kind(GridTrackKind::Track, min_track_sizing_function, max_track_sizing_function)
+    }
+
+    /// Create a track that is as large as given, or as its content needs
+    pub fn with_size(size: Option<f32>) -> GridTrack {
+        match size.map(LengthPercentage::length) {
+            Some(size) => Self::new(MinTrackSizingFunction::from(size), MaxTrackSizingFunction::from(size)),
+            None => Self::new(MinTrackSizingFunction::AUTO, MaxTrackSizingFunction::AUTO),
+        }
     }
 
     /// Create a new GridTrack representing a gutter

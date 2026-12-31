@@ -699,6 +699,7 @@ impl ItemGroup {
             crosses_flexible_column: false,
             crosses_intrinsic_row: false,
             crosses_intrinsic_column: false,
+            is_subgrid: Size { width: false, height: false },
             grid_area_size_cache: None,
             known_dimensions_cache: None,
             min_content_contribution_cache: Size::NONE.with(grid_axis, Some(self.min_content)),

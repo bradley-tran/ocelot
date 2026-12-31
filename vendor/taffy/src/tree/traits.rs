@@ -129,6 +129,8 @@
 use super::{DetailedLayoutInfo, Layout, LayoutInput, LayoutOutput, NodeId, RequestedAxis, RunMode, SizingMode};
 use crate::CheapCloneStr;
 use crate::debug::debug_log;
+#[cfg(feature = "grid")]
+use crate::geometry::AbstractAxis;
 use crate::geometry::{AbsoluteAxis, Line, Size};
 use crate::style::CalcHandle;
 use crate::style::{AvailableSpace, CoreStyle, OofItemStyle};
@@ -136,11 +138,13 @@ use crate::style::{AvailableSpace, CoreStyle, OofItemStyle};
 use crate::style::{FlexboxContainerStyle, FlexboxItemStyle};
 #[cfg(feature = "grid")]
 use crate::style::{GridContainerStyle, GridItemStyle};
+#[cfg(feature = "grid")]
+use crate::util::sys::Vec;
 #[cfg(feature = "block_layout")]
 use crate::{BlockContainerStyle, BlockContext, BlockItemStyle};
 
 #[cfg(feature = "grid")]
-use crate::compute::grid::DetailedGridInfo;
+use crate::compute::grid::{DetailedGridInfo, Subgrid, SubgridAxis};
 #[cfg(feature = "grid_lanes")]
 use crate::compute::grid::DetailedGridLanesInfo;
 
@@ -346,6 +350,25 @@ pub trait LayoutGridContainer: LayoutPartialTree {
     ///
     /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
     fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_>;
+
+    /// Whether a node is a grid that uses the columns and the rows of the grid around it
+    fn subgrid_axes(&self, _node_id: NodeId) -> Size<SubgridAxis> {
+        Size::default()
+    }
+
+    /// The names that a subgrid itself gives to its lines, which count from 1, if it has some number of tracks
+    fn subgrid_line_names(&self, _node_id: NodeId, _axis: AbstractAxis, _count: u16) -> Vec<(u32, Self::CustomIdent)> {
+        Vec::new()
+    }
+
+    /// What the grid around a node has passed on to it with [`LayoutGridContainer::set_subgrid`]
+    fn get_subgrid(&self, _node_id: NodeId) -> Option<&Subgrid<Self::CustomIdent>> {
+        None
+    }
+
+    /// Keeps the tracks that a subgrid uses. This changes its layout, so what is cached for it is not up to date
+    /// anymore.
+    fn set_subgrid(&mut self, _node_id: NodeId, _subgrid: Option<Subgrid<Self::CustomIdent>>) {}
 
     /// Set the node's detailed grid information
     ///

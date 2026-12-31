@@ -880,7 +880,7 @@ pub fn grid_template_tracks(
             })
             .collect(),
 
-        // TODO: Implement subgrid
+        // Ocelot: the grid around it says what its tracks are.
         stylo::GenericGridTemplateComponent::Subgrid(_) => Vec::new(),
     }
 }
@@ -896,7 +896,7 @@ pub fn grid_template_line_names(
             Some(crate::wrapper::StyloLineNameIter::new(&list.line_names))
         }
 
-        // TODO: Implement subgrid
+        // Ocelot: the grid around it says what its tracks are.
         stylo::GenericGridTemplateComponent::Subgrid(_) => None,
     }
 }

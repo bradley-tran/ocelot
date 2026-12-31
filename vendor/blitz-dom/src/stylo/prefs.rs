@@ -31,6 +31,7 @@ pub(crate) fn init_stylo_prefs() {
         style_config::set_pref!("layout.css.style-queries.enabled", true);
         style_config::set_pref!("layout.css.at-scope.enabled", true);
         style_config::set_pref!("layout.css.nth-child-of.enabled", true);
+        style_config::set_pref!("layout.css.grid-template-subgrid-value.enabled", true);
         // Ocelot: These have no effect, but the rest of a stylesheet does not depend on them.
         style_config::set_pref!("dom.viewTransitions.cross-document.enabled", true);
         style_config::set_pref!("layout.css.font-palette.enabled", true);

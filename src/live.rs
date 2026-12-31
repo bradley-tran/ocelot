@@ -143,6 +143,8 @@ pub struct Source {
     /// The stylesheet that hides ads.
     pub hiding: String,
     pub has_pictures: bool,
+    /// Whether the user prefers dark pages.
+    pub is_dark: bool,
     /// The page as others know it.
     pub asker: Asker,
     /// What the pages of the tab have stored.
@@ -162,6 +164,7 @@ impl Live {
             markup,
             hiding,
             has_pictures,
+            is_dark,
             asker,
             session,
             ground,
@@ -196,6 +199,8 @@ impl Live {
             shows_log,
             secret: scripts.databases.secret(),
             background: ground.color,
+            is_ground_dark: ground.is_dark,
+            is_dark,
             has_backdrops: ground.has_backdrops,
             framing,
             opener,

@@ -12,7 +12,7 @@ use tokio::time::{Instant, Sleep, sleep};
 use url::{Position, Url};
 
 use crate::dom::{around, attr, inside, tag};
-use crate::page::{Markup, Place, guarded, parse_still};
+use crate::page::{Markup, Place, guarded, parse_still, viewport};
 
 /// Pages that want to go on later than this stay. Most of them are news that load themselves again every
 /// few minutes, which would only disturb people who read them. They can do that themselves.
@@ -93,7 +93,16 @@ fn after_name(text: &str) -> Option<&str> {
 pub fn of_markup(markup: &Markup, page: &Url) -> Option<(Refresh, bool)> {
     // Nothing is laid out here, so the size makes no difference.
     let (cols, rows) = (80, 24);
-    let doc = guarded(|| parse_still(markup, cols, rows, Some(page.to_string()), None, "")).ok()?;
+    let doc = guarded(|| {
+        parse_still(
+            markup,
+            viewport(cols, rows),
+            Some(page.to_string()),
+            None,
+            "",
+        )
+    })
+    .ok()?;
     let place = Place {
         page,
         base: doc.base_url(),

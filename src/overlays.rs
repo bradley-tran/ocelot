@@ -432,12 +432,12 @@ impl Found {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::page::{lay_out, parse_still};
+    use crate::page::{lay_out, parse_still, viewport};
 
     #[test]
     fn boxes_that_open_much_later_are_on_the_first_screen() {
         let html = "<style>p { height: 900px } div { position: fixed; top: 0 }</style><p>text</p><div>box</div>";
-        let mut doc = parse_still(&html.to_owned().into(), 80, 20, None, None, "");
+        let mut doc = parse_still(&html.to_owned().into(), viewport(80, 20), None, None, "");
         lay_out(&mut doc);
         for (wait, expected) in [(0, &[320.0][..]), (14, &[320.0]), (15, &[])] {
             let mut overlays = Overlays::default();

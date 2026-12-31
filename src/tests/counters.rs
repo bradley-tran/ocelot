@@ -274,7 +274,13 @@ fn numbers_follow_changes_further_up() {
         .n::before { content: counter(n) ' ' } #last::before { content: counter(n) ' ' open-quote }</style>
         <body style='counter-reset: n'><p id=a class=n>a<div><p id=b class=n>b</div><p id=last>last
         <ol id=list style='margin: 0'><li id=one>one<li>two</ol>";
-    let mut doc = page::parse_still(&html.to_owned().into(), 40, 40, None, None, "");
+    let mut doc = page::parse_still(
+        &html.to_owned().into(),
+        page::viewport(40, 40),
+        None,
+        None,
+        "",
+    );
     let mut shown = |change: &dyn Fn(&mut BaseDocument)| {
         change(&mut doc);
         doc.resolve_at_time_origin();
@@ -338,7 +344,13 @@ fn components_are_counted_as_they_look() {
     let html = "<!doctype html><style>b { counter-increment: n } b::before { content: counter(n) }</style>
         <body style='counter-reset: n'><b id=first></b><x-a><template shadowrootmode=open><p><slot></slot></p></template>
         <i><b>x</b></i></x-a>";
-    let mut doc = page::parse_still(&html.to_owned().into(), 40, 40, None, None, "");
+    let mut doc = page::parse_still(
+        &html.to_owned().into(),
+        page::viewport(40, 40),
+        None,
+        None,
+        "",
+    );
     doc.resolve_at_time_origin();
     assert!(text_of(&doc).contains("2x"));
     set(&mut doc, "#first", "style", "display: none");

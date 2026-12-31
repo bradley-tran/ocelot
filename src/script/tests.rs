@@ -87,6 +87,15 @@ impl Running {
     }
 
     fn with(html: &str, files: &[(&str, &str, &str)], databases: Databases) -> Self {
+        Self::open(html, files, databases, false)
+    }
+
+    /// A page for people who prefer dark ones.
+    fn dark(html: &str) -> Self {
+        Self::open(html, &[], Databases::default(), true)
+    }
+
+    fn open(html: &str, files: &[(&str, &str, &str)], databases: Databases, is_dark: bool) -> Self {
         let (page, there) = UnixStream::pair().unwrap();
         page.set_read_timeout(Some(Duration::from_secs(12)))
             .unwrap();
@@ -127,6 +136,8 @@ impl Running {
             secret: running.databases.secret(),
             background: WHITE,
             has_backdrops: true,
+            is_dark,
+            is_ground_dark: false,
             framing: None,
             opener: None,
         })));
@@ -1285,6 +1296,19 @@ fn styles_and_places_can_be_read_and_changed() {
             "true",
         ]
     );
+}
+
+#[test]
+fn scripts_know_which_colors_the_user_prefers() {
+    let html = "<meta name=color-scheme content='light dark'><p id=p>Hi</p><script>
+        console.log(matchMedia('(prefers-color-scheme: dark)').matches, getComputedStyle(p).color);
+    </script>";
+    let light = Running::start(html);
+    let dark = Running::dark(html);
+    assert_eq!(light.log, ["log: false rgb(0, 0, 0)"]);
+    assert_eq!(dark.log, ["log: true rgb(232, 232, 232)"]);
+    let ground = |page: &Running| page.view().painting.grid.background(0, 0);
+    assert_eq!([ground(&light), ground(&dark)], [WHITE, [30; 3]]);
 }
 
 #[test]

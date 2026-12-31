@@ -264,7 +264,7 @@ fn containers_are_as_wide_as_empty_boxes() {
             }
         }
     }
-    let mut doc = page::parse_still(&html.into(), 60, 40, None, None, "");
+    let mut doc = page::parse_still(&html.into(), page::viewport(60, 40), None, None, "");
     doc.resolve_at_time_origin();
     let width = |id: &NodeId| doc.get_node(*id).unwrap().final_layout().size.width;
     let widths = |selector: &str| -> Vec<f32> {

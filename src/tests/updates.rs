@@ -498,7 +498,13 @@ fn describe(doc: &mut BaseDocument) -> String {
 }
 
 fn parse(html: &str) -> (BaseDocument, Slots) {
-    let mut doc = page::parse_still(&html.to_owned().into(), 40, 40, None, None, "");
+    let mut doc = page::parse_still(
+        &html.to_owned().into(),
+        page::viewport(40, 40),
+        None,
+        None,
+        "",
+    );
     doc.set_net_provider(std::sync::Arc::new(Pictures));
     let mut slots = Slots::default();
     lay_out(&mut doc, &mut slots);

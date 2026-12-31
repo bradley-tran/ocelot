@@ -41,8 +41,9 @@ use crate::prompt::Prompt;
 use crate::refresh::Next;
 use crate::screen::{Screen, first_shown, fit, shorten, shorten_middle, width};
 use crate::session::Session;
-use crate::settings::Settings;
+use crate::settings::{Colors, Settings};
 use crate::storage::site_name;
+use crate::terminal::Terminal;
 use crate::visited::Visited;
 use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View, Window};
 use leads::{Hints, Pointer};
@@ -153,6 +154,8 @@ pub struct Viewer {
     questions: usize,
     /// How long to wait for a new layout of a page. Without a limit, nothing else happens until it is there.
     patience: Option<Duration>,
+    /// Whether the user prefers dark pages.
+    is_dark: bool,
     cols: usize,
     /// All rows of the terminal.
     height: usize,
@@ -343,6 +346,7 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     let explain = |error: io::Error| format!("the terminal is not usable: {error}");
     let (cols, rows) = crossterm::terminal::size().map_err(explain)?;
     let screen = Screen::enter().map_err(explain)?;
+    let terminal = Terminal::ask();
     let mut events = read_events();
     let mut viewer = Viewer::new(cols, rows, loader);
     viewer.patience = Some(LAYOUT_PATIENCE);
@@ -356,6 +360,11 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     viewer.player = Player::new(viewer.programs.clone());
     viewer.settings = files::config_dir().ok().map(|dir| dir.join("settings"));
     let settings = Settings::read(viewer.settings.as_deref());
+    viewer.is_dark = match settings.as_ref().map(|settings| settings.colors) {
+        Ok(Colors::Light) => false,
+        Ok(Colors::Dark) => true,
+        Ok(Colors::Terminal) | Err(_) => terminal.is_dark(),
+    };
     if !settings.as_ref().is_ok_and(|settings| !settings.mouse) {
         screen.listen_to_mouse().map_err(explain)?;
     }
@@ -626,6 +635,7 @@ impl Viewer {
             unread: None,
             questions: 0,
             patience: None,
+            is_dark: false,
             cols: 0,
             height: 0,
             rows: 0,
@@ -1701,6 +1711,7 @@ impl Viewer {
             reuse,
             has_pictures: true,
             has_backdrops: true,
+            is_dark: self.is_dark,
         }
     }
 

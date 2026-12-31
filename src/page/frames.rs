@@ -62,6 +62,7 @@ const MOST_AROUND: usize = 4;
 
 /// The color of links that have none of their own.
 const LINK_COLOR: [f32; 4] = [0.0, 0.0, 0.93, 1.0];
+const LINK_COLOR_IN_THE_DARK: [f32; 4] = [0.62, 0.62, 1.0, 1.0];
 
 /// An element of a page, or of a page in one of its frames.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -434,6 +435,7 @@ impl Frame {
         let ground = Ground {
             cols,
             color: self.opening.background,
+            is_dark: self.opening.is_dark,
             has_backdrops: manner.has_backdrops,
         };
         self.arrived = None;
@@ -683,8 +685,12 @@ fn notice(opening: &Opening, address: &Url) -> Painting {
     };
     let background = opening.background;
     let mut grid = Grid::new(cols, 1, background);
+    let link = match opening.is_dark {
+        true => LINK_COLOR_IN_THE_DARK,
+        false => LINK_COLOR,
+    };
     let style = Style {
-        fg: colors::readable(LINK_COLOR, background),
+        fg: colors::readable(link, background),
         bg: background,
         bold: false,
         italic: false,

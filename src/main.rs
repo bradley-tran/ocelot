@@ -57,6 +57,7 @@ mod sockets;
 mod states;
 mod storage;
 mod suggest;
+mod terminal;
 #[cfg(test)]
 mod tests;
 mod toggles;
@@ -273,6 +274,7 @@ fn printed(args: &Args) -> Manner {
         has_pictures: args.color || !args.article,
         // Without colors, they would only be odd characters around the text.
         has_backdrops: args.color,
+        is_dark: false,
     }
 }
 

@@ -23,6 +23,7 @@ use style::values::computed::{
     ClipRectOrAuto, LengthOrAuto, Overflow, TextDecorationLine, font::FontStyle,
 };
 use style::values::specified::box_::{AlignmentBaseline, DisplayOutside};
+use style::values::specified::color::{ColorSchemeFlags, SystemColor};
 use style::values::specified::text::TextAlignKeyword;
 
 use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
@@ -129,6 +130,8 @@ pub struct Opening {
     pub size: (usize, usize),
     /// What is behind it.
     pub background: Rgb,
+    /// Whether the page has dark colors there.
+    pub is_dark: bool,
     pub content: Content,
     /// What links and scripts know it by. Empty if it has no name.
     pub name: String,
@@ -378,6 +381,8 @@ pub struct Ground {
     pub cols: usize,
     /// What can be seen where the page itself has no color.
     pub color: Rgb,
+    /// Whether that is what a page with dark colors has around it. One with other colors has its own ground.
+    pub is_dark: bool,
     /// Whether to show the pictures that the page has behind its texts.
     pub has_backdrops: bool,
 }
@@ -387,6 +392,7 @@ impl Ground {
         Self {
             cols,
             color: WHITE,
+            is_dark: false,
             has_backdrops,
         }
     }
@@ -511,7 +517,7 @@ pub fn paint(
         let rows = (drawn_height(doc, &unfolded.lifts) / CELL_H)
             .ceil()
             .clamp(0.0, MAX_ROWS) as usize;
-        painter.canvas(root, ground.cols, rows, ground.color);
+        painter.canvas(root, ground.cols, rows, ground_of(doc, root, ground));
         painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, f64::MAX));
         painter.name_media();
         painter.mark_toggles();
@@ -531,6 +537,29 @@ pub fn paint(
         parts: Vec::new(),
         own: None,
     }
+}
+
+/// What can be seen where the page has no color. A page in a frame shows what is around it, unless one of them has
+/// dark colors and the other one does not.
+fn ground_of(doc: &BaseDocument, root: &Node, ground: Ground) -> Rgb {
+    let is_dark = is_dark(doc, root);
+    if is_dark == ground.is_dark {
+        return ground.color;
+    }
+    let scheme = match is_dark {
+        true => ColorSchemeFlags::DARK,
+        false => ColorSchemeFlags::LIGHT,
+    };
+    let device = doc.stylist().device();
+    let canvas = srgb(&device.system_color(SystemColor::Canvas, scheme));
+    blend(canvas, WHITE)
+}
+
+/// Whether an element has dark colors, because the page allows it and the user prefers them.
+fn is_dark(doc: &BaseDocument, node: &Node) -> bool {
+    let style = node.primary_styles();
+    let scheme = style.map(|style| style.get_inherited_ui().color_scheme_bits());
+    scheme.is_some_and(|scheme| doc.stylist().device().is_dark_color_scheme(scheme))
 }
 
 /// How long a page is, in pixels.
@@ -2128,6 +2157,7 @@ impl<'a> Painter<'a> {
             background: self
                 .grid
                 .background(area.cols.start as i64, area.rows.start as i64),
+            is_dark: is_dark(self.doc, node),
             content: inside,
             name: text("name"),
             title: if title.is_empty() {

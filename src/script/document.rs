@@ -32,7 +32,7 @@ use crate::forms::{self, Control, Entered, Entry};
 use crate::formulas::{self, Drafts, TextWriter};
 use crate::html;
 use crate::overlays::{Lifts, Overlays};
-use crate::page::{NO_TRANSITIONS, guarded, lay_out, viewport};
+use crate::page::{self, NO_TRANSITIONS, guarded, lay_out};
 use crate::paint::{self, Ground, Painting, Scripted};
 use crate::reading::Reading;
 use crate::slots::{self, SHADOW, Slots};
@@ -275,7 +275,7 @@ impl Document {
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
-        self.doc.set_viewport(viewport(cols, rows));
+        page::resize(&mut self.doc, cols, rows);
         self.touch();
     }
 

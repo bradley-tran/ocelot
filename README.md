@@ -219,9 +219,17 @@ remember = off
 
 # Forgets which pages you have been to when you quit.
 history = off
+
+# Asks for light pages even if the terminal is dark. The other way around, this is "dark".
+colors = light
 ```
 
 Another search engine is used at once. The rest changes the next time you start Ocelot.
+
+### Dark pages
+
+If your terminal has a dark background, Ocelot tells pages that you prefer dark ones. Many have a dark design for
+that. To decide this yourself, write `colors = dark` or `colors = light` into the [settings](#settings).
 
 ### Formulas
 

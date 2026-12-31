@@ -422,23 +422,26 @@ impl Device {
         self.extra.media_data.all_pointer_capabilities
     }
 
-    pub(crate) fn is_dark_color_scheme(&self, color_scheme_flags: ColorSchemeFlags) -> bool {
+    /// Whether an element with this `color-scheme` has dark colors. Public for Ocelot.
+    pub fn is_dark_color_scheme(&self, color_scheme_flags: ColorSchemeFlags) -> bool {
         // Inspired by
         // https://searchfox.org/firefox-main/rev/0a7f146ccac85b8f413264042dcd764028d419ec/widget/nsXPLookAndFeel.cpp#1296
         let supports_dark_mode = color_scheme_flags.contains(ColorSchemeFlags::DARK);
         let supports_light_mode = color_scheme_flags.contains(ColorSchemeFlags::LIGHT);
 
-        // If only one is supported, then use dark mode if it was the supported one.
-        if supports_dark_mode != supports_light_mode {
+        // If only one is supported, then use dark mode if it was the supported one. Changed for Ocelot: a page
+        // that says nothing is light, as in browsers, because it only knows that.
+        if supports_dark_mode != supports_light_mode || !supports_dark_mode {
             return supports_dark_mode;
         }
 
-        // If either both or none are supported, then use the preferred color scheme
+        // If both are supported, then use the preferred color scheme
         // to determine whether the user wants dark mode.
         return self.color_scheme() == PrefersColorScheme::Dark;
     }
 
-    pub(crate) fn system_color(
+    /// What a color such as `Canvas` is. Public for Ocelot.
+    pub fn system_color(
         &self,
         system_color: SystemColor,
         color_scheme_flags: ColorSchemeFlags,

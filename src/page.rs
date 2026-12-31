@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use blitz_dom::text::{TextSetup, set_up_text};
 use blitz_dom::{
-    BaseDocument, DocumentConfig, FontContext, NodeId, StyleThreading, UserAgentStylesheet,
+    BaseDocument, DocumentConfig, FontContext, Node, NodeId, StyleThreading, UserAgentStylesheet,
 };
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{Body, Bytes, NetHandler, NetProvider, Request};
@@ -154,9 +154,20 @@ frame {
     width: 100%;
     height: 100vh;
 }
+/* What a page leaves to the browser is dark if the page says that it can be. */
+:root {
+    color: CanvasText;
+}
+a[href] {
+    color: LinkText;
+}
 input, select, textarea {
-    color: black;
-    background-color: white;
+    color: FieldText;
+    background-color: Field;
+}
+button, input[type="submit"], input[type="reset"], input[type="button"] {
+    color: ButtonText;
+    background-color: light-dark(#EFEFEF, ButtonFace);
 }
 select {
     display: inline-block;
@@ -714,7 +725,7 @@ impl Sheet {
         if let Some(reading) = self.reading.take() {
             reading.undo(doc);
         }
-        doc.set_viewport(viewport(fit.cols, fit.rows));
+        resize(doc, fit.cols, fit.rows);
         // Pictures can also fail after the page has been shown.
         doc.handle_messages();
         self.fixes.describe_pictures(doc);
@@ -742,7 +753,7 @@ impl Page {
         let base = Some(url.to_string());
         let part = url.fragment().map(str::to_owned);
         let make = move || {
-            let doc = parse_still(&html.into(), cols, rows, base, None, "");
+            let doc = parse_still(&html.into(), viewport(cols, rows), base, None, "");
             let mut sheet = Sheet::new(doc, Ground::white(cols, true), Arc::default(), true);
             sheet.aim(part.as_deref());
             sheet.doc.resolve_at_time_origin();
@@ -1486,6 +1497,8 @@ pub struct Manner {
     pub has_pictures: bool,
     /// The same for those that pages have behind their text.
     pub has_backdrops: bool,
+    /// Whether the user prefers dark pages.
+    pub is_dark: bool,
 }
 
 impl Manner {
@@ -1895,6 +1908,7 @@ impl Loader {
             markup: html.markup.clone(),
             hiding: manner.hiding(html.hiding.clone()),
             has_pictures: manner.has_pictures,
+            is_dark: manner.is_dark,
             asker: html.asker.clone(),
             session: self.session.clone(),
             ground,
@@ -1993,7 +2007,8 @@ impl Loader {
         let arrived = counts.clone();
         let workshop = Workshop::open(move || {
             let resources: Arc<dyn NetProvider> = Arc::new(resources);
-            let doc = parse_still(&markup, cols, rows, base, Some(resources), &hiding);
+            let viewport = viewport_in(cols, rows, manner.is_dark);
+            let doc = parse_still(&markup, viewport, base, Some(resources), &hiding);
             let mut sheet = Sheet::new(doc, ground, arrived, manner.has_pictures);
             sheet.aim(part.as_deref());
             sheet
@@ -2393,8 +2408,23 @@ fn to_markup(response: &Response, bytes: &[u8]) -> Option<Markup> {
 }
 
 pub fn viewport(cols: usize, rows: usize) -> Viewport {
+    viewport_in(cols, rows, false)
+}
+
+/// The same with the colors that the user prefers.
+pub fn viewport_in(cols: usize, rows: usize, is_dark: bool) -> Viewport {
     let (width, height) = (cols as f64 * CELL_W, rows as f64 * CELL_H);
-    Viewport::new(width as u32, height as u32, 1.0, ColorScheme::Light)
+    let scheme = match is_dark {
+        true => ColorScheme::Dark,
+        false => ColorScheme::Light,
+    };
+    Viewport::new(width as u32, height as u32, 1.0, scheme)
+}
+
+/// Gives a page another size. It keeps its colors.
+pub fn resize(doc: &mut BaseDocument, cols: usize, rows: usize) {
+    let is_dark = doc.viewport().color_scheme == ColorScheme::Dark;
+    doc.set_viewport(viewport_in(cols, rows, is_dark));
 }
 
 /// Turns transitions off. They are over at once, so only scripts can notice them, and they take a lot of
@@ -2426,8 +2456,7 @@ const IMAGE_DENSITY: f32 = 0.5;
 fn parse(
     markup: &Markup,
     runs_scripts: bool,
-    cols: usize,
-    rows: usize,
+    viewport: Viewport,
     base_url: Option<String>,
     net_provider: Option<Arc<dyn NetProvider>>,
     hiding: &str,
@@ -2442,7 +2471,7 @@ fn parse(
         symbol: icons::symbol,
     });
     let config = DocumentConfig {
-        viewport: Some(viewport(cols, rows)),
+        viewport: Some(viewport),
         base_url,
         ua_stylesheets: vec![
             UserAgentStylesheet::default_sheet(),
@@ -2459,23 +2488,42 @@ fn parse(
         style_threading: StyleThreading::Parallel,
         ..Default::default()
     };
-    if markup.is_xml {
+    let mut doc = if markup.is_xml {
         HtmlDocument::from_xml(&markup.text, config).into_inner()
     } else {
         html::read_page(&markup.text, config, runs_scripts)
+    };
+    if let Some(sheet) = color_scheme(&doc) {
+        doc.add_user_agent_stylesheet(sheet);
     }
+    doc
+}
+
+/// Pages can also say in a `<meta>` which colors they are made for. Their stylesheets come first.
+fn color_scheme(doc: &BaseDocument) -> Option<UserAgentStylesheet> {
+    let is_scheme = |node: &&Node| {
+        let name = attr(node, "name").unwrap_or_default();
+        tag(node) == "meta" && name.eq_ignore_ascii_case("color-scheme")
+    };
+    let meta = inside(doc, doc.root_node().id).find(is_scheme)?;
+    let content = attr(meta, "content")?.to_ascii_lowercase();
+    let words = content.split_ascii_whitespace();
+    let known: Vec<_> = words
+        .filter(|word| matches!(*word, "light" | "dark" | "only"))
+        .collect();
+    let css = format!(":root {{ color-scheme: {} }}", known.join(" "));
+    (!known.is_empty()).then(|| UserAgentStylesheet::parse(&css))
 }
 
 /// Builds the document of a page that runs scripts.
 pub fn parse_live(
     markup: &Markup,
-    cols: usize,
-    rows: usize,
+    viewport: Viewport,
     base_url: Option<String>,
     net_provider: Option<Arc<dyn NetProvider>>,
     hiding: &str,
 ) -> BaseDocument {
-    let mut doc = parse(markup, true, cols, rows, base_url, net_provider, hiding);
+    let mut doc = parse(markup, true, viewport, base_url, net_provider, hiding);
     doc.add_user_agent_stylesheet(NO_NOSCRIPT.clone());
     doc
 }
@@ -2483,13 +2531,12 @@ pub fn parse_live(
 /// The same for a page that runs no scripts, which cannot draw the formulas in its text.
 pub fn parse_still(
     markup: &Markup,
-    cols: usize,
-    rows: usize,
+    viewport: Viewport,
     base_url: Option<String>,
     net_provider: Option<Arc<dyn NetProvider>>,
     hiding: &str,
 ) -> BaseDocument {
-    let mut doc = parse(markup, false, cols, rows, base_url, net_provider, hiding);
+    let mut doc = parse(markup, false, viewport, base_url, net_provider, hiding);
     flatten(&mut doc);
     formulas::write_in_text(&mut doc);
     late::show(&mut doc);

@@ -288,6 +288,10 @@ pub struct Start {
     pub secret: Secret,
     /// What can be seen where the page has no color.
     pub background: Rgb,
+    /// Whether that is meant to be dark.
+    pub is_ground_dark: bool,
+    /// Whether the user prefers dark pages.
+    pub is_dark: bool,
     /// Whether to show the pictures that the page has behind its texts.
     pub has_backdrops: bool,
     /// Nothing if the page has the whole window for itself.

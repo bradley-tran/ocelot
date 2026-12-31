@@ -23,6 +23,7 @@ mod components;
 mod containers;
 mod corners;
 mod counters;
+mod dark;
 mod filters;
 mod frames;
 mod gradients;
@@ -387,7 +388,7 @@ fn areas_stay_as_they_are_if_opening_them_would_not_help() {
     assert_eq!(page.len(), 60);
     // Code often ends with an empty line, for which there is no room.
     let html = app("", "<pre style='overflow: auto'>one\ntwo\n\n</pre>");
-    let mut page = page::parse_still(&html.into(), 20, 40, None, None, "");
+    let mut page = page::parse_still(&html.into(), page::viewport(20, 40), None, None, "");
     page.resolve_at_time_origin();
     assert!(
         Unfolded::new(&mut page, &FrameRows::new(), Lifts::default())
@@ -1145,7 +1146,7 @@ fn elements_can_be_nested_as_deeply_as_a_page_wants() {
         );
     }
     let html = format!("{}a<i>b</i>c<i><u>d</u>e</i>f", "<b>".repeat(600));
-    let doc = page::parse_still(&html.into(), 40, 40, None, None, "");
+    let doc = page::parse_still(&html.into(), page::viewport(40, 40), None, None, "");
     let nodes = || inside(&doc, doc.root_node().id);
     let elements = nodes().filter(|node| node.element_data().is_some());
     let depth = elements.map(|node| around(&doc, node.id).count()).max();
@@ -1198,6 +1199,7 @@ fn manner(cols: usize) -> page::Manner {
         reuse: crate::wire::Reuse::Allowed,
         has_pictures: true,
         has_backdrops: true,
+        is_dark: false,
     }
 }
 
@@ -2470,7 +2472,13 @@ fn pages_are_never_hidden_as_a_whole() {
 #[test]
 fn pages_without_scripts_have_no_transitions() {
     let html = "<style>* { transition: all 1s !important }</style><p id=a>1";
-    let mut doc = page::parse_still(&html.to_owned().into(), 40, 40, None, None, "");
+    let mut doc = page::parse_still(
+        &html.to_owned().into(),
+        page::viewport(40, 40),
+        None,
+        None,
+        "",
+    );
     doc.resolve_at_time_origin();
     let node = doc.get_element_by_id("a").unwrap();
     assert_eq!(doc.resolved_style_value(node, "transition-duration"), "0s");

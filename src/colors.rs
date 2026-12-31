@@ -79,6 +79,11 @@ pub fn is_readable(text: Rgb, under: Rgb) -> bool {
     contrast(text, under) >= LEAST_CONTRAST
 }
 
+/// Whether white is easier to read on a color than black.
+pub fn is_dark(under: Rgb) -> bool {
+    plain_on(under) == WHITE
+}
+
 /// Black or white, whichever is easier to read on a color.
 pub fn plain_on(under: Rgb) -> Rgb {
     if contrast(BLACK, under) > contrast(WHITE, under) {

@@ -295,7 +295,13 @@ fn write_html(doc: &BaseDocument, id: NodeId, html: &mut String) {
 }
 
 fn read(html: &str, cols: usize) -> BaseDocument {
-    page::parse_still(&html.to_owned().into(), cols, 40, None, None, "")
+    page::parse_still(
+        &html.to_owned().into(),
+        page::viewport(cols, 40),
+        None,
+        None,
+        "",
+    )
 }
 
 /// Changes a page a few times. Says what is wrong with it if something is.

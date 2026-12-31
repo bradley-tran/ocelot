@@ -11,6 +11,15 @@ use crate::files;
 /// Needs scripts. Its page for browsers without them has asked for proof that Ocelot is no robot.
 const SEARCH: &str = "https://duckduckgo.com/?q=%s";
 
+/// Which colors pages should have.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Colors {
+    /// Those that go with the background of the terminal.
+    Terminal,
+    Light,
+    Dark,
+}
+
 #[derive(PartialEq, Debug)]
 pub struct Settings {
     /// The address of a search, with `%s` in place of the words.
@@ -21,6 +30,7 @@ pub struct Settings {
     pub remember: bool,
     /// Whether to keep a list of the pages that the user has been to.
     pub history: bool,
+    pub colors: Colors,
 }
 
 impl Settings {
@@ -42,6 +52,7 @@ impl Settings {
             mouse: true,
             remember: true,
             history: true,
+            colors: Colors::Terminal,
         };
         for (index, line) in content.lines().enumerate() {
             let line = line.trim();
@@ -63,6 +74,10 @@ impl Settings {
                 ("history", "on") => settings.history = true,
                 ("history", "off") => settings.history = false,
                 ("history", _) => return Err(explain("history can be on or off")),
+                ("colors", "terminal") => settings.colors = Colors::Terminal,
+                ("colors", "light") => settings.colors = Colors::Light,
+                ("colors", "dark") => settings.colors = Colors::Dark,
+                ("colors", _) => return Err(explain("colors can be terminal, light or dark")),
                 _ => return Err(explain("there is no such setting")),
             }
             if settings.search_for("x").is_err() || !settings.search.contains("%s") {
@@ -153,6 +168,16 @@ mod tests {
         );
         let problem = "history can be on or off in line 1".to_owned();
         assert_eq!(history("history = 5"), Err(problem));
+    }
+
+    #[test]
+    fn people_can_choose_the_colors_of_pages() {
+        let colors = |content| Settings::parse(content).map(|settings| settings.colors);
+        assert_eq!(colors(""), Ok(Colors::Terminal));
+        assert_eq!(colors("colors = dark"), Ok(Colors::Dark));
+        assert_eq!(colors("colors = dark\ncolors = light"), Ok(Colors::Light));
+        let problem = "colors can be terminal, light or dark in line 1".to_owned();
+        assert_eq!(colors("colors = blue"), Err(problem));
     }
 
     #[test]

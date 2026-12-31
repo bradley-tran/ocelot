@@ -39,6 +39,9 @@ What is different from the original:
   the browser. `apply_font_size` and `show_font_size_if_needed` in `properties/cascade.rs` find out both sizes. All
   other lengths go by the one that is shown, see `resolve` of `FontBaseSize` in `values/specified/length.rs`, and so do
   the answers for scripts in `values/computed/font.rs`, line heights in `device/servo.rs`, and `rule_cache.rs`.
+- `is_dark_color_scheme` in `device/servo.rs` says no for a page without a `color-scheme`, as other browsers do. In the
+  original, the texts and fields of such a page are made for a dark background if the user wants that, but the page itself
+  has a light one. This function and `system_color` are also public here, so that Ocelot knows what is behind a page.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. It is no longer needed once Stylo reads
 these for Servo too. Another version of Blitz can need another version of Stylo, and then a new copy with the same

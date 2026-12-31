@@ -103,8 +103,7 @@ pub fn run(
     let (doc, formulas) = page::guarded(|| {
         let mut doc = page::parse_live(
             &start.markup,
-            start.cols,
-            start.rows,
+            page::viewport_in(start.cols, start.rows, start.is_dark),
             Some(start.url.clone()),
             Some(resources),
             &start.hiding,
@@ -115,6 +114,7 @@ pub fn run(
     let ground = Ground {
         cols: start.cols,
         color: start.background,
+        is_dark: start.is_ground_dark,
         has_backdrops: start.has_backdrops,
     };
     let is_framed = start.framing.is_some();

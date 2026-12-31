@@ -212,7 +212,13 @@ fn only_the_last_picture_counts() {
         .c { content: url(https://a.test/c); display: none }</style><p class=a>words<p class=c>hidden";
     let waiting = std::sync::Arc::new(Waiting::default());
     let provider = Some(waiting.clone() as std::sync::Arc<dyn NetProvider>);
-    let mut doc = page::parse_still(&html.to_owned().into(), 40, 40, None, provider, "");
+    let mut doc = page::parse_still(
+        &html.to_owned().into(),
+        page::viewport(40, 40),
+        None,
+        provider,
+        "",
+    );
     doc.resolve_at_time_origin();
     let paragraph = doc.query_selector("p").unwrap().unwrap();
     let set_class = |doc: &mut blitz_dom::BaseDocument, name: &str| {

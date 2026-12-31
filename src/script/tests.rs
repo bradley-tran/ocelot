@@ -529,6 +529,32 @@ fn files_and_modules_are_loaded() {
 }
 
 #[test]
+fn modules_can_ask_where_others_are() {
+    let page = Running::with_files(
+        r#"<script type=importmap>{"imports": {"lib": "/lib.js", "pkg/": "/pkg/"}}</script>
+        <script type=module>
+            const { resolve } = import.meta;
+            console.log(resolve('lib'), resolve('./a.js'), resolve(new URL('b.js', 'https://b.test')));
+            try { resolve('unknown'); } catch (error) { console.log(error instanceof TypeError); }
+        </script>
+        <script type=module src=deep/main.mjs></script>"#,
+        &[(
+            "https://a.test/dir/deep/main.mjs",
+            "text/javascript",
+            "console.log(import.meta.resolve('../c.js'), import.meta.resolve('pkg/d.js'))",
+        )],
+    );
+    assert_eq!(
+        page.log,
+        [
+            "log: https://a.test/lib.js https://a.test/dir/a.js https://b.test/b.js",
+            "log: true",
+            "log: https://a.test/dir/c.js https://a.test/pkg/d.js",
+        ]
+    );
+}
+
+#[test]
 fn modules_run_whatever_arrives_first() {
     let mut page = Running::start(
         "<button id=b>Go</button><script>b.onclick = () => {

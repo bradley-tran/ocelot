@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use encoding_rs::{DecoderResult, Encoding, UTF_8};
 use rquickjs::context::EvalOptions;
+use rquickjs::convert::Coerced;
 use rquickjs::function::{Opt, Rest};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
@@ -693,9 +694,32 @@ impl Loader for Modules {
             _ => code,
         };
         let module = Module::declare(ctx.clone(), name, code)?;
-        module.meta()?.set("url", self.0.place_of_module(name))?;
+        describe_module(ctx, &module, &self.0, self.0.place_of_module(name))?;
         Ok(module)
     }
+}
+
+/// Fills `import.meta`, which tells a module where it is, and where others are for it.
+fn describe_module<'js>(
+    ctx: &Ctx<'js>,
+    module: &Module<'js, Declared>,
+    shared: &Rc<Shared>,
+    url: String,
+) -> Result<()> {
+    let meta = module.meta()?;
+    meta.set("url", url.as_str())?;
+    let shared = shared.clone();
+    let resolve = move |ctx: Ctx<'js>, name: Coerced<String>| {
+        let found = shared.resolve(&url, &name.0);
+        found.ok_or_else(|| {
+            let problem = format!("There is no module with the name \"{}\"", name.0);
+            Exception::throw_type(&ctx, &problem)
+        })
+    };
+    meta.set(
+        "resolve",
+        Function::new(ctx.clone(), resolve)?.with_name("resolve")?,
+    )
 }
 
 /// No arguments for a function of the web's interfaces.
@@ -1207,8 +1231,8 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
             count.set(count.get() + 1);
             let start = base.split('#').next().unwrap_or_default();
             let name = format!("{start}#script-{}", count.get());
-            let module = Module::declare(ctx, name, code.0)?;
-            module.meta()?.set("url", base)?;
+            let module = Module::declare(ctx.clone(), name, code.0)?;
+            describe_module(&ctx, &module, &it, base)?;
             module.eval().map(|(_, promise)| promise)
         })?,
     )?;

@@ -1300,6 +1300,32 @@ impl Grid {
         }
     }
 
+    /// Gives some cells without text the same color, if there is a part of a picture in them. The terminal can only draw
+    /// a small icon over a single color, and it could hardly be seen over many.
+    pub fn even_out(&mut self, cols: Range<i64>, rows: Range<i64>) {
+        let places = rows
+            .clone()
+            .flat_map(|row| cols.clone().map(move |col| (col, row)));
+        let blocks: Vec<_> = places
+            .filter_map(|(col, row)| self.blocks(col, row))
+            .flatten()
+            .collect();
+        if blocks.iter().all(|block| *block == blocks[0]) {
+            return;
+        }
+        let sum = |part: usize| blocks.iter().map(|block| block[part]).sum::<f32>();
+        let mean = std::array::from_fn(|part| (sum(part) / blocks.len() as f32).round() as u8);
+        let blank = self.blank;
+        let (cols, rows) = self.inside(cols, rows);
+        for row in rows {
+            let row = self.row_mut(row);
+            row.clear(cols.clone());
+            row.change(cols.clone(), blank, |look| {
+                (look.style.fg, look.style.bg, look.sharp) = (mean, mean, None);
+            });
+        }
+    }
+
     /// Draws one character, keeping the background that is already there. It only changes if the character
     /// could not be read otherwise.
     pub fn put(

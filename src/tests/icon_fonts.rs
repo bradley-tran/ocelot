@@ -4,6 +4,7 @@ use base64::Engine;
 
 use super::*;
 use crate::glyphs::tests::{PLAIN, Sample};
+use crate::grid::Id;
 use crate::prints::Print;
 
 /// Loads a page for a terminal that draws pictures.
@@ -189,6 +190,24 @@ fn icons_have_the_color_of_their_text() {
             .is_some_and(|light| light != print("blue").key)
     );
     assert!(html("transparent").painting.prints.is_empty());
+}
+
+#[test]
+fn icons_over_pictures_can_be_seen() {
+    // One can see the picture above and below this one. Its halves meet in the middle of its row.
+    let font = rule("F", "", &with_height(300));
+    let halves = two_halves(16, 16, image::ImageFormat::Png);
+    let picture = base64::engine::general_purpose::STANDARD.encode(halves);
+    let page = show(&format!(
+        "<style>{font} body {{ margin: 0 }} i {{ font: 16px F; position: absolute; left: 128px; top: 16px }}</style>
+         <img src='data:image/png;base64,{picture}' width=264 height=48><a href=/x><i>\u{E001}</i></a>"
+    ));
+    let prints = &page.painting.prints;
+    let icon = prints.iter().position(|print| print.size == (2, 1));
+    let icon = icon.expect("the icon is not there") as Id;
+    let cells = page.painting.grid.sharp_cells(0..3);
+    let cells: Vec<_> = cells.filter(|(_, _, id)| *id == icon).collect();
+    assert_eq!(cells, [(16, 1, icon), (17, 1, icon)]);
 }
 
 #[test]

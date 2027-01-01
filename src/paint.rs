@@ -2706,6 +2706,7 @@ impl<'a> Painter<'a> {
         let Some((picture, svg)) = draw(color) else {
             return false;
         };
+        self.grid.even_out(cols.clone(), rows.clone());
         let (_, under) = self.grid.behind(cols.start, rows.start);
         let count = self.prints.len();
         if !self.icon(node, &picture, Source::Vector(svg), (whole, area), true) {

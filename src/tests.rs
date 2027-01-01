@@ -1508,6 +1508,23 @@ fn icon_names_can_be_seen() {
 }
 
 #[test]
+fn icons_behind_a_sheet_have_no_name() {
+    let behind = |sheet: &str| {
+        let html = format!(
+            "<a href=x aria-label=Search><i class=icon></i></a>\
+             <div style='position: fixed; inset: 0; background: {sheet}'><p>Cookies?</div>"
+        );
+        with_icons(&html, 30).join("\n")
+    };
+    assert!(behind("rgb(0 0 0 / .3)").contains("Search"));
+    let hidden = behind("rgb(0 0 0 / .7)");
+    assert!(
+        hidden.contains("Cookies?") && !hidden.contains("Search"),
+        "{hidden}"
+    );
+}
+
+#[test]
 fn icons_that_add_nothing_have_no_name() {
     let icon = "<i class=icon></i>";
     for html in [

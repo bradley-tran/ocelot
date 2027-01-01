@@ -309,6 +309,13 @@ impl<'a> Painter<'a> {
             Cover::All => self.fill(area, color),
             Cover::Nothing => self.color(area, color),
         }
+        let window = self.doc.viewport().window_size;
+        let is_sheet = area.width() >= window.0.into() && area.height() >= window.1.into();
+        if is_sheet && cover == Cover::All && color[3] > 0.5 {
+            // The names of icons behind it would seem to be in front of it, because they are written at the end.
+            self.boxes
+                .retain(|(_, place, _)| area.union(*place) != area);
+        }
         let Some(node) = self.doc.get_node(node.id).filter(|_| has_picture(style)) else {
             return;
         };

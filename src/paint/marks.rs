@@ -5,7 +5,7 @@ use std::ops::Range;
 use blitz_dom::Node;
 use kurbo::Rect;
 
-use super::{Area, Painter, SHORTEST_NAME, cells, is_smudge};
+use super::{Area, Painter, SHORTEST_NAME, cells, cells_of_icon, is_smudge};
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::colors::plain_on;
 use crate::dom::{around, attr, tag};
@@ -209,10 +209,13 @@ impl Painter<'_> {
     /// Makes room where a page has a tiny picture for each state. They all look the same here.
     fn clear_drawings(&mut self, parts: &[Piece], place: Rect, row: i64, action: Option<Id>) {
         for part in parts {
-            let (cols, rows) = cells(part.place);
+            let (cols, rows) = match cells_of_icon(part.place) {
+                Some(cells) if self.ground.has_prints => cells,
+                _ => cells(part.place),
+            };
             if part.look != Drawn::Icon
                 || part.place.intersect(place).is_zero_area()
-                || is_smudge(&cols, &rows)
+                || (is_smudge(&cols, &rows) && !self.ground.has_prints)
                 || self.has_text(part.place)
             {
                 continue;

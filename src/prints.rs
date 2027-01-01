@@ -288,10 +288,44 @@ impl Negative {
                 picture.pixels(self.part, whole, &cols, &rows)
             }
         };
+        self.clear_around(&mut colors, whole, &cols, &rows);
         for cut in &self.cuts {
             cut.trim(&mut colors, &cols, &rows, tile.cell);
         }
         Some(to_bytes(colors, &self.filter))
+    }
+
+    /// Removes what is beside the picture, if there is more room than it needs.
+    fn clear_around(
+        &self,
+        colors: &mut [[f32; 4]],
+        whole: Size,
+        cols: &Range<u32>,
+        rows: &Range<u32>,
+    ) {
+        let (part, size) = (self.part, self.source.size());
+        // Which pixels have their middle in the picture, along one side.
+        let inside = |start: f64, length: f64, limit: f64, count: f64| {
+            move |place: u32| {
+                let middle = start + (f64::from(place) + 0.5) * length / count;
+                (0.0..=limit).contains(&middle)
+            }
+        };
+        let is_across = inside(part.x0, part.width(), size.width, whole.width);
+        let is_down = inside(part.y0, part.height(), size.height, whole.height);
+        let has_room = |is_inside: &dyn Fn(u32) -> bool, places: &Range<u32>| {
+            !is_inside(places.start) || !is_inside(places.end - 1)
+        };
+        if !has_room(&is_across, cols) && !has_room(&is_down, rows) {
+            return;
+        }
+        for (row, colors) in rows.clone().zip(colors.chunks_mut(cols.len())) {
+            for (col, color) in cols.clone().zip(colors) {
+                if !is_across(col) || !is_down(row) {
+                    *color = [0.0; 4];
+                }
+            }
+        }
     }
 
     /// What is needed to work out how it moves.

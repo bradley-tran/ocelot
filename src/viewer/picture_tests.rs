@@ -663,6 +663,82 @@ fn vector_pictures_and_filters_are_sharp_too() {
     assert_shows(&screen, &source, (0, 64), 0..11);
 }
 
+/// Where something red is on screen: its left and top edge, its width and its height.
+fn red(screen: &RgbaImage) -> Option<[u32; 4]> {
+    let places = screen.enumerate_pixels();
+    let places = places.filter(|(.., color)| color.0[0] > 200 && color.0[1] < 60);
+    let places: Vec<_> = places.map(|(x, y, _)| (x, y)).collect();
+    let [left, right] =
+        [places.iter().min(), places.iter().max()].map(|it| it.map(|place| place.0));
+    let (top, bottom) = (
+        places.iter().map(|place| place.1).min()?,
+        places.iter().map(|place| place.1).max()?,
+    );
+    Some([left?, top, right? + 1 - left?, bottom + 1 - top])
+}
+
+#[test]
+fn icons_keep_their_shape() {
+    let red_picture = RgbaImage::from_pixel(32, 32, Rgba([255, 0, 0, 255]));
+    let icons = [
+        "<svg viewBox='0 0 8 8'><rect width=8 height=8 fill=red /></svg>",
+        "<img src=/picture>",
+    ];
+    for icon in icons {
+        let shown = |left: u32, top: u32, size: u32| {
+            let body = format!(
+                "<style>svg, img {{ display: block; width: {size}px; height: {size}px }}</style>\
+                 <a href=/x aria-label='Search for things' style='position: absolute; left: {left}px; top: {top}px'>\
+                 {icon}</a>"
+            );
+            let mut show = Show::of(&body, &red_picture);
+            let screen = show.see();
+            assert!(!show.text().contains("Search"), "{}", show.text());
+            red(&screen).unwrap()
+        };
+        assert_eq!(shown(16, 16, 16), [16, 16, 16, 16]);
+        // These have more room than they need,
+        assert_eq!(shown(16, 16, 24), [16, 20, 24, 24]);
+        assert_eq!(shown(24, 20, 8), [24, 20, 8, 8]);
+        // and these only have one row.
+        assert_eq!(shown(16, 16, 22)[1..], [16, 16, 16]);
+        assert_eq!(shown(16, 16, 10), [16, 16, 16, 16]);
+    }
+}
+
+#[test]
+fn icons_make_room_for_texts() {
+    let red_picture = RgbaImage::from_pixel(32, 32, Rgba([255, 0, 0, 255]));
+    let see = |body: &str| {
+        let body = format!("<style>img {{ display: inline }}</style>{body}");
+        let mut show = Show::of(&body, &red_picture);
+        let screen = show.see();
+        (red(&screen), show.text())
+    };
+    // What says it in words can be read and copied.
+    let (place, text) = see("<img src=/picture width=16 height=16 alt=ok> or not");
+    assert_eq!((place, text.trim()), (None, "ok or not"));
+    let (place, text) = see("<img src=/picture width=16 height=16 alt='It is fine'> or not");
+    assert_eq!(
+        (place, text.trim_end()),
+        (Some([0, 0, 16, 16]), "   or not")
+    );
+    // Nothing that is there already gets covered.
+    let over = "<p>some words</p><img src=/picture width=16 height=16 style='position: absolute; left: 16px; top: 0'>";
+    let (place, text) = see(over);
+    assert_eq!((place, text.trim()), (None, "some words"));
+    // Something too small to recognize is left out.
+    let (place, _) = see("<img src=/picture width=4 height=4>");
+    assert_eq!(place, None);
+    // Pages can have a tiny picture for each state of a box.
+    let (place, text) = see(
+        "<label style='position: relative; padding-left: 24px'><input type=checkbox checked style='position: absolute; opacity: 0'>\
+         <i style='position: absolute; left: 0; top: 0; width: 16px; height: 16px'><svg viewBox='0 0 8 8' width=16 height=16 \
+         style='display: block'><rect width=8 height=8 fill=red /></svg></i>on</label>",
+    );
+    assert_eq!((place, text.trim()), (None, "■  on"));
+}
+
 #[test]
 fn pictures_in_frames_are_sharp() {
     let source = picture(80, 96);

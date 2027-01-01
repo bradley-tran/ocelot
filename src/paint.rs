@@ -2338,12 +2338,6 @@ impl<'a> Painter<'a> {
             None => (natural, view),
         };
         let shown = whole.intersect(view).intersect(content);
-        let (cols, rows) = cells(shown);
-        let (visible_cols, visible_rows) = cells(shown.intersect(clip));
-        if visible_cols.is_empty() || visible_rows.is_empty() {
-            return;
-        }
-
         let described = element.shown_content().map(|it| it.description.as_deref());
         let alt = described.unwrap_or_else(|| attr(node, "alt"));
         let alt = alt.unwrap_or_default();
@@ -2356,10 +2350,25 @@ impl<'a> Painter<'a> {
             .as_ref()
             .map(|(svg, _)| vector::labels(&svg.tree, scale));
         let labels = labels.unwrap_or_default();
-        let is_small = is_smudge(&cols, &rows);
-        // Icons this small would only be a smudge. Their description may say it better.
-        if is_small && labels.is_empty() {
-            if alt.chars().map(char_width).sum::<usize>() as i64 <= cols.end - cols.start {
+        let (cols, rows) = cells(shown);
+        // Blocks this small would only be a smudge. Their description may say it better.
+        let is_small = is_smudge(&cols, &rows) && labels.is_empty();
+        let has_room = !rows.is_empty() && width(alt) as i64 <= cols.end - cols.start;
+        let is_said = is_small && has_room && !alt.trim().is_empty();
+        let icon = (labels.is_empty() && !is_said)
+            .then(|| self.place_icon(natural, whole, shown, clip))
+            .flatten();
+        let (whole, shown, clip) = match icon {
+            Some((whole, shown)) => (whole, shown, shown),
+            None => (whole, shown, clip),
+        };
+        let (cols, rows) = cells(shown);
+        let (visible_cols, visible_rows) = cells(shown.intersect(clip));
+        if visible_cols.is_empty() || visible_rows.is_empty() {
+            return;
+        }
+        if is_small && icon.is_none() {
+            if has_room {
                 self.label(node, alt, (cols.start, rows.start), clip, alt_style);
             }
         } else {
@@ -2376,6 +2385,11 @@ impl<'a> Painter<'a> {
                 _ => None,
             };
             if let Some((picture, source)) = picture {
+                if icon.is_some()
+                    && let Some(actor) = self.actor(node)
+                {
+                    self.shown.insert(actor.id);
+                }
                 self.image_with(&picture, source, &texts, (whole, shown, clip), false);
                 self.texts(node, texts, shown.intersect(clip), computed);
             } else {
@@ -2383,7 +2397,7 @@ impl<'a> Painter<'a> {
                 let place = (cols.start, rows.start);
                 self.label(node, alt, place, shown.intersect(clip), alt_style);
             }
-            if let Some(source) = largest_source(self.doc, node) {
+            if let Some(source) = largest_source(self.doc, node).filter(|_| !is_small) {
                 let id = self.images.len() as Id;
                 self.images.push(source);
                 self.grid
@@ -2393,6 +2407,57 @@ impl<'a> Painter<'a> {
         if let Some(action) = self.action_of(node) {
             self.grid.set_action(visible_cols, visible_rows, action);
         }
+    }
+
+    /// Where a small picture goes if the terminal can draw it itself: all of it, and the cells that it is in. The
+    /// difference between these and its real size would change its shape a lot, so some of their room stays empty.
+    fn place_icon(
+        &self,
+        natural: Size,
+        whole: Rect,
+        shown: Rect,
+        clip: Rect,
+    ) -> Option<(Rect, Rect)> {
+        /// Larger pictures are close enough to their shape, and they have no edge around them.
+        const LARGEST: (i64, i64) = (6, 3);
+        if !self.ground.has_prints {
+            return None;
+        }
+        let (cols, rows) = cells_of_icon(shown)?;
+        if cols.end - cols.start > LARGEST.0 && rows.end - rows.start > 1
+            || rows.end - rows.start > LARGEST.1
+        {
+            return None;
+        }
+        let room = clip.inflate(1.0, 1.0);
+        let is_free = |row| !cols.clone().any(|col| self.grid.has_text(col, row));
+        if room.union(shown) != room || !rows.clone().all(is_free) {
+            return None;
+        }
+        let area = Rect::new(
+            cols.start as f64 * CELL_W,
+            rows.start as f64 * CELL_H,
+            cols.end as f64 * CELL_W,
+            rows.end as f64 * CELL_H,
+        );
+        let (mut across, mut down) = (area.width() / shown.width(), area.height() / shown.height());
+        // Round corners are those of the cells.
+        if self.grid.cuts((cols.start, rows.start)).is_empty() {
+            // The layout has rounded its height to whole rows.
+            let height = whole.width() * natural.height / natural.width;
+            let is_rounded = (height - whole.height()).abs() <= CELL_H / 2.0;
+            let change = if is_rounded {
+                height / whole.height()
+            } else {
+                1.0
+            };
+            across = across.min(down / change);
+            down = across * change;
+        }
+        let away = whole.origin() - shown.center();
+        let corner = area.center() + Vec2::new(away.x * across, away.y * down);
+        let size = Size::new(whole.width() * across, whole.height() * down);
+        Some((Rect::from_origin_size(corner, size), area))
     }
 
     /// Shows where a video or sound is, and lets the user play it.
@@ -2531,7 +2596,8 @@ impl<'a> Painter<'a> {
         let behind: FxHashSet<_> = spots.flat_map(Spot::cells).collect();
         let (cols, rows) = cells(shown.intersect(clip));
         let part = picture.placement(whole, shown, cells).source;
-        let mut original = self.original(source, picture, part);
+        let all = Rect::new(0.0, 0.0, picture.width as f64, picture.height as f64);
+        let mut original = self.original(source, picture, part.intersect(all));
         if let Some(original) = &mut original {
             original.is_sheet = is_sheet;
         }
@@ -3190,6 +3256,29 @@ pub fn cell_row(y: f64) -> i64 {
 /// Whether a picture of this size would show nothing that one can recognize.
 fn is_smudge(cols: &Range<i64>, rows: &Range<i64>) -> bool {
     cols.end - cols.start < 3 || rows.end - rows.start < 2
+}
+
+/// The cells for a picture of this size that the terminal draws with all of its pixels, if there is anything to
+/// recognize. They are in the same row as a text beside it.
+fn cells_of_icon(place: Rect) -> Option<(Range<i64>, Range<i64>)> {
+    const SMALLEST: f64 = 6.0;
+    /// Larger ones need more than one column.
+    const LARGEST_ARROW: f64 = 10.0;
+    if place.width().min(place.height()) < SMALLEST {
+        return None;
+    }
+    let (mut cols, mut rows) = cells(place);
+    let center = place.center();
+    let least = if place.width() < LARGEST_ARROW { 1 } else { 2 };
+    if cols.end - cols.start < least {
+        let start = cell_col(center.x - least as f64 * CELL_W / 2.0);
+        cols = start..start + least;
+    }
+    if rows.is_empty() {
+        let row = (center.y / CELL_H).floor() as i64;
+        rows = row..row + 1;
+    }
+    Some((cols, rows))
 }
 
 /// The part of the page that is behind some cells.

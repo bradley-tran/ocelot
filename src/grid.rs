@@ -12,7 +12,9 @@ use std::ops::Range;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::cell_font::{char_width, is_layout_control, is_private_use};
+use crate::cell_font::{
+    AS_EMOJI, AS_TEXT, can_be_emoji, char_width, is_accent, is_layout_control, is_private_use,
+};
 use crate::colors::{
     Behind, darkened, darkened_text, fades_on, is_dark, is_readable, plain_on, text_on,
 };
@@ -275,6 +277,59 @@ impl Row {
             out.extend(self.marks(col).iter().map(|(_, mark)| mark));
         }
         out.extend(std::iter::repeat_n(' ', spaces));
+    }
+
+    /// The same for a terminal. Some take fewer cells for a word than it has here, because they join several letters
+    /// to one, such as a family of emojis or some letters in Hindi. And a sign like `♥` gets twice as wide if the page
+    /// wants it to be an emoji. So what comes after such a word is put where it belongs.
+    fn write_words(&self, out: &mut String, cols: Range<usize>) {
+        if !self.has_joined(&cols) {
+            return self.write(out, cols);
+        }
+        let mut next = cols.start;
+        while next < cols.end {
+            let end_of = |is_blank: bool, from: usize| {
+                let mut rest = from..cols.end;
+                let end = rest.find(|col| (self.letter(*col) == ' ') != is_blank);
+                end.unwrap_or(cols.end)
+            };
+            let start = end_of(true, next);
+            self.write(out, next..start);
+            let word = start..end_of(false, start);
+            next = word.end;
+            if !self.has_joined(&word) {
+                self.write(out, word);
+                continue;
+            }
+            // Emojis can only be wide if there is nothing beside them.
+            let is_emoji = |col: &usize| {
+                let has_sign = self.marks(*col).iter().any(|(_, mark)| *mark == AS_EMOJI);
+                has_sign && can_be_emoji(self.letter(*col))
+            };
+            let count = word.clone().filter(is_emoji).count();
+            let has_room = end_of(true, word.end) - word.end >= count;
+            next += if has_room { count } else { 0 };
+            out.extend(std::iter::repeat_n(' ', next - start));
+            let _ = write!(out, "\x1b[{}G", start + 1);
+            for col in word {
+                let is_narrow = is_emoji(&col) && !has_room;
+                out.extend(self.text(col).chars().filter(|c| match *c {
+                    AS_TEXT => false,
+                    AS_EMOJI => !is_narrow,
+                    _ => true,
+                }));
+            }
+            let _ = write!(out, "\x1b[{}G", next + 1);
+        }
+    }
+
+    /// Whether a terminal could have another width for some of these cells.
+    fn has_joined(&self, cols: &Range<usize>) -> bool {
+        let is_tone = |letter: &char| matches!(letter, '\u{1F3FB}'..='\u{1F3FF}');
+        let end = cols.end.min(self.letters.len());
+        let mut marks = self.marks.iter();
+        marks.any(|(col, mark)| cols.contains(&(*col as usize)) && !is_accent(*mark))
+            || self.letters[cols.start.min(end)..end].iter().any(is_tone)
     }
 
     fn is_text(&self, col: usize) -> bool {
@@ -1499,9 +1554,10 @@ impl Grid {
         out
     }
 
-    /// Writes one row with its colors. Rows below the end of the page are empty.
+    /// Writes one row with its colors, which does not have to go to a terminal. Rows below the end of the page are
+    /// empty.
     pub fn write_row(&self, out: &mut String, row: usize) {
-        self.write_row_with(out, row, &Marks::default(), |_, _| None);
+        self.write_cells(out, row, &Marks::default(), |_, _| None, Row::write);
     }
 
     /// The same with other colors for some cells, and if the terminal can draw pictures itself. `seat` tells
@@ -1512,6 +1568,17 @@ impl Grid {
         row: usize,
         marks: &Marks<'_>,
         seat: impl Fn(Id, usize) -> Option<Seat>,
+    ) {
+        self.write_cells(out, row, marks, seat, Row::write_words);
+    }
+
+    fn write_cells(
+        &self,
+        out: &mut String,
+        row: usize,
+        marks: &Marks<'_>,
+        seat: impl Fn(Id, usize) -> Option<Seat>,
+        write_text: fn(&Row, &mut String, Range<usize>),
     ) {
         let index = row;
         let Some((row, large)) = self.with_large_letters(row, marks, &seat) else {
@@ -1526,22 +1593,26 @@ impl Grid {
                 if !cols.is_empty() {
                     pen.take(look.style);
                 }
-                return row.write(pen.out, cols);
+                return write_text(&row, pen.out, cols);
             };
-            for col in cols {
-                let Some(seat) = seat(print, col) else {
-                    pen.take(look.style);
-                    row.write(pen.out, col..col + 1);
-                    continue;
-                };
-                if look.piece.is_some() {
+            let mut next = cols.start;
+            while next < cols.end {
+                let seat_of = |col| seat(print, col);
+                let found = seat_of(next);
+                let is_there = found.is_some();
+                if !is_there || look.piece.is_some() {
                     let style = look.style;
                     match under {
+                        _ if !is_there => pen.take(style),
                         Some(bg) => pen.take(Style { bg, ..style }),
                         None => pen.take_letters(style),
                     }
-                    row.write(pen.out, col..col + 1);
-                } else {
+                    let mut rest = next + 1..cols.end;
+                    let end = rest.find(|col| seat_of(*col).is_some() != is_there);
+                    let end = end.unwrap_or(cols.end);
+                    write_text(&row, pen.out, next..end);
+                    next = end;
+                } else if let Some(seat) = found {
                     // Nobody sees what is behind an opaque part, and it takes less to say if it is always the same.
                     let blank = self.blank.style;
                     pen.take(Style {
@@ -1550,6 +1621,7 @@ impl Grid {
                         ..blank
                     });
                     seat.write(pen.out);
+                    next += 1;
                 }
             }
         };
@@ -1559,7 +1631,7 @@ impl Grid {
                 write_plain(pen, start..part.start, look);
                 start = part.end;
                 pen.take_color(color);
-                row.write(pen.out, part);
+                write_text(&row, pen.out, part);
             }
             write_plain(pen, start..cols.end, look);
         };

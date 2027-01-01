@@ -4,7 +4,7 @@
 //! the terminal. The terminal draws the actual glyphs with the user's own font.
 
 use blitz_dom::text::{NARROW_ICONS, WIDE_ICONS};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Size of one terminal cell in CSS pixels.
 pub const CELL_W: f64 = 8.0;
@@ -58,6 +58,30 @@ pub fn room_for(c: char) -> usize {
         code if WIDE_ICONS.contains(&code) => 2,
         _ => char_width(c),
     }
+}
+
+/// What comes after a sign that should look like an emoji, or like a letter.
+pub const AS_EMOJI: char = '\u{FE0F}';
+pub const AS_TEXT: char = '\u{FE0E}';
+
+/// Whether a sign that is as wide as a letter is twice as wide as an emoji.
+pub fn can_be_emoji(c: char) -> bool {
+    let text = String::from_iter([c, AS_EMOJI]);
+    char_width(c) == 1 && text.width() == 2
+}
+
+/// Whether a mark never changes how many cells a terminal has for its letter, and never joins it with the next one.
+pub fn is_accent(c: char) -> bool {
+    matches!(
+        c,
+        '\u{300}'..='\u{34E}'
+            | '\u{350}'..='\u{36F}'
+            | '\u{591}'..='\u{5C7}'
+            | '\u{610}'..='\u{61A}'
+            | '\u{64B}'..='\u{670}'
+            | '\u{E31}'..='\u{E4E}'
+            | '\u{3099}'..='\u{309A}'
+    )
 }
 
 /// Whether a character adds something to the one before it, such as an accent.

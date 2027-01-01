@@ -32,6 +32,42 @@ fn text_of_row(grid: &Grid, row: usize) -> String {
     parts.map(|part| part.split_once('m').unwrap().1).collect()
 }
 
+#[test]
+fn joined_letters_do_not_move_what_comes_after_them() {
+    let shown = |text: &str| {
+        let grid = render(text, 12);
+        let mut out = String::new();
+        grid.write_row_with(&mut out, 0, &Marks::default(), |_, _| None);
+        let parts = out.split('\x1b').skip(1);
+        let parts = parts.map(|part| match part.split_once('m') {
+            Some((code, text)) if !code.contains('G') => text.to_owned(),
+            _ => format!("<{}", part.trim_start_matches('[').replace('G', ">")),
+        });
+        parts.collect::<String>()
+    };
+    // A heart is as wide as a letter, and as an emoji it is twice as wide.
+    assert_eq!(shown("a ♥ b"), "a ♥ b       ");
+    assert_eq!(shown("a ♥\u{FE0F} b"), "a   <3>♥\u{FE0F}<5>b       ");
+    // There is no room for that here.
+    assert_eq!(shown("a ♥\u{FE0F}b"), "a   <3>♥b<5>        ");
+    assert_eq!(shown("⌚\u{FE0E} b"), "  <1>⌚<3> b        ");
+    // Terminals make one sign of these, or several.
+    assert_eq!(shown("👍🏽 b"), "    <1>👍🏽<5> b      ");
+    let family = "👨\u{200D}👩\u{200D}👧";
+    assert_eq!(
+        shown(&format!("{family} b")),
+        format!("      <1>{family}<7> b    ")
+    );
+    assert_eq!(shown("क्ष b"), "  <1>क्ष<3> b        ");
+    // Accents change nothing.
+    assert_eq!(shown("e\u{301} กั b"), "e\u{301} กั b       ");
+    // Files and other programs only get the text.
+    assert_eq!(
+        text_of_row(&render("a ♥\u{FE0F} b", 12), 0),
+        "a ♥\u{FE0F} b       "
+    );
+}
+
 /// A grid that stores everything for each cell, which is simple but takes a lot of space.
 struct Plain {
     blank: Look,

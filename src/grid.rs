@@ -269,6 +269,9 @@ impl Row {
         let known = cols.start.min(self.letters.len())..cols.end.min(self.letters.len());
         let spaces = cols.len() - known.len();
         for col in known {
+            if col > cols.start && self.is_rest_of_emoji(col) {
+                continue;
+            }
             match self.letters[col] {
                 REST => {}
                 PAD => out.push(' '),
@@ -277,6 +280,16 @@ impl Row {
             out.extend(self.marks(col).iter().map(|(_, mark)| mark));
         }
         out.extend(std::iter::repeat_n(' ', spaces));
+    }
+
+    /// Whether a cell only looks empty because the emoji before it needs it.
+    fn is_rest_of_emoji(&self, col: usize) -> bool {
+        let before = col.checked_sub(1).filter(|_| !self.marks.is_empty());
+        before.is_some_and(|before| {
+            self.letter(col) == ' '
+                && self.marks(col).is_empty()
+                && is_emoji(self.letter(before), self.marks(before))
+        })
     }
 
     /// The same for a terminal. Some take fewer cells for a word than it has here, because they join several letters
@@ -302,10 +315,7 @@ impl Row {
                 continue;
             }
             // Emojis can only be wide if there is nothing beside them.
-            let is_emoji = |col: &usize| {
-                let has_sign = self.marks(*col).iter().any(|(_, mark)| *mark == AS_EMOJI);
-                has_sign && can_be_emoji(self.letter(*col))
-            };
+            let is_emoji = |col: &usize| is_emoji(self.letter(*col), self.marks(*col));
             let count = word.clone().filter(is_emoji).count();
             let has_room = end_of(true, word.end) - word.end >= count;
             next += if has_room { count } else { 0 };
@@ -563,7 +573,10 @@ impl Shown<'_> {
 
     /// How many cells it has beside each other.
     pub fn width(&self) -> usize {
-        cells_of(self.letter, self.piece.half)
+        match is_emoji(self.letter, self.marks) {
+            true => 2 * cells_of(self.letter, self.piece.half),
+            false => cells_of(self.letter, self.piece.half),
+        }
     }
 
     pub fn is_space(&self) -> bool {
@@ -574,6 +587,12 @@ impl Shown<'_> {
     pub fn only_ascii(&self) -> Option<char> {
         (self.letter.is_ascii() && self.marks.is_empty()).then_some(self.letter)
     }
+}
+
+/// Whether a letter with these marks is a sign like `♥` that the page wants to be an emoji. It has two cells then, and the
+/// second one looks empty.
+fn is_emoji(letter: char, marks: &[(u32, char)]) -> bool {
+    marks.iter().any(|(_, mark)| *mark == AS_EMOJI) && can_be_emoji(letter)
 }
 
 /// How many cells a letter has beside each other.
@@ -1479,11 +1498,23 @@ impl Grid {
                 && !is_layout_control(c)
                 && let Some((col, row)) = self.index(col - 1, row)
             {
+                let (blank, cols) = (self.blank, self.cols);
                 let row = self.row_mut(row);
                 let home = row.home(col);
                 // Something can have covered the letter.
-                if !matches!(row.letter(home), REST | PAD) {
-                    row.add_mark(home, c);
+                if matches!(row.letter(home), REST | PAD) {
+                    return;
+                }
+                row.add_mark(home, c);
+                let is_bare = |look: &Look| look.piece.is_none() && look.sharp.is_none();
+                let next = home + 1;
+                if c == AS_EMOJI
+                    && next < cols
+                    && row.is_rest_of_emoji(next)
+                    && row.look(next).is_none_or(is_bare)
+                    && let Some(look) = row.look(home).copied()
+                {
+                    row.change(next..next + 1, blank, |it| *it = look);
                 }
             }
             return;
@@ -1565,7 +1596,8 @@ impl Grid {
                     let letter = cells.letter(col);
                     let is_whole = piece.half.is_some() && self.has_other_half(row, col, piece);
                     let is_above = is_whole && piece.half == Some(Half::Upper);
-                    (!matches!(letter, REST | PAD) && !is_above).then(|| Shown {
+                    let is_seen = !matches!(letter, REST | PAD) && !cells.is_rest_of_emoji(col);
+                    (is_seen && !is_above).then(|| Shown {
                         row,
                         col,
                         piece,

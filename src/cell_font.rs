@@ -3,6 +3,8 @@
 //! The layout engine measures text with this font, so a line that fits in the layout also fits in
 //! the terminal. The terminal draws the actual glyphs with the user's own font.
 
+use std::ops::Range;
+
 use blitz_dom::text::{NARROW_ICONS, WIDE_ICONS};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -68,6 +70,16 @@ pub const AS_TEXT: char = '\u{FE0E}';
 pub fn can_be_emoji(c: char) -> bool {
     let text = String::from_iter([c, AS_EMOJI]);
     char_width(c) == 1 && text.width() == 2
+}
+
+/// All signs for which [`can_be_emoji`] is true.
+fn emojis() -> impl Iterator<Item = char> {
+    // Asking for all characters would take longer than everything else that is done for a page.
+    let places = ('#'..='9')
+        .chain('\u{A9}'..='\u{AE}')
+        .chain('\u{203C}'..='\u{3299}');
+    let places = places.chain('\u{1F100}'..='\u{1F6FF}');
+    places.filter(|c| can_be_emoji(*c))
 }
 
 /// Whether a mark never changes how many cells a terminal has for its letter, and never joins it with the next one.
@@ -140,6 +152,10 @@ impl Buf {
         self.0.extend(values.iter().flat_map(|v| v.to_be_bytes()));
         self
     }
+    fn u24(&mut self, value: u32) -> &mut Self {
+        self.0.extend(&value.to_be_bytes()[1..]);
+        self
+    }
     fn zeros(&mut self, count: usize) -> &mut Self {
         self.0.resize(self.0.len() + count, 0);
         self
@@ -183,29 +199,65 @@ fn checksum(data: &[u8]) -> u32 {
     })
 }
 
-fn cmap() -> Vec<u8> {
-    let mut groups: Vec<[u32; 3]> = Vec::new();
-    let mut previous_width = None;
-    for c in '\0'..=char::MAX {
-        let code = c as u32;
-        let width = room_for(c) as u32;
-        match groups.last_mut() {
-            Some([start, end, _])
-                if previous_width == Some(width) && *end + 1 == code && code - *start < BLOCK =>
-            {
-                *end = code;
+/// The characters that are beside each other and have the same room, with how many cells that is. There are never more than
+/// a block of them.
+fn groups() -> Vec<(Range<u32>, usize)> {
+    /// Nearly all characters are in here, and there is no need to measure each of them: Chinese, Korean, planes without any
+    /// characters, and private ones.
+    const EVEN: [Range<u32>; 7] = [
+        0x4E00..0x9F00,
+        0xAC00..0xD700,
+        0x2_0000..0x2_F000,
+        0x3_0000..0x3_F000,
+        0x4_0000..0xE_0000,
+        0xE_1000..0xF_0000,
+        0xF_0000..0x10_F000,
+    ];
+    let mut groups: Vec<(Range<u32>, usize)> = Vec::new();
+    let mut code = 0;
+    while code <= char::MAX as u32 {
+        let is_even = code.is_multiple_of(BLOCK) && EVEN.iter().any(|even| even.contains(&code));
+        let end = code + if is_even { BLOCK } else { 1 };
+        if let Some(room) = char::from_u32(code).map(room_for) {
+            match groups.last_mut() {
+                Some((codes, same))
+                    if *same == room && codes.end == code && end - codes.start <= BLOCK =>
+                {
+                    codes.end = end;
+                }
+                _ => groups.push((code..end, room)),
             }
-            _ => groups.push([code, code, 1 + width * BLOCK]),
         }
-        previous_width = Some(width);
+        code = end;
     }
+    groups
+}
 
+fn cmap() -> Vec<u8> {
+    let groups = groups().into_iter();
+    let groups: Vec<_> = groups
+        .map(|(codes, room)| [codes.start, codes.end - 1, 1 + room as u32 * BLOCK])
+        .collect();
+    let signs: Vec<_> = emojis().collect();
+    let size = 16 + 12 * groups.len() as u32;
     let mut out = Buf::default();
-    // Version, one subtable: Windows platform, full Unicode, at offset 12.
-    out.u16s(&[0, 1, 3, 10]).u32s(&[12]);
+    // Version, and two subtables: one for signs with something after them that says how they look, and one for the
+    // Windows platform and full Unicode.
+    out.u16s(&[0, 2, 0, 5]).u32s(&[20 + size]);
+    out.u16s(&[3, 10]).u32s(&[20]);
     out.u16s(&[12, 0]);
-    out.u32s(&[16 + 12 * groups.len() as u32, 0, groups.len() as u32]);
+    out.u32s(&[size, 0, groups.len() as u32]);
     out.u32s(groups.as_flattened());
+    // Only emojis are different, and all of them are listed.
+    let code = |c: char| c as u32;
+    let start = 10 + 11;
+    out.u16s(&[14])
+        .u32s(&[start + 4 + 5 * signs.len() as u32, 1]);
+    out.u24(code(AS_EMOJI))
+        .u32s(&[0, start, signs.len() as u32]);
+    for sign in signs {
+        out.u24(code(sign)).u16s(&[1 + 2 * BLOCK as u16]);
+    }
     out.take()
 }
 
@@ -300,4 +352,28 @@ fn post() -> Vec<u8> {
     out.i16s(&[-128, 64]);
     out.u32s(&[1]).zeros(16);
     out.take()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_emoji_is_forgotten() {
+        let all = ('\0'..=char::MAX).filter(|c| can_be_emoji(*c));
+        assert!(all.eq(emojis()));
+    }
+
+    #[test]
+    fn all_characters_have_their_room() {
+        let mut all = '\0'..=char::MAX;
+        for (codes, room) in groups() {
+            assert!(codes.len() <= BLOCK as usize);
+            for c in codes.map(|code| char::from_u32(code).unwrap()) {
+                assert_eq!(all.next(), Some(c));
+                assert_eq!(room_for(c), room, "{c:?}");
+            }
+        }
+        assert_eq!(all.next(), None);
+    }
 }

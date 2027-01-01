@@ -47,9 +47,8 @@ fn joined_letters_do_not_move_what_comes_after_them() {
     };
     // A heart is as wide as a letter, and as an emoji it is twice as wide.
     assert_eq!(shown("a ♥ b"), "a ♥ b       ");
-    assert_eq!(shown("a ♥\u{FE0F} b"), "a   <3>♥\u{FE0F}<5>b       ");
-    // There is no room for that here.
-    assert_eq!(shown("a ♥\u{FE0F}b"), "a   <3>♥b<5>        ");
+    assert_eq!(shown("a ♥\u{FE0F} b"), "a   <3>♥\u{FE0F}<5> b      ");
+    assert_eq!(shown("a ♥\u{FE0F}b"), "a   <3>♥\u{FE0F}<5>b       ");
     assert_eq!(shown("⌚\u{FE0E} b"), "  <1>⌚<3> b        ");
     // Terminals make one sign of these, or several.
     assert_eq!(shown("👍🏽 b"), "    <1>👍🏽<5> b      ");
@@ -64,7 +63,23 @@ fn joined_letters_do_not_move_what_comes_after_them() {
     // Files and other programs only get the text.
     assert_eq!(
         text_of_row(&render("a ♥\u{FE0F} b", 12), 0),
-        "a ♥\u{FE0F} b       "
+        "a ♥\u{FE0F} b      "
+    );
+    // What people copy or search for has no more spaces than the page.
+    let hearts = render("♥\u{FE0F}♥\u{FE0F} b♥\u{FE0F}c", 12);
+    let letters = hearts
+        .text_cells()
+        .map(|cell| (cell.col, cell.letter, cell.width()));
+    assert_eq!(
+        letters.collect::<Vec<_>>(),
+        [
+            (0, '♥', 2),
+            (2, '♥', 2),
+            (4, ' ', 1),
+            (5, 'b', 1),
+            (6, '♥', 2),
+            (8, 'c', 1)
+        ]
     );
 }
 

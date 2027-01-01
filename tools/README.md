@@ -1,0 +1,25 @@
+# Tools for measuring Ocelot
+
+None of these are needed to use Ocelot. They compare two builds on real sites, or show how a build looks in a real Kitty. They
+never touch your own data: each run has folders of its own, which are gone afterwards. Only your lists of ads are copied.
+
+| Tool | What it does |
+|---|---|
+| `tests.sh` | Builds the tests and runs all of them in four parts at once. With names, only those |
+| `speed.py` | How long it takes until the first text, on 12 sites with and without scripts |
+| `clicks.py` | How long it takes until something changes after a click or a key, on 7 sites with scripts |
+| `survey.mjs` | Shows 40 sites with two builds, and counts the words that Chromium shows too |
+| `compare.sh` | Which words only one of two builds shows, without Chromium |
+| `show.sh` | Prints one page |
+| `kitty.sh` | Uses a build in a real Kitty on a screen that nobody sees, and takes pictures of it |
+| `chromium.mjs` | Takes pictures of pages in Chromium |
+| `term.py` | The terminal that `speed.py` and `clicks.py` use |
+
+- The sites are in `sites.txt`, and the results of the last survey in `survey-5.md`.
+- `survey.mjs` and `chromium.mjs` need the Chromium of Playwright, `kitty.sh` needs Kitty, Xvfb, xdotool and ImageMagick.
+- **Programs that talk to the desktop must not see your session.** `kitty.sh` starts everything with an empty environment and its own
+  `XDG_RUNTIME_DIR`. Without that, a test can replace services of your desktop.
+- Sites change, and so does the network. Compare two builds right after each other, several times, and only count what is clearly
+  larger than the difference between two runs of the same build.
+- Where the time goes inside of Ocelot: `perf record -B -F 499 -m 32 -o data ocelot --dump --js <address>`, and then
+  `perf report -i data --no-children --sort symbol --stdio`.

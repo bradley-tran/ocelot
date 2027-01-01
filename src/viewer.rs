@@ -28,7 +28,7 @@ use crate::external::{self, Exports, Programs};
 use crate::files;
 use crate::find::{Found, PageText};
 use crate::forms::{self, Choice, Control};
-use crate::gallery::{Gallery, Hung, clear_behind_texts};
+use crate::gallery::{Gallery, Hung, clear_behind_texts, clear_markers};
 use crate::grid::{Id, Marked, Marks, Spot};
 use crate::icons;
 use crate::keys::{Command, Keys};
@@ -36,7 +36,7 @@ use crate::labels::{self, Label};
 use crate::logins::is_private;
 use crate::net::lock;
 use crate::page::frames::{Element, FrameId, FramePlace, Goal, News};
-use crate::page::{Allow, Caller, Loader, Manner, Page, PictureFile, Visit};
+use crate::page::{Allow, Caller, Loader, Manner, Page, Visit};
 use crate::paint::{Action, Area};
 use crate::palette::Palette;
 use crate::picker::{Picker, Row, Step};
@@ -100,6 +100,23 @@ const ARTICLE_KEYS: KeyList = &[
 const PICTURE_KEYS: KeyList = &[
     (&[Command::SavePicture], "save"),
     (&[Command::Image], "image viewer"),
+    (&[Command::Back], "back"),
+    (&[Command::Quit], "quit"),
+];
+/// The same for a PDF.
+const PAPER_KEYS: KeyList = &[
+    (&[Command::Article], "only text"),
+    (&[Command::Find], "find"),
+    (&[Command::SavePicture], "save"),
+    (&[Command::Image], "other program"),
+    (&[Command::Back], "back"),
+    (&[Command::Quit], "quit"),
+];
+/// The same while the user only sees its text.
+const PAPER_TEXT_KEYS: KeyList = &[
+    (&[Command::Article], "as printed"),
+    (&[Command::Find], "find"),
+    (&[Command::SavePicture], "save"),
     (&[Command::Back], "back"),
     (&[Command::Quit], "quit"),
 ];
@@ -1030,10 +1047,10 @@ impl Viewer {
             },
             Command::CopyLink => self.show_hints(Hint::Copy),
             Command::Select => self.start_selecting(),
-            Command::Image if self.picture(|_| ()).is_some() => self.export_picture(),
+            Command::Image if self.opened_file(|_, _| ()).is_some() => self.export_file(),
             Command::Image => self.show_hints(Hint::Image),
             Command::Play => self.play_here(),
-            Command::SavePicture => self.save_picture(),
+            Command::SavePicture => self.save_opened_file(),
             Command::OpenFile => self.open_saved_file(),
             Command::NextField => self.next_field(None, false),
             Command::PreviousField => self.next_field(None, true),
@@ -1532,7 +1549,10 @@ impl Viewer {
     /// Whether something is about to appear in a frame.
     fn is_loading_frames(&self) -> bool {
         let page = self.page();
-        let is_coming = page.is_some_and(|page| page.borrow().has_frames_on_their_way());
+        let is_coming = page.is_some_and(|page| {
+            let page = page.borrow();
+            page.has_frames_on_their_way() || page.awaits_letters()
+        });
         is_coming
             || self
                 .tab
@@ -1570,17 +1590,16 @@ impl Viewer {
     fn update_find(&mut self, moved: isize) {
         let Some(page) = self.page() else { return };
         let page = page.borrow();
-        let Some(find) = self
-            .tab
-            .find
-            .as_mut()
-            .filter(|f| f.drawing != page.drawings)
-        else {
+        if (self.tab.find.as_ref()).is_none_or(|find| find.drawing == page.drawings) {
+            return;
+        }
+        let letters = self.letters(&page);
+        let Some(find) = &mut self.tab.find else {
             return;
         };
         // A search that has just started can have the letters from the one before it.
         let page_text = find.page_text.take().filter(|_| find.drawing == 0);
-        let page_text = page_text.unwrap_or_else(|| PageText::new(&page.painting));
+        let page_text = page_text.unwrap_or_else(|| PageText::new(&page.painting, letters));
         let found = page_text.find(&find.text);
         if matches!(self.mode, Mode::Find { .. }) {
             find.page_text = Some(page_text);
@@ -1828,25 +1847,36 @@ impl Viewer {
         }));
     }
 
-    /// Looks at the picture that the user has opened by itself, if that is what is on screen.
-    fn picture<T>(&self, look: impl Fn(&PictureFile) -> T) -> Option<T> {
-        self.page()?.borrow().picture.as_ref().map(look)
+    /// Looks at the name and the bytes of the picture or PDF that the user has opened by itself, if that is what is on
+    /// screen.
+    fn opened_file<T>(&self, look: impl Fn(&str, &[u8]) -> T) -> Option<T> {
+        let page = self.page()?;
+        let page = page.borrow();
+        match (&page.picture, &page.paper) {
+            (Some(picture), _) => Some(look(&picture.name, &picture.bytes)),
+            (_, Some(paper)) => Some(look(&paper.name, &paper.bytes)),
+            _ => None,
+        }
     }
 
-    fn export_picture(&mut self) {
-        if let Some(bytes) = self.picture(|picture| picture.bytes.to_vec()) {
+    fn shows_paper(&self) -> bool {
+        self.page()
+            .is_some_and(|page| page.borrow().paper.is_some())
+    }
+
+    fn export_file(&mut self) {
+        if let Some(bytes) = self.opened_file(|_, bytes| bytes.to_vec()) {
             self.export(async { Ok(bytes) });
         }
     }
 
-    fn save_picture(&mut self) {
+    fn save_opened_file(&mut self) {
         let Some(url) = self.page().map(|page| page.borrow().url.clone()) else {
             return;
         };
-        let offer = |picture: &PictureFile| {
-            Offer::of(url.clone(), picture.name.clone(), picture.bytes.to_vec())
-        };
-        match self.picture(offer) {
+        let offer =
+            |name: &str, bytes: &[u8]| Offer::of(url.clone(), name.to_owned(), bytes.to_vec());
+        match self.opened_file(offer) {
             Some(offer) if self.folder.is_some() => self.save(offer),
             Some(_) => self.message = Some(NO_FOLDER.into()),
             None => {}
@@ -1874,7 +1904,10 @@ impl Viewer {
     fn go_to(&mut self, request: Request) {
         let url = request.url.clone();
         // Pages with scripts can do anything with their address, so they start again.
-        let is_still = |page: &Rc<RefCell<Page>>| !page.borrow().is_live();
+        let is_still = |page: &Rc<RefCell<Page>>| {
+            let page = page.borrow();
+            !page.is_live() || page.paper.is_some()
+        };
         let same_page = self.tab.history.get(self.tab.current).filter(|entry| {
             entry.page.as_ref().is_some_and(is_still)
                 && url.fragment().is_some()
@@ -1915,6 +1948,10 @@ impl Viewer {
                 .get(self.tab.current)
                 .map(|entry| (entry.scroll, Places::default()));
         }
+        if row.is_none() && self.shows_paper() {
+            // Only its process knows all names in the file.
+            return self.load(request, Target::New, Reuse::Allowed);
+        }
         let wants_article = |page: &Rc<RefCell<Page>>| page.borrow().wants_article();
         match row {
             Some((row, areas)) => self.push(Entry {
@@ -1949,6 +1986,7 @@ impl Viewer {
             is_dark: self.is_dark,
             darkens: self.is_dark,
             density: self.gallery.density(),
+            cell: self.gallery.cell(),
             has_large_titles: self.has_large_titles,
             has_panes: self.has_panes,
         }
@@ -2089,7 +2127,10 @@ impl Viewer {
         if page.borrow().lacks_article() {
             self.tab.note_article(false);
             page.borrow_mut().read(false);
-            self.message = Some("Ocelot finds no article on this page".into());
+            self.message = Some(match page.borrow().paper {
+                Some(_) => "The pages of this PDF are only pictures, without any text".into(),
+                None => "Ocelot finds no article on this page".into(),
+            });
         }
     }
 
@@ -2363,6 +2404,14 @@ impl Viewer {
             self.play(&video, None);
             return Flow::Continue;
         }
+        if let Confirm::Save(offer) = &what
+            && key.code == KeyCode::Char('v')
+            && let Some(request) = offer.paper()
+        {
+            self.loader.show_file(&request.url);
+            self.load(request.clone(), Target::New, Reuse::Allowed);
+            return Flow::Continue;
+        }
         if let Confirm::GoOnSaving(start) = &what
             && key.code == KeyCode::Char('D')
         {
@@ -2483,13 +2532,30 @@ impl Viewer {
         let size = size.map(|size| format!(" ({}{here})", size_text(size)));
         let keys = match videos::offered(offer) {
             Some(_) => "  (y: yes, n: no, v: play it)",
+            None if offer.paper().is_some() => "  (y: yes, n: no, v: look at it)",
             None => KEYS,
         };
+        // Such as `It has a password.`
+        let note = match offer.note.split_once(' ') {
+            Some((_, rest)) => format!("It {rest}. "),
+            None => String::new(),
+        };
+        let size = size.unwrap_or_default();
         let folder = saving::in_folder(self.folder.as_deref().unwrap_or(Path::new("")));
-        let rest = format!("{} {folder}?{keys}", size.unwrap_or_default());
-        let space = cols.saturating_sub(width("Save ") + width(&rest));
+        let rest = format!("{size} {folder}?{keys}");
+        // The keys are more important than the folder, and that is more important than the reason.
+        let has_room = |note: &str, rest: &str| {
+            width(note) + width("Save ") + saving::SHORTEST_NAME + width(rest) <= cols
+        };
+        let short = format!("{size}?{keys}");
+        let (note, rest) = match note.is_empty() {
+            false if has_room(&note, &rest) => (note, rest),
+            false if has_room(&note, &short) => (note, short),
+            _ => (String::new(), rest),
+        };
+        let space = cols.saturating_sub(width(&note) + width("Save ") + width(&rest));
         format!(
-            "Save {}{rest}",
+            "{note}Save {}{rest}",
             shorten_middle(&offer.name, space.max(saving::SHORTEST_NAME))
         )
     }
@@ -2528,10 +2594,12 @@ impl Viewer {
 
     /// Whether the user can take notice of what a page with scripts does now.
     fn can_listen(&self) -> bool {
-        matches!(
-            self.mode,
-            Mode::Normal | Mode::Edit { .. } | Mode::Choose(_) | Mode::Play
-        )
+        // A PDF cannot do anything by itself. What it sends is only what the user waits for.
+        self.shows_paper()
+            || matches!(
+                self.mode,
+                Mode::Normal | Mode::Edit { .. } | Mode::Choose(_) | Mode::Play
+            )
     }
 
     /// Tells a page with scripts what is on screen.
@@ -2950,6 +3018,7 @@ impl Viewer {
         if self.gallery.cell().is_some() {
             // Each row brings its own.
             out.push_str(&clear_behind_texts());
+            out.push_str(&clear_markers());
         }
         let entry = self.tab.history.get(self.tab.current);
         let page = self.page();
@@ -2989,6 +3058,7 @@ impl Viewer {
         }
         if list.is_none() {
             self.write_marks(&mut out);
+            self.write_markers(&mut out, hung);
             self.write_cuts(&mut out);
         }
         self.write_suggestions(&mut out);
@@ -3069,7 +3139,9 @@ impl Viewer {
                 marked.entry(row).or_default().add(cols, color);
             }
         };
-        if let Some(find) = &self.tab.find {
+        // In a PDF, several letters can be in a cell.
+        let is_exact = page.as_ref().is_some_and(|page| page.is_printed());
+        if let Some(find) = self.tab.find.as_ref().filter(|_| !is_exact) {
             for (index, found) in find.found.iter().enumerate() {
                 let color = match find.current == Some(index) {
                     true => &self.palette.current,
@@ -3078,7 +3150,7 @@ impl Viewer {
                 found.parts.iter().for_each(|part| add(part.clone(), color));
             }
         }
-        if let Some(selection) = self.selected() {
+        if let Some(selection) = self.selected().filter(|_| !is_exact) {
             let cells = selection.cells();
             cells.for_each(|cells| add(cells, &self.palette.selected));
         }
@@ -3292,6 +3364,19 @@ impl Viewer {
         })
     }
 
+    /// Which page of a PDF is in the middle of the screen, such as `page 3 of 15`.
+    fn paper_pages(&self) -> Option<String> {
+        let page = self.page()?;
+        let page = page.borrow();
+        let paper = page.paper.as_ref().filter(|_| page.is_printed())?;
+        // The last one can be too short to get there.
+        let row = match self.progress() {
+            (row, last) if row == last => usize::MAX,
+            (row, _) => row + self.rows / 2,
+        };
+        Some(format!("page {} of {}", paper.page_at(row), paper.len()))
+    }
+
     fn status(&self) -> Status {
         let pointed = self.pointed();
         if matches!(self.mode, Mode::Play)
@@ -3303,15 +3388,21 @@ impl Viewer {
         }
         let entry = self.tab.history.get(self.tab.current);
         let position = match (entry, self.progress()) {
+            _ if let Some(pages) = self.paper_pages() => pages,
             (None, _) => String::new(),
             (_, (_, 0)) => "All".into(),
             (Some(_), (row, last)) => format!("{}%", row * 100 / last),
         };
         // The keys are only worth showing if they leave enough room for the title.
-        let is_live = self.page().is_some_and(|page| page.borrow().is_live());
+        let is_paper = self.shows_paper();
+        let is_live = self.page().is_some_and(|page| page.borrow().is_live()) && !is_paper;
         let scripts = if is_live { " JS" } else { "" };
         let is_article = self.shows_article();
-        let article = if is_article { " Article" } else { "" };
+        let article = match (is_article, is_paper) {
+            (true, true) => " Text",
+            (true, false) => " Article",
+            _ => "",
+        };
         let sent = self.sent().map(|percent| format!(" ↑ {percent}%"));
         let progress = self.saved_part() + &sent.unwrap_or_default();
         let count = self.count_text();
@@ -3319,7 +3410,9 @@ impl Viewer {
         let mut right = format!("{show} {count}{progress}{article}{scripts} {position:>4} ");
         let is_asking = matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_));
         let selection = self.selection_text();
-        let (keys, enough) = match self.picture(|_| ()) {
+        let (keys, enough) = match self.opened_file(|_, _| ()) {
+            Some(()) if is_article => (PAPER_TEXT_KEYS, 100),
+            Some(()) if is_paper => (PAPER_KEYS, 100),
             Some(()) => (PICTURE_KEYS, 80),
             None if is_article => (ARTICLE_KEYS, 110),
             None if self.has_bar() => (TAB_KEYS, 110),
@@ -3373,7 +3466,12 @@ impl Viewer {
         } else if self.awaits_article() {
             let key = self.keys.hint(Command::Article);
             let key = key.map(|key| format!("  ({key} to stop)"));
-            "Looking for the article".to_owned() + &key.unwrap_or_default()
+            let text = if is_paper {
+                "Reading the text"
+            } else {
+                "Looking for the article"
+            };
+            text.to_owned() + &key.unwrap_or_default()
         } else if self.leaves_article() {
             "Going back to the whole page".into()
         } else if let Some(area) = area {
@@ -3458,6 +3556,7 @@ fn fragment_row(page: &Page, url: &Url) -> Option<usize> {
         .get(fragment)
         .or_else(|| anchors.get(&decoded))
         .copied()
+        .or_else(|| page.paper.as_ref()?.row_of(&decoded))
 }
 
 mod areas;
@@ -3490,6 +3589,8 @@ mod layout_tests;
 mod live_tests;
 #[cfg(test)]
 mod login_tests;
+#[cfg(test)]
+mod paper_tests;
 #[cfg(test)]
 mod peer_tests;
 #[cfg(test)]

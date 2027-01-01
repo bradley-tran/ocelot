@@ -1219,6 +1219,7 @@ fn red_and_blue() -> String {
 /// Shows a page without scripts, and with all of its images.
 pub fn manner(cols: usize) -> page::Manner {
     page::Manner {
+        cell: None,
         cols,
         rows: 40,
         patience: page::RESOURCE_TIMEOUT,

@@ -38,6 +38,7 @@ use url::Url;
 use crate::formulas;
 use crate::page;
 use crate::paint::{Ground, Painting, Playing};
+use crate::pdf;
 use crate::wire::{self, Focus, FromPage, Stored, ToPage, View, Window};
 use crew::{Crew, Facts, News, PAGE};
 use diary::Diary;
@@ -98,6 +99,10 @@ pub fn run(
     let ToPage::Start(start) = wire::read(&mut input).map_err(explain)? else {
         return Err("Ocelot did not say which page to run".into());
     };
+    if start.paper.is_some() {
+        drop(blank);
+        return pdf::run(start, input, output);
+    }
     let facts = Facts {
         user_agent: start.user_agent.clone(),
         time_zone: start.time_zone.clone(),

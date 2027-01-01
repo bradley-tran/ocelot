@@ -11,6 +11,7 @@ use crate::film::{Made, Reel};
 use crate::grid::Rgb;
 use crate::page::Markup;
 use crate::paint::Painting;
+use crate::paper::Leaf;
 use crate::prints::Tile;
 use crate::refresh::Refresh;
 
@@ -358,6 +359,17 @@ pub struct Start {
     pub framing: Option<Framing>,
     /// Nothing if no script has opened the window.
     pub opener: Option<Opener>,
+    /// Set if this is not a page but a PDF. Most of the rest does not matter then.
+    pub paper: Option<Paper>,
+}
+
+/// A PDF to show, see `pdf.rs`.
+#[derive(Serialize, Deserialize)]
+pub struct Paper {
+    #[serde(with = "bytes")]
+    pub file: Vec<u8>,
+    /// How wide and high a cell is, in pixels. Nothing if the terminal cannot draw pictures.
+    pub cell: Option<(u16, u16)>,
 }
 
 /// A key that the user pressed in a text field.
@@ -501,6 +513,10 @@ pub enum FromPage {
         reel: Reel,
         made: Made,
     },
+    /// The letters of some pages of a PDF, with the numbers of these pages. They start with zero.
+    Leaves(Vec<(u32, Leaf)>),
+    /// A PDF cannot be shown, for this reason.
+    Unfit(String),
     /// Something went wrong in a script. Only people who write pages want to know.
     Report(String),
     /// Everything that keeps the page from coming to rest.
@@ -513,8 +529,21 @@ impl FromPage {
         match self {
             Self::View(view) => view.painting.is_valid(),
             Self::Filmed { made, .. } => made.is_valid(),
+            Self::Leaves(leaves) => leaves.iter().all(|(_, leaf)| leaf.is_valid()),
             _ => true,
         }
+    }
+
+    /// Whether a PDF has a use for this. Everything else is only for pages.
+    pub fn is_from_paper(&self) -> bool {
+        matches!(
+            self,
+            Self::View(_)
+                | Self::Settled(_)
+                | Self::Developed { .. }
+                | Self::Leaves(_)
+                | Self::Unfit(_)
+        )
     }
 }
 

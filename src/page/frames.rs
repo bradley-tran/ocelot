@@ -562,6 +562,7 @@ impl Order {
             let html = match loaded {
                 Loaded::Html(html) => *html,
                 Loaded::File(offer) => return Ok(Visit::File(offer)),
+                Loaded::Paper(file) => return Ok(Visit::File(Box::new(file.into_offer()))),
             };
             let asker = html.asker.clone();
             let framing = Framing {
@@ -650,6 +651,7 @@ impl Loader {
             scripts: Arc::new(self.scripts.stranger()),
             session: Arc::default(),
             light_sites: self.light_sites.clone(),
+            shown_files: self.shown_files.clone(),
         }
     }
 
@@ -1261,6 +1263,13 @@ impl Page {
                         page.is_settled = true;
                     }
                 });
+            }
+            News::Message(FromPage::Leaves(leaves)) => {
+                let page = self.part_mut(frame)?;
+                if let Some(paper) = &mut page.paper {
+                    paper.learn(leaves);
+                    page.drawings += 1;
+                }
             }
             News::Message(FromPage::Loaded) => {
                 self.hand_over_mail(frame);

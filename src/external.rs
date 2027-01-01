@@ -28,8 +28,12 @@ impl Exports {
     /// Saves an image under a new name that ends in its real type, whatever the page called it, so
     /// that a page cannot get another kind of file opened.
     pub fn save(&mut self, bytes: &[u8]) -> Result<PathBuf, String> {
-        let extension = image_type(bytes).ok_or("This image has an unknown format")?;
-        let explain = |error: io::Error| format!("Could not save the image: {error}");
+        let (name, extension) = match image_type(bytes) {
+            Some(extension) => ("image", extension),
+            None if bytes.starts_with(b"%PDF-") => ("document", "pdf"),
+            None => return Err("This image has an unknown format".into()),
+        };
+        let explain = |error: io::Error| format!("Could not save the {name}: {error}");
         let dir = match &self.dir {
             Some(dir) => dir.clone(),
             None => {
@@ -43,7 +47,7 @@ impl Exports {
             }
         };
         self.count += 1;
-        let path = dir.join(format!("image-{}.{extension}", self.count));
+        let path = dir.join(format!("{name}-{}.{extension}", self.count));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)

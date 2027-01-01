@@ -142,7 +142,7 @@ const HELP: &[(&[Command], &str, &str)] = &[
     (
         &[C::Article],
         "",
-        "Show only the article of the page, or the whole page again",
+        "Show only the article of the page or the text of a PDF, or all of it again",
     ),
     (
         &[C::Pick],
@@ -153,7 +153,7 @@ const HELP: &[(&[Command], &str, &str)] = &[
     (
         &[C::Image],
         "",
-        "Label the images on screen, then type a label to open one in another program",
+        "Label the images on screen, then type a label to open one in another program. Opens a PDF at once",
     ),
     (
         &[C::Play],
@@ -174,7 +174,7 @@ const HELP: &[(&[Command], &str, &str)] = &[
     (
         &[C::SavePicture],
         "",
-        "Save the picture that you have opened by itself",
+        "Save the picture or PDF that you have opened by itself",
     ),
     (
         &[C::OpenFile],

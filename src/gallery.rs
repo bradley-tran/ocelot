@@ -5,7 +5,7 @@
 //! scroll and be covered like any others.
 
 use std::fmt::Write;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use rustc_hash::FxHashMap;
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::grid::{Id, Rgb};
 use crate::page::PageId;
+use crate::paper::Mark;
 use crate::prints::{Print, Tile};
 use crate::terminal;
 use crate::wash::Washes;
@@ -196,9 +197,23 @@ pub fn clear_behind_texts() -> String {
     format!("\x1b_Ga=d,d=z,q=2,z={BEHIND_TEXTS}\x1b\\")
 }
 
+/// How far in front of everything else a marker is.
+const OVER_TEXTS: i32 = 1;
+/// How many pixels a marker has. What is larger needs several.
+const MARKER: (u32, u32) = (1024, 128);
+/// How much of the color of a marker one sees, from 0 to 255.
+const STRENGTH: u8 = 105;
+
+/// Takes away all markers. The terminal still has their pixels.
+pub fn clear_markers() -> String {
+    format!("\x1b_Ga=d,d=z,q=2,z={OVER_TEXTS}\x1b\\")
+}
+
 /// Where the pictures of a page are that are on screen.
 #[derive(Default)]
 pub struct Hung {
+    /// The markers that the terminal has, by their colors.
+    markers: FxHashMap<Rgb, u32>,
     ids: FxHashMap<(Id, (u32, u32)), u32>,
     /// The pictures that the terminal has as a whole, with all of their frames.
     films: FxHashMap<Id, u32>,
@@ -213,8 +228,43 @@ impl Hung {
         Self {
             ids: FxHashMap::default(),
             films: FxHashMap::default(),
+            markers: FxHashMap::default(),
             screen: None,
             cell,
+        }
+    }
+
+    /// Notes that the terminal has a marker.
+    pub fn add_marker(&mut self, color: Rgb, id: u32) {
+        self.markers.insert(color, id);
+    }
+
+    /// Has the terminal color a part of the screen, in cells, so that one still sees what is there. `count` is how many
+    /// of them there are so far.
+    pub fn write_marker(&self, out: &mut String, place: Mark, color: Rgb, count: &mut u32) {
+        let Some(id) = self.markers.get(&color) else {
+            return;
+        };
+        let pixels = |(start, end): (f32, f32), cell: u16| {
+            let place = |at: f32| (at.max(0.0) * f32::from(cell)).round() as u32;
+            place(start)..place(end).max(place(start) + 1)
+        };
+        let (width, height) = (self.cell.0.max(1), self.cell.1.max(1));
+        let cols = pixels(place.cols, width);
+        let rows = pixels(place.rows, height);
+        for y in rows.clone().step_by(MARKER.1 as usize) {
+            for x in cols.clone().step_by(MARKER.0 as usize) {
+                *count += 1;
+                let (w, h) = ((cols.end - x).min(MARKER.0), (rows.end - y).min(MARKER.1));
+                let (col, left) = (x / u32::from(width), x % u32::from(width));
+                let (row, top) = (y / u32::from(height), y % u32::from(height));
+                let _ = write!(
+                    out,
+                    "\x1b[{};{}H\x1b_Ga=p,q=2,C=1,z={OVER_TEXTS},i={id},p={count},w={w},h={h},X={left},Y={top}\x1b\\",
+                    row + 1,
+                    col + 1,
+                );
+            }
         }
     }
 
@@ -302,6 +352,8 @@ pub struct Gallery {
     cell: Option<(u16, u16)>,
     tiles: FxHashMap<Name, State>,
     films: Films,
+    /// The pictures of one color that mark something in a PDF.
+    markers: FxHashMap<Rgb, u32>,
     /// How many bytes of tiles the terminal has.
     weight: usize,
     last_id: u32,
@@ -513,6 +565,24 @@ impl Gallery {
         id
     }
 
+    /// The number of a picture that has nothing but a color that one can see through.
+    pub fn marker(&mut self, color: Rgb) -> u32 {
+        if let Some(id) = self.markers.get(&color) {
+            return *id;
+        }
+        let id = self.next_id();
+        let [r, g, b] = color;
+        let (width, height) = MARKER;
+        let pixels = [r, g, b, STRENGTH].repeat((width * height) as usize);
+        let mut packer = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let _ = packer.write_all(&pixels);
+        let pixels = packer.finish().unwrap_or_default();
+        let keys = format!("a=t,q=2,f=32,o=z,i={id},s={width},v={height}");
+        self.send(&keys, "", &pixels);
+        self.markers.insert(color, id);
+        id
+    }
+
     pub fn close_screen(&mut self, id: u32) {
         self.news.push_str(&removal(id));
     }
@@ -565,6 +635,9 @@ impl Gallery {
         }
         self.tiles.clear();
         self.forget_films();
+        for (_, id) in std::mem::take(&mut self.markers) {
+            self.news.push_str(&removal(id));
+        }
         self.take_news()
     }
 }

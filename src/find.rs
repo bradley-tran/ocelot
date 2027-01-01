@@ -12,6 +12,7 @@ use icu_normalizer::DecomposingNormalizerBorrowed;
 use crate::cell_font::char_width;
 use crate::grid::{Grid, Id, LineStart};
 use crate::paint::{Area, Painting};
+use crate::paper::{self, LineId, Mark};
 
 /// Where some text is on the page.
 #[derive(PartialEq, Debug)]
@@ -19,6 +20,8 @@ pub struct Found {
     /// A row and some of its cells, for each line that the text is on. There are no cells in lines that are out of
     /// sight at the side of a box.
     pub parts: Vec<(usize, Range<usize>)>,
+    /// Exactly where it is, for each line in a PDF.
+    pub marks: Vec<Mark>,
     /// The column where it starts. In a box in its original width, it does not matter how far that has scrolled.
     col: usize,
     /// Set if such a box has to scroll sideways to show all of it.
@@ -44,6 +47,9 @@ impl Found {
     }
 }
 
+/// Stands for a hyphen that is only there because its line ends. People may search for the word with or without it.
+const SPLIT: char = '\u{AD}';
+
 /// A character of the page. Marks are on their own, after the letter that they belong to. There can be
 /// millions, so these are small.
 struct Letter {
@@ -60,6 +66,13 @@ pub struct PageText {
     pieces: Pieces,
     /// What is in the boxes that have their original width.
     boxes: Vec<BoxText>,
+    /// Set if this is a PDF. The rows of the letters are the numbers of their lines then, and the columns are their own.
+    paper: Option<Paper>,
+}
+
+struct Paper {
+    letters: paper::Letters,
+    lines: Vec<LineId>,
 }
 
 /// All letters of such a box. What can be seen of them is a part of the page as well.
@@ -73,7 +86,16 @@ struct BoxText {
 }
 
 impl PageText {
-    pub fn new(painting: &Painting) -> Self {
+    /// `letters` are those of a PDF.
+    pub fn new(painting: &Painting, letters: Option<paper::Letters>) -> Self {
+        if let Some(letters) = letters {
+            let (pieces, lines) = Pieces::of(&letters);
+            return Self {
+                pieces,
+                boxes: Vec::new(),
+                paper: Some(Paper { letters, lines }),
+            };
+        }
         let boxes = painting.wide_texts.iter().map(|text| BoxText {
             pieces: Pieces::new(&text.grid),
             node: text.node,
@@ -84,6 +106,7 @@ impl PageText {
         Self {
             pieces: Pieces::new(painting.whole()),
             boxes: boxes.collect(),
+            paper: None,
         }
     }
 
@@ -93,6 +116,7 @@ impl PageText {
         Self {
             pieces: Pieces::new(grid),
             boxes: Vec::new(),
+            paper: None,
         }
     }
 
@@ -103,6 +127,12 @@ impl PageText {
         if wanted.is_empty() {
             return Vec::new();
         }
+        if let Some(paper) = &self.paper {
+            let found = self.pieces.find(&wanted);
+            let mut found: Vec<_> = found.filter_map(|parts| paper.place(&parts)).collect();
+            found.sort_by_key(Found::start);
+            return found;
+        }
         let on_page = self.pieces.find(&wanted).map(|parts| {
             let (row, cols) = &parts[0];
             let is_in = |area: &Area| area.rows.contains(row) && area.cols.contains(&cols.start);
@@ -110,6 +140,7 @@ impl PageText {
             let col = around.map_or(cols.start, |it| cols.start + it.seen.start);
             Found {
                 parts,
+                marks: Vec::new(),
                 col,
                 beside: None,
             }
@@ -123,6 +154,28 @@ impl PageText {
         }
         found.sort_by_key(Found::start);
         found
+    }
+}
+
+impl Paper {
+    /// Finds out where some letters of some lines are on the page.
+    fn place(&self, lines: &[(usize, Range<usize>)]) -> Option<Found> {
+        let marks = lines.iter().filter_map(|(line, letters)| {
+            let id = self.lines.get(*line)?;
+            self.letters.mark(*id, letters.clone())
+        });
+        let marks: Vec<Mark> = marks.collect();
+        let cells = marks.iter().map(Mark::cells);
+        let parts: Vec<_> = cells
+            .flat_map(|(rows, cols)| rows.map(move |row| (row, cols.clone())))
+            .collect();
+        let col = parts.first()?.1.start;
+        Some(Found {
+            parts,
+            marks,
+            col,
+            beside: None,
+        })
     }
 }
 
@@ -150,6 +203,7 @@ impl BoxText {
         }
         Some(Found {
             parts,
+            marks: Vec::new(),
             col: self.area.cols.start + first.start,
             beside: Some(Beside {
                 node: self.node,
@@ -208,6 +262,49 @@ impl Pieces {
             }
         }
         Self(pieces)
+    }
+
+    /// The same for the letters of a PDF. Gives the lines as well.
+    fn of(letters: &paper::Letters) -> (Self, Vec<LineId>) {
+        let mut pieces: Vec<Vec<Letter>> = Vec::new();
+        let mut lines = Vec::new();
+        let mut last = None;
+        for (piece, id, line) in letters.lines() {
+            if last != Some(piece) {
+                pieces.push(Vec::new());
+                last = Some(piece);
+            }
+            let Some(letters) = pieces.last_mut() else {
+                continue;
+            };
+            let row = lines.len() as u32;
+            lines.push(id);
+            let letter = |c, col| Letter {
+                c,
+                row,
+                col,
+                width: 1,
+                height: 1,
+            };
+            let is_open = letters.last().is_some_and(|last| last.c != ' ');
+            if is_open && line.start != LineStart::InWord {
+                letters.push(letter(' ', 0));
+            }
+            for (col, c) in (0..).zip(line.text.chars()) {
+                if c.is_ascii() {
+                    letters.push(letter(c.to_ascii_lowercase(), col));
+                } else {
+                    let own = simplify_letters(std::iter::once(c));
+                    letters.extend(own.map(|c| letter(c, col)));
+                }
+            }
+            if line.is_split
+                && let Some(last) = letters.last_mut()
+            {
+                last.c = SPLIT;
+            }
+        }
+        (Self(pieces), lines)
     }
 
     /// Finds all places that have a text: a row and some of its cells, for each line that it is on.
@@ -282,6 +379,12 @@ impl Letters {
 fn match_length(text: impl Iterator<Item = char>, wanted: &[char]) -> Option<usize> {
     let mut rest = wanted.iter().peekable();
     for (index, c) in text.enumerate() {
+        if c == SPLIT && index > 0 {
+            if rest.next_if_eq(&&'-').is_some() && rest.peek().is_none() {
+                return Some(index + 1);
+            }
+            continue;
+        }
         if rest.next_if_eq(&&c).is_none() && (index == 0 || char_width(c) > 0) {
             return None;
         }

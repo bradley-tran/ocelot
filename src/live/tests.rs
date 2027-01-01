@@ -41,6 +41,7 @@ impl Hostage {
         told.recv().unwrap();
         let berth = scripts.ports.join(mail.clone());
         let office = Arc::new(Office {
+            is_paper: false,
             scripts,
             asker: Mutex::new(Asker::new(url, false, Reuse::Allowed)),
             sockets: Sockets::new(to),

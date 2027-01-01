@@ -19,18 +19,23 @@ pub struct Palette {
     pub current: String,
     /// The text that the user has selected.
     pub selected: String,
+    /// The colors of the last three, for what the terminal draws over a PDF.
+    pub shades: [Rgb; 3],
     /// Nothing if the terminal decides what yellow and cyan are.
     label: Option<Rgb>,
 }
 
 impl Default for Palette {
     fn default() -> Self {
+        let shades = [[255, 225, 90], [255, 150, 40], [170, 210, 255]];
+        let [found, current, selected] = shades;
         Self {
+            shades,
             active: on([255, 240, 170]),
             menu: on([215, 215, 215]),
-            found: on([255, 225, 90]),
-            current: on([255, 150, 40]),
-            selected: on([170, 210, 255]),
+            found: on(found),
+            current: on(current),
+            selected: on(selected),
             label: None,
         }
     }
@@ -43,9 +48,9 @@ impl Palette {
         match name {
             "active" => self.active = on(color),
             "menu" => self.menu = on(color),
-            "found" => self.found = on(color),
-            "current" => self.current = on(color),
-            "selected" => self.selected = on(color),
+            "found" => (self.found, self.shades[0]) = (on(color), color),
+            "current" => (self.current, self.shades[1]) = (on(color), color),
+            "selected" => (self.selected, self.shades[2]) = (on(color), color),
             "label" => self.label = Some(color),
             _ => return Err(format!("the color can be {NAMES}")),
         }

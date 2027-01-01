@@ -8,7 +8,7 @@ use std::sync::mpsc::Receiver;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use flate2::read::ZlibDecoder;
-use image::{ImageFormat, Rgba, RgbaImage};
+use image::{ImageFormat, Pixel, Rgba, RgbaImage};
 use tokio::runtime::Runtime;
 
 use super::live_tests::Session;
@@ -26,6 +26,8 @@ pub const NOTHING: [u8; 3] = [1, 2, 3];
 #[derive(Default)]
 pub struct Kitty {
     pictures: HashMap<u32, Shown>,
+    /// The colors that it can lay over something else, and the sizes of their pictures.
+    markers: HashMap<u32, (Rgba<u8>, (u32, u32))>,
     /// What is on its way: the keys of its first command, and its base64 letters until now.
     coming: Option<(HashMap<String, String>, String)>,
 }
@@ -143,6 +145,12 @@ impl Kitty {
             shown.frames.push((frame, number("z")));
             return;
         }
+        if keys["a"] == "t" {
+            let color = *pixels.get_pixel(0, 0);
+            assert!(pixels.pixels().all(|pixel| *pixel == color));
+            self.markers.insert(id, (color, (width, height)));
+            return;
+        }
         assert_eq!([&keys["a"], &keys["U"]], ["T", "1"]);
         let shown = Shown {
             frames: vec![(pixels, 0)],
@@ -189,12 +197,21 @@ impl Kitty {
         let (mut fg, mut bg) = ([0; 3], [0; 3]);
         let mut grounds = HashMap::new();
         let mut behind: HashMap<_, Behind> = HashMap::new();
+        let mut marks: Vec<Marker> = Vec::new();
         let mut rest = frame;
         while let Some(c) = rest.chars().next() {
             rest = &rest[c.len_utf8()..];
             if let Some(command) = rest.strip_prefix("_G").filter(|_| c == '\x1b') {
                 let (command, after) = command.split_once("\x1b\\").unwrap();
                 rest = after;
+                if command == "a=d,d=z,q=2,z=1" {
+                    assert!(marks.is_empty());
+                    continue;
+                }
+                if let Some(mark) = Marker::of(command, (row, col)) {
+                    marks.push(mark);
+                    continue;
+                }
                 if command.starts_with("a=d") {
                     assert_eq!(command, "a=d,d=z,q=2,z=-1");
                     assert!(grounds.is_empty() && behind.is_empty());
@@ -256,10 +273,10 @@ impl Kitty {
                 col += char_width(c);
                 continue;
             }
-            let marks: Vec<_> = rest.chars().take_while(|c| is_mark(*c)).collect();
-            rest = &rest[marks.iter().map(|mark| mark.len_utf8()).sum()..];
-            let [in_row, in_col] = marks[..] else {
-                panic!("{marks:?}")
+            let numbers: Vec<_> = rest.chars().take_while(|c| is_mark(*c)).collect();
+            rest = &rest[numbers.iter().map(|mark| mark.len_utf8()).sum()..];
+            let [in_row, in_col] = numbers[..] else {
+                panic!("{numbers:?}")
             };
             let [in_row, in_col] = [in_row, in_col].map(|mark| number_of(mark).unwrap());
             let id = u32::from_be_bytes([0, fg[0], fg[1], fg[2]]);
@@ -273,6 +290,16 @@ impl Kitty {
                 let at = (part.at.0, part.at.1 + index);
                 let place = (part.place.0, part.place.1 + index);
                 self.show(&mut screen, part.id, place, at, grounds[&at]);
+            }
+        }
+        for mark in marks {
+            let (color, most) = self.markers[&mark.id];
+            assert!(mark.cols.len() <= most.0 as usize && mark.rows.len() <= most.1 as usize);
+            for (x, y) in mark
+                .cols
+                .flat_map(|x| mark.rows.clone().map(move |y| (x, y)))
+            {
+                screen.get_pixel_mut(x, y).blend(&color);
             }
         }
         screen
@@ -320,6 +347,33 @@ fn clear(screen: &mut RgbaImage, (row, col): (usize, usize)) {
             let place = [col * CELL.0 + x, row * CELL.1 + y].map(|it| it as u32);
             screen.put_pixel(place[0], place[1], Rgba([r, g, b, 255]));
         }
+    }
+}
+
+/// A color that lies over a part of the screen, in pixels.
+struct Marker {
+    id: u32,
+    cols: Range<u32>,
+    rows: Range<u32>,
+}
+
+impl Marker {
+    fn of(command: &str, (row, col): (usize, usize)) -> Option<Self> {
+        let keys = command.split(',').map(|it| it.split_once('=').unwrap());
+        let keys: HashMap<_, _> = keys.collect();
+        if (keys["a"], keys["z"]) != ("p", "1") {
+            return None;
+        }
+        assert_eq!([keys["q"], keys["C"]], ["2", "1"]);
+        let number = |key: &str| keys[key].parse::<u32>().unwrap();
+        let (left, top) = (number("X"), number("Y"));
+        assert!(left < CELL.0 as u32 && top < CELL.1 as u32);
+        let (x, y) = ((col * CELL.0) as u32 + left, (row * CELL.1) as u32 + top);
+        Some(Self {
+            id: number("i"),
+            cols: x..x + number("w"),
+            rows: y..y + number("h"),
+        })
     }
 }
 

@@ -14,6 +14,7 @@ blitz-html = { version = "=0.3.0-beta.8", default-features = false }
 blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
 # Reading pages needs these two anyway, for packed answers and for PNG pictures.
 brotli = "8"
+bytes = "1"
 chardetng = "1"
 cookie_store = "0.22"
 crc32fast = "1"
@@ -25,6 +26,8 @@ encoding_rs = { version = "0.8", features = ["serde"] }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 getrandom = "0.4"
+# Draws the pages of PDFs. It has no unsafe code of its own.
+hayro = "0.10"
 # The parser that Blitz uses. It can also read pages like browsers that run scripts.
 html5ever = "0.40"
 # Reads the icons in the fonts of pages. Parley and usvg need it anyway.

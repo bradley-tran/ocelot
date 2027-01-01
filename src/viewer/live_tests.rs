@@ -641,7 +641,9 @@ fn files_can_be_saved() {
     let saved = std::fs::read_to_string(folder.0.join("a note.txt"));
     assert_eq!(saved.unwrap(), "text");
     session.pick("two");
-    session.until_shown("Save a.pdf in ");
+    // This is only the start of one, so there is nothing to see.
+    session.until_shown("It is broken. Save a.pdf (8 bytes)");
+    assert!(screen(&session.viewer).contains("(y: yes, n: no)"));
     session.press("\n");
     session.until_shown("Saved ");
     assert_eq!(std::fs::read(folder.0.join("a.pdf")).unwrap(), b"%PDF-1.7");

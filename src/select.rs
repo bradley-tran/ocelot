@@ -8,6 +8,7 @@ use std::ops::{Range, RangeInclusive};
 use rustc_hash::FxHashMap;
 
 use crate::grid::{Grid, LineStart, Shown};
+use crate::paper::{self, LineId, Mark};
 
 /// All letters of a page.
 pub struct Reading {
@@ -18,6 +19,14 @@ pub struct Reading {
     pieces: Vec<Piece>,
     /// The lines from the top of the page to the bottom.
     by_row: Vec<usize>,
+    /// Where the letters are exactly, if this is a PDF.
+    paper: Option<Paper>,
+}
+
+struct Paper {
+    letters: paper::Letters,
+    /// The names of the lines in there.
+    lines: Vec<LineId>,
 }
 
 struct Letter {
@@ -33,6 +42,8 @@ struct Letter {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Between {
     Nothing,
+    /// The one before it is a hyphen that is only there because its line ends.
+    Split,
     Space,
     /// It is in the next cell of a table.
     Tab,
@@ -49,6 +60,12 @@ struct Line {
     /// Where it starts, which is another one if it has large letters.
     top: usize,
     piece: usize,
+}
+
+impl Between {
+    fn is_in_word(self) -> bool {
+        matches!(self, Self::Nothing | Self::Split)
+    }
 }
 
 impl Line {
@@ -99,21 +116,88 @@ struct Raw<'a> {
 
 impl Reading {
     pub fn new(grid: &Grid) -> Self {
-        let mut reading = Self {
+        let mut reading = Self::empty();
+        for lines in pieces_of(grid) {
+            reading.add(lines);
+        }
+        reading.finish();
+        reading
+    }
+
+    /// The same for the letters of a PDF.
+    pub fn of(letters: paper::Letters) -> Self {
+        let mut reading = Self::empty();
+        let mut ids = Vec::new();
+        let mut piece = None;
+        let mut first = (0, 0);
+        let mut is_split = false;
+        for (number, id, line) in letters.lines() {
+            let Some(whole) = letters.mark(id, 0..line.places.len()) else {
+                continue;
+            };
+            if piece != Some(number) {
+                reading.end_piece(first);
+                (piece, first) = (Some(number), (reading.letters.len(), reading.lines.len()));
+            }
+            let (rows, cols) = whole.cells();
+            let start = reading.letters.len();
+            let before = match line.start {
+                _ if first.1 == reading.lines.len() => Between::Nothing,
+                LineStart::New => Between::Lines(1),
+                LineStart::Wrapped => Between::Space,
+                LineStart::InWord if is_split => Between::Split,
+                LineStart::InWord => Between::Nothing,
+            };
+            is_split = line.is_split;
+            for (at, c) in line.text.chars().enumerate() {
+                if at > 0 && paper::is_mark(c) {
+                    reading.marks.push((reading.letters.len() - 1, c));
+                    continue;
+                }
+                let own = letters.mark(id, at..at + 1).unwrap_or(whole);
+                let (_, cols) = own.cells();
+                reading.letters.push(Letter {
+                    c,
+                    col: cols.start as u32,
+                    width: cols.len().min(255) as u8,
+                    is_tall: false,
+                    before: if at == 0 { before } else { Between::Nothing },
+                });
+            }
+            reading.lines.push(Line {
+                letters: start..reading.letters.len(),
+                cols,
+                row: rows.end - 1,
+                top: rows.start,
+                piece: reading.pieces.len(),
+            });
+            ids.push(id);
+        }
+        reading.end_piece(first);
+        reading.finish();
+        reading.paper = Some(Paper {
+            letters,
+            lines: ids,
+        });
+        reading
+    }
+
+    fn empty() -> Self {
+        Self {
             letters: Vec::new(),
             marks: Vec::new(),
             lines: Vec::new(),
             pieces: Vec::new(),
             by_row: Vec::new(),
-        };
-        for lines in pieces_of(grid) {
-            reading.add(lines);
+            paper: None,
         }
-        reading.join_pieces();
-        reading.by_row = (0..reading.lines.len()).collect();
-        let lines = &reading.lines;
-        reading.by_row.sort_by_key(|index| lines[*index].row);
-        reading
+    }
+
+    fn finish(&mut self) {
+        self.join_pieces();
+        self.by_row = (0..self.lines.len()).collect();
+        let lines = &self.lines;
+        self.by_row.sort_by_key(|index| lines[*index].row);
     }
 
     /// Adds a paragraph or the like.
@@ -153,8 +237,15 @@ impl Reading {
                 piece: self.pieces.len(),
             });
         }
+        self.end_piece(first);
+    }
+
+    /// Makes a paragraph of what has come since the given letter and line.
+    fn end_piece(&mut self, first: (usize, usize)) {
         let lines = &self.lines[first.1..];
-        let (Some(top), Some(bottom)) = (lines.first(), lines.last()) else {
+        let top = lines.iter().map(|line| line.top).min();
+        let bottom = lines.iter().map(|line| line.row).max();
+        let (Some(top), Some(bottom)) = (top, bottom) else {
             return;
         };
         let left = lines.iter().map(|line| line.cols.start).min();
@@ -162,7 +253,7 @@ impl Reading {
         self.pieces.push(Piece {
             letters: first.0..self.letters.len(),
             cols: left.unwrap_or(0)..right.unwrap_or(0),
-            rows: top.top..=bottom.row,
+            rows: top..=bottom,
         });
     }
 
@@ -224,6 +315,10 @@ impl Reading {
 
     /// The row and the first column of a letter.
     pub fn place(&self, letter: usize) -> (usize, usize) {
+        if let Some(mark) = self.marks(letter..letter + 1, 0..usize::MAX).next() {
+            let (rows, cols) = mark.cells();
+            return (rows.end - 1, cols.start);
+        }
         (self.line_of(letter).row, self.letters[letter].col as usize)
     }
 
@@ -269,6 +364,33 @@ impl Reading {
         })
     }
 
+    /// Exactly where some letters are, if this is a PDF: a part of each line that is in some rows.
+    pub fn marks(&self, letters: Range<usize>, rows: Range<usize>) -> impl Iterator<Item = Mark> {
+        let first = self
+            .lines
+            .partition_point(|line| line.letters.end <= letters.start);
+        let end = letters.end;
+        let lines = self.lines.iter().enumerate().skip(first);
+        let lines = lines.take_while(move |(_, line)| line.letters.start < end);
+        let paper = self.paper.iter();
+        paper.flat_map(move |paper| {
+            let (lines, rows) = (lines.clone(), rows.clone());
+            let lines =
+                lines.filter(move |(_, line)| line.top < rows.end && line.row >= rows.start);
+            let letters = letters.clone();
+            lines.filter_map(move |(index, line)| {
+                let from = letters.start.max(line.letters.start);
+                let to = letters.end.min(line.letters.end);
+                // Accents count as well in there.
+                let marks = |letter: usize| self.marks.partition_point(|(at, _)| *at < letter);
+                let before = marks(line.letters.start);
+                let place = |letter: usize| letter - line.letters.start + marks(letter) - before;
+                let id = *paper.lines.get(index)?;
+                paper.letters.mark(id, place(from)..place(to))
+            })
+        })
+    }
+
     /// Some letters as people want to have them somewhere else. What is only on several lines because there
     /// was no room is on one line.
     pub fn text(&self, letters: Range<usize>) -> String {
@@ -280,6 +402,9 @@ impl Reading {
             if index > letters.start {
                 match letter.before {
                     Between::Nothing => {}
+                    Between::Split => {
+                        text.pop();
+                    }
                     Between::Space => text.push(' '),
                     Between::Tab => text.push('\t'),
                     Between::Lines(count) => {
@@ -386,16 +511,15 @@ impl Reading {
 
     fn starts_word(&self, letter: usize) -> bool {
         let Letter { c, before, .. } = self.letters[letter];
-        let is_new = letter == 0
-            || before != Between::Nothing
-            || kind(self.letters[letter - 1].c) != kind(c);
+        let is_new =
+            letter == 0 || !before.is_in_word() || kind(self.letters[letter - 1].c) != kind(c);
         is_new && c != ' '
     }
 
     fn ends_word(&self, letter: usize) -> bool {
         let c = self.letters[letter].c;
         let next = self.letters.get(letter + 1);
-        c != ' ' && next.is_none_or(|it| it.before != Between::Nothing || kind(it.c) != kind(c))
+        c != ' ' && next.is_none_or(|it| !it.before.is_in_word() || kind(it.c) != kind(c))
     }
 
     /// Finds a letter of another drawing of the page. The text up to there has to be the same, but it can be

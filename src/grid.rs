@@ -718,6 +718,23 @@ impl Grid {
         }
     }
 
+    /// Makes some cells the place of a page on white paper, which is on the list of pictures. This is far faster than
+    /// to put a picture in each cell.
+    pub fn put_sheet(&mut self, cols: Range<usize>, rows: Range<usize>, print: Id) {
+        let sharp = Sharp {
+            print,
+            under: None,
+            wash: Wash::default(),
+        };
+        let blank = self.blank;
+        for row in &mut self.rows[rows] {
+            row.change(cols.clone(), blank, |look| {
+                (look.style.fg, look.style.bg) = ([255; 3], [255; 3]);
+                (look.behind, look.sharp) = (Behind::Sheet, Some(sharp));
+            });
+        }
+    }
+
     /// Whether a cell has text or an icon.
     fn is_text(&self, col: i64, row: i64) -> bool {
         let look = self.index(col, row);

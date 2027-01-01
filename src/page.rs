@@ -4,7 +4,7 @@ pub mod frames;
 mod workshop;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -61,6 +61,7 @@ use crate::net::{
 };
 use crate::overlays::{Lifts, Overlays};
 use crate::paint::{self, Field, Form, Ground, Painting, Playing};
+use crate::paper::Paper;
 use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
@@ -73,7 +74,7 @@ use crate::unfold::{FrameRows, Unfolded};
 use crate::uploads::Uploads;
 use crate::vector;
 use crate::wire::{
-    Extent, FileWish, Framing, FromPage, Kind, Opener, Reuse, ToPage, Upload, View, Window,
+    self, Extent, FileWish, Framing, FromPage, Kind, Opener, Reuse, ToPage, Upload, View, Window,
 };
 use frames::{FrameId, Frames, World, next_id};
 use workshop::{Answer, Workshop, aside, wait_for};
@@ -536,6 +537,8 @@ pub struct Page {
     pub drawings: usize,
     /// Set if this is a picture that the user has opened by itself.
     pub picture: Option<PictureFile>,
+    /// The same for a PDF.
+    pub paper: Option<Paper>,
     /// Whether this is what a server has answered to a form.
     pub is_answer: bool,
     /// Where the page goes by itself.
@@ -882,6 +885,15 @@ impl Sheet {
     }
 }
 
+/// Lays out and draws a page that only has text, and that needs nothing from anywhere.
+pub fn lay_out_text(html: String, rows: usize, ground: Ground) -> Painting {
+    let viewport = viewport_in(ground.cols, rows, false);
+    let mut doc = parse_still(&html.into(), viewport, None, None, "");
+    doc.resolve_at_time_origin();
+    let mut sheet = Sheet::new(doc, ground, Arc::default(), false);
+    sheet.open().painting
+}
+
 impl Page {
     #[cfg(test)]
     pub fn new(url: Url, html: String, cols: usize, rows: usize) -> Result<Self, String> {
@@ -947,6 +959,7 @@ impl Page {
             painting: opened.painting,
             drawings: 1,
             picture: None,
+            paper: None,
             is_answer: false,
             next: None,
             with_scripts: None,
@@ -995,6 +1008,7 @@ impl Page {
             painting: Painting::empty(cols),
             drawings: 1,
             picture: None,
+            paper: None,
             is_answer: false,
             next: None,
             with_scripts: None,
@@ -1033,6 +1047,16 @@ impl Page {
             origin: self.url.origin().ascii_serialization(),
             ties: self.ties,
         }
+    }
+
+    /// Whether this is a PDF that the user sees as it is printed, and not only its text.
+    pub fn is_printed(&self) -> bool {
+        self.paper.is_some() && !self.painting.prints.is_empty()
+    }
+
+    /// Whether some letters of a PDF are still on their way.
+    pub fn awaits_letters(&self) -> bool {
+        self.is_printed() && self.paper.as_ref().is_some_and(|paper| !paper.is_read())
     }
 
     pub fn is_live(&self) -> bool {
@@ -1122,12 +1146,18 @@ impl Page {
             return top;
         }
         let has_started = top == 0 && self.painting.main_scroll() == 0;
+        let on_paper =
+            (self.paper.as_mut()).map(|paper| paper.follow(&self.painting, &view.painting, top));
         let row = view.scroll.unwrap_or_else(|| match top {
             _ if is_start => top,
+            _ if let Some(row) = on_paper => row,
             0 if has_started || !has_other_rows => 0,
             _ => (self.painting).follow(top, &mut view.painting, has_other_rows),
         });
         self.title = view.title;
+        if let Some(paper) = self.paper.as_ref().filter(|_| self.title.is_empty()) {
+            self.title.clone_from(&paper.name);
+        }
         self.extent = view.extent;
         self.asked_at.get_or_insert_with(Instant::now);
         (self.has_view, self.is_settled) = (true, false);
@@ -1801,6 +1831,8 @@ pub struct Loader {
     session: Arc<Memory>,
     /// Where the user does not want dark colors.
     pub light_sites: Arc<Mutex<Sites>>,
+    /// The PDFs that the user wants to see here although their servers want them to be saved.
+    shown_files: Arc<Mutex<HashSet<Url>>>,
 }
 
 /// Which pages may run scripts.
@@ -1844,6 +1876,8 @@ pub struct Manner {
     pub has_large_titles: bool,
     /// Whether some areas of the page scroll by themselves.
     pub has_panes: bool,
+    /// How wide and high a cell is, in pixels, if the terminal can draw pictures itself.
+    pub cell: Option<(u16, u16)>,
 }
 
 impl Manner {
@@ -1900,6 +1934,24 @@ pub enum Visit {
 enum Loaded {
     Html(Box<Html>),
     File(Box<Offer>),
+    Paper(Box<PaperFile>),
+}
+
+/// A PDF as the server has sent it.
+struct PaperFile {
+    about: Response,
+    bytes: Vec<u8>,
+    /// How to ask for it again.
+    origin: Option<Origin>,
+}
+
+impl PaperFile {
+    /// Lets the user save it.
+    fn into_offer(self) -> Offer {
+        let mut response = self.about;
+        response.body = self.bytes.into();
+        Offer::new(response, self.origin)
+    }
 }
 
 /// The same as the server has sent it.
@@ -1909,6 +1961,8 @@ enum Sent {
     /// The same, and a copy in another format if Ocelot needs that.
     Picture(Box<Response>, Vec<u8>, Option<Vec<u8>>),
     File(Box<Offer>),
+    /// A PDF that has only begun to arrive, and how to ask for it again.
+    Paper(Box<Response>, Option<Origin>),
 }
 
 /// A page as the server has sent it.
@@ -2012,6 +2066,7 @@ impl Loader {
             gate,
             session: Arc::default(),
             light_sites: Arc::new(Mutex::new(Sites::open(None))),
+            shown_files: Arc::default(),
         }
     }
 
@@ -2080,6 +2135,15 @@ impl Loader {
             return Ok(Sent::Text(Box::new(response), bytes));
         }
         let can_ask_again = request.method == Method::GET;
+        let is_wanted = lock(&self.shown_files).contains(&request.url);
+        if is_paper(&response, &start, is_wanted) {
+            if is_wanted {
+                // This is the address that it gets in the history.
+                lock(&self.shown_files).insert(response.url.clone());
+            }
+            let origin = can_ask_again.then(|| self.origin(request, false));
+            return Ok(Sent::Paper(Box::new(response), origin));
+        }
         let was_unpacked = downloads::was_unpacked(&response, &start);
         if !was_unpacked && is_picture(&response, &start) {
             let bytes = std::mem::take(&mut response.body).all();
@@ -2139,8 +2203,113 @@ impl Loader {
         let url = request.url.clone();
         match self.visit(request, manner, None).await? {
             Visit::Page(page) => Ok(*page),
+            Visit::File(offer) if !offer.note.is_empty() => {
+                Err(format!("Could not show {}: {}", readable(&url), offer.note))
+            }
             Visit::File(_) => Err(not_a_page(&url)),
         }
+    }
+
+    /// Shows the PDF with an address from now on, even if its server wants the user to save it.
+    pub fn show_file(&self, url: &Url) {
+        lock(&self.shown_files).insert(url.clone());
+    }
+
+    /// Reads the rest of a PDF. That can take as long as it needs, if something keeps arriving.
+    async fn load_paper(
+        &self,
+        mut response: Response,
+        origin: Option<Origin>,
+    ) -> Result<Loaded, String> {
+        let mut body = std::mem::take(&mut response.body);
+        let mut bytes = Vec::new();
+        loop {
+            let part = in_time(&response.url, PICTURE_TIMEOUT, body.next()).await?;
+            let Some(part) = part else { break };
+            if net::add_part(&mut bytes, &part).is_err() {
+                // The server has not said that it is so large. Ocelot can still save it.
+                let Some(Origin { request, .. }) = origin else {
+                    return Err(not_a_page(&response.url));
+                };
+                let response = self.gate.client.open(request.clone(), false).await?;
+                let origin = self.origin(request, false);
+                let offer = Offer::new(response, Some(origin));
+                return Ok(Loaded::File(Box::new(offer)));
+            }
+        }
+        Ok(Loaded::Paper(Box::new(PaperFile {
+            about: response,
+            bytes,
+            origin,
+        })))
+    }
+
+    /// Shows a PDF, or offers to save it if that does not work.
+    async fn open_paper(&self, file: PaperFile, mut manner: Manner) -> Result<Visit, String> {
+        let PaperFile {
+            about,
+            bytes,
+            origin,
+        } = file;
+        let url = about.url.clone();
+        if lock(&self.light_sites).contains(&url) {
+            (manner.is_dark, manner.darkens) = (false, false);
+        }
+        let asker = Asker::new(url.clone(), about.is_local, manner.reuse);
+        let source = live::Source {
+            markup: String::new().into(),
+            hiding: String::new(),
+            has_pictures: manner.has_pictures,
+            is_dark: false,
+            density: manner.density,
+            has_large_titles: false,
+            asker: asker.clone(),
+            session: Arc::default(),
+            ground: Ground::white(manner.cols, false),
+            rows: manner.rows,
+            framing: None,
+            opener: None,
+            referrer: String::new(),
+            paper: Some(wire::Paper {
+                file: bytes.clone(),
+                cell: manner.cell,
+            }),
+        };
+        // It has nothing to do with what the pages of its site have stored.
+        let mut live = Live::start(Arc::new(self.scripts.stranger()), source)?;
+        let mut early = Vec::new();
+        let view = loop {
+            match poll_fn(|cx| live.poll_message(cx)).await {
+                Some(FromPage::View(view)) => break Ok(view),
+                Some(FromPage::Unfit(reason)) => break Err(reason),
+                Some(message) => early.push(message),
+                None => break Err("it is broken, or too hard to draw".into()),
+            }
+        };
+        let bytes = Bytes::from(bytes);
+        let view = match view {
+            Ok(view) => view,
+            Err(reason) if url.scheme() == "file" => {
+                return Err(format!("Could not show {}: {reason}", readable(&url)));
+            }
+            Err(reason) => {
+                let bytes = bytes.to_vec();
+                let file = PaperFile {
+                    about,
+                    bytes,
+                    origin,
+                };
+                let mut offer = file.into_offer();
+                offer.note = reason;
+                return Ok(Visit::File(Box::new(offer)));
+            }
+        };
+        live.keep(early);
+        let mut page = Page::live(url, live, manner.cols);
+        page.paper = Some(Paper::new(downloads::file_name(&about), bytes));
+        page.settle_in(World::new(self.clone(), asker, manner, None));
+        page.show(*view, 0);
+        Ok(Visit::Page(Box::new(page)))
     }
 
     /// Loads a page, or finds a file that the user can save.
@@ -2161,6 +2330,7 @@ impl Loader {
             let html = match self.load_html(request, &manner).await? {
                 Loaded::Html(html) => *html,
                 Loaded::File(offer) => return Ok(Visit::File(offer)),
+                Loaded::Paper(file) => return self.open_paper(*file, manner).await,
             };
             if !html.asker.is_local {
                 self.gate.blocker.keep_up();
@@ -2217,6 +2387,7 @@ impl Loader {
                 let html = picture_page(*response, bytes, png, reuse);
                 return Ok(Loaded::Html(Box::new(html)));
             }
+            Sent::Paper(response, origin) => return self.load_paper(*response, origin).await,
             Sent::File(_) if url.scheme() == "file" => return Err(not_a_page(&url)),
             Sent::File(offer) => return Ok(Loaded::File(offer)),
         };
@@ -2308,6 +2479,7 @@ impl Loader {
             framing,
             opener,
             referrer: referrer.unwrap_or_default(),
+            paper: None,
         };
         let mut live = Live::start(self.scripts.clone(), source)?;
         let (url, charset) = (html.asker.page.clone(), html.markup.charset);
@@ -2598,6 +2770,22 @@ fn is_readable(response: &Response, start: &[u8]) -> bool {
     !is_empty_file && !start.iter().any(is_binary)
 }
 
+/// Whether an answer is a PDF that Ocelot can show. Most servers say so, but some do not know it. `shows_all` is for
+/// those that the server wants to be saved.
+fn is_paper(response: &Response, start: &[u8], shows_all: bool) -> bool {
+    /// What comes before it does not matter to the programs that read these files.
+    const REACH: usize = 1024;
+    const START: &[u8] = b"%PDF-";
+    let start = &start[..start.len().min(REACH)];
+    let is_known = match response.kind.as_str() {
+        "application/pdf" | "application/x-pdf" => start.windows(START.len()).any(|it| it == START),
+        _ => start.starts_with(START),
+    };
+    is_known
+        && (shows_all || !downloads::is_attachment(&response.disposition))
+        && response.body.size <= Some(MAX_BODY as u64)
+}
+
 /// Whether an answer is a picture, although Ocelot may not know how to draw it.
 fn is_picture(response: &Response, start: &[u8]) -> bool {
     use image::ImageFormat::{Gif, Jpeg, Png, WebP};
@@ -2745,7 +2933,7 @@ fn read_answer(url: &Url, response: Response, bytes: &[u8], reuse: Reuse) -> Res
     })
 }
 
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 

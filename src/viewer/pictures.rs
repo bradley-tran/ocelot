@@ -5,6 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::*;
 use crate::film::{Made, Reel};
 use crate::gallery::{Hung, Mover};
+use crate::paper::Mark;
 use crate::prints::{TILE, Tile};
 
 impl Viewer {
@@ -29,6 +30,11 @@ impl Viewer {
             return Hung::new(cell);
         };
         let mut hung = Hung::new(cell);
+        if page.borrow().is_printed() && (self.tab.find.is_some() || self.selection.is_some()) {
+            for color in self.palette.shades {
+                hung.add_marker(color, self.gallery.marker(color));
+            }
+        }
         self.gallery.start_round();
         let (mut wanted, mut wanted_films) = (Vec::new(), Vec::new());
         let mut page = page.borrow_mut();
@@ -97,6 +103,53 @@ impl Viewer {
             page.film(frame, reel);
         }
         hung
+    }
+
+    /// Colors what the user has searched for and selected in a PDF, letter by letter.
+    pub(super) fn write_markers(&self, out: &mut String, hung: &Hung) {
+        let Some(page) = self.page() else { return };
+        if !page.borrow().is_printed() {
+            return;
+        }
+        let rows = self.top()..self.top() + self.rows;
+        let covered = self.covered();
+        let mut count = 0;
+        let mut write = |mark: Mark, color| {
+            let (own, cols) = mark.cells();
+            if own.start >= rows.end || own.end <= rows.start {
+                return;
+            }
+            let is_covered = covered.iter().any(|(row, its)| {
+                own.contains(&(rows.start + row)) && its.start < cols.end && cols.start < its.end
+            });
+            if is_covered {
+                return;
+            }
+            let within = |(start, end): (f32, f32), first: usize, count: usize| {
+                let place = |at: f32| (at - first as f32).clamp(0.0, count as f32);
+                (place(start), place(end))
+            };
+            let mark = Mark {
+                rows: within(mark.rows, rows.start, self.rows),
+                cols: within(mark.cols, 0, self.cols),
+            };
+            hung.write_marker(out, mark, color, &mut count);
+        };
+        let [found, current, selected] = self.palette.shades;
+        if let Some(find) = &self.tab.find {
+            for (index, its) in find.found.iter().enumerate() {
+                let is_current = find.current == Some(index);
+                let color = if is_current { current } else { found };
+                its.marks.iter().for_each(|mark| write(*mark, color));
+            }
+        }
+        if let Some(selection) = self.selected() {
+            let (cursor, marks) = selection.marks(rows.clone());
+            marks.for_each(|mark| write(mark, selected));
+            if let Some(cursor) = cursor.filter(|_| matches!(self.mode, Mode::Select)) {
+                write(cursor, current);
+            }
+        }
     }
 
     /// Gives the terminal all frames of a picture that a page has worked out.

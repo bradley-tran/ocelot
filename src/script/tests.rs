@@ -152,6 +152,7 @@ impl Running {
             readers: HashMap::new(),
         };
         running.tell(ToPage::Start(Box::new(Start {
+            paper: None,
             url: url.into(),
             markup: html.to_owned().into(),
             hiding: ".an-ad{display:none!important}".into(),

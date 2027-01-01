@@ -5,7 +5,7 @@ A terminal-based web browser with images, CSS and Javascript support.
 ## Status
 
 Early development. Pages are laid out with their own CSS and shown with their images. Links and forms
-work, including searches, logins and uploads, and files that are not pages can be saved. JavaScript runs
+work, including searches, logins and uploads. PDFs look as printed, and other files can be saved. JavaScript runs
 on the sites where you turn it on, which so far only works on Linux.
 
 ## Usage
@@ -31,15 +31,15 @@ many times slower.
 | `<` `>` | Scroll what has its original width sideways | `left`, `right` |
 | `/` | Search for text on the page | `find` |
 | `n` `N` | Go to the next or previous place that has the text | `find next`, `find previous` |
-| `a` | Show [only the article](#reading-view) of the page, or the whole page again | `article` |
+| `a` | Show [only the article](#reading-view) of the page or [the text of a PDF](#pdfs), or all of it again | `article` |
 | `f` | Label the links, fields and buttons on screen, then type a label to pick one | `pick` |
 | `Tab` | Type in the next text field, or with `Shift` in the one before | `next field`, `previous field` |
-| `i` | Label the images on screen, then type a label to open one in another program | `image` |
+| `i` | Label the images on screen, then type a label to open one in another program. Opens a [PDF](#pdfs) at once | `image` |
 | `v` | Play the [video or sound](#videos-and-sounds) on screen, or stop the pictures that move. If there are several, type a label | `play` |
 | `c` | Copy the address of the page | `copy address` |
 | `C` | Label the links and videos, then type a label to copy the address of one | `copy link` |
 | `V` | [Select text](#selecting-text) to copy it | `select` |
-| `y` | Save the picture that you have opened by itself | `save picture` |
+| `y` | Save the picture or [PDF](#pdfs) that you have opened by itself | `save picture` |
 | `S` | Open the file that you have saved last in another program | `open file` |
 | `H` `L` | Go back or forward | `back`, `forward` |
 | `F` | Label the links, then type a label to open one in a new tab behind the page | `pick in tab` |
@@ -446,13 +446,43 @@ Raised and lowered text elsewhere on a page gets the same marks where it would s
 them: `3 × 10^2`, `km^2`, `1010_2`. Text such as `17th`, `H2O` and `[1]` stays as it is. Numbers of footnotes
 without brackets look like powers: `in 2019^3`.
 
+### PDFs
+
+A link to a PDF opens it in Ocelot, and so does `ocelot paper.pdf`. In Kitty, each page looks as printed and is as wide
+as the screen. Pages that are wider than high, such as slides, are as high as the screen instead. The status bar says
+`page 3 of 15`, and an address that ends with `#page=3` goes there.
+
+| Key | Action |
+|---|---|
+| `a` | Show only the text, or the pages again |
+| `/` | Search. This also finds words that are split at the end of a line |
+| `V` | [Select text](#selecting-text) to copy it, letter by letter. Dragging the mouse does the same |
+| `f` `F` `C` | Pick a link to a site or to another page of the file |
+| `y` | Save it |
+| `i` | Open it in another program |
+| `w` | Show it in light or in dark colors |
+
+In a dark terminal the paper is dark and the letters are light. Photos stay as they are.
+
+A PDF only says which letter goes where on the paper. What belongs together is a guess: Ocelot makes paragraphs for the
+width of your window out of the lines, one column after the other. So the text that `a` shows can be wrong in tables and
+formulas. `ocelot --dump paper.pdf` prints the same text, and terminals that cannot show sharp pictures have nothing
+else. Scans consist of pictures without any text, and Ocelot says so.
+
+If a server wants a PDF to be saved, Ocelot asks for that. `v` shows it here instead. Files with a password and those
+over 64 MB can only be saved. If a file is broken or takes too long, only its page stops working. Tables of contents,
+notes, forms that you can fill in and zooming are missing.
+
+The library [hayro](https://github.com/LaurenzV/hayro) draws the pages, in a process that can neither read files nor
+use the network, just like the [scripts](#scripts) of a page.
+
 ### Pictures and other files
 
 A link to a picture shows it as large as the screen allows. The status bar says how large it really is.
 Press `y` to save it, or `i` to open it in another program. Pictures that are very high and narrow, such
 as comics, use the width of the screen, and you can scroll down.
 
-When a link leads to something that Ocelot does not show, such as a PDF or an archive, it asks in the
+When a link leads to something that Ocelot does not show, such as an archive, it asks in the
 status bar whether to save it. `y` or `Enter` says yes, `n` or `Esc` says no. The page you are on stays,
 and you can go on reading while the status bar shows how much has arrived.
 

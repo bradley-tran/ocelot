@@ -17,7 +17,7 @@ use url::Url;
 use crate::address::percent_decode;
 use crate::cell_font::{char_width, is_mark};
 use crate::files::KINDS;
-use crate::net::{Body, Response, lock};
+use crate::net::{Body, MAX_BODY, Response, lock};
 use crate::policy::Gate;
 use crate::saved::SavedFile;
 use crate::visited::now;
@@ -46,6 +46,8 @@ pub struct Offer {
     origin: Option<Origin>,
     /// The start of it, if that is here from an earlier time.
     pub start: Option<Unfinished>,
+    /// Why Ocelot cannot show it, if it is a kind of file that it knows.
+    pub note: String,
 }
 
 /// How to ask for a file again.
@@ -65,6 +67,7 @@ impl Offer {
             since: Instant::now(),
             origin,
             start: None,
+            note: String::new(),
         }
     }
 
@@ -84,6 +87,7 @@ impl Offer {
             since: Instant::now(),
             origin: None,
             start: None,
+            note: String::new(),
         }
     }
 
@@ -95,6 +99,15 @@ impl Offer {
     /// The request that it is the answer to, if that can be sent again.
     pub fn request(&self) -> Option<&Request> {
         Some(&self.origin.as_ref()?.request)
+    }
+
+    /// How to ask for it if it is a PDF that Ocelot may be able to show.
+    pub fn paper(&self) -> Option<&Request> {
+        let is_paper = self.about.kind == "application/pdf"
+            || self.name.to_ascii_lowercase().ends_with(".pdf");
+        let has_room = self.size().is_none_or(|size| size <= MAX_BODY as u64);
+        let can_show = is_paper && has_room && self.note.is_empty();
+        self.request().filter(|_| can_show)
     }
 
     /// Looks for the start of this file among those that are not complete.

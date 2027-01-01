@@ -4,6 +4,7 @@ use std::rc::Weak;
 
 use super::mouse::SHAKING;
 use super::*;
+use crate::paper::{Letters, Mark};
 use crate::screen::Clip;
 use crate::select::{Reading, Step};
 
@@ -34,6 +35,17 @@ impl Selection {
     fn go_to(&mut self, letter: usize) {
         self.cursor = letter;
         self.col = self.reading.place(letter).1;
+    }
+
+    /// Where the cursor and what is selected are in a PDF, as far as that is in some rows.
+    pub fn marks(&self, rows: Range<usize>) -> (Option<Mark>, impl Iterator<Item = Mark>) {
+        let cursor = self
+            .reading
+            .marks(self.cursor..self.cursor + 1, rows.clone())
+            .next();
+        let letters = self.letters().into_iter();
+        let marks = letters.flat_map(move |letters| self.reading.marks(letters, rows.clone()));
+        (cursor, marks)
     }
 
     /// The row and the columns of what is selected, for each line.
@@ -79,7 +91,7 @@ impl Viewer {
         let page = self.page()?;
         let (drawing, reading) = {
             let page = page.borrow();
-            (page.drawings, Reading::new(page.painting.whole()))
+            (page.drawings, self.reading_of(&page))
         };
         (!reading.is_empty()).then(|| Selection {
             page: Rc::downgrade(&page),
@@ -89,6 +101,19 @@ impl Viewer {
             start: None,
             col: 0,
         })
+    }
+
+    fn reading_of(&self, page: &Page) -> Reading {
+        match self.letters(page) {
+            Some(letters) => Reading::of(letters),
+            None => Reading::new(page.painting.whole()),
+        }
+    }
+
+    /// The letters of a PDF, if the user sees it as it is printed.
+    pub(super) fn letters(&self, page: &Page) -> Option<Letters> {
+        let paper = page.paper.as_ref()?;
+        paper.letters(&page.painting, self.gallery.cell()?)
     }
 
     /// What the user has selected on the page that they see.
@@ -111,13 +136,14 @@ impl Viewer {
         let Some(page) = self.page() else { return };
         let drawing = page.borrow().drawings;
         let (top, rows) = (self.top(), self.rows);
-        let Some(selection) = self.selection.as_mut().filter(|it| it.drawing != drawing) else {
+        if (self.selection.as_ref()).is_none_or(|it| it.drawing == drawing) {
+            return;
+        }
+        let reading = self.reading_of(&page.borrow());
+        let Some(selection) = &mut self.selection else {
             return;
         };
-        let old = std::mem::replace(
-            &mut selection.reading,
-            Reading::new(page.borrow().painting.whole()),
-        );
+        let old = std::mem::replace(&mut selection.reading, reading);
         selection.drawing = drawing;
         let find = |letter| selection.reading.find_again(&old, letter);
         let start = selection.start.map(find);
@@ -248,6 +274,10 @@ impl Viewer {
             .filter(|_| matches!(self.mode, Mode::Select))?;
         let (row, col) = selection.reading.place(selection.cursor);
         let page = self.page()?;
+        if page.borrow().is_printed() {
+            // A marker shows it, because several letters can be in a cell.
+            return None;
+        }
         let (row, _) = page.borrow().painting.seen(row, col..col + 1)?;
         let row = row.checked_sub(self.top()).filter(|row| *row < self.rows)?;
         Some((row, col))

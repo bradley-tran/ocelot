@@ -180,6 +180,8 @@ struct Office {
     requests: Mutex<HashMap<u32, Running>>,
     sockets: Arc<Sockets>,
     runtime: Handle,
+    /// Whether this is a PDF, which has nothing to ask for.
+    is_paper: bool,
 }
 
 /// A request that has no answer yet, or not all of it.
@@ -211,6 +213,8 @@ pub struct Source {
     pub opener: Option<Opener>,
     /// The address that the page knows the user to have come from.
     pub referrer: String,
+    /// Set if this is a PDF. It can do nothing but draw itself then.
+    pub paper: Option<wire::Paper>,
 }
 
 impl Live {
@@ -230,7 +234,9 @@ impl Live {
             framing,
             opener,
             referrer,
+            paper,
         } = source;
+        let is_paper = paper.is_some();
         let known = opener.iter().map(|it| (Window::Opener, it.glimpse.clone()));
         let glimpses = known.collect();
         let cols = ground.cols;
@@ -266,6 +272,7 @@ impl Live {
             has_panes: ground.has_panes,
             framing,
             opener,
+            paper,
         };
         let start = |local, session| ToPage::Start(Box::new(start(local, session)));
         let peer = scripts.peers.join(&page, session, mail.clone(), start);
@@ -279,6 +286,7 @@ impl Live {
             berth,
             requests: Mutex::default(),
             runtime: Handle::current(),
+            is_paper,
         });
         // Both threads end when the connection closes.
         let mut writing = ours.try_clone().map_err(explain)?;
@@ -536,7 +544,10 @@ impl Office {
         // One can wait for another one, so each has a thread here. It ends when nobody can ask it any
         // more.
         let mut readers = HashMap::new();
-        while let Ok(message) = wire::read(&mut from) {
+        while let Ok(message) = wire::read::<FromPage>(&mut from) {
+            if self.is_paper && !message.is_from_paper() {
+                return;
+            }
             let asker = lock(&self.asker).clone();
             let jar = asker.jar(&self.scripts.gate.client);
             let page = asker.page.clone();

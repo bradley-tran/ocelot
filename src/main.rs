@@ -43,6 +43,8 @@ mod page;
 mod paint;
 mod palette;
 mod panes;
+mod paper;
+mod pdf;
 mod peers;
 mod picker;
 mod picture;
@@ -160,7 +162,8 @@ In the list of files that a page can get from you:
 
 Options for --dump:
   --article    Print only the article of the page, at most 80 columns wide. Without colors, that
-               is only its text, because nobody could tell what is on the pictures
+               is only its text, because nobody could tell what is on the pictures. Of a PDF,
+               only the text is printed in any case
   --cols <N>   Page width in columns (default: the terminal's width, or 120)
   --color      Print colors even if the output is not a terminal
   --js         Run the page's scripts
@@ -302,6 +305,7 @@ fn printed(args: &Args) -> Manner {
         has_backdrops: args.color,
         is_dark: false,
         density: None,
+        cell: None,
         has_large_titles: false,
         has_panes: false,
         darkens: false,
@@ -355,7 +359,7 @@ fn dump(runtime: &Runtime, args: Args) -> Result<(), String> {
     for problem in [&page.problem, &loader.problem()].into_iter().flatten() {
         eprintln!("ocelot: {problem}");
     }
-    if args.article && !page.shows_article() {
+    if args.article && !page.shows_article() && page.paper.is_none() {
         eprintln!("ocelot: found no article, so this is the whole page");
     }
     let grid = &page.painting.grid;

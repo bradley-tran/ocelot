@@ -138,6 +138,7 @@ struct Opened {
 impl Unfolded {
     /// Opens the areas of a page that has been laid out, and lays it out again. The boxes that open where the
     /// user is get their final places afterwards, see `overlays.rs`.
+    #[cfg(test)]
     pub fn new(doc: &mut BaseDocument, frames: &FrameRows, lifts: Lifts) -> Self {
         Self::with_panes(doc, frames, lifts, &Originals::new(), false)
     }

@@ -341,32 +341,52 @@ impl<'a> Picture<'a> {
     /// How much of what one can see of a part of it would disappear on a dark ground, from 0 to 1. Nothing of it does
     /// if one cannot see through it anywhere.
     pub fn darkness(&self, part: Rect, filter: &Filter) -> f32 {
+        if !self.has_clear_spots(part) {
+            return 0.0;
+        }
         let size = Size::new(part.width() / PARTS as f64, part.height() / PARTS as f64);
         let places = (0..PARTS).flat_map(|row| (0..PARTS).map(move |col| (col, row)));
-        let (mut dark, mut all) = (0.0, 0.0);
-        // Most icons have a single color.
-        let mut last: Option<([u8; 3], bool)> = None;
-        for (col, row) in places {
+        let colors = places.map(|(col, row)| {
             let away = Vec2::new(col as f64 * size.width, row as f64 * size.height);
             let color = self.average(Rect::from_origin_size(part.origin() + away, size));
-            let [[r, g, b, alpha]] = filter.blocks([color]);
-            if alpha > LEAST_ALPHA {
-                all += alpha;
-                let color = [r, g, b].map(|part| (part / alpha).round() as u8);
-                let fades = match last {
-                    Some((same, fades)) if same == color => fades,
-                    _ => fades_in_the_dark(color),
-                };
-                last = Some((color, fades));
-                dark += if fades { alpha } else { 0.0 };
-            }
-        }
+            let [color] = filter.blocks([color]);
+            color
+        });
+        let colors: Vec<_> = colors.filter(|color| color[3] > LEAST_ALPHA).collect();
+        let all: f32 = colors.iter().map(|color| color[3]).sum();
+        // Most photos end here, before the part that takes longer.
         let is_opaque = all > (PARTS * PARTS) as f32 * (1.0 - LEAST_ALPHA);
         if is_opaque || all == 0.0 {
-            0.0
-        } else {
-            dark / all
+            return 0.0;
         }
+        let mut dark = 0.0;
+        // Most icons have a single color.
+        let mut last: Option<([u8; 3], bool)> = None;
+        for [r, g, b, alpha] in colors {
+            let color = [r, g, b].map(|part| (part / alpha).round() as u8);
+            let fades = match last {
+                Some((same, fades)) if same == color => fades,
+                _ => fades_in_the_dark(color),
+            };
+            last = Some((color, fades));
+            dark += if fades { alpha } else { 0.0 };
+        }
+        dark / all
+    }
+
+    /// Whether a quick look at a part of it finds anything that one can see through.
+    fn has_clear_spots(&self, part: Rect) -> bool {
+        const LOOKS: usize = 9;
+        let step = Vec2::new(part.width(), part.height()) / (LOOKS - 1) as f64;
+        let mut places = (0..LOOKS).flat_map(|row| (0..LOOKS).map(move |col| (col, row)));
+        places.any(|(col, row)| {
+            let place = part.origin() + Vec2::new(col as f64 * step.x, row as f64 * step.y);
+            let at = |place: f64, size: usize| (place.max(0.0) as usize).min(size.max(1) - 1);
+            let start = at(place.y, self.height) * self.width + at(place.x, self.width);
+            self.rgba
+                .get(start * 4 + 3)
+                .is_none_or(|alpha| *alpha < 255)
+        })
     }
 
     /// The colors in an area, with red, green and blue already multiplied by alpha.

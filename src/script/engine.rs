@@ -27,6 +27,7 @@ use super::crypto::{self, Calculator};
 use super::document::Text;
 use super::news::answer_values;
 use super::packing::Packing;
+use super::parts::{Part, Readers};
 use super::programs::{self, Programs};
 use super::sorting::Sortings;
 use super::stream::Stream;
@@ -57,7 +58,8 @@ pub struct Outbox {
 }
 
 enum Waiting {
-    Resource(Box<dyn NetHandler>, String),
+    /// Something for the layout.
+    Resource(Box<dyn NetHandler>, String, Kind),
     Module(String),
     /// A script, which has asked for this address.
     Script(String),
@@ -66,7 +68,7 @@ enum Waiting {
 impl Waiting {
     fn url(&self) -> &str {
         match self {
-            Self::Resource(_, url) | Self::Module(url) | Self::Script(url) => url,
+            Self::Resource(_, url, _) | Self::Module(url) | Self::Script(url) => url,
         }
     }
 }
@@ -76,8 +78,10 @@ pub enum Delivered {
     /// A script asked for it.
     Script(std::result::Result<Answer, String>),
     Module,
-    /// The layout asked for this address. Says whether it is of any use.
-    Part(String, bool),
+    /// The layout asked for it. It hears of this once it has been read.
+    Later,
+    /// The layout asked for this address, and gets nothing.
+    Nothing(String),
     Nobody,
 }
 
@@ -152,7 +156,8 @@ impl NetProvider for Resources {
             return;
         }
         lock(&self.0.parts).insert(url.clone(), None);
-        self.0.fetch(Waiting::Resource(handler, url), fetch);
+        let kind = fetch.kind;
+        self.0.fetch(Waiting::Resource(handler, url, kind), fetch);
     }
 }
 
@@ -251,6 +256,7 @@ pub struct Shared {
     pub programs: Programs,
     pub sortings: Sortings,
     pub calculator: Calculator,
+    pub readers: Readers,
     pub start: Instant,
 }
 
@@ -309,6 +315,7 @@ impl Shared {
             programs: Programs::default(),
             sortings: Sortings::default(),
             calculator: Calculator::default(),
+            readers: Readers::default(),
             start: Instant::now(),
         }
     }
@@ -372,6 +379,13 @@ impl Shared {
         !lock(&self.outbox.waiting).is_empty()
             || self.arriving.borrow().values().any(is_coming)
             || self.calculator.is_busy()
+            || self.readers.open() > 0
+    }
+
+    /// Whether there are stylesheets on their way.
+    pub fn waits_for_styles(&self) -> bool {
+        let is_style = |it: &Waiting| matches!(it, Waiting::Resource(_, _, Kind::Style));
+        self.readers.has_styles() || lock(&self.outbox.waiting).values().any(is_style)
     }
 
     /// The addresses that the answers have to come from, and what else scripts wait for.
@@ -384,6 +398,13 @@ impl Shared {
         waits.extend(parts.map(|_| "the rest of an answer".to_owned()));
         if self.calculator.is_busy() {
             waits.push("a calculation".into());
+        }
+        match self.readers.open() {
+            0 => {}
+            1 => waits.push("a stylesheet or picture that is being read".into()),
+            count => waits.push(format!(
+                "{count} stylesheets or pictures that are being read"
+            )),
         }
         waits
     }
@@ -468,21 +489,27 @@ impl Shared {
                 }
                 Delivered::Script(result)
             }
-            Waiting::Resource(handler, url) => {
-                let result = result.and_then(refuse_problems);
-                let is_good = result.is_ok();
-                lock(&self.outbox.parts).insert(url.clone(), Some(is_good));
-                match result {
-                    Ok(answer) => {
-                        if answer.url != url {
-                            lock(&self.outbox.sources).insert(url.clone(), answer.url.clone());
-                        }
-                        handler.bytes(answer.url.clone(), usable_part(answer, self.charset));
+            Waiting::Resource(handler, url, kind) => match result.and_then(refuse_problems) {
+                Ok(answer) => {
+                    if answer.url != url {
+                        lock(&self.outbox.sources).insert(url.clone(), answer.url.clone());
                     }
-                    Err(error) => handler.error(url.clone(), error),
+                    let part = Part {
+                        handler,
+                        url,
+                        place: answer.url.clone(),
+                        body: usable_part(answer, self.charset),
+                        kind,
+                    };
+                    self.readers.read(&self.outbox.crew, part);
+                    Delivered::Later
                 }
-                Delivered::Part(url, is_good)
-            }
+                Err(error) => {
+                    lock(&self.outbox.parts).insert(url.clone(), Some(false));
+                    handler.error(url.clone(), error);
+                    Delivered::Nothing(url)
+                }
+            },
             Waiting::Module(name) => {
                 let source = result.and_then(refuse_problems).map(|answer| {
                     if answer.url != name {
@@ -1058,6 +1085,7 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
             it.outbox.send(&FromPage::HangUp { id, goodbye });
         };
         load_module = |it, url: Text| it.load_module(&url.0);
+        waits_for_styles = |it| it.waits_for_styles();
         is_ready = |it, url: Text| it.is_ready(&url.0);
         // Loads what a module inside the page imports.
         load_imports = |it, code: Text| {

@@ -11,6 +11,7 @@ mod excerpt;
 mod languages;
 mod news;
 mod packing;
+mod parts;
 mod programs;
 mod scroll;
 mod shapes;
@@ -63,6 +64,8 @@ const VIEW_PAUSE: Duration = Duration::from_millis(50);
 const FRAME_PAUSE: Duration = Duration::from_millis(60);
 /// The first drawing waits this long for scripts, because most of them change a lot at the start.
 const START_PATIENCE: Duration = Duration::from_secs(2);
+/// The next drawing after an early one waits this long for them at most.
+const NEXT_PATIENCE: Duration = Duration::from_millis(700);
 /// Pages with fewer words than this are only worth a look once their scripts have run.
 const ENOUGH_WORDS: usize = 30;
 /// A page that has done nothing for this long is done.
@@ -226,8 +229,16 @@ fn one<T: for<'js> IntoJs<'js>>(
 
 impl Running {
     fn run(mut self) -> Result<(), String> {
+        if !self.is_framed {
+            self.shared.readers.hold_pictures();
+        }
         self.call("start");
         while !self.shared.outbox.is_over() {
+            // The text comes first.
+            if self.has_view || self.has_early_view.is_some() || self.is_ready() {
+                let crew = &self.shared.outbox.crew;
+                self.shared.readers.let_pictures_go(crew);
+            }
             let patience = self.patience();
             match self.shared.inbox.next(patience) {
                 Ok(news) => {
@@ -524,7 +535,7 @@ impl Running {
             self.call("run_timer");
         }
         // What the early drawing has started is over before any script can listen.
-        let motions = match self.waits_for_scripts() {
+        let motions = match self.is_early() {
             true => Vec::new(),
             false => self.stage.page.borrow_mut().take_motions(),
         };
@@ -596,10 +607,14 @@ impl Running {
         is_worth_it
     }
 
-    /// Whether the user can read something for now, and the next drawing waits for the scripts as the first one would.
-    /// They change a lot at the start.
-    fn waits_for_scripts(&self) -> bool {
+    /// Whether the user can read something although the scripts from the start have not run.
+    fn is_early(&self) -> bool {
         self.has_early_view == Some(true) && !self.is_ready()
+    }
+
+    /// Whether the next drawing waits for these scripts, because they change a lot.
+    fn waits_for_scripts(&self) -> bool {
+        self.is_early() && self.last_view.elapsed() < NEXT_PATIENCE
     }
 
     /// Whether the page has loaded and stopped changing.

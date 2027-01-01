@@ -15,7 +15,9 @@ use super::worker;
 use crate::crypto::{Answer, Secret};
 use crate::film::{Made, Recipe, Reel};
 use crate::page::guarded;
-use crate::wire::{self, Broadcast, FromPage, MAX_SENT, More, PortMessage, SocketNews, ToPage};
+use crate::wire::{
+    self, Broadcast, FromPage, Kind, MAX_SENT, More, PortMessage, SocketNews, ToPage,
+};
 
 /// The number of the page's own thread. Those of workers are never used again.
 pub const PAGE: u32 = 0;
@@ -52,6 +54,8 @@ pub enum Word {
     Over(u32),
     /// The result of a calculation that this thread has asked for, by its number.
     Calculated(u32, Answer),
+    /// A stylesheet or picture of the page has been read, by its address, and whether it is of any use.
+    Read(String, Kind, bool),
 }
 
 /// A message as `web/workers.js` packs it.

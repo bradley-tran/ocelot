@@ -367,6 +367,37 @@ fn people_can_read_before_scripts_run() {
 }
 
 #[test]
+fn pictures_come_after_the_text() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='160' height='64'>\
+               <rect width='160' height='64' fill='#f00'/></svg>";
+    let files = [("https://a.test/red.svg", "image/svg+xml", svg)];
+    let text = "The margay is a small wild cat that lives in the forests of Central America. ";
+    let html = |text: &str| {
+        format!(
+            "<img src=/red.svg onload=\"console.log('loaded', this.naturalWidth)\"><p>{text}</p>\
+             <script>console.log('runs')</script>"
+        )
+    };
+    let has_red = |page: &Running| {
+        let grid = &page.view().painting.grid;
+        (0..grid.height()).any(|row| (0..60).any(|col| grid.colors(col, row)[1] == [255, 0, 0]))
+    };
+    // There is no reason to wait if there is nothing to read.
+    for text in [text.repeat(4), "Short".into()] {
+        let mut page = Running::begin(&html(&text), &files, Databases::default(), false);
+        while page.view.is_none() {
+            page.next();
+        }
+        let is_early = page.log.is_empty();
+        assert_eq!(is_early, text != "Short");
+        assert!(!is_early || !has_red(&page));
+        page.settle();
+        assert!(has_red(&page));
+        assert_eq!(page.log, ["log: runs", "log: loaded 160"]);
+    }
+}
+
+#[test]
 fn pages_say_what_they_wait_for() {
     let mut page = Running::with_files(
         "<p id=clock class=same>0</p><button onclick='go()'>go</button><script>

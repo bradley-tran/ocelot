@@ -2,7 +2,7 @@
 
 use rquickjs::{ArrayBuffer, Ctx, IntoJs, Result, Value};
 
-use super::crew::{News, Parcel, Word};
+use super::crew::{News, Parcel, Word, lock};
 use super::crypto;
 use super::engine::{Delivered, Engine};
 use super::stream::Item;
@@ -21,6 +21,11 @@ impl Engine {
     /// Tells scripts about what others have done, and gives back what is not about that.
     pub fn hear(&self, news: News) -> Option<Rest> {
         match news {
+            News::Crew(Word::Read(url, kind, is_good)) => {
+                self.shared.readers.count(kind);
+                lock(&self.shared.outbox.parts).insert(url.clone(), Some(is_good));
+                return Some(Rest::Part(url, is_good));
+            }
             News::Crew(word) => {
                 if let Word::Calculated(..) = word {
                     self.shared.calculator.count();
@@ -34,8 +39,8 @@ impl Engine {
                 Delivered::Module => {
                     self.call::<_, ()>("modules", |_| Ok(Vec::new()));
                 }
-                Delivered::Part(url, is_good) => return Some(Rest::Part(url, is_good)),
-                Delivered::Nobody => {}
+                Delivered::Nothing(url) => return Some(Rest::Part(url, false)),
+                Delivered::Later | Delivered::Nobody => {}
             },
             News::Ocelot(ToPage::More { id, more }) => {
                 if self.shared.takes(id, &more) {
@@ -135,6 +140,8 @@ fn word_values<'js>(ctx: &Ctx<'js>, word: Word) -> Result<Vec<Value<'js>>> {
             Ok(values)
         }
         Word::Over(worker) => start("over", worker),
+        // This is only for the page itself.
+        Word::Read(..) => Ok(Vec::new()),
         Word::Calculated(id, answer) => {
             let mut values = start("calculated", id)?;
             values.push(crypto::values(ctx, answer)?);

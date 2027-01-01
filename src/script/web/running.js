@@ -147,7 +147,7 @@ const start = async () => {
   await nextTurn();
   await within6s(Promise.all(extra));
   await within6s(new Promise((resolve) => {
-    const check = () => { if (awaitedParts.size) setTimer(check, 50, false, []); else resolve(); };
+    const check = () => { if (awaitedParts.size || host.waits_for_styles()) setTimer(check, 50, false, []); else resolve(); };
     check();
   }));
   changeReadiness("complete");

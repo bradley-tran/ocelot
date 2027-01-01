@@ -9,6 +9,9 @@ What is different from the original:
 - `src/compute/block.rs` finds out whether a floating box right before a box with `clear` is a reason to
   move it, before it lays out that box. The original did so afterwards, when it also found the floating
   boxes inside, and then put the box at the end of an older floating box, on top of the text there.
+- `determine_content_based_container_width` in the same file lets a picture with a width of its own be narrower if it
+  also has a percentage as its limit (`<img width=800>` with `max-width: 100%`). In the original, a box around such a
+  picture could not shrink, and pushed what was beside it out of the page.
 - `CoreStyle::stretches_as_root` in `src/style/mod.rs` is new. It lets the styles say whether the box for
   the whole page is as wide as the window. `src/compute/mod.rs` uses it instead of `is_block`.
 - `Measured` in `src/tree/cache.rs` keeps the baselines of a measured box with its size. In the original, what
@@ -26,5 +29,6 @@ What is different from the original:
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. It is no longer needed once Taffy
 does this itself. The tests `boxes_below_floats_do_not_cover_text`, `pages_are_as_wide_as_the_window`,
-`updated_layouts_look_like_new_ones`, `containers_keep_floats_and_margins_inside` `boxes_keep_their_proportions` and
-those in `src/script/tests/subgrids.rs` fail without it, and `cells_fill_their_columns`.
+`updated_layouts_look_like_new_ones`, `containers_keep_floats_and_margins_inside`, `boxes_keep_their_proportions`,
+`pictures_shrink_with_their_box`, `cells_fill_their_columns` and those in `src/script/tests/subgrids.rs` fail without
+it.

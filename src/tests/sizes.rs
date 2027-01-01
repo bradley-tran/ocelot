@@ -218,3 +218,34 @@ fn fields_have_a_size_of_their_own() {
         assert_eq!(rows(&html).concat().trim(), format!("{text}end"));
     }
 }
+
+#[test]
+fn pictures_shrink_with_their_box() {
+    // The text is as far to the right as the picture is wide.
+    let col = |html: &str| {
+        let html = format!("<style>img {{ max-width: 100% }}</style>{html}");
+        let html = html.replace("IMG", "<img width=872 height=40 src=data:,>");
+        rows(&html).iter().find_map(|row| row.find("text")).unwrap()
+    };
+    let text = "<div style='flex: none; width: 104px'>text</div>";
+    for show in ["block", "inline"] {
+        for (around, style) in [
+            ("<div>IMG</div>", "display: flex"),
+            ("<div><a href=/><div>IMG</div></a></div>", "display: flex"),
+            ("IMG", "display: flex"),
+            (
+                "<div>IMG</div>",
+                "display: grid; grid-template-columns: auto 104px",
+            ),
+            (
+                "<div>IMG</div>",
+                "display: grid; grid-template-columns: 1fr 104px",
+            ),
+        ] {
+            let html = format!(
+                "<style>img {{ display: {show} }}</style><div style='width: 304px; {style}'>{around}{text}</div>"
+            );
+            assert_eq!(col(&html), 25, "{show} {style} {around}");
+        }
+    }
+}

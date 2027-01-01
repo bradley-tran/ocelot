@@ -1110,14 +1110,14 @@ fn determine_content_based_container_width(
             .margin
             .resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis))
             .horizontal_axis_sum();
+        let item_available_width =
+            match resolve_sizing_keyword(item.size_style.width, None, None, |val, basis| tree.calc(val, basis)) {
+                Some(SizingKeywordResolution::Measure(available_width)) => available_width,
+                Some(SizingKeywordResolution::Exact(width)) => AvailableSpace::Definite(width),
+                None => available_space.width.maybe_sub(item_x_margin_sum),
+            };
         let width = known_dimensions.width.unwrap_or_else(|| {
-            let item_available_width =
-                match resolve_sizing_keyword(item.size_style.width, None, None, |val, basis| tree.calc(val, basis)) {
-                    Some(SizingKeywordResolution::Measure(available_width)) => available_width,
-                    Some(SizingKeywordResolution::Exact(width)) => AvailableSpace::Definite(width),
-                    None => available_space.width.maybe_sub(item_x_margin_sum),
-                };
-            let width = tree.measure_child_size(
+            tree.measure_child_size(
                 item.node_id,
                 known_dimensions,
                 Size::NONE,
@@ -1126,17 +1126,18 @@ fn determine_content_based_container_width(
                 crate::AbsoluteAxis::Horizontal,
                 // Must match the value passed when laying the item out (see `Cache`)
                 if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
-            );
-            // The cap is the item's min-content contribution, so its fit-content contribution is
-            // min(max-content, max(cap, available))
-            match (item.min_content_width_cap, item_available_width) {
-                (Some(cap), AvailableSpace::MinContent) => width.min(cap).maybe_max(item.min_size.width),
-                (Some(cap), AvailableSpace::Definite(available)) => {
-                    width.min(cap.max(available)).maybe_max(item.min_size.width)
-                }
-                _ => width,
-            }
+            )
         });
+        // The cap is the item's min-content contribution, so its fit-content contribution is
+        // min(max-content, max(cap, available)). A width of its own does not change that if the
+        // item can be narrower because of a percentage (`width: 800px; max-width: 100%`).
+        let width = match (item.min_content_width_cap, item_available_width) {
+            (Some(cap), AvailableSpace::MinContent) => width.min(cap).maybe_max(item.min_size.width),
+            (Some(cap), AvailableSpace::Definite(available)) => {
+                width.min(cap.max(available)).maybe_max(item.min_size.width)
+            }
+            _ => width,
+        };
 
         let width = f32_max(width, item.padding_border_sum.width) + item_x_margin_sum;
 

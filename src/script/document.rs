@@ -106,6 +106,8 @@ pub struct Document {
     drawings: Drawings,
     /// The pictures in the last drawing of the page, if the terminal can draw them.
     negatives: Negatives,
+    /// What is open for a drawing until [`Document::close`].
+    unfolded: Option<Unfolded>,
     /// What the last drawing looked like from afar, and what it was on.
     last: Option<(Form, Ground)>,
     /// The rows that are up to date, if not all of the last drawing is. What is in the areas there is as well, as far
@@ -193,6 +195,7 @@ impl Document {
             in_use: 0,
             drawings: Drawings::new(),
             negatives: Negatives::default(),
+            unfolded: None,
             last: None,
             fresh: None,
             shows_old: false,
@@ -434,7 +437,7 @@ impl Document {
 
     /// Draws the page. The drawing also has the corrections that pages without scripts get. Tells
     /// which row scripts want at the top of the screen, if they have scrolled. If `is_part` is set, only what the
-    /// user can see is drawn, if that is enough.
+    /// user can see is drawn, if that is enough. This needs a [`Document::close`] afterwards.
     pub fn paint(
         &mut self,
         ground: Ground,
@@ -528,10 +531,11 @@ impl Document {
                 page.excerpt = Some(Excerpt::new(&page.doc, reading.article, &painting.rows));
                 page.find_excerpt_row()
             } else {
-                unfolded.undo(&mut page.doc);
                 page.excerpt = None;
-                page.overlays.remember(&page.doc, painting.own_rows());
-                let row = page.find_row(unfolded, painting.height());
+                let part = painting.part.as_deref();
+                (page.overlays).remember(&page.doc, painting.own_rows(), part);
+                let row = page.find_row(&unfolded, painting.height());
+                page.unfolded = Some(unfolded);
                 let row = row.or(back.map(|back| (back / CELL_H).round() as usize));
                 if let Some(row) = row {
                     page.overlays.follow(&page.doc, row as f64 * CELL_H);
@@ -539,9 +543,19 @@ impl Document {
                 }
                 row
             };
-            // Animations also start again when something was hidden for the drawing.
-            while page.doc.pop_pending_event().is_some() {}
             (painting, row)
+        })
+    }
+
+    /// Changes everything back that was only different for the drawing. Scripts must not run before that, but whoever
+    /// waits for the drawing does not need it.
+    pub fn close(&mut self) -> std::result::Result<(), String> {
+        guarded(|| {
+            if let Some(mut unfolded) = self.unfolded.take() {
+                unfolded.undo(&mut self.doc);
+            }
+            // Animations also start again when something was hidden for the drawing.
+            while self.doc.pop_pending_event().is_some() {}
         })
     }
 
@@ -649,7 +663,7 @@ impl Document {
     }
 
     /// Which row of a new drawing scripts want at the top of the screen, if they have scrolled.
-    fn find_row(&mut self, unfolded: Unfolded, rows: usize) -> Option<usize> {
+    fn find_row(&mut self, unfolded: &Unfolded, rows: usize) -> Option<usize> {
         let window = f64::from(self.doc.viewport().window_size.1);
         let height = unfolded
             .own_height

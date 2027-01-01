@@ -29,11 +29,11 @@ pub struct Areas {
 
 impl Areas {
     /// Takes how tall the drawing and the window are.
-    pub fn new(unfolded: Unfolded, height: f64, window: f64) -> Self {
+    pub fn new(unfolded: &Unfolded, height: f64, window: f64) -> Self {
         let mut this = Self {
-            list: unfolded.areas,
-            moved: unfolded.moved,
-            lost: unfolded.lost,
+            list: unfolded.areas.clone(),
+            moved: unfolded.moved.clone(),
+            lost: unfolded.lost.clone(),
             last: unfolded.height - window,
             grown: 0.0,
         };

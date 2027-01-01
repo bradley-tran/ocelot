@@ -815,6 +815,7 @@ impl Running {
             self.has_early_view = Some(has_words);
             if !has_words {
                 page.has_changed = true;
+                page.close()?;
                 return Ok(());
             }
         }
@@ -833,6 +834,7 @@ impl Running {
         };
         drop(page);
         self.shared.outbox.send(&FromPage::View(Box::new(view)));
+        self.stage.page.borrow_mut().close()?;
         if !is_part {
             self.whole_time = start.elapsed();
         } else if !is_partial {

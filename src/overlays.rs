@@ -8,6 +8,7 @@
 //! Scripts do not notice any of this. For them, such a box is at its place in the window.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use blitz_dom::{BaseDocument, Node, NodeId};
@@ -246,10 +247,18 @@ impl Overlays {
         back
     }
 
-    /// Remembers what a drawing looks like.
-    pub fn remember<'a>(&mut self, doc: &BaseDocument, rows: impl Iterator<Item = &'a Start>) {
-        self.rows.clear();
-        self.rows.extend(rows);
+    /// Remembers what a drawing looks like. If that has only some of the rows of the page, they come with it.
+    pub fn remember<'a>(
+        &mut self,
+        doc: &BaseDocument,
+        rows: impl Iterator<Item = &'a Start>,
+        part: Option<&[Range<usize>]>,
+    ) {
+        let old = std::mem::take(&mut self.rows);
+        self.rows = match part {
+            Some(part) => paint::join_rows(old, rows.copied().collect(), part),
+            None => rows.copied().collect(),
+        };
         let open = self.open.values_mut();
         let open = open.filter_map(|open| open.spot.as_mut());
         for spot in open.chain(self.here.as_mut().map(|here| &mut here.spot)) {

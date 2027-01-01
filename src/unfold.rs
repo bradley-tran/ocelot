@@ -76,6 +76,7 @@ pub struct Unfolded {
 }
 
 /// Where something starts that got longer because it is narrower now.
+#[derive(Clone)]
 pub struct Moved {
     /// Where it was on the page.
     pub before: f64,
@@ -84,6 +85,7 @@ pub struct Moved {
 }
 
 /// A frame with less in it than the page has left room for.
+#[derive(Clone)]
 pub struct Lost {
     pub frame: NodeId,
     /// Where it is now on the page, in pixels.
@@ -96,6 +98,7 @@ pub struct Lost {
 pub type FrameRows = HashMap<NodeId, usize>;
 
 /// An area that is open. All of its numbers are pixels.
+#[derive(Clone)]
 pub struct Area {
     pub id: NodeId,
     /// Which one of the areas it is in.

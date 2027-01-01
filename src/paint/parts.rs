@@ -253,9 +253,7 @@ impl Painting {
         let old = std::mem::take(&mut self.wide_texts);
         let is_gone = |text: &WideText| is_in(text.area.rows.start);
         self.wide_texts = join(old, new.wide_texts, |text| text.node, is_gone);
-        let old = std::mem::take(&mut self.rows);
-        let is_gone = |start: &Start| is_in(start.row);
-        self.rows = join(old, new.rows, |start| start.node, is_gone);
+        self.rows = join_rows(std::mem::take(&mut self.rows), new.rows, rows);
         self.anchors.retain(|_, row| !is_in(*row));
         self.anchors.extend(new.anchors);
         // All of them are there, but not their places.
@@ -270,6 +268,12 @@ impl Painting {
         self.openings = new.openings;
         self.base = new.base;
     }
+}
+
+/// Where everything starts after some rows have been drawn again.
+pub fn join_rows(old: Vec<Start>, new: Vec<Start>, rows: &[Range<usize>]) -> Vec<Start> {
+    let is_gone = |start: &Start| rows.iter().any(|rows| rows.contains(&start.row));
+    join(old, new, |start| start.node, is_gone)
 }
 
 /// Puts what is new in its place among the others, which are in the same order. What is in both is taken from the new

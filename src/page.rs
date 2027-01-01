@@ -828,7 +828,7 @@ impl Sheet {
         self.unfolded = Unfolded::with_panes(doc, frames, lifts, originals, has_panes);
         let back = overlays.put(doc, &mut self.unfolded);
         let painting = self.draw();
-        self.overlays.remember(&self.doc, painting.own_rows());
+        self.overlays.remember(&self.doc, painting.own_rows(), None);
         let back = back.map(|back| (back / CELL_H).round() as usize);
         (painting, back)
     }

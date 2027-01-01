@@ -39,7 +39,8 @@ pub(crate) fn stamped_request(url: Url, signal: Option<&AbortSignal>) -> Request
     req
 }
 
-pub(crate) fn stylesheet_request(mut request: Request) -> Request {
+/// Ocelot: public, because Ocelot asks for the stylesheets of a page while it is still arriving
+pub fn stylesheet_request(mut request: Request) -> Request {
     // Fetch's default Accept value for a request with the "style" destination.
     request
         .headers

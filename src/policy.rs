@@ -18,6 +18,7 @@ use url::Url;
 use crate::avif;
 use crate::blocker::Blocker;
 use crate::cache::{Cache, Head, LARGEST, Slot};
+use crate::early::Early;
 use crate::forms::referer;
 use crate::net::turns::{MOST_PATIENCE, Turn};
 use crate::net::{
@@ -203,6 +204,8 @@ pub struct Gate {
     pub blocker: Arc<Blocker>,
     /// What servers have allowed, and until when.
     allowed: Mutex<HashMap<String, Instant>>,
+    /// What was asked for while a page was still arriving.
+    pub early: Early,
     /// Whether to tell about every request.
     pub shows_log: bool,
 }
@@ -333,12 +336,20 @@ impl Gate {
             cache,
             blocker,
             allowed: Mutex::default(),
+            early: Early::default(),
             shows_log: false,
         }
     }
 
     /// Gets something for a page, if the page may have it.
     pub async fn fetch(&self, asker: &Asker, fetch: Fetch) -> Result<Answer, String> {
+        match self.early.take(asker, &fetch).await {
+            Some(result) => result,
+            None => self.fetch_now(asker, fetch).await,
+        }
+    }
+
+    pub async fn fetch_now(&self, asker: &Asker, fetch: Fetch) -> Result<Answer, String> {
         let limit = match fetch.kind {
             Kind::Image | Kind::Style | Kind::Font => MOST_PATIENCE,
             Kind::Script | Kind::Data | Kind::Notice | Kind::Socket | Kind::Frame => Duration::MAX,
@@ -384,6 +395,9 @@ impl Gate {
         fetch: Fetch,
         sent: Sent,
     ) -> Result<(Answer, Option<Arriving>), String> {
+        if let Some(result) = self.early.take(asker, &fetch).await {
+            return Ok((result?, None));
+        }
         let note = self.note(&fetch);
         let mut trip = Trip::new(asker, fetch)?;
         trip.sent = sent;

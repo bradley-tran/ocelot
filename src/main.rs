@@ -12,6 +12,7 @@ mod databases;
 mod dom;
 mod downloads;
 mod drawing;
+mod early;
 mod external;
 mod faults;
 mod files;

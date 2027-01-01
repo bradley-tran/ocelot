@@ -25,6 +25,7 @@ What is different from the original:
   and hid many dialogs behind the shade that they are in.
 - `sort_by_tree` in the same file draws such a box in the order of the page. The original draws it over everything with
   the same `z-index` in the same part of the page, so the background of a search form hid the buttons beside it.
+- `stylesheet_request` in `src/net.rs` is public, so Ocelot can ask for stylesheets while their page is still arriving.
 - `ImageHandler::parse` in `src/net.rs` turns photos the way that the camera has noted. The original
   showed many photos from phones sideways.
 - `src/moving.rs` finds out whether a picture file has several frames, and `RasterImageData` then keeps that file. The

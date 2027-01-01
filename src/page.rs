@@ -42,6 +42,7 @@ use crate::charset::{self, Charset};
 use crate::databases::Databases;
 use crate::dom::{attr, flatten, inside, plain_text, tag};
 use crate::downloads::{self, Offer, Origin};
+use crate::early::Scout;
 use crate::external;
 use crate::files;
 use crate::film::{Made, Recipe, Reel};
@@ -55,7 +56,9 @@ use crate::icons;
 use crate::late;
 use crate::live::{self, Live, Scripts};
 use crate::logins::{Demand, Logins};
-use crate::net::{Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time};
+use crate::net::{
+    self, Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time,
+};
 use crate::overlays::{Lifts, Overlays};
 use crate::paint::{self, Field, Ground, Painting};
 use crate::policy::{Asker, Gate, Stance, Ties};
@@ -2037,11 +2040,19 @@ impl Loader {
     }
 
     /// Asks for something that the user wants to see. Only reads all of it if it can be shown.
-    async fn ask(&self, request: Request) -> Result<Sent, String> {
+    async fn ask(&self, request: Request, manner: &Manner) -> Result<Sent, String> {
         let mut response = self.gate.client.open(request.clone(), false).await?;
         let start = response.body.start().await?.to_vec();
         if response.problem.is_some() || is_readable(&response, &start) {
-            let bytes = std::mem::take(&mut response.body).all().await?;
+            let mut body = std::mem::take(&mut response.body);
+            let mut scout = self.scout(&response, manner);
+            let mut bytes = Vec::new();
+            while let Some(part) = body.next().await? {
+                if let Some(scout) = &mut scout {
+                    scout.read(&part);
+                }
+                net::add_part(&mut bytes, &part)?;
+            }
             return Ok(Sent::Text(Box::new(response), bytes));
         }
         let can_ask_again = request.method == Method::GET;
@@ -2075,6 +2086,17 @@ impl Loader {
         }
         let origin = can_ask_again.then(|| self.origin(request, packed));
         Ok(Sent::File(Box::new(Offer::new(response, origin))))
+    }
+
+    /// Someone who asks for the files of a page while it arrives, if it is one.
+    fn scout(&self, response: &Response, manner: &Manner) -> Option<Scout> {
+        let is_page = response.kind == "text/html" && response.problem.is_none();
+        is_page.then(|| {
+            let page = &response.url;
+            let asker = Asker::new(page.clone(), response.is_local, manner.reuse);
+            let runs_scripts = manner.runs_scripts_of(&self.scripts, page);
+            Scout::new(self.gate.clone(), asker, runs_scripts)
+        })
     }
 
     /// What has gone wrong since the last time this was called that the user should know.
@@ -2112,7 +2134,7 @@ impl Loader {
             if manner.runs_scripts_of(&self.scripts, &asked) {
                 self.scripts.expect_page();
             }
-            let html = match self.load_html(request, manner.reuse).await? {
+            let html = match self.load_html(request, &manner).await? {
                 Loaded::Html(html) => *html,
                 Loaded::File(offer) => return Ok(Visit::File(offer)),
             };
@@ -2149,7 +2171,8 @@ impl Loader {
         Err("The pages keep sending each other on".into())
     }
 
-    async fn load_html(&self, mut request: Request, reuse: Reuse) -> Result<Loaded, String> {
+    async fn load_html(&self, mut request: Request, manner: &Manner) -> Result<Loaded, String> {
+        let reuse = manner.reuse;
         self.logins().take_from(&mut request.url, false);
         let url = request.url.clone();
         request.headers.insert(ACCEPT, ACCEPT_PAGE);
@@ -2164,7 +2187,7 @@ impl Loader {
         let limit = PAGE_TIMEOUT + sending;
         // Pictures of the page before can wait.
         let _urgent = self.gate.client.line.hurry();
-        let (response, bytes) = match in_time(&url, limit, self.ask(request)).await? {
+        let (response, bytes) = match in_time(&url, limit, self.ask(request, manner)).await? {
             Sent::Text(response, bytes) => (response, bytes),
             Sent::Picture(response, bytes, png) => {
                 let html = picture_page(*response, bytes, png, reuse);

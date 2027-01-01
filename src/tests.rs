@@ -1217,7 +1217,7 @@ fn red_and_blue() -> String {
 }
 
 /// Shows a page without scripts, and with all of its images.
-fn manner(cols: usize) -> page::Manner {
+pub fn manner(cols: usize) -> page::Manner {
     page::Manner {
         cols,
         rows: 40,

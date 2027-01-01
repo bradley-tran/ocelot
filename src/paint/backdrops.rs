@@ -15,6 +15,7 @@ use style::values::computed::{BackgroundClip, Image};
 use style::values::specified::background::BackgroundOrigin;
 use taffy::Layout;
 
+use super::masks::{CutIcon, drawn_in};
 use super::{
     Area, Painter, background_color, border_box, cells, filled_cells, is_page, natural_size,
     place_of, srgb,
@@ -414,6 +415,18 @@ impl<'a> Painter<'a> {
         let Some(layer) = self.layer(part, area, current) else {
             return false;
         };
+        if self.ground.has_prints
+            && let Some(row) = row_of(&layer, place)
+            && !self.has_words(part.owner)
+            && let Some(area) = self.place_row(row, place)
+        {
+            let layer = layer.with_shapes();
+            if let Some(image) = drawn_in(row, layer.period(), |pixel| layer.mean(pixel)) {
+                let icon = CutIcon::row(image, area);
+                self.cut_out_icon(part.owner, icon);
+            }
+            return true;
+        }
         let seen = layer.reach(place);
         // Icons are mostly see-through, and need more room to be recognized than photos.
         let is_opaque = layer.mean(seen)[3] > 0.5;
@@ -745,6 +758,31 @@ pub(super) fn only_place(places: impl Iterator<Item = Rect>, place: Rect) -> Opt
         .copied()
         .max_by(|a, b| seen(a).total_cmp(&seen(b)))?;
     (places.len() <= MOST && seen(&largest) > all * 0.7).then_some(largest)
+}
+
+/// Where a few small pictures are beside each other in a place, such as the stars of a rating. Nothing if they are
+/// anything else, such as a pattern. They can be a bit higher than the place, which gets the height of its text.
+pub(super) fn row_of(layer: &Layer, place: Rect) -> Option<Rect> {
+    const MOST: usize = 12;
+    const SMALLEST: f64 = CELL_W;
+    const LARGEST: f64 = 2.0 * CELL_H;
+    /// The layout makes boxes a bit larger than pages want them, so a picture often starts again at their end.
+    const ALMOST_ONE: f64 = 1.2;
+    let places: Vec<_> = layer.places(place).take(2 * MOST + 1).collect();
+    let seen = |whole: &Rect| whole.intersect(place);
+    let first =
+        (places.iter().copied()).max_by(|a, b| seen(a).height().total_cmp(&seen(b).height()))?;
+    let count = places.iter().filter(|whole| whole.y0 == first.y0).count();
+    let sides = [first.width(), first.height()];
+    // Only a part of one star can be left beside those that are full.
+    let is_several = count > 1 && place.width() > first.width() * ALMOST_ONE;
+    let is_row = (is_several || layer.is_in_line())
+        && count <= MOST
+        && places.len() <= 2 * MOST
+        && sides.iter().all(|side| (SMALLEST..=LARGEST).contains(side))
+        && seen(&first).height() > place.height() * 0.7
+        && seen(&first).height() > first.height() * 0.6;
+    is_row.then(|| Rect::new(place.x0, first.y0, place.x1, first.y1))
 }
 
 /// What a list in a style has for a layer. Shorter lists are repeated.

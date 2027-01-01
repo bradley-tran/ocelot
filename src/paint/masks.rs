@@ -13,7 +13,7 @@ use style::values::specified::svg::{MaskComposite, MaskMode};
 
 use super::backdrops::{
     Edges, LARGEST_EMBLEM, MOST_SHADES, Part, SMALLEST_ICON, arrived, cell_at, chosen,
-    color_behind, has_picture, of, only_place, parts,
+    color_behind, has_picture, of, only_place, parts, row_of,
 };
 use super::{Area, Painter, cells, is_picture};
 use crate::cell_font::CELL_H;
@@ -33,6 +33,65 @@ pub(super) struct CutIcon {
     image: RasterImageData,
     /// Where all of it goes, and the cells that it is in.
     place: (Rect, Rect),
+}
+
+impl CutIcon {
+    /// A row of small pictures. It ends where its cells do, because another part of the row can be beside it. What is
+    /// empty above and below them would only make them smaller.
+    pub(super) fn row(image: RasterImageData, area: Rect) -> Self {
+        let line = image.width as usize * 4;
+        let has_color = |line: &[u8]| line.iter().skip(3).step_by(4).any(|alpha| *alpha > 0);
+        let lines = || image.data.as_ref().as_ref().chunks_exact(line);
+        let top = lines().take_while(|line| !has_color(line)).count();
+        let bottom = lines().rev().take_while(|line| !has_color(line)).count();
+        // Both sides lose the same, so the parts of a star meet.
+        let edge = top.min(bottom).min(image.height as usize / 2);
+        let rest = image.height as usize - 2 * edge;
+        let pixels = lines().skip(edge).take(rest).flatten().copied().collect();
+        let image = RasterImageData::new(image.width, rest as u32, Arc::new(pixels));
+        let height = (f64::from(image.height) / SHARPNESS).min(area.height());
+        let whole = Rect::from_center_size(area.center(), (area.width(), height));
+        Self {
+            image,
+            place: (whole, area),
+        }
+    }
+}
+
+/// Draws a small part of the page with more pixels than it has there. Nothing if it is empty. What starts again after a
+/// `period` is only worked out once.
+pub(super) fn drawn_in(
+    place: Rect,
+    period: Option<f64>,
+    color_of: impl Fn(Rect) -> [f32; 4],
+) -> Option<RasterImageData> {
+    let (width, height) = (place.width() * SHARPNESS, place.height() * SHARPNESS);
+    let (width, height) = (width.ceil() as u32, height.ceil() as u32);
+    let step = Size::new(
+        place.width() / f64::from(width),
+        place.height() / f64::from(height),
+    );
+    let period = period.and_then(|period| {
+        let count = period / step.width;
+        let is_whole = count >= 1.0 && (count - count.round()).abs() < 0.1;
+        is_whole.then(|| count.round() as u32)
+    });
+    let mut pixels: Vec<u8> = Vec::with_capacity((width * height) as usize * 4);
+    for y in 0..height {
+        for x in 0..width {
+            if let Some(period) = period.filter(|period| x >= *period) {
+                let start = pixels.len() - period as usize * 4;
+                pixels.extend_from_within(start..start + 4);
+                continue;
+            }
+            let corner = Point::new(f64::from(x) * step.width, f64::from(y) * step.height);
+            let pixel = Rect::from_origin_size(place.origin() + corner.to_vec2(), step);
+            let color = color_of(pixel).map(|part| (part.clamp(0.0, 1.0) * 255.0).round() as u8);
+            pixels.extend(color);
+        }
+    }
+    let is_empty = pixels.iter().skip(3).step_by(4).all(|alpha| *alpha == 0);
+    (!is_empty).then(|| RasterImageData::new(width, height, Arc::new(pixels)))
 }
 
 /// One of the pictures or gradients that make a mask.
@@ -155,6 +214,7 @@ impl<'a> Painter<'a> {
         let current = style.clone_color();
         let mut layers = Vec::new();
         let mut seen: Option<Rect> = None;
+        let mut is_row = false;
         for cut in &cuts {
             let part = cut.part.as_ref();
             let mut layer = part.and_then(|part| self.layer(part, part.area, &current));
@@ -162,63 +222,63 @@ impl<'a> Painter<'a> {
                 && let Some(found) = layer.take()
             {
                 let area = edges.border.intersect(part.shown);
-                let found = match only_place(found.places(area), area) {
-                    Some(whole) => found.only_in(whole),
-                    None => found,
+                let (found, place) = if let Some(row) = row_of(&found, area) {
+                    is_row = true;
+                    (found.with_shapes(), row)
+                } else {
+                    let found = match only_place(found.places(area), area) {
+                        Some(whole) => found.only_in(whole),
+                        None => found,
+                    };
+                    let place = found.reach(area);
+                    (found, place)
                 };
-                let place = found.reach(area);
                 seen = Some(seen.map_or(place, |seen| seen.union(place)));
                 layer = Some(found);
             }
             layers.push((cut, layer));
         }
         let seen = seen?;
-        let place = self.place_icon(seen.size(), seen, seen, clip)?;
+        let (place, area) = match is_row {
+            true => (seen, self.place_row(seen, clip)?),
+            false => self.place_icon(seen.size(), seen, seen, clip)?,
+        };
 
         let mut behind = Vec::new();
         for part in parts(node, style, edges, false) {
             behind.extend(self.layer(&part, part.area, &current));
         }
         let color = color_behind(style);
-        let (width, height) = (seen.width() * SHARPNESS, seen.height() * SHARPNESS);
-        let (width, height) = (width.ceil() as u32, height.ceil() as u32);
-        let step = Size::new(
-            seen.width() / f64::from(width),
-            seen.height() / f64::from(height),
-        );
-        let mut pixels = Vec::with_capacity((width * height) as usize * 4);
-        for y in 0..height {
-            for x in 0..width {
-                let corner = Point::new(f64::from(x) * step.width, f64::from(y) * step.height);
-                let pixel = Rect::from_origin_size(seen.origin() + corner.to_vec2(), step);
-                let mut share = None;
-                for (cut, layer) in &layers {
-                    let own =
-                        cut.part.as_ref().zip(layer.as_ref()).map_or(
-                            0.0,
-                            |(part, layer)| match part.shown.contains(pixel.center()) {
-                                true => {
-                                    let [r, g, b, alpha] = layer.mean(pixel);
-                                    cut.share([r * alpha, g * alpha, b * alpha, alpha])
-                                }
-                                false => 0.0,
-                            },
-                        );
-                    share = Some(share.map_or(own, |behind| cut.combine(own, behind)));
-                }
-                let color = behind
-                    .iter()
-                    .fold(color, |color, layer| over(layer.mean(pixel), color));
-                let [r, g, b, alpha] = color.map(|part| part.clamp(0.0, 1.0));
-                let alpha = alpha * share.unwrap_or(0.0);
-                pixels.extend([r, g, b, alpha].map(|part| (part * 255.0).round() as u8));
+        let color_of = |pixel: Rect| {
+            let mut share = None;
+            for (cut, layer) in &layers {
+                let parts = cut.part.as_ref().zip(layer.as_ref());
+                let own = match parts {
+                    Some((part, layer)) if is_row || part.shown.contains(pixel.center()) => {
+                        let [r, g, b, alpha] = layer.mean(pixel);
+                        cut.share([r * alpha, g * alpha, b * alpha, alpha])
+                    }
+                    _ => 0.0,
+                };
+                share = Some(share.map_or(own, |behind| cut.combine(own, behind)));
             }
-        }
+            let layers = behind.iter();
+            let [r, g, b, alpha] =
+                layers.fold(color, |color, layer| over(layer.mean(pixel), color));
+            [r, g, b, alpha.clamp(0.0, 1.0) * share.unwrap_or(0.0)]
+        };
         // Scripts often load the picture later, and choose the color.
-        let is_empty = pixels.iter().skip(3).step_by(4).all(|alpha| *alpha == 0);
-        (!is_empty).then(|| CutIcon {
-            image: RasterImageData::new(width, height, Arc::new(pixels)),
-            place,
+        let period = match &layers[..] {
+            [(_, Some(layer))] if is_row && behind.is_empty() => layer.period(),
+            _ => None,
+        };
+        let image = drawn_in(seen, period, color_of)?;
+        Some(match is_row {
+            true => CutIcon::row(image, area),
+            false => CutIcon {
+                image,
+                place: (place, area),
+            },
         })
     }
 
@@ -230,7 +290,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Whether there are texts or pictures in an element.
-    fn has_words(&self, node: &Node) -> bool {
+    pub(super) fn has_words(&self, node: &Node) -> bool {
         let is_content = |node: &Node| match &node.data {
             NodeData::Text(text) => !text.content.trim().is_empty(),
             _ => is_picture(node),

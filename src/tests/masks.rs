@@ -420,3 +420,41 @@ fn names_say_more_than_small_shapes() {
         assert!(is_readable(text, under), "{col}: {under:?}");
     }
 }
+
+#[test]
+fn stars_of_ratings_keep_their_shape() {
+    let half = half();
+    // The stars that are full are cut out of a color, and the others are a picture that is repeated beside them.
+    let stars = |rating: u32, more: &str| {
+        let html = format!(
+            "<style>div {{ position: relative; width: 120px; height: 24px; overflow: hidden }}
+             i {{ position: absolute; top: 0; left: 0; height: 100% }}
+             .full {{ width: {rating}%; background: #000; mask: url({half}) 0 0 / 24px 24px repeat-x }}
+             .rest {{ width: 100%; background: url({half}) 0 0 / 24px 24px repeat-x;
+                      clip-path: inset(0 0 0 {rating}%) }}
+             {more}</style><div><i class=rest></i><i class=full></i></div>"
+        );
+        let sharp = page::Manner {
+            density: Some(2.0),
+            ..manner(40)
+        };
+        let page = load_as(&html, sharp);
+        assert!(page.painting.is_valid());
+        let places = page.painting.prints.iter();
+        let mut places: Vec<_> = places.map(|it| (it.corner.0, it.size.0)).collect();
+        places.sort();
+        places
+    };
+    assert_eq!(stars(40, ""), [(0, 6), (6, 9)]);
+    assert_eq!(stars(70, ""), [(0, 11), (11, 4)]);
+    assert_eq!(stars(100, ""), [(0, 15)]);
+    assert_eq!(stars(10, ""), [(0, 2), (2, 13)]);
+    assert_eq!(stars(85, ""), [(0, 13), (13, 2)]);
+    // These are patterns.
+    for more in [
+        "div { width: 640px } .rest { clip-path: none }",
+        "i { background-size: 4px 4px !important }",
+    ] {
+        assert_eq!(stars(0, &format!("{more} .full {{ display: none }}")), []);
+    }
+}

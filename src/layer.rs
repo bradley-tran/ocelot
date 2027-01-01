@@ -318,6 +318,23 @@ impl<'a> Layer<'a> {
         self
     }
 
+    /// After how many pixels it starts again to the right.
+    pub fn period(&self) -> Option<f64> {
+        self.across.step
+    }
+
+    /// Whether the page repeats it to the sides, and not downwards.
+    pub fn is_in_line(&self) -> bool {
+        self.across.step.is_some() && self.down.step.is_none()
+    }
+
+    /// The same, but with the shape of each repetition, also if these are small.
+    pub fn with_shapes(mut self) -> Self {
+        self.across.is_fine = false;
+        self.down.is_fine = false;
+        self
+    }
+
     /// Everywhere that it is to be drawn to fill an area.
     pub fn places(&self, area: Rect) -> impl Iterator<Item = Rect> {
         let rows = self.down.starts(area.y0, area.y1);

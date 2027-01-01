@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from speed import ENOUGH, site_of
+from speed import site_of
 from term import Home, Terminal
 
 # What is done in turns: a click on a text, of which the page can have several, or a letter after a click on a text.
@@ -58,9 +58,9 @@ def measure(name, address, programs, times):
         try:
             term.rest_for(0.5, 5)
             start = term.open(address)
-            while len(term.words()) < ENOUGH and time.monotonic() - start < 20:
+            while not term.find(*STEPS[name][0][1:]) and time.monotonic() - start < 25:
                 term.read(0.05)
-            term.rest_for(3, 12)
+            term.rest_for(3, 8)
             for turn in range(times):
                 kind, text, skip = STEPS[name][turn % len(STEPS[name])]
                 if kind == "click" or turn == 0:

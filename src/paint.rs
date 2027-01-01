@@ -2624,6 +2624,25 @@ impl<'a> Painter<'a> {
         Some((Rect::from_origin_size(corner, size), area))
     }
 
+    /// The cells for the part of a row of small pictures that is shown, if the terminal can draw it itself.
+    pub(crate) fn place_row(&self, shown: Rect, clip: Rect) -> Option<Rect> {
+        let shown = shown.intersect(clip);
+        let (cols, mut rows) = cells(shown);
+        if rows.is_empty() {
+            rows = cells_of_icon(shown)?.1;
+        }
+        let is_free = |row| !cols.clone().any(|col| self.grid.has_text(col, row));
+        let is_placed = !cols.is_empty() && rows.clone().all(is_free);
+        is_placed.then(|| {
+            Rect::new(
+                cols.start as f64 * CELL_W,
+                rows.start as f64 * CELL_H,
+                cols.end as f64 * CELL_W,
+                rows.end as f64 * CELL_H,
+            )
+        })
+    }
+
     /// Draws an icon that is a letter in a font of the page, and tells whether there is anything to see.
     fn letter_icon(
         &mut self,

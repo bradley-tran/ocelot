@@ -670,12 +670,12 @@ headings are bold. A title that is only partly on screen, or under a label or me
 search and copy it like any other text. If you like small titles better, write `titles = small` into the
 [settings](#settings).
 
-Icons that Ocelot cannot draw are replaced by their name, where there is room for it, or by `◆`. A name can have up
-to three rows if the icon is that high. If a page hides a text behind a small picture, such as the stars of a rating,
-Ocelot shows the text, such as “4 of 5”. Icons from Google's icon fonts become a character that looks like them, such
-as `▾` or `★`. Kitty shows all other icons from the fonts of pages as they are, in the color of the text around them.
-They are one or two cells wide, and there is room for them before their font arrives. Other terminals, `--dump` and
-pages whose font is missing have nothing in their place.
+Icons that Ocelot cannot draw are replaced by their name, where there is room for it, or by `◆`. A name can have up to
+three rows if the icon is that high. If a page hides a text behind a small picture, such as the stars of a rating,
+Ocelot shows the text, such as “4 of 5”. Kitty shows stars without such a text as they are, also half ones. Icons from
+Google's icon fonts become a character that looks like them, such as `▾` or `★`. Kitty shows all other icons from the
+fonts of pages as they are, in the color of the text around them. They are one or two cells wide, and there is room for
+them before their font arrives. Other terminals, `--dump` and pages whose font is missing have nothing in their place.
 
 Kitty can show what icons and low logos look like, even if they are only one or two cells large. It does not matter
 whether they are pictures of their own, lie behind something empty, or are cut out of a color. Blocks are too coarse for

@@ -30,6 +30,7 @@ mod overlays;
 mod packing;
 mod paths;
 mod pictures;
+mod pointing;
 mod ports;
 mod programs;
 mod rules;

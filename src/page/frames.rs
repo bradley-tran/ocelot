@@ -1137,6 +1137,24 @@ impl Page {
         self.row_in(self.painting.whole_openings(), frame)
     }
 
+    /// The frame that a cell of the page belongs to, and the row and column of the cell in there.
+    pub fn cell_in(&self, row: usize, col: usize) -> (FrameId, usize, usize) {
+        let inner = self.frames.list.iter().find_map(|it| {
+            let mut openings = self.painting.openings.iter();
+            let opening = openings.find(|other| other.node == it.opening.node)?;
+            let Area { cols, rows } = &opening.area;
+            let page = it
+                .page
+                .as_ref()
+                .filter(|_| rows.contains(&row) && cols.contains(&col))?;
+            let place = |cell: usize, start: i64| usize::try_from(cell as i64 - start).ok();
+            let row = place(row, opening.corner.1)?;
+            let (frame, row, col) = page.cell_in(row, place(col, opening.corner.0)?);
+            Some((if frame == 0 { it.id } else { frame }, row, col))
+        });
+        inner.unwrap_or((0, row, col))
+    }
+
     fn row_in(&self, openings: &[Opening], frame: FrameId) -> Option<i64> {
         if frame == 0 {
             return Some(0);
@@ -1782,9 +1800,19 @@ impl Page {
     pub fn drawn_media(&self, player: Element) -> Option<Range<usize>> {
         let mut media = self.painting.whole_media();
         let found = media.find(|(frame, media)| {
-            (*frame, media.node) == (player.frame, Some(player.node)) && media.area.is_some()
+            (*frame, media.node) == (player.frame, Some(player.node)) && media.seen().is_some()
         });
-        found.and_then(|(_, media)| Some(media.area.as_ref()?.rows.clone()))
+        found.and_then(|(_, media)| Some(media.seen()?.rows.clone()))
+    }
+
+    /// How many columns and rows a video has on the page.
+    pub fn media_size(&self, player: Element) -> Option<(u32, u32)> {
+        let mut media = self.painting.whole_media();
+        let found = media.find(|(frame, media)| {
+            (*frame, media.node) == (player.frame, Some(player.node)) && !media.is_sound
+        });
+        let Area { cols, rows } = found.and_then(|(_, media)| media.area.as_ref())?;
+        Some((cols.len() as u32, rows.len() as u32)).filter(|(cols, rows)| *cols > 0 && *rows > 0)
     }
 
     /// Whether the page still has a video or sound.

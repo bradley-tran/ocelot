@@ -142,6 +142,7 @@ With the mouse:
   Middle click       Open a link in a new tab behind the page, or close a tab
   Wheel              Scroll
   Rest on a link     See in the status bar where it leads
+  Rest on a clip     Play this video without sound, until the mouse leaves it. \"motion = off\" stops that
   Shift              Hold it to select text. With \"mouse = off\" in the settings, you do not need it
 
 In the address prompt and in the bookmarks:

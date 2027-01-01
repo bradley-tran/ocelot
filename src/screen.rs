@@ -40,10 +40,11 @@ impl Screen {
     }
 
     /// Lets the user click on things, and learns where the mouse is, so that the status bar can say where a
-    /// link leads. To select text, the user has to hold Shift.
+    /// link leads. To select text, the user has to hold Shift. Terminals do not say when the mouse leaves them, so this
+    /// also asks to be told when the user goes to another window.
     pub fn listen_to_mouse(&self) -> io::Result<()> {
         let mut out = io::stdout().lock();
-        out.write_all(b"\x1b[?1000h\x1b[?1003h\x1b[?1006h")?;
+        out.write_all(b"\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1004h")?;
         out.flush()
     }
 
@@ -90,7 +91,7 @@ fn copying(clip: Clip, text: &str) -> String {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = io::stdout().write_all(b"\x1b[?1006l\x1b[?1003l\x1b[?1000l");
+        let _ = io::stdout().write_all(b"\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1000l");
         let _ = execute!(
             io::stdout(),
             Show,

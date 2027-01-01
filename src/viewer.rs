@@ -8,7 +8,7 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -40,7 +40,7 @@ use crate::page::{Allow, Caller, Loader, Manner, Page, PictureFile, Visit};
 use crate::paint::{Action, Area};
 use crate::palette::Palette;
 use crate::picker::{Picker, Row, Step};
-use crate::player::{Out, Player};
+use crate::player::{Inside, Out, Player};
 use crate::prompt::Prompt;
 use crate::refresh::Next;
 use crate::saved::SavedFiles;
@@ -50,12 +50,12 @@ use crate::settings::{Colors, Settings};
 use crate::storage::site_name;
 use crate::terminal::Terminal;
 use crate::visited::Visited;
-use crate::wire::{FileWish, Focus, FromPage, Reuse, ToPage, Typed, Upload, View, Window};
+use crate::wire::{FileWish, Focus, FromPage, Pointed, Reuse, ToPage, Typed, Upload, View, Window};
 use areas::{Chosen, Places};
 use leads::{Hints, Pointer};
 use lists::{List, Listing};
 use mouse::{Place, Press};
-use playing::{Loudness, Show, show_news, terminal_out};
+use playing::{Loudness, Pick, Show, show_news, terminal_out};
 use selecting::{DRAG_PAUSE, Selection};
 use suggestions::Suggestions;
 use tabs::{Presence, Tab, unseen_loaded};
@@ -161,6 +161,8 @@ pub struct Viewer {
     /// Where the mouse is while the user selects text with it.
     drag: Option<Place>,
     pointer: Option<Pointer>,
+    /// The page that knows where the mouse is, and the frame.
+    pointed: Option<(Weak<RefCell<Page>>, FrameId)>,
     /// An image or a file on its way to another program.
     export: Option<Work<()>>,
     exports: Rc<RefCell<Exports>>,
@@ -171,6 +173,12 @@ pub struct Viewer {
     plays_inside: bool,
     /// What plays there now.
     show: Option<Show>,
+    /// Whether videos without sound play while the mouse is on them.
+    moves_clips: bool,
+    /// The one that the mouse is on.
+    pick: Option<Pick>,
+    /// A player that waits for something to play, and since when.
+    spare: Option<(Inside, Instant)>,
     /// How loud that was the last time.
     loudness: Option<Loudness>,
     /// Where the frames of videos go.
@@ -465,6 +473,7 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     viewer.plays_inside = terminal.shows_videos() && !wants_window;
     let wants_rest = settings.as_ref().is_ok_and(|settings| !settings.motion);
     viewer.gallery.let_move(!wants_rest);
+    viewer.moves_clips = !wants_rest;
     let wants_small = settings
         .as_ref()
         .is_ok_and(|settings| !settings.large_titles);
@@ -519,6 +528,7 @@ async fn browse(
         viewer.tell_scroll();
         viewer.go_on_finding();
         viewer.go_on_selecting();
+        viewer.tend_clip();
         viewer.tend_show();
         let hung = viewer.hang_pictures();
         let frame = viewer.frame_with(&hung);
@@ -553,6 +563,8 @@ async fn browse(
         let pause = viewer.gallery.pause();
         let is_dragging = viewer.drag_direction().is_some();
         let show_pause = viewer.show_pause();
+        let rest_pause = viewer.rest_pause();
+        let spare_pause = viewer.spare_pause();
         let save_at = unsaved.map(|since| (Instant::now() + CALM).min(since + LONGEST_UNSAVED));
         let mut is_saved = false;
         has_only_moved = false;
@@ -606,6 +618,15 @@ async fn browse(
                 viewer.follow_show(end);
             }
             () = sleep(show_pause.unwrap_or_default()), if show_pause.is_some() => {}
+            () = sleep(spare_pause.unwrap_or_default()), if spare_pause.is_some() => {
+                has_only_moved = true;
+                viewer.spare = None;
+            }
+            () = sleep(rest_pause.unwrap_or_default()), if rest_pause.is_some() => {
+                // The page says itself what is different then.
+                has_only_moved = true;
+                viewer.rest_pointer();
+            }
             () = sleep(PROGRESS), if has_progress => viewer.check_article(),
             () = uploads.started() => {}
             () = sleep(pause.unwrap_or_default()), if pause.is_some() => {}
@@ -762,12 +783,16 @@ impl Viewer {
             widened: None,
             drag: None,
             pointer: None,
+            pointed: None,
             export: None,
             exports: Rc::default(),
             programs: Programs::default(),
             player: Player::new(Programs::default()),
             plays_inside: false,
             show: None,
+            moves_clips: true,
+            pick: None,
+            spare: None,
             loudness: None,
             out: terminal_out(),
             folder: None,
@@ -831,6 +856,8 @@ impl Viewer {
                 }
             }
             Event::Mouse(event) => return self.mouse(event),
+            // Nobody knows where the mouse is now. No clip should go on for somebody who is not there.
+            Event::FocusLost => self.pointer = None,
             _ => {}
         }
         Flow::Continue

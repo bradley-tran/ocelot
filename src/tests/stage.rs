@@ -1,6 +1,7 @@
 //! Videos that play on the page, and what the page puts around them.
 
 use super::*;
+use crate::paint::Playing;
 
 /// The page while its first video plays. Each cell of that is a `#`.
 fn playing(html: &str) -> (Page, Vec<String>) {
@@ -11,8 +12,12 @@ fn playing(html: &str) -> (Page, Vec<String>) {
 }
 
 fn play(page: &mut Page, is_on: bool) {
+    play_as(page, is_on, false);
+}
+
+fn play_as(page: &mut Page, is_on: bool, is_clip: bool) {
     let node = page.painting.media[0].node.unwrap();
-    page.play(node, is_on, 0);
+    page.play(Playing { node, is_clip }, is_on, 0);
     page.show_refit(0, None).unwrap().unwrap();
 }
 
@@ -207,4 +212,30 @@ fn a_video_can_be_in_a_sentence() {
     let (_, lines) = playing(html);
     assert_eq!(place(&lines).unwrap()[4], 400, "{lines:#?}");
     assert!(lines.concat().contains("Look at"));
+}
+
+/// Nobody has asked for these, so they only hide the pictures that are there instead of them.
+#[test]
+fn what_a_page_has_written_on_a_clip_stays() {
+    let html = format!(
+        "<body style='margin:0'><a href=/cat style='display:block;position:relative;width:320px;height:160px'>{}</video>
+        <div style='position:absolute;inset:0;background:black'></div>
+        <b style='position:absolute;left:16px;top:16px'>Margay</b></a>",
+        VIDEO.replace("controls", "muted")
+    );
+    let mut page = open(&html, 60);
+    play_as(&mut page, true, true);
+    let lines = shown(&page);
+    assert!(lines[1].starts_with("##Margay##"), "{lines:#?}");
+    assert_eq!(place(&lines).unwrap()[4], 400 - 6);
+    let action = page.painting.grid.action_at(5, 20).unwrap();
+    assert_eq!(
+        page.painting.action(action).unwrap().1.address(),
+        Some("/cat")
+    );
+    // The user has asked for this one.
+    play(&mut page, true);
+    let lines = shown(&page);
+    assert_eq!(place(&lines).unwrap()[4], 400, "{lines:#?}");
+    assert_eq!(page.painting.grid.action_at(5, 20), None);
 }

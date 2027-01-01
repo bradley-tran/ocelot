@@ -7,16 +7,24 @@ use crate::screen::shorten;
 
 /// With less than this, an address does not even show its site.
 const SHORTEST: usize = 20;
+/// The mouse rests somewhere if it has not moved for this long.
+const REST: Duration = Duration::from_millis(150);
+/// The same after the wheel, which people turn step by step.
+const REST_AFTER_WHEEL: Duration = Duration::from_millis(300);
 
 /// Where the mouse is.
 pub struct Pointer {
-    place: Place,
+    pub place: Place,
+    /// Whether the user has used the mouse last. If not, things can come under it that they do not think about.
+    pub is_used: bool,
     /// What the link there says. It may have moved away since.
     lead: Option<String>,
     /// Whether the user has not done anything else since the mouse came to this link.
     is_new: bool,
     /// The message at that time. A later one matters more.
     message: Option<String>,
+    /// When it counts as resting. Nothing if the user does something else, or if the page knows that it does.
+    rests_at: Option<Instant>,
 }
 
 /// The labels on screen, and what the user has done with them.
@@ -143,13 +151,18 @@ impl Viewer {
         let lead = self.lead_at(place);
         match &mut self.pointer {
             // It is still on the same link.
-            Some(pointer) if pointer.lead == lead => pointer.place = place,
+            Some(pointer) if pointer.lead == lead => {
+                (pointer.place, pointer.is_used) = (place, true);
+                pointer.rests_at = Some(Instant::now() + REST);
+            }
             pointer => {
                 *pointer = Some(Pointer {
                     place,
+                    is_used: true,
                     lead,
                     is_new: true,
                     message: self.message.clone(),
+                    rests_at: Some(Instant::now() + REST),
                 });
             }
         }
@@ -158,8 +171,79 @@ impl Viewer {
     /// The mouse only rests somewhere while the user does something else.
     pub(super) fn ignore_pointer(&mut self) {
         if let Some(pointer) = &mut self.pointer {
-            pointer.is_new = false;
+            (pointer.is_new, pointer.is_used) = (false, false);
+            pointer.rests_at = None;
         }
+    }
+
+    /// Takes notice of what the wheel has brought under the mouse.
+    pub(super) fn hover_again(&mut self, place: Place) {
+        self.pointer = None;
+        self.hover(place);
+        if let Some(pointer) = &mut self.pointer {
+            pointer.rests_at = Some(Instant::now() + REST_AFTER_WHEEL);
+        }
+    }
+
+    /// How long it takes until the mouse rests, if it does not do that yet.
+    pub(super) fn rest_pause(&self) -> Option<Duration> {
+        let rests_at = self.pointer.as_ref()?.rests_at?;
+        Some(rests_at.saturating_duration_since(Instant::now()))
+    }
+
+    /// Tells the scripts of the page where the mouse rests.
+    pub(super) fn rest_pointer(&mut self) {
+        let Some(pointer) = &mut self.pointer else {
+            return;
+        };
+        if pointer.rests_at.take().is_none() {
+            return;
+        }
+        let place = pointer.place;
+        let found = self.pointed_at(place);
+        let old = self.pointed.take();
+        if let Some((page, frame)) = old {
+            let is_same = |new: &(Rc<RefCell<Page>>, FrameId, Pointed)| {
+                std::ptr::eq(page.as_ptr(), Rc::as_ptr(&new.0)) && frame == new.1
+            };
+            if !found.as_ref().is_some_and(is_same)
+                && let Some(page) = page.upgrade()
+            {
+                page.borrow_mut().tell(frame, ToPage::Point(None));
+            }
+        }
+        if let Some((page, frame, pointed)) = found {
+            page.borrow_mut().tell(frame, ToPage::Point(Some(pointed)));
+            self.pointed = Some((Rc::downgrade(&page), frame));
+        }
+    }
+
+    /// What the mouse is on, for the page in the frame there. Nothing if there is something else than the page.
+    fn pointed_at(&self, place: Place) -> Option<(Rc<RefCell<Page>>, FrameId, Pointed)> {
+        let is_free = matches!(self.mode, Mode::Normal | Mode::Play | Mode::Edit { .. });
+        if place.row >= self.rows || !is_free || self.fills_screen() {
+            return None;
+        }
+        let shared = self.page()?;
+        let page = shared.borrow();
+        let on_page = self.top() + place.row;
+        let (frame, row, col) = page.cell_in(on_page, place.col);
+        let action = page.painting.grid.action_at(on_page, place.col);
+        let action = action.and_then(|action| page.painting.action(action));
+        let node = action
+            .filter(|(owner, _)| *owner == frame)
+            .and_then(|it| match it.1 {
+                Action::Use(node) | Action::Click { node, .. } => Some(*node),
+                _ => None,
+            });
+        drop(page);
+        let pointed = Pointed {
+            node,
+            row,
+            col,
+            plays_clips: self.plays_clips(),
+        };
+        Some((shared, frame, pointed))
     }
 
     /// Where the link under the mouse leads, if the user wants to know that now.

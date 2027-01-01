@@ -119,11 +119,13 @@ pub enum ToPage {
         node: NodeId,
         is_wide: bool,
     },
-    /// A video or sound of the page plays now, or no longer. Its scripts do not learn about this.
+    /// A video or sound of the page plays now, or no longer. Its scripts only learn about this if it is a clip that
+    /// plays while the mouse is on it.
     Play {
         #[serde(with = "crate::dom::id")]
         node: NodeId,
         is_on: bool,
+        is_clip: bool,
     },
     /// The user has scrolled such a box sideways, to this column.
     Slide {
@@ -132,6 +134,8 @@ pub enum ToPage {
         col: usize,
     },
     Click(#[serde(with = "crate::dom::id")] NodeId),
+    /// The mouse rests here now, or no longer on the page.
+    Point(Option<Pointed>),
     Type(Typed),
     /// The user has finished typing in a field.
     Leave(#[serde(with = "crate::dom::id")] NodeId),
@@ -182,6 +186,19 @@ impl ToPage {
                 | Self::Port(_)
         )
     }
+}
+
+/// What the mouse is on.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Pointed {
+    /// The link or control that the user sees there, if it is one.
+    #[serde(with = "crate::dom::maybe_id")]
+    pub node: Option<NodeId>,
+    /// The cell in the last drawing of the page.
+    pub row: usize,
+    pub col: usize,
+    /// Whether Ocelot plays videos without sound that are there.
+    pub plays_clips: bool,
 }
 
 /// How tall the content of a frame is.

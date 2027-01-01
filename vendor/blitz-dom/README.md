@@ -26,6 +26,8 @@ What is different from the original:
 - `sort_by_tree` in the same file draws such a box in the order of the page. The original draws it over everything with
   the same `z-index` in the same part of the page, so the background of a search form hid the buttons beside it.
 - `stylesheet_request` in `src/net.rs` is public, so Ocelot can ask for stylesheets while their page is still arriving.
+- `hover_on` in `src/document.rs` has the mouse on an element that Ocelot has found itself, because what is in a cell of
+  the terminal is not always what is in the middle of it on the page.
 - `ImageHandler::parse` in `src/net.rs` turns photos the way that the camera has noted. The original
   showed many photos from phones sideways.
 - `src/moving.rs` finds out whether a picture file has several frames, and `RasterImageData` then keeps that file. The
@@ -216,6 +218,7 @@ those in `src/tests/icon_fonts.rs`,
 `src/script/tests/containers.rs`, those in `src/script/tests/order.rs`, `src/script/tests/rules.rs`,
 `src/script/tests/selectors.rs` and `src/tests/selectors.rs`, and
 most of the other tests in `src/tests/components.rs`, `src/script/tests/components.rs`, `src/tests/states.rs` and
-`src/script/tests/states.rs`, and those in `src/script/tests/fields.rs`.
+`src/script/tests/states.rs`, and those in `src/script/tests/fields.rs` and
+`src/script/tests/pointing.rs`.
 `updated_layouts_look_like_new_ones` has a page for each of the changes that it is about, and also makes
 random ones. Without `build_on_threads` and `is_asked_for_size`, everything works, but some pages take longer.

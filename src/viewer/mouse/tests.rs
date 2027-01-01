@@ -501,3 +501,81 @@ fn clicks_open_suggestions() {
     click(&mut viewer, "Link");
     assert_eq!(loading(&viewer), Some(("https://b.test/link", Target::New)));
 }
+
+/// Writes down which elements the mouse comes to, as the title of the page.
+const WATCH: &str = "<style>* { margin: 0 } iframe { border: 0; display: block; height: 32px; margin-left: 80px }</style>
+    <script>const seen = []; const note = (what) => { seen.push(what); document.title = seen.join(' ') };
+    document.addEventListener('mouseover', (event) => note(event.target.id || event.target.tagName));
+    document.documentElement.addEventListener('mouseleave', () => note('-'));</script>";
+
+fn title(viewer: &Viewer) -> String {
+    viewer.page().unwrap().borrow().title.clone()
+}
+
+fn move_to(viewer: &mut Viewer, place: Place) {
+    let flow = event(viewer, MouseEventKind::Moved, place, KeyModifiers::NONE);
+    assert_eq!(flow, Flow::Continue);
+}
+
+#[test]
+fn pages_learn_where_the_mouse_rests() {
+    static PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let rows = (0..40).map(|row| format!("<p id=p{row}>row {row}"));
+        WATCH.to_owned() + &rows.collect::<String>()
+    });
+    let pages: &[(&str, &str)] = Box::leak(Box::new([("/", PAGE.as_str())]));
+    let mut session = Session::open(&serve_pages(pages));
+    session.until("the page", |viewer| {
+        viewer
+            .page()
+            .is_some_and(|page| page.borrow().is_finished())
+    });
+    // It only passes over the first ones.
+    for row in 0..4 {
+        move_to(&mut session.viewer, Place { row, col: 2 });
+    }
+    session.until("the mouse", |viewer| title(viewer) == "p3");
+    // Something that the user does with a key says nothing about the mouse.
+    move_to(&mut session.viewer, Place { row: 4, col: 2 });
+    session.press("j");
+    assert!(session.viewer.rest_pause().is_none());
+    wheel(&mut session.viewer, MouseEventKind::ScrollDown);
+    session.until("the wheel", |viewer| title(viewer) == "p3 p6");
+    let status = session.viewer.status_row();
+    move_to(
+        &mut session.viewer,
+        Place {
+            row: status,
+            col: 2,
+        },
+    );
+    session.until("the end", |viewer| title(viewer) == "p3 p6 -");
+}
+
+#[test]
+fn frames_learn_where_the_mouse_rests() {
+    static OUTER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let rest = "<p id=a>text<iframe src=/inner></iframe><p id=b>end<script>
+            onmessage = (event) => note(event.data)</script>";
+        WATCH.to_owned() + rest
+    });
+    const INNER: &str = "<style>* { margin: 0 }</style><p id=c>one<p id=d>two<script>
+        const tell = (what) => parent.postMessage(what, '*');
+        document.addEventListener('mouseover', (event) => tell(event.target.id));
+        document.documentElement.addEventListener('mouseleave', () => tell('left'));</script>";
+    let pages = Box::leak(Box::new([("/", OUTER.as_str()), ("/inner", INNER)]));
+    let mut session = Session::open(&serve_pages(pages));
+    session.until("the frame", |viewer| {
+        let rows = cells(viewer);
+        let mut rows = rows.iter().map(|row| row.iter().collect::<String>());
+        rows.any(|row| row.contains("two"))
+    });
+    let place = find(&session.viewer, "two");
+    move_to(&mut session.viewer, place);
+    session.until("the mouse", |viewer| title(viewer) == "d");
+    let place = find(&session.viewer, "end");
+    move_to(&mut session.viewer, place);
+    session.until("the rest", |viewer| {
+        ["d left b", "d b left"].contains(&title(viewer).as_str())
+    });
+}

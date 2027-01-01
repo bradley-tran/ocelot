@@ -14,9 +14,19 @@ for argument; do
 done
 [ "$control" ] || exit 0
 
-# Tells Ocelot about something: its place in the list, and what it is now.
+# Tells Ocelot about something: its place in the list, and what it is now. `round` is how many videos there were
+# before this one.
 say() {
-    printf '{"event":"property-change","id":%s,"name":"-","data":%s}\n' "$1" "$2" >&"$control"
+    printf '{"event":"property-change","id":%s,"name":"-","data":%s}\n' "$(($1 + 10 * ${round:-0}))" "$2" >&"$control"
+}
+
+# Starts the next round, or says that what it was to play cannot be played.
+start() {
+    round=$((${round:-0} + 1))
+    printf '{"data":{"playlist_entry_id":1},"request_id":%s,"error":"success"}\n' "$round" >&"$control"
+}
+fail() {
+    printf '{"event":"end-file","reason":"error","file_error":"loading failed"}\n' >&"$control"
 }
 
 # Writes the command that shows some shared memory: its name, and the width and height.

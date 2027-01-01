@@ -2763,6 +2763,13 @@ impl BaseDocument {
         true
     }
 
+    /// Has the pointer on a node, whatever is at that place, or on none. This stays so until somebody says
+    /// something else, even if the page moves.
+    pub fn hover_on(&mut self, node_id: Option<NodeId>) -> bool {
+        self.last_client_pointer_position = None;
+        self.set_hover_node(node_id, false)
+    }
+
     pub fn clear_hover(&mut self) -> bool {
         // The pointer is no longer over the document, so stop re-resolving
         // hover state against it.

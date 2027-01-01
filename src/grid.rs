@@ -604,8 +604,9 @@ impl Grid {
         self.rows[0].set_text(0, text);
     }
 
-    /// Hides everything in an area behind the video that plays, which is on the list of pictures.
-    pub fn show_video(&mut self, cols: Range<i64>, rows: Range<i64>, print: Id) {
+    /// Hides everything in an area behind the video that plays, which is on the list of pictures. If it `keeps` what
+    /// people can read or pick there, only pictures and colors are hidden.
+    pub fn show_video(&mut self, cols: Range<i64>, rows: Range<i64>, print: Id, keeps: bool) {
         const DARK: Rgb = [0; 3];
         let sharp = Sharp {
             print,
@@ -616,11 +617,22 @@ impl Grid {
         self.hide_lines(&area.0, &area.1);
         for row in rows {
             for col in cols.clone() {
+                if keeps && self.is_text(col, row) {
+                    continue;
+                }
                 let (place, colors) = ((col, row), [DARK; 2]);
                 // With a space, the cell would be empty, and something else could be written there.
-                self.put_picture(place, '▌', colors, Behind::Picture, true, Some(sharp));
+                let behind = Behind::Picture;
+                self.put_picture(place, '▌', colors, behind, !keeps, Some(sharp));
             }
         }
+    }
+
+    /// Whether a cell has text or an icon.
+    fn is_text(&self, col: i64, row: i64) -> bool {
+        let look = self.index(col, row);
+        let look = look.and_then(|(col, row)| self.rows[row].look(col));
+        look.is_some_and(|look| look.piece.is_some() || look.behind == Behind::Emblem)
     }
 
     /// Makes a cell belong to a picture, whether that is on the list or not.
@@ -746,6 +758,13 @@ impl Grid {
     /// Makes an area do something when it is picked.
     pub fn set_action(&mut self, cols: Range<i64>, rows: Range<i64>, action: Id) {
         self.change(cols, rows, |look| look.action = Some(action));
+    }
+
+    /// The same where there is nothing to pick yet.
+    pub fn add_action(&mut self, cols: Range<i64>, rows: Range<i64>, action: Id) {
+        self.change(cols, rows, |look| {
+            look.action.get_or_insert(action);
+        });
     }
 
     /// Marks cells that should get something later if nothing covers them until then. Gives back their

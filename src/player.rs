@@ -46,9 +46,42 @@ pub struct Video {
     pub referer: Option<String>,
     /// Whether this is a page with a video somewhere.
     pub is_page: bool,
+    /// Whether the page wants it to start again each time that it is over.
+    pub loops: bool,
+    /// Whether it fills its place on the page, even if that cuts off something at the sides.
+    pub fills: bool,
+    /// All versions of it that the page has, with their heights in pixels, if there are several. The lowest one comes
+    /// first.
+    pub versions: Vec<(u32, Url)>,
 }
 
 impl Video {
+    /// Something that there is only one version of.
+    pub fn new(url: Url, referer: Option<String>) -> Self {
+        Self {
+            url,
+            referer,
+            is_page: false,
+            loops: false,
+            fills: false,
+            versions: Vec::new(),
+        }
+    }
+
+    /// The version to play in a place with this height, which is the smallest one that fills it. A little less does not
+    /// make a difference that anybody could see.
+    pub fn version(&self, height: u16) -> Cue {
+        let needed = u32::from(height) * 9 / 10;
+        let found = self.versions.iter().find(|(height, _)| *height >= needed);
+        let found = found.or(self.versions.last());
+        Cue {
+            url: found.map_or(&self.url, |(_, url)| url).clone(),
+            height: found.map(|(height, _)| *height),
+            start: None,
+            is_clip: false,
+        }
+    }
+
     /// What to call it, such as `cat.mp4`.
     pub fn name(&self) -> String {
         const LONGEST: usize = 40;
@@ -64,6 +97,24 @@ impl Video {
             format!("{PROGRAM} could not play {}", self.name())
         }
     }
+}
+
+/// Which version of a video to play, and how.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Cue {
+    pub url: Url,
+    /// How high it is in pixels, if the page says so.
+    pub height: Option<u32>,
+    /// Where to start, in seconds. Nothing for the beginning.
+    pub start: Option<f64>,
+    /// Whether there is nothing to hear, and it is not worth much of the network.
+    pub is_clip: bool,
+}
+
+/// What mpv needs to play something: options for this one, and its address.
+struct Order {
+    options: Vec<(&'static str, String)>,
+    address: String,
 }
 
 /// Writes to the terminal, from any thread.
@@ -90,6 +141,8 @@ pub struct State {
     pub has_sound: bool,
     /// Whether there is anything to see. Nothing until that is known.
     pub has_picture: Option<bool>,
+    /// How many times as wide as high the picture is, once that is known.
+    pub ratio: Option<f64>,
 }
 
 impl Default for State {
@@ -104,6 +157,7 @@ impl Default for State {
             is_muted: false,
             has_sound: true,
             has_picture: None,
+            ratio: None,
         }
     }
 }
@@ -154,11 +208,14 @@ impl Player {
             return Err("Playing videos needs a desktop with windows".into());
         }
         let mut command = Command::new(program);
-        command.args(start.map(|start| format!("--start={start:.1}")));
+        let cue = Cue {
+            start,
+            ..video.version(u16::MAX)
+        };
         command
             // The window is also there for sounds, so that the user can stop them.
             .args(["--no-terminal", "--force-window=immediate"])
-            .args(source(video)?)
+            .args(order(video, &cue)?.arguments())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -178,17 +235,29 @@ impl Player {
 
     /// Plays something without a window, until what this gives is dropped. The frames have this size at first, and
     /// never need to be higher.
-    pub fn play_inside(&self, video: &Video, size: Size, out: Out) -> Result<Inside, String> {
-        let program = self.program()?;
-        let mut arguments = Vec::new();
-        if video.is_page {
-            // More than this could not be seen, but would have to be loaded.
-            let most = format!("[height<=?{}]", size.1.max(LEAST_HEIGHT));
-            let format = format!("bestvideo{most}+bestaudio/best{most}/best");
-            arguments.push(format!("--ytdl-format={format}").into());
-        }
-        arguments.extend(source(video)?);
-        Inside::start(&program, arguments, size, out).map_err(cannot_run)
+    pub fn play_inside(
+        &self,
+        video: &Video,
+        cue: &Cue,
+        size: Size,
+        out: Out,
+    ) -> Result<Inside, String> {
+        let arguments = order_inside(video, cue, size)?.first_arguments();
+        Inside::start(&self.program()?, arguments, size, out).map_err(cannot_run)
+    }
+
+    /// Has a player go on with something else.
+    pub fn go_on(
+        &self,
+        inside: &mut Inside,
+        video: &Video,
+        cue: &Cue,
+        size: Size,
+    ) -> Result<(), String> {
+        let Order { options, address } = order_inside(video, cue, size)?;
+        inside.resize(size);
+        inside.load(&address, options);
+        Ok(())
     }
 
     fn program(&self) -> Result<PathBuf, String> {
@@ -209,23 +278,90 @@ fn cannot_run(error: io::Error) -> String {
     format!("Could not run {PROGRAM}: {error}")
 }
 
-/// The arguments that say what to play, and how to get it. Nothing can come after these.
-fn source(video: &Video) -> Result<Vec<OsString>, String> {
-    let proxy = match is_local(&video.url) {
+/// What to play without a window, in frames of this size.
+fn order_inside(video: &Video, cue: &Cue, size: Size) -> Result<Order, String> {
+    /// Videos in several parts have versions of their own. This is enough for a small place, in bits each second.
+    const CLIP_RATE: u32 = 2_000_000;
+    /// With these heights, the graphics card saves a third of the work. Smaller ones would only start later, and
+    /// larger ones would lose frames on their way back from there.
+    const HARD: std::ops::Range<u32> = 721..2160;
+    /// Each thread of mpv has to get a frame before the first one can be seen, and mpv has as many threads as the
+    /// computer. For videos that are not higher than this, a few are fast enough.
+    const LIGHT: u32 = 1080;
+    const THREADS: u32 = 4;
+    /// How much mpv loads before it goes on if the network was too slow, in seconds.
+    const CLIP_WAIT: f64 = 0.3;
+    let mut order = order(video, cue)?;
+    if video.is_page {
+        // More than this could not be seen, but would have to be loaded.
+        let most = format!("[height<=?{}]", size.1.max(LEAST_HEIGHT));
+        let format = format!("bestvideo{most}+bestaudio/best{most}/best");
+        order.options.push(("ytdl-format", format));
+    }
+    if cue.height.is_some_and(|height| HARD.contains(&height)) {
+        order.options.push(("hwdec", "auto-copy".into()));
+    }
+    if cue.is_clip || cue.height.is_some_and(|height| height <= LIGHT) {
+        order.options.push(("vd-lavc-threads", THREADS.to_string()));
+    }
+    if cue.is_clip {
+        order.options.push(("aid", "no".into()));
+        order
+            .options
+            .push(("cache-pause-wait", CLIP_WAIT.to_string()));
+        if video.fills {
+            order.options.push(("panscan", "1.0".into()));
+        }
+        order.options.push(("hls-bitrate", CLIP_RATE.to_string()));
+    }
+    Ok(order)
+}
+
+/// What to play, and how to get it.
+fn order(video: &Video, cue: &Cue) -> Result<Order, String> {
+    let proxy = match is_local(&cue.url) {
         true => None,
         false => proxy::for_player()?,
     };
-    let mut arguments = Vec::new();
-    arguments.extend(proxy.map(|proxy| format!("--http-proxy={proxy}")));
-    if video.is_page {
-        arguments.extend(["--".into(), format!("ytdl://{}", video.url)]);
-    } else {
-        arguments.push(format!("--user-agent={USER_AGENT}"));
-        let referer = video.referer.as_ref();
-        arguments.extend(referer.map(|referer| format!("--referrer={referer}")));
-        arguments.extend(["--".into(), video.url.to_string()]);
+    let mut options = Vec::new();
+    options.extend(cue.start.map(|start| ("start", format!("{start:.1}"))));
+    options.extend(proxy.map(|proxy| ("http-proxy", proxy.to_string())));
+    if video.loops {
+        options.push(("loop-file", "inf".into()));
     }
-    Ok(arguments.into_iter().map(OsString::from).collect())
+    let address = match video.is_page {
+        true => format!("ytdl://{}", cue.url),
+        false => {
+            options.push(("user-agent", USER_AGENT.to_owned()));
+            options.extend(video.referer.clone().map(|referer| ("referrer", referer)));
+            cue.url.to_string()
+        }
+    };
+    Ok(Order { options, address })
+}
+
+impl Order {
+    /// The same for the start of mpv. Nothing can come after these.
+    fn arguments(self) -> Vec<OsString> {
+        let mut all = self.options();
+        all.extend(["--".into(), self.address.into()]);
+        all
+    }
+
+    /// The same for an mpv that plays something else after this, which these options do not count for.
+    fn first_arguments(self) -> Vec<OsString> {
+        let mut all = self.options();
+        all.insert(0, "--{".into());
+        // This starts with a scheme, so mpv cannot take it for an option.
+        all.extend([self.address.into(), "--}".into()]);
+        all
+    }
+
+    fn options(&self) -> Vec<OsString> {
+        let options = self.options.iter();
+        let options = options.map(|(name, value)| format!("--{name}={value}").into());
+        options.collect()
+    }
 }
 
 /// A player that only writes down what it is told to play.
@@ -281,13 +417,13 @@ impl StandIn {
         panic!("nothing was played");
     }
 
-    /// Waits until Ocelot has told it to do something while it plays.
-    pub fn hears(&self, wanted: &str) {
+    /// Waits until Ocelot has told it to do something while it plays. Gives everything that it was told until then.
+    pub fn hears(&self, wanted: &str) -> String {
         let mut heard = String::new();
         for _ in 0..500 {
             heard = fs::read_to_string(self.dir.0.join("heard")).unwrap_or_default();
             if heard.contains(wanted) {
-                return;
+                return heard;
             }
             std::thread::sleep(Duration::from_millis(10));
         }

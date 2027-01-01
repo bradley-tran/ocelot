@@ -24,7 +24,7 @@ use url::Url;
 
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::charset::Charset;
-use crate::dom::{DRAWN, around, attr, inside, tag};
+use crate::dom::{DRAWN, around, attr, inside, shown_around, tag};
 use crate::drawing::{Drawings, Memory, scale_in};
 use crate::faults::{self, Group};
 use crate::film::{Recipe, Reel};
@@ -44,7 +44,7 @@ use crate::slots::{self, SHADOW, Slots};
 use crate::states::{self, Places};
 use crate::toggles::Said;
 use crate::unfold::{FrameRows, Unfolded, place, reach};
-use crate::wire::{Extent, FileWish, Upload};
+use crate::wire::{Extent, FileWish, Pointed, Upload};
 
 use super::canvas::Sheet;
 use super::engine::bytes_of;
@@ -150,6 +150,8 @@ pub struct Document {
     pub frame_rows: FrameRows,
     /// The pages that scripts have put in frames.
     frame_pages: HashMap<NodeId, String>,
+    /// Which videos scripts have made silent, or not silent any more.
+    silenced: HashMap<NodeId, bool>,
 }
 
 impl Document {
@@ -202,6 +204,7 @@ impl Document {
             has_other_rows: false,
             frame_rows: FrameRows::default(),
             frame_pages: HashMap::new(),
+            silenced: HashMap::new(),
         }
     }
 
@@ -458,6 +461,7 @@ impl Document {
                 is_clickable: &is_clickable,
                 drawings: &page.drawings,
                 frames: &page.frame_pages,
+                silenced: &page.silenced,
             };
             let (doc, entered) = (&page.doc, &page.entered);
             let mut painting = paint::paint(doc, entered, Some(scripted), &unfolded, ground);
@@ -526,6 +530,42 @@ impl Document {
         let used = rect.get(1).map(|place| (node, *place));
         let top = self.row as f64 * CELL_H;
         self.overlays.touch(&self.doc, top, used);
+    }
+
+    /// Finds the element that the mouse is on, and where that is in the window. It counts as that for the styles.
+    pub fn point(&mut self, place: Option<Pointed>) -> Option<(NodeId, f64, f64)> {
+        let found = place.and_then(|place| {
+            let x = (place.col as f64 + 0.5) * CELL_W;
+            let y = (place.row as f64 - self.row as f64 + 0.5) * CELL_H;
+            // The rows of an article are not those of its page.
+            let hit = match self.excerpt {
+                Some(_) => None,
+                None => self.at_point(x, y),
+            };
+            // Cells are not as exact as pixels, so what the user sees there counts.
+            let is_in = |node| {
+                hit.filter(|hit| {
+                    *hit == node || shown_around(&self.doc, *hit).any(|it| it.id == node)
+                })
+            };
+            let node = match place.node.filter(|node| self.node(Id(*node)).is_some()) {
+                Some(node) => is_in(node).unwrap_or(node),
+                None => hit?,
+            };
+            Some((node, x, y))
+        });
+        if self.doc.hover_on(found.map(|(node, ..)| node)) {
+            self.note_states(ElementState::HOVER);
+        }
+        found
+    }
+
+    /// The element at a place in the window.
+    fn at_point(&mut self, x: f64, y: f64) -> Option<NodeId> {
+        self.lay_out();
+        let found = self.in_window(|doc| doc.element_from_point(x as f32, y as f32));
+        let mut found = std::iter::successors(found, |id| self.doc.get_node(*id)?.parent);
+        found.find(|id| self.is_seen(*id))
     }
 
     /// Which row of the last drawing is at the top of the screen when the page is scrolled as it is now.
@@ -1989,6 +2029,10 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             .iter()
             .map(|name| (*name).to_owned())
             .collect::<Vec<_>>();
+        silence = |it, id: Id, is_silent: bool| {
+            it.silenced.insert(id.0, is_silent);
+            it.has_changed = true;
+        };
         set_popover = |it, id: Id, is_open: bool| it.set_state(id, ElementState::POPOVER_OPEN, is_open);
         set_modal = |it, id: Id, is_open: bool| it.set_state(id, ElementState::MODAL, is_open);
         set_indeterminate = |it, id: Id, is_on: bool| {
@@ -2080,12 +2124,7 @@ pub fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, page: &Rc<Stage>) -> Resu
             Id::from(it.node(id).and_then(|node| node.offset_parent()).map(|node| node.id))
         };
         inner_sizes = |it, id: Id| it.inner_sizes(id);
-        at_point = |it, x: f64, y: f64| {
-            it.lay_out();
-            let found = it.in_window(|doc| doc.element_from_point(x as f32, y as f32));
-            let mut found = std::iter::successors(found, |id| it.doc.get_node(*id)?.parent);
-            Id::from(found.find(|id| it.is_seen(*id)))
-        };
+        at_point = |it, x: f64, y: f64| Id::from(it.at_point(x, y));
         window = |it| {
             let (width, height) = it.doc.viewport().window_size;
             vec![f64::from(width), f64::from(height), it.scroll]

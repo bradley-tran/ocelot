@@ -80,6 +80,7 @@ impl Theater {
 
     /// Draws the screen, and gives its rows. Each cell of a video is a `#`.
     fn screen(&mut self) -> Vec<String> {
+        self.session.viewer.tend_clip();
         self.session.viewer.tend_show();
         let hung = self.session.viewer.hang_pictures();
         let frame = self.session.viewer.frame_with(&hung);
@@ -503,7 +504,8 @@ fn a_video_can_go_on_in_a_window() {
     theater.stand_in.told();
     theater.press("w");
     let told = theater.stand_in.told();
-    assert_eq!(told[..2], ["--start=42.0", "--no-terminal"]);
+    assert_eq!(told[0], "--no-terminal");
+    assert!(told.contains(&"--start=42.0".to_owned()), "{told:?}");
     assert_eq!(told.last().unwrap(), "https://a.test/cat.mp4");
     assert!(theater.session.viewer.show.is_none());
 }
@@ -522,14 +524,16 @@ fn another_video_takes_the_place_of_the_first_one() {
     let labels: Vec<_> = labels.collect();
     assert_eq!(labels.len(), 2);
     theater.press(&labels[0]);
-    assert_eq!(theater.stand_in.played(), "https://a.test/cat.mp4");
+    let told = theater.stand_in.told();
+    assert_eq!(told[told.len() - 2], "https://a.test/cat.mp4");
     let before = theater.session.viewer.show.as_ref().unwrap().element;
     assert_eq!(theater.cells(), 100);
     // That of what plays already only gives its player the keys.
     theater.press(&format!("\x1bv{}", labels[0]));
     assert!(has_keys(&theater.session.viewer) && !theater.stand_in.is_started());
     theater.press(&format!("v{}", labels[1]));
-    assert_eq!(theater.stand_in.played(), "https://a.test/dog.mp4");
+    // It is still the same mpv.
+    theater.stand_in.hears(r#""url":"https://a.test/dog.mp4""#);
     assert_ne!(
         theater.session.viewer.show.as_ref().unwrap().element,
         before
@@ -542,7 +546,8 @@ fn another_video_takes_the_place_of_the_first_one() {
 
 #[test]
 fn it_stays_as_loud_as_the_user_wants() {
-    let mut theater = Theater::play("loud", PAGE, "");
+    let act = format!("hear loadfile; start; {STARTS}");
+    let mut theater = Theater::play("loud", PAGE, &act);
     for key in [KeyCode::Down, KeyCode::Down] {
         press_key(&mut theater.session.viewer, key);
     }
@@ -624,4 +629,243 @@ fn has_room(viewer: &Viewer) -> bool {
     let page = page.borrow();
     let mut cells = page.painting.grid.sharp_cells(0..12);
     cells.any(|(_, _, id)| page.painting.print(id).is_some_and(|(_, it)| it.is_screen))
+}
+
+/// Two clips beside each other with links around them, a video with sound, and something below.
+const CLIPS: &str = "<style>* { margin: 0 } a { position: absolute; top: 16px; width: 160px; height: 80px }
+    video { display: block; width: 160px; height: 80px }</style>
+    <p>Above</p><a href=/cat style='left:0'><video muted loop><source src=/cat-360.mp4><source src=/cat-1080.mp4></video></a>
+    <a href=/dog style='left:240px'><video muted src=/dog.mp4></video></a>
+    <video src=/owl.mp4 style='position:absolute;top:16px;left:480px'></video><div style='height:800px'></div>";
+/// On each of these, and on nothing.
+const CAT: (usize, usize) = (3, 5);
+const DOG: (usize, usize) = (3, 35);
+const OWL: (usize, usize) = (3, 65);
+const NOTHING: (usize, usize) = (3, 25);
+
+impl Theater {
+    fn clips(name: &str, act: &str) -> Self {
+        Self::open(name, CLIPS, act)
+    }
+
+    fn move_to(&mut self, (row, col): (usize, usize)) {
+        let event = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: col as u16,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        };
+        self.session.viewer.event(Event::Mouse(event));
+        self.screen();
+    }
+
+    /// Lets some time pass.
+    fn wait(&mut self, time: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < time {
+            self.screen();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn plays(viewer: &Viewer) -> Option<&str> {
+    viewer.show.as_ref().map(|show| show.cue.url.path())
+}
+
+#[test]
+fn a_clip_plays_while_the_mouse_is_on_it() {
+    let act = &format!("{STARTS} hear loadfile; start; {STARTS} hear nothing");
+    let mut theater = Theater::clips("clip", act);
+    let before = theater.screen();
+    theater.move_to(CAT);
+    assert!(theater.session.viewer.show.is_none(), "it waits a little");
+    theater.until("the clip", |viewer| plays(viewer).is_some());
+    let told = theater.stand_in.told();
+    let wanted = ["--loop-file=inf", "--aid=no", "https://a.test/cat-360.mp4"];
+    for wanted in wanted {
+        assert!(told.iter().any(|it| it == wanted), "{told:#?}");
+    }
+    theater.until("the start", |viewer| state(viewer).time.is_some());
+    let rows = theater.screen();
+    for row in &rows[1..6] {
+        assert!(
+            row.starts_with(&format!("{} ", "#".repeat(20))),
+            "{rows:#?}"
+        );
+    }
+    // The page keeps the keys, and the user only sees the clip.
+    assert!(!has_keys(&theater.session.viewer));
+    assert!(!rows[9].contains('▶') && theater.session.viewer.message.is_none());
+    assert_eq!(theater.session.viewer.loudness.map(|it| it.volume), None);
+    // The next one does not need another mpv.
+    theater.move_to(DOG);
+    assert!(theater.session.viewer.show.is_none() && theater.cells() == 0);
+    theater.stand_in.hears(r#"["stop"]"#);
+    theater.until("the next one", |viewer| plays(viewer) == Some("/dog.mp4"));
+    theater.stand_in.hears("loadfile");
+    theater.until("the start", |viewer| state(viewer).time.is_some());
+    assert!(!theater.stand_in.is_started());
+    theater.move_to(NOTHING);
+    assert!(theater.session.viewer.show.is_none());
+    assert_eq!(theater.screen(), before);
+    let pause = theater.session.viewer.spare_pause().unwrap();
+    assert!(pause <= SPARE_TIME && pause > SPARE_TIME / 2);
+}
+
+#[test]
+fn clips_only_play_where_the_mouse_rests() {
+    let mut theater = Theater::clips("sweep", STARTS);
+    for _ in 0..4 {
+        for place in [CAT, NOTHING, DOG, NOTHING] {
+            theater.move_to(place);
+            theater.wait(CLIP_PAUSE / 6);
+        }
+    }
+    // This one has a sound, so the user has to ask for it.
+    theater.move_to(OWL);
+    theater.wait(CLIP_PAUSE * 2);
+    assert!(theater.session.viewer.show.is_none());
+    // The mouse only happens to be there when the page moves.
+    theater.press("J");
+    theater.move_to(NOTHING);
+    theater.press("g");
+    theater.session.viewer.pointer.as_mut().unwrap().place = Place {
+        row: CAT.0,
+        col: CAT.1,
+    };
+    theater.wait(CLIP_PAUSE * 2);
+    assert!(theater.session.viewer.show.is_none());
+    assert!(!theater.stand_in.is_started());
+    // Who does not want anything to move does not get this either.
+    theater.session.viewer.moves_clips = false;
+    theater.move_to(DOG);
+    theater.wait(CLIP_PAUSE * 2);
+    assert!(!theater.stand_in.is_started());
+}
+
+#[test]
+fn clips_end_when_the_page_moves() {
+    let mut theater = Theater::clips("clip-scroll", STARTS);
+    theater.move_to(CAT);
+    theater.until("the clip", |viewer| plays(viewer).is_some());
+    theater.press("j");
+    theater.screen();
+    assert!(theater.session.viewer.show.is_some(), "it is still there");
+    theater.press(" ");
+    theater.screen();
+    assert!(theater.session.viewer.show.is_none());
+    // Nor does it go on while the user is in another window.
+    theater.press("g");
+    theater.move_to(NOTHING);
+    theater.move_to(CAT);
+    theater.until("the clip", |viewer| plays(viewer).is_some());
+    theater.session.viewer.event(Event::FocusLost);
+    theater.screen();
+    assert!(theater.session.viewer.show.is_none());
+    theater.move_to(CAT);
+    theater.until("the clip", |viewer| plays(viewer).is_some());
+    theater.press(" ");
+    theater.screen();
+    assert!(theater.session.viewer.show.is_none());
+    // Coming back is no reason to start it again, until the mouse moves.
+    theater.press("g");
+    theater.wait(CLIP_PAUSE * 2);
+    assert!(theater.session.viewer.show.is_none());
+    theater.move_to(CAT);
+    theater.until("the clip", |viewer| plays(viewer).is_some());
+}
+
+#[test]
+fn a_clip_can_become_a_video() {
+    let mut theater = Theater::clips("promoted", STARTS);
+    theater.session.viewer.loudness = Some(Loudness {
+        volume: 70.0,
+        is_muted: false,
+    });
+    theater.move_to(CAT);
+    theater.until("the start", |viewer| {
+        viewer
+            .show
+            .as_ref()
+            .is_some_and(|show| show.state().time.is_some())
+    });
+    theater.press("v");
+    assert!(has_keys(&theater.session.viewer));
+    theater.stand_in.hears(r#"["set_property","aid","auto"]"#);
+    theater.stand_in.hears(r#"["set_property","panscan",0.0]"#);
+    theater.stand_in.hears(r#"["set_property","volume",70.0]"#);
+    assert!(theater.status().contains("▶ 0:00"));
+    // It plays on wherever the mouse goes, and clips do not get in its way.
+    theater.move_to(DOG);
+    theater.wait(CLIP_PAUSE * 2);
+    assert_eq!(plays(&theater.session.viewer), Some("/cat-360.mp4"));
+    // The whole screen needs more than that. It goes on at the same time.
+    theater.session.viewer.gallery.open_with((10, 100));
+    theater.press("f");
+    theater.screen();
+    assert_eq!(plays(&theater.session.viewer), Some("/cat-1080.mp4"));
+    theater.stand_in.hears(r#""start":"0.0""#);
+    assert!(theater.session.viewer.fills_screen());
+    theater.press("x");
+    assert!(theater.session.viewer.show.is_none());
+}
+
+#[test]
+fn clicks_on_a_clip_belong_to_the_page() {
+    let mut theater = Theater::clips("clip-click", STARTS);
+    theater.move_to(CAT);
+    theater.until("its place", |viewer| {
+        viewer.show.as_ref().is_some_and(|show| show.has_place)
+    });
+    theater.click(CAT.0, CAT.1);
+    let loading = theater.session.viewer.tab.loading.as_ref().unwrap();
+    assert_eq!(loading.url.path(), "/cat");
+}
+
+#[test]
+fn a_clip_that_cannot_play_says_nothing() {
+    let mut theater = Theater::clips("clip-failed", "fail; hear nothing");
+    theater.move_to(CAT);
+    theater.until("its end", |viewer| {
+        viewer.show.is_none() && viewer.pick.as_ref().is_some_and(|pick| pick.is_done)
+    });
+    theater.stand_in.told();
+    theater.wait(CLIP_PAUSE * 2);
+    assert!(theater.session.viewer.show.is_none() && theater.session.viewer.message.is_none());
+    assert!(!theater.stand_in.is_started());
+}
+
+/// The page only has a picture there until the mouse comes.
+#[test]
+fn a_page_can_put_a_clip_there_for_the_mouse() {
+    let pages: &[(&str, &str)] = &[("/", "<style>* { margin: 0 } #card { width: 160px; height: 80px; background: #888 }
+        video { width: 100%; height: 100% }</style><p>Above</p><div id=card></div><p>Below</p><script>
+        card.onmouseenter = () => { const video = document.createElement('video'); video.muted = true; video.src = '/cat.mp4';
+            video.onplaying = () => { document.title = 'plays' }; card.append(video); video.play(); };
+        card.onmouseleave = () => { card.textContent = ''; document.title = 'still' };</script>")];
+    let mut theater = Theater::visit("clip-late", serve_pages(pages), true, STARTS);
+    assert!(
+        theater
+            .session
+            .viewer
+            .page()
+            .unwrap()
+            .borrow()
+            .painting
+            .media
+            .is_empty()
+    );
+    theater.move_to(CAT);
+    theater
+        .session
+        .until("the clip", |viewer| plays(viewer) == Some("/cat.mp4"));
+    let title = |viewer: &Viewer| viewer.page().unwrap().borrow().title.clone();
+    theater
+        .session
+        .until("the title", |viewer| title(viewer) == "plays");
+    theater.move_to(NOTHING);
+    theater.session.until("the end", |viewer| {
+        viewer.show.is_none() && title(viewer) == "still"
+    });
 }

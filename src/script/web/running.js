@@ -168,6 +168,8 @@ const dispatchLoad = () => {
 
 // === What the user does ===
 let pointed = null;
+/** Where the mouse rests, if Ocelot can play videos there. */
+let mouseAt = null;
 const trusted = (act) => {
   isTrusting = true;
   hasOpened = false;
@@ -177,15 +179,29 @@ const trusted = (act) => {
 const pathOf = (el) => { const path = []; for (; el; el = slotOf(el) ?? el.parentNode ?? el[SHADOW_HOST]) if (el[KIND] === 1) path.push(el); return path; };
 const point = (el, init) => {
   if (pointed === el) return;
-  const old = pointed?.isConnected ? pathOf(pointed) : [], path = pathOf(el);
+  const old = pointed?.isConnected ? pathOf(pointed) : [], path = el ? pathOf(el) : [];
   if (old.length) {
     for (const [Kind, type] of [[PointerEvent, "pointerout"], [MouseEvent, "mouseout"]]) dispatch(old[0], new Kind(type, { ...init, relatedTarget: el }));
     for (const node of old) if (!path.includes(node)) for (const [Kind, type] of [[PointerEvent, "pointerleave"], [MouseEvent, "mouseleave"]]) dispatch(node, new Kind(type, { ...init, bubbles: false, relatedTarget: el }));
   }
+  if (!el) { pointed = null; return; }
   for (const [Kind, type] of [[PointerEvent, "pointerover"], [MouseEvent, "mouseover"]]) dispatch(el, new Kind(type, { ...init, relatedTarget: pointed }));
   for (const node of path.reverse()) if (!old.includes(node)) for (const [Kind, type] of [[PointerEvent, "pointerenter"], [MouseEvent, "mouseenter"]]) dispatch(node, new Kind(type, { ...init, bubbles: false, relatedTarget: pointed }));
-  for (const [Kind, type] of [[PointerEvent, "pointermove"], [MouseEvent, "mousemove"]]) dispatch(el, new Kind(type, init));
+  slideOver(el, init);
   pointed = el;
+};
+const slideOver = (el, init) => { for (const [Kind, type] of [[PointerEvent, "pointermove"], [MouseEvent, "mousemove"]]) dispatch(el, new Kind(type, init)); };
+/** The mouse rests on an element now, or has left the page. */
+const rest = (id, x, y, canPlay) => {
+  mouseAt = canPlay && id ? { x, y } : null;
+  const el = wrap(id), before = hasOpened;
+  // The user has not done anything yet, so the page may not open windows.
+  [isTrusting, hasOpened] = [true, true];
+  try {
+    const box = el?.getBoundingClientRect() ?? { x, y };
+    const init = { bubbles: true, cancelable: true, composed: true, view: g, detail: 0, clientX: x, clientY: y, screenX: x, screenY: y, offsetX: x - box.x, offsetY: y - box.y };
+    if (pointed === el && el) slideOver(el, init); else point(el, init);
+  } finally { [isTrusting, hasOpened] = [false, before]; }
 };
 /** Whether an element is a control that does not work now, together with everything in it. */
 const isOff = (el) => el[NAME] !== "fieldset" && host.is_disabled(el[ID]);
@@ -346,5 +362,5 @@ const endSweep = () => {
 return {
   start, stopped, answered, arriving, sending, hear, heed, part: checkParts, modules: checkModules, rejected, problem: makeProblem, failed: (error) => reportError(error, "microtask"), frame, isWatching,
   next_timer: () => nextTimer()?.time ?? -1, run_timer: () => { lookAgain(); runTimer(); },
-  click, type, leave, pick, attach, visit, showPage, resized, scrolled, animated, frameLoaded, frameWaits, posted, stored, glimpse, startSweep, endSweep,
+  click, rest, playClip, type, leave, pick, attach, visit, showPage, resized, scrolled, animated, frameLoaded, frameWaits, posted, stored, glimpse, startSweep, endSweep,
 };

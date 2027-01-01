@@ -49,6 +49,7 @@ impl Session {
         let run = async {
             loop {
                 viewer.tend_ties();
+                viewer.tend_clip();
                 viewer.tend_show();
                 viewer.give_news();
                 if is_true(viewer) {
@@ -62,6 +63,7 @@ impl Session {
                 let can_listen = page.is_some() && viewer.can_listen();
                 let is_idle = viewer.is_idle();
                 let awake = viewer.awake_pages();
+                let (rest_pause, show_pause) = (viewer.rest_pause(), viewer.show_pause());
                 let loading = viewer.tab.loading.as_mut().map(|loading| &mut loading.page);
                 tokio::select! {
                     result = finished(loading) => viewer.loaded(result),
@@ -75,6 +77,10 @@ impl Session {
                         viewer.export = None;
                         viewer.message = result.err();
                     }
+                    () = sleep(rest_pause.unwrap_or_default()), if rest_pause.is_some() => {
+                        viewer.rest_pointer();
+                    }
+                    () = sleep(show_pause.unwrap_or_default()), if show_pause.is_some() => {}
                     () = sleep(PROGRESS) => viewer.check_article(),
                     (frame, news) = page_news(shown.clone(), can_listen) => viewer.take_news(frame, news),
                     (tab, frame, news) = awake_news(awake) => {

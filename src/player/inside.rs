@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use super::{End, Out, Size, State};
@@ -56,6 +56,10 @@ pub struct Inside {
     stage: Arc<Mutex<Stage>>,
     child: Arc<Mutex<Child>>,
     news: UnboundedReceiver<News>,
+    /// How many things it has been told to play after the first one.
+    round: u64,
+    /// Whether it fills its place because it almost does so anyway.
+    is_filled: bool,
     pub state: State,
 }
 
@@ -71,14 +75,19 @@ struct Stage {
     source: Option<PathBuf>,
 }
 
+/// What mpv says. Most of it is about what it was told to play in some round.
 #[derive(Clone, PartialEq, Debug)]
 enum News {
-    Changed(&'static str, Value),
+    Changed(u64, &'static str, Value),
+    /// It could not play it.
+    Failed(u64),
     Ended(End),
 }
 
+/// How many numbers there are for these in each round.
+const WATCHES: u64 = 10;
 /// What Ocelot wants to know about all the time.
-const WATCHED: [&str; 9] = [
+const WATCHED: [&str; WATCHES as usize] = [
     "time-pos",
     "duration",
     "pause",
@@ -88,6 +97,7 @@ const WATCHED: [&str; 9] = [
     "mute",
     "aid",
     "vid",
+    "video-params/aspect",
 ];
 
 impl Inside {
@@ -112,7 +122,7 @@ impl Inside {
             // Ocelot shows all of this itself, and scripts of the user would do so too.
             .args(["--no-osc", "--osd-level=0", "--load-scripts=no"])
             // The last frame stays, so that the user can go back from there.
-            .args(["--keep-open=yes", "--idle=no", "--audio-display=no"])
+            .args(["--keep-open=yes", "--idle=yes", "--audio-display=no"])
             .arg(format!("--input-ipc-client=fd://{}", theirs.as_raw_fd()))
             .args(arguments)
             .stdin(Stdio::null())
@@ -147,20 +157,68 @@ impl Inside {
             stage,
             child,
             news,
+            round: 0,
+            is_filled: false,
             state: State::default(),
         };
         // A program that does not listen must not stop Ocelot.
         this.control.set_write_timeout(Some(PATIENCE / 10))?;
-        for (index, name) in WATCHED.iter().enumerate() {
-            this.tell(&json!(["observe_property", index + 1, name]));
-        }
+        this.watch(true);
         Ok(this)
+    }
+
+    /// Wants to know how this round goes, or no longer.
+    fn watch(&mut self, is_on: bool) {
+        for (number, name) in (self.round * WATCHES + 1..).zip(WATCHED) {
+            self.tell(&match is_on {
+                true => json!(["observe_property", number, name]),
+                false => json!(["unobserve_property", number]),
+            });
+        }
+    }
+
+    /// Plays something else, with these options.
+    pub fn load(&mut self, address: &str, options: Vec<(&'static str, String)>) {
+        self.watch(false);
+        self.round += 1;
+        self.is_filled = false;
+        // These could still be like the user wanted them for the last one.
+        self.pause(false);
+        let usual = [("vid", "auto"), ("aid", "auto")];
+        let usual = usual.map(|(name, value)| (name, value.to_owned()));
+        let options: Map<_, _> = (usual.into_iter().chain(options))
+            .map(|(name, value)| (name.to_owned(), Value::from(value)))
+            .collect();
+        let command = json!({
+            "name": "loadfile", "url": address, "flags": "replace", "options": options,
+        });
+        self.send(&json!({ "command": command, "request_id": self.round }));
+        self.state = State {
+            volume: self.state.volume,
+            is_muted: self.state.is_muted,
+            ..State::default()
+        };
+        self.watch(true);
+    }
+
+    /// Stops what plays, and waits for something else to play.
+    pub fn stop(&mut self) {
+        self.show_in(None);
+        self.tell(&json!(["stop"]));
+    }
+
+    /// Whether mpv is still there.
+    pub fn is_running(&self) -> bool {
+        matches!(lock(&self.child).try_wait(), Ok(None))
     }
 
     /// Has mpv do something, see its manual. If it cannot any more, it is about to end.
     fn tell(&mut self, command: &Value) {
-        let line = format!("{}\n", json!({ "command": command }));
-        let _ = self.control.write_all(line.as_bytes());
+        self.send(&json!({ "command": command }));
+    }
+
+    fn send(&mut self, line: &Value) {
+        let _ = self.control.write_all(format!("{line}\n").as_bytes());
     }
 
     fn set(&mut self, name: &str, value: Value) {
@@ -190,6 +248,26 @@ impl Inside {
     pub fn mute(&mut self, is_muted: bool) {
         self.state.is_muted = is_muted;
         self.set("mute", is_muted.into());
+    }
+
+    /// Lets one hear something that was started without its sound, and see all of its picture.
+    pub fn hear(&mut self) {
+        self.set("aid", "auto".into());
+        self.set("panscan", 0.0.into());
+    }
+
+    /// Cuts off a little at two sides if there would be black bars at the others otherwise. A place only has whole
+    /// cells, so it is often a bit higher or wider than the page wants it to be.
+    pub fn fill(&mut self) {
+        const MOST: f64 = 1.2;
+        let Some(ratio) = self.state.ratio.filter(|_| !self.is_filled) else {
+            return;
+        };
+        let place = f64::from(self.size.0) / f64::from(self.size.1);
+        if (1.0 / MOST..=MOST).contains(&(ratio / place)) {
+            self.is_filled = true;
+            self.set("panscan", 1.0.into());
+        }
     }
 
     /// Whether mpv has to work out any frames. If not, there still is the sound.
@@ -231,13 +309,18 @@ impl Inside {
 
     /// Waits until something is different, which is in the state then. Gives something only at the end.
     pub async fn news(&mut self) -> Option<End> {
-        match self.news.recv().await {
-            Some(News::Changed(name, value)) => {
-                change(&mut self.state, name, &value);
-                None
+        loop {
+            match self.news.recv().await {
+                // This is about something that plays no longer.
+                Some(News::Changed(round, ..) | News::Failed(round)) if round != self.round => {}
+                Some(News::Changed(_, name, value)) => {
+                    change(&mut self.state, name, &value);
+                    return None;
+                }
+                Some(News::Failed(_)) => return Some(End::Failed),
+                Some(News::Ended(end)) => return Some(end),
+                None => return Some(End::Closed),
             }
-            Some(News::Ended(end)) => Some(end),
-            None => Some(End::Closed),
         }
     }
 }
@@ -286,20 +369,20 @@ fn wait_for(child: &Mutex<Child>) -> End {
 
 /// Reads what mpv says until it ends.
 fn listen(from: UnixStream, child: &Mutex<Child>, news: &UnboundedSender<News>) {
-    let mut last_second = None;
+    let (mut last_second, mut round) = (None, 0);
     for line in BufReader::new(from).split(b'\n') {
         let Ok(line) = line else { break };
-        let Some((name, value)) = changed(&line) else {
+        let Some(said) = read(&line, &mut round) else {
             continue;
         };
-        if name == "time-pos" {
+        if let News::Changed(round, "time-pos", value) = &said {
             // This comes with each frame, but nobody looks at it that often.
-            let second = value.as_f64().map(f64::floor);
+            let second = value.as_f64().map(|time| (*round, time.floor()));
             if second.is_none() || std::mem::replace(&mut last_second, second) == second {
                 continue;
             }
         }
-        if news.send(News::Changed(name, value)).is_err() {
+        if news.send(said).is_err() {
             break;
         }
     }
@@ -319,6 +402,7 @@ fn change(state: &mut State, name: &str, value: &Value) {
         "mute" => state.is_muted = is_true,
         // This is the number of a track, or no.
         "aid" => state.has_sound = value.is_number(),
+        "video-params/aspect" => state.ratio = value.as_f64().or(state.ratio),
         "vid" if value.is_number() => state.has_picture = Some(true),
         // Ocelot also wants no frames when nobody can see them.
         "vid" if value.as_bool() == Some(false) => {
@@ -328,15 +412,24 @@ fn change(state: &mut State, name: &str, value: &Value) {
     }
 }
 
-/// What a line from mpv says about something that Ocelot wants to know.
-fn changed(line: &[u8]) -> Option<(&'static str, Value)> {
+/// What a line from mpv says about something that Ocelot wants to know. `round` is what it plays, which it also says.
+fn read(line: &[u8], round: &mut u64) -> Option<News> {
     let mut line: Value = serde_json::from_slice(line).ok()?;
-    if line.get("event")? != "property-change" {
+    let Some(event) = line.get("event") else {
+        // This is the answer to something that Ocelot wants. Only what it should play has a number.
+        *round = line.get("request_id")?.as_u64()?.max(*round);
         return None;
+    };
+    match event.as_str()? {
+        "property-change" => {
+            let number = line.get("id")?.as_u64()?.checked_sub(1)?;
+            let name = WATCHED[usize::try_from(number % WATCHES).ok()?];
+            let value = line.get_mut("data").map_or(Value::Null, Value::take);
+            Some(News::Changed(number / WATCHES, name, value))
+        }
+        "end-file" if line.get("reason")? == "error" => Some(News::Failed(*round)),
+        _ => None,
     }
-    let index = usize::try_from(line.get("id")?.as_u64()?).ok()?;
-    let name = WATCHED.get(index.checked_sub(1)?)?;
-    Some((*name, line.get_mut("data").map_or(Value::Null, Value::take)))
 }
 
 /// A frame in shared memory.
@@ -420,7 +513,11 @@ fn pass_frames_on(mut from: File, stage: &Mutex<Stage>) {
 impl Stage {
     fn pass_on(&mut self, frame: &Frame) {
         let path = Path::new(SHARED).join(&frame.name);
-        self.source = Some(path.clone());
+        // It has another one for each video.
+        let old = self.source.replace(path.clone());
+        if let Some(old) = old.filter(|old| *old != path) {
+            let _ = fs::remove_file(old);
+        }
         let (width, height) = frame.size;
         let weight = u64::from(width) * u64::from(height) * 3;
         let has_size = (width, height) == (self.size.0.into(), self.size.1.into());

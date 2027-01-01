@@ -23,6 +23,18 @@ impl Inside {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    pub fn load(&mut self, _: &str, _: Vec<(&'static str, String)>) {
+        match self.nothing {}
+    }
+
+    pub fn stop(&mut self) {
+        match self.nothing {}
+    }
+
+    pub fn is_running(&self) -> bool {
+        match self.nothing {}
+    }
+
     pub fn pause(&mut self, _: bool) {
         match self.nothing {}
     }
@@ -40,6 +52,14 @@ impl Inside {
     }
 
     pub fn mute(&mut self, _: bool) {
+        match self.nothing {}
+    }
+
+    pub fn hear(&mut self) {
+        match self.nothing {}
+    }
+
+    pub fn fill(&mut self) {
         match self.nothing {}
     }
 

@@ -18,6 +18,8 @@ const ALIKE: f32 = 0.15;
 #[derive(Default)]
 pub(super) struct Stage {
     video: Option<NodeId>,
+    /// Whether it leaves the texts there, see [`Playing`].
+    is_clip: bool,
     /// All elements of its player.
     player: FxHashSet<NodeId>,
     /// The outermost one of them.
@@ -28,11 +30,13 @@ pub(super) struct Stage {
 }
 
 impl Stage {
-    pub fn new(doc: &BaseDocument, video: Option<NodeId>) -> Self {
+    pub fn new(doc: &BaseDocument, playing: Option<Playing>) -> Self {
+        let video = playing.map(|playing| playing.node);
         let outermost = video.and_then(|video| player_of(doc, video));
         let elements = outermost.map(|player| crate::dom::inside(doc, player.id));
         Self {
             video,
+            is_clip: playing.is_some_and(|playing| playing.is_clip),
             player: elements.into_iter().flatten().map(|it| it.id).collect(),
             outermost: outermost.map(|player| player.id),
             ..Self::default()
@@ -67,7 +71,7 @@ fn size_of(node: &Node) -> (f32, f32) {
 
 /// The outermost element that is about as large as a video. If the video itself has no size, this is about the box
 /// around it that would show it.
-fn player_of(doc: &BaseDocument, video: NodeId) -> Option<&Node> {
+pub(super) fn player_of(doc: &BaseDocument, video: NodeId) -> Option<&Node> {
     let around = std::iter::successors(doc.get_node(video), |node| doc.get_node(node.parent?));
     let mut around = around
         .take_while(|node| !is_page(doc, node))
@@ -135,6 +139,14 @@ impl Painter<'_> {
                 self.prints.len() - 1
             }
         };
-        self.grid.show_video(seen_cols, seen_rows, id as Id);
+        let is_clip = self.stage.is_clip;
+        let (cols, rows) = (seen_cols.clone(), seen_rows.clone());
+        self.grid.show_video(cols, rows, id as Id, is_clip);
+        // Something that only looks nice can lie between the clip and the link around it.
+        let video = self.stage.video.filter(|_| is_clip);
+        let video = video.and_then(|video| self.doc.get_node(video));
+        if let Some(action) = video.and_then(|video| self.action_of(video)) {
+            self.grid.add_action(seen_cols, seen_rows, action);
+        }
     }
 }

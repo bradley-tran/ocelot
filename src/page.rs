@@ -60,7 +60,7 @@ use crate::net::{
     self, Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time,
 };
 use crate::overlays::{Lifts, Overlays};
-use crate::paint::{self, Field, Ground, Painting};
+use crate::paint::{self, Field, Ground, Painting, Playing};
 use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
@@ -605,7 +605,7 @@ struct Still {
     /// The boxes that the user wants in their original width.
     originals: Originals,
     /// The video or sound that Ocelot plays.
-    playing: Option<NodeId>,
+    playing: Option<Playing>,
     /// What the page has been laid out for, unless it still is as it was first.
     fit: Option<Fit>,
     /// The parts of pictures that are being worked out.
@@ -650,7 +650,7 @@ struct Fit {
     frame_rows: FrameRows,
     /// The boxes that the user wants in their original width.
     originals: Originals,
-    playing: Option<NodeId>,
+    playing: Option<Playing>,
 }
 
 /// A new layout of a page without scripts that is on its way.
@@ -1255,13 +1255,20 @@ impl Page {
 
     /// Leaves room for a video that plays, in front of the player that the page has for it, or shows that again. Takes
     /// the row at the top of the screen.
-    pub fn play(&mut self, node: NodeId, is_on: bool, top: usize) {
+    pub fn play(&mut self, playing: Playing, is_on: bool, top: usize) {
         match &mut self.source {
             Source::Still(still) => {
-                still.playing = is_on.then_some(node);
+                still.playing = is_on.then_some(playing);
                 self.redraw(top);
             }
-            Source::Live(live) => live.tell(ToPage::Play { node, is_on }),
+            Source::Live(live) => {
+                let Playing { node, is_clip } = playing;
+                live.tell(ToPage::Play {
+                    node,
+                    is_on,
+                    is_clip,
+                });
+            }
         }
     }
 

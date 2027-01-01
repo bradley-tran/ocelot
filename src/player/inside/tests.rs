@@ -1,7 +1,7 @@
 use url::Url;
 
 use super::*;
-use crate::player::{StandIn, Video};
+use crate::player::{Cue, StandIn, Video, order_inside};
 
 const SIZE: Size = (4, 2);
 
@@ -20,7 +20,10 @@ impl Show {
         let told = Arc::new(Mutex::new(Vec::new()));
         let writer = told.clone();
         let out: Out = Arc::new(move |text| lock(&writer).push(text.to_owned()));
-        let inside = stand_in.player().play_inside(&video(), SIZE, out).unwrap();
+        let video = video();
+        let cue = video.version(SIZE.1);
+        let inside = (stand_in.player()).play_inside(&video, &cue, SIZE, out);
+        let inside = inside.unwrap();
         Self {
             stand_in,
             inside,
@@ -46,11 +49,8 @@ impl Show {
 }
 
 fn video() -> Video {
-    Video {
-        url: Url::parse("http://127.0.0.1/cat.mp4").unwrap(),
-        referer: Some("http://127.0.0.1/".into()),
-        is_page: false,
-    }
+    let url = Url::parse("http://127.0.0.1/cat.mp4").unwrap();
+    Video::new(url, Some("http://127.0.0.1/".into()))
 }
 
 fn wait_until(is_so: impl Fn() -> bool) {
@@ -258,6 +258,7 @@ async fn mpv_says_how_far_it_is() {
         is_muted: true,
         has_sound: false,
         has_picture: None,
+        ratio: None,
     };
     assert_eq!(show.inside.state, state);
 }
@@ -268,13 +269,15 @@ fn mpv_does_what_it_is_told() {
     let told = show.stand_in.told();
     let arguments: Vec<_> = told.iter().map(String::as_str).collect();
     assert!(arguments.contains(&"--vo=kitty"), "{arguments:?}");
-    let at = arguments.iter().position(|it| *it == "--").unwrap();
+    // These only count for this video, and not for the next one.
+    let at = arguments.iter().position(|it| *it == "--{").unwrap();
+    assert!(arguments[at + 1].starts_with("--user-agent="));
     assert_eq!(
-        arguments[at - 1..],
+        arguments[at + 2..],
         [
             "--referrer=http://127.0.0.1/",
-            "--",
-            "http://127.0.0.1/cat.mp4"
+            "http://127.0.0.1/cat.mp4",
+            "--}"
         ]
     );
     show.stand_in
@@ -306,13 +309,17 @@ fn mpv_does_what_it_is_told() {
 fn pages_are_searched_for_videos_that_are_not_too_large() {
     let stand_in = StandIn::new("inside-page");
     let page = Video {
-        url: Url::parse("http://127.0.0.1/watch?v=1").unwrap(),
-        referer: None,
         is_page: true,
+        ..Video::new(Url::parse("http://127.0.0.1/watch?v=1").unwrap(), None)
     };
     let play = |height| {
         let player = stand_in.player();
-        let inside = player.play_inside(&page, (640, height), Arc::new(|_| {}));
+        let inside = player.play_inside(
+            &page,
+            &page.version(height),
+            (640, height),
+            Arc::new(|_| {}),
+        );
         drop(inside.unwrap());
         stand_in.told()
     };
@@ -321,7 +328,7 @@ fn pages_are_searched_for_videos_that_are_not_too_large() {
     assert!(told.contains(&format.to_owned()), "{told:?}");
     assert_eq!(
         told[told.len() - 2..],
-        ["--", "ytdl://http://127.0.0.1/watch?v=1"]
+        ["ytdl://http://127.0.0.1/watch?v=1", "--}"]
     );
     assert!(play(100).iter().any(|it| it.contains("[height<=?360]")));
 }
@@ -393,4 +400,124 @@ fn frames_of_a_crashed_ocelot_are_removed() {
     assert!(!old.exists());
     assert!(own.exists());
     fs::remove_file(own).unwrap();
+}
+
+#[tokio::test]
+async fn it_goes_on_with_something_else() {
+    let act = "say 2 9.5; say 1 3.0; say 5 true; hear stop; hear loadfile; say 1 4.0; fail; start; say 2 20.0; \
+               say 1 0.5; hear nothing";
+    let mut show = Show::new("inside-next", act);
+    while !show.inside.state.is_over {
+        assert_eq!(show.inside.news().await, None);
+    }
+    show.inside.set_volume(40.0);
+    show.inside.stop();
+    assert!(show.inside.is_running());
+    let next = Video {
+        loops: true,
+        ..Video::new(Url::parse("http://127.0.0.1/dog.mp4").unwrap(), None)
+    };
+    let cue = Cue {
+        is_clip: true,
+        ..next.version(100)
+    };
+    let player = show.stand_in.player();
+    player.go_on(&mut show.inside, &next, &cue, SIZE).unwrap();
+    let fresh = State {
+        volume: 40.0,
+        ..State::default()
+    };
+    assert_eq!(show.inside.state, fresh);
+    // What it still says about the first one does not count.
+    while show.inside.state.time.is_none() {
+        assert_eq!(show.inside.news().await, None);
+    }
+    assert_eq!(show.inside.state.time, Some(0.5));
+    assert_eq!(show.inside.state.length, Some(20.0));
+    for part in [
+        r#"{"command":["stop"]}"#,
+        r#"{"command":["unobserve_property",10]}"#,
+        r#""url":"http://127.0.0.1/dog.mp4""#,
+        r#""request_id":1"#,
+        r#""aid":"no""#,
+        r#""loop-file":"inf""#,
+        r#"{"command":["observe_property",11,"time-pos"]}"#,
+    ] {
+        show.stand_in.hears(part);
+    }
+}
+
+#[tokio::test]
+async fn mpv_can_wait_even_if_it_could_not_play_something() {
+    let mut show = Show::new("inside-failed", "fail; hear nothing");
+    assert_eq!(show.end().await, End::Failed);
+    assert!(show.inside.is_running());
+}
+
+#[tokio::test]
+async fn small_black_bars_can_be_cut_off() {
+    // The place is twice as wide as high.
+    for (ratio, fills) in [("1.7778", true), ("2.3", true), ("1.0", false)] {
+        let act = format!("say 10 {ratio}; say 1 0.0");
+        let mut show = Show::new("inside-bars", &act);
+        while show.inside.state.time.is_none() {
+            assert!(show.inside.news().await.is_none());
+        }
+        show.inside.fill();
+        show.inside.fill();
+        show.inside.mute(true);
+        let heard = show.stand_in.hears(r#""mute",true"#);
+        let count = heard.matches(r#"["set_property","panscan",1.0]"#).count();
+        assert_eq!(count, usize::from(fills), "{ratio}");
+    }
+}
+
+#[test]
+fn the_smallest_version_that_fills_its_place_is_played() {
+    let url = |height: u32| Url::parse(&format!("http://127.0.0.1/{height}.mp4")).unwrap();
+    let video = Video {
+        versions: [240, 720, 1080, 2160].map(|it| (it, url(it))).to_vec(),
+        ..Video::new(url(2160), None)
+    };
+    for (place, wanted) in [
+        (100, 240),
+        (250, 240),
+        (300, 720),
+        (1080, 1080),
+        (4000, 2160),
+    ] {
+        let cue = video.version(place);
+        assert_eq!(
+            (cue.height, &cue.url),
+            (Some(wanted), &url(wanted)),
+            "{place}"
+        );
+    }
+    let only = Video::new(url(5), None).version(100);
+    assert_eq!((only.height, only.url), (None, url(5)));
+    let has = |video: &Video, cue: &Cue, wanted: &str| {
+        let order = order_inside(video, cue, SIZE).unwrap();
+        order.options.iter().any(|(name, _)| *name == wanted)
+    };
+    // The graphics card only helps with some of them.
+    let has_card = |place| has(&video, &video.version(place), "hwdec");
+    assert_eq!(
+        [100, 300, 1080, 4000].map(has_card),
+        [false, false, true, false]
+    );
+    // Few threads are enough for most, and start sooner.
+    let has_few = |place| has(&video, &video.version(place), "vd-lavc-threads");
+    assert_eq!([100, 1080, 4000].map(has_few), [true, true, false]);
+    // Clips take all of their place if the page wants that. Other videos do not lose anything of their picture.
+    let video = Video {
+        fills: true,
+        ..video
+    };
+    for is_clip in [true, false] {
+        let cue = Cue {
+            is_clip,
+            ..video.version(100)
+        };
+        assert_eq!(has(&video, &cue, "panscan"), is_clip);
+    }
 }

@@ -812,20 +812,59 @@ reflect(HTMLMediaElement, "text", "preload");
 reflect(HTMLMediaElement, "maybe", "crossOrigin");
 reflect(HTMLMediaElement, "flag", "autoplay controls loop defaultMuted=muted");
 hide(HTMLMediaElement.prototype, {
-  /** Another program plays it, but only the user can start that. */
+  /** Another program plays it, but only the user can start that. Without sound, it is enough if the mouse is there. */
   play() {
+    if (this.muted && this.currentSrc && canPlayAtMouse(this)) { startClip(this); return Promise.resolve(); }
     // Without sound it is often only there to look nice.
-    if (!this.muted && !this.defaultMuted && host.is_shown(this[ID])) host.play();
+    if (!this.muted && host.is_shown(this[ID])) host.play();
     return Promise.reject(new DOMException("Only the user can play this", "NotAllowedError"));
   },
   canPlayType(type) {
     const [, kind, parameters] = /^\s*([^\s;]*)\s*(.*)$/.exec(String(type).toLowerCase());
     return playable.test(kind) ? (/codecs\s*=/.test(parameters) ? "probably" : "maybe") : "";
   },
-  pause() {}, load() {}, fastSeek() {}, addTextTrack() { return makeTrack(); },
-  get paused() { return true; }, get ended() { return false; }, get seeking() { return false; }, get duration() { return NaN; }, get error() { return null; }, get readyState() { return 0; }, get networkState() { return 0; },
+  pause() { stopClip(this); },
+  load() {
+    if (this.muted && this.currentSrc && canPlayAtMouse(this)) { keep(this, "isLoaded", () => false); this[KEPT].isLoaded = false; loadClip(this); }
+  }, fastSeek() {}, addTextTrack() { return makeTrack(); },
+  get paused() { return !this[KEPT]?.isPlaying; }, get ended() { return false; }, get seeking() { return false; }, get duration() { return NaN; }, get error() { return null; }, get readyState() { return this[KEPT]?.isLoaded ? 4 : 0; }, get networkState() { return 0; },
+  get muted() { return this[KEPT]?.muted ?? this.defaultMuted; },
+  set muted(value) { keep(this, "muted", () => !!value); this[KEPT].muted = !!value; host.silence(this[ID], !!value); },
   get currentSrc() { return this.src || this.querySelector("source[src]")?.src || ""; },
   get buffered() { return emptyRanges; }, get seekable() { return emptyRanges; }, get played() { return emptyRanges; }, get textTracks() { return Object.assign(new EventTarget(), { length: 0 }); },
+});
+const MEDIA_STATES = { NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3, HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 };
+hide(HTMLMediaElement, MEDIA_STATES);
+hide(HTMLMediaElement.prototype, MEDIA_STATES);
+/** A video without sound plays while the mouse is on it. Many pages only show it once they know that it does. */
+const startClip = (video) => {
+  if (!video.paused) return;
+  loadClip(video);
+  keep(video, "isPlaying", () => true);
+  video[KEPT].isPlaying = true;
+  later(() => { for (const type of ["play", "playing"]) if (!video.paused) dispatch(video, new Event(type)); });
+};
+/** Some pages wait for this before they play it. Ocelot only loads it then, but the page shows it at the same time. */
+const loadClip = (video) => {
+  if (video.readyState) return;
+  keep(video, "isLoaded", () => true);
+  video[KEPT].isLoaded = true;
+  later(() => { for (const type of ["loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough"]) dispatch(video, new Event(type)); });
+};
+const stopClip = (video) => {
+  if (video.paused) return;
+  video[KEPT].isPlaying = false;
+  later(() => dispatch(video, new Event("pause")));
+};
+const playClip = (id, isOn) => {
+  const video = wrap(id);
+  if (video?.isConnected) (isOn ? startClip : stopClip)(video);
+};
+/** Whether the mouse is on a video, or on something close around it. The video may not be shown yet. */
+const canPlayAtMouse = (video) => mouseAt !== null && pathOf(video).slice(0, 5).some((el) => {
+  if (el === document.body || el === document.documentElement) return false;
+  const { left, right, top, bottom } = el.getBoundingClientRect();
+  return left <= mouseAt.x && mouseAt.x < right && top <= mouseAt.y && mouseAt.y < bottom;
 });
 /** What other programs can play. Pages offer nothing to browsers that know none of these. */
 const playable = /^((audio|video)\/(aac|flac|mp4|mpeg|ogg|wav|wave|webm|x-flac|x-m4a|x-m4v|x-matroska|x-wav|quicktime|x-mpegurl|mpegurl)|application\/(dash\+xml|ogg|vnd\.apple\.mpegurl|x-mpegurl))$/;
@@ -838,7 +877,7 @@ class TimeRanges {
 const emptyRanges = Object.create(TimeRanges.prototype);
 const makeTrack = () => Object.assign(new EventTarget(), { mode: "disabled", cues: [], addCue() {}, removeCue() {} });
 expose({ TimeRanges });
-for (const [name, value] of Object.entries({ volume: 1, currentTime: 0, playbackRate: 1, defaultPlaybackRate: 1, muted: false, srcObject: null })) {
+for (const [name, value] of Object.entries({ volume: 1, currentTime: 0, playbackRate: 1, defaultPlaybackRate: 1, srcObject: null })) {
   Object.defineProperty(HTMLMediaElement.prototype, name, { configurable: true, enumerable: true, get() { return this[KEPT]?.[name] ?? value; }, set(changed) { keep(this, name, () => changed); this[KEPT][name] = changed; } });
 }
 const HTMLVideoElement = elementKind("HTMLVideoElement", "video", HTMLMediaElement);

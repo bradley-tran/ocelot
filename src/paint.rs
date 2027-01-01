@@ -455,6 +455,17 @@ pub struct Scripted<'a> {
     pub drawings: &'a Drawings,
     /// What scripts have put in frames.
     pub frames: &'a HashMap<NodeId, String>,
+    /// Which videos scripts have made silent, or not silent any more.
+    pub silenced: &'a HashMap<NodeId, bool>,
+}
+
+/// Something that Ocelot plays on the page.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Playing {
+    pub node: NodeId,
+    /// Whether it only plays because the mouse is there. What the page has written over it stays then, and can still
+    /// be picked.
+    pub is_clip: bool,
 }
 
 /// What a page is drawn on.
@@ -472,7 +483,7 @@ pub struct Ground {
     /// Whether some areas scroll by themselves. If not, the page shows all that is in them.
     pub has_panes: bool,
     /// The video or sound of the page that Ocelot plays.
-    pub playing: Option<NodeId>,
+    pub playing: Option<Playing>,
 }
 
 impl Ground {
@@ -527,6 +538,16 @@ impl Action {
             Self::Play(source) => Some(source),
             _ => self.address(),
         }
+    }
+}
+
+/// The same cells as an area. Nothing comes before the start of the page.
+fn area_on_page(cols: &Range<i64>, rows: &Range<i64>) -> Area {
+    let place = |cell: i64| usize::try_from(cell).unwrap_or(0);
+    let range = |range: &Range<i64>| place(range.start)..place(range.end);
+    Area {
+        cols: range(cols),
+        rows: range(rows),
     }
 }
 
@@ -591,13 +612,16 @@ pub fn paint(
         painter.grid.number_pieces(&numbers);
         wide_texts = painter.wide_texts();
     }
+    painter.media.cut(painter.grid.cols, painter.grid.height());
     Painting {
         grid: painter.grid,
         actions: painter.actions,
         images: painter.images,
         base: (doc.base_url() != doc.own_url()).then(|| doc.base_url().to_string()),
         fields: painter.fields,
-        media: media::find(doc, painter.media),
+        media: media::find(doc, painter.media, |node| {
+            scripted.and_then(|it| it.silenced.get(&node).copied())
+        }),
         anchors: painter.anchors,
         rows: painter.rows,
         openings: painter.openings,
@@ -1021,7 +1045,7 @@ struct Painter<'a> {
     described: Option<(NodeId, Id)>,
     fields: Vec<Field>,
     /// Where videos and sounds can be seen.
-    media: HashMap<NodeId, Vec<Area>>,
+    media: media::Places,
     /// The names to write on them at the end, with the row and columns and what is there now.
     media_names: Vec<(&'static str, Range<i64>, i64, Vec<String>)>,
     /// The part of each link and button that can be seen, and how much of that. One can have several.
@@ -1137,7 +1161,7 @@ impl<'a> Painter<'a> {
             images: Vec::new(),
             described: None,
             fields: Vec::new(),
-            media: HashMap::new(),
+            media: media::Places::default(),
             media_names: Vec::new(),
             boxes: Vec::new(),
             toggles: Toggles::default(),
@@ -1187,6 +1211,9 @@ impl<'a> Painter<'a> {
             || (is_transparent && !is_box)
             || hidden_input
         {
+            if is_transparent {
+                self.miss_videos(node, upright_box(self.doc, node, origin), clip);
+            }
             return;
         }
 
@@ -1330,6 +1357,9 @@ impl<'a> Painter<'a> {
             );
         self.children(node, Level::Behind, scrolled, inside);
 
+        if !visible && tag(node) == "video" {
+            self.miss_video(node, border_box, clip);
+        }
         if visible {
             let seen = border_box.intersect(clip);
             if seen.width() >= SMALLEST_ICON && seen.height() >= SMALLEST_ICON {
@@ -2745,15 +2775,30 @@ impl<'a> Painter<'a> {
         let before = self.grid.mark(cols_of_name.clone(), row);
         self.media_names.push((name, cols_of_name, row, before));
 
-        let place = |range: &Range<i64>| {
-            let place = |cell: i64| usize::try_from(cell).unwrap_or(0);
-            place(range.start)..place(range.end)
-        };
-        let area = Area {
-            cols: place(&cols),
-            rows: place(&rows),
-        };
-        self.media.entry(node.id).or_default().push(area);
+        let area = area_on_page(&cols, &rows);
+        self.media.areas.entry(node.id).or_default().push(area);
+    }
+
+    /// The same for all in something that cannot be seen, if that is a part of their players. Others are in a dialog
+    /// that is not open, or the like.
+    fn miss_videos(&mut self, node: &Node, border_box: Rect, clip: Rect) {
+        let videos = crate::dom::inside(self.doc, node.id).filter(|node| tag(node) == "video");
+        for video in videos {
+            let player = stage::player_of(self.doc, video.id).map(|player| player.id);
+            let mut around = std::iter::once(node).chain(crate::dom::around(self.doc, node.id));
+            if around.any(|node| Some(node.id) == player) {
+                self.miss_video(video, border_box, clip);
+            }
+        }
+    }
+
+    /// Notes where a video is that the page does not show.
+    fn miss_video(&mut self, node: &Node, border_box: Rect, clip: Rect) {
+        let (cols, rows) = cells(border_box.intersect(clip));
+        if !cols.is_empty() && !rows.is_empty() {
+            let area = area_on_page(&cols, &rows);
+            self.media.hidden.insert(node.id, area);
+        }
     }
 
     /// Writes on videos what they are. Some only make a background for what the page has to say.

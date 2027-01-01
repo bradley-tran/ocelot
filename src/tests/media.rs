@@ -208,9 +208,53 @@ fn made_up_players_are_not_shown() {
             is_sound: false,
             area: Some(Area { cols, rows }),
             source: None,
+            versions: Vec::new(),
+            is_clip: false,
+            loops: false,
+            fills: false,
+            is_hidden: false,
         }];
         assert!(!page.painting.is_valid());
     }
+}
+
+#[test]
+fn what_is_partly_beyond_the_edges_does_not_make_a_page_invalid() {
+    let size = "display:block;width:320px;height:64px";
+    let video = format!("<video src=a.mp4 style='{size}'></video>");
+    let hidden = format!("<video src=a.mp4 muted style='{size};opacity:0'></video>");
+    for thing in [
+        &video,
+        &hidden,
+        &format!("<input style='{size}'>"),
+        &format!("<textarea style='{size}'></textarea>"),
+        &format!("<input type=range style='{size}'>"),
+        &format!("<a href=/x style='{size}'>Link</a>"),
+        &format!("<div style='{size};overflow:auto'><p style='width:900px'>{video}</div>"),
+        &format!("<iframe srcdoc=x style='{size}'></iframe>"),
+    ] {
+        for place in [
+            "left:480px;top:0",
+            "left:900px;top:0",
+            "left:-160px;top:0",
+            "left:-900px;top:0",
+            "left:0;top:-32px",
+            "left:0;top:900px",
+        ] {
+            for around in ["", "<div style='height:40px;overflow:hidden'>"] {
+                let html = format!("{around}<div style='position:absolute;{place}'>{thing}</div>");
+                let page = open(&html, 80);
+                assert!(page.painting.is_valid(), "{place}: {html}");
+            }
+        }
+    }
+    let area = |place: &str| {
+        let html = format!("<div style='position:absolute;top:0;{place}'>{video}</div>");
+        open(&html, 80).painting.media.remove(0).area
+    };
+    assert_eq!(area("left:480px").unwrap().cols, 60..80);
+    assert_eq!(area("left:-160px").unwrap().cols, 0..20);
+    assert_eq!(area("left:900px"), None);
 }
 
 #[test]
@@ -266,4 +310,88 @@ fn sounds_in_a_split_table_are_everywhere_that_they_show() {
         .collect();
     assert_eq!(rows, places);
     assert!(media.iter().all(|it| it.source.as_deref() == Some("a.mp3")));
+}
+
+#[test]
+fn pages_tell_how_high_the_versions_of_a_video_are() {
+    let versions = |html: &str| {
+        let media = open(html, 80).painting.media.remove(0);
+        let versions = media.versions.into_iter();
+        versions
+            .map(|(height, source)| format!("{height} {source}"))
+            .collect::<Vec<_>>()
+    };
+    let html = "<video><source src=c-hd_1920_1080_25fps.mp4><source src=c-sd_640_360_30fps.mp4><source src=c.mp4></video>";
+    let wanted = [
+        "360 c-sd_640_360_30fps.mp4",
+        "1080 c-hd_1920_1080_25fps.mp4",
+    ];
+    assert_eq!(versions(html), wanted);
+    assert_eq!(source(html).as_deref(), Some("c-hd_1920_1080_25fps.mp4"));
+    let html = "<video><source src=/a/1080p/x.mp4 size=720><source src=x-480p.webm><source src=y-480.mp4></video>";
+    assert_eq!(versions(html), ["480 x-480p.webm", "720 /a/1080p/x.mp4"]);
+    for (names, count) in [
+        (["a-240.mp4", "a-1080.mp4?x=720"], 2),
+        (["1280x720.mp4", "854x480.mp4"], 2),
+        // These numbers mean something else.
+        (["a2160.mp4", "b-17.mp4"], 0),
+        (["2024-11-05-cat.mp4", "cat-1234567.mp4"], 0),
+        (["v720.mp4", "cat_mp4.mp4"], 0),
+    ] {
+        let sources = names.map(|name| format!("<source src='{name}'>")).concat();
+        assert_eq!(
+            versions(&format!("<video>{sources}</video>")).len(),
+            count,
+            "{names:?}"
+        );
+    }
+    assert!(
+        versions("<video src=a-720.mp4><source src=b-480.mp4><source src=b-360.mp4></video>")
+            .is_empty()
+    );
+}
+
+#[test]
+fn videos_without_sound_are_clips() {
+    let html = |rest: &str| {
+        format!("<video src=a.mp4 {rest} style='display:block;width:160px;height:80px'></video>")
+    };
+    let look = |html: &str| {
+        let media = open(html, 80).painting.media.remove(0);
+        (
+            media.is_clip,
+            media.loops,
+            media.area.is_some(),
+            media.is_hidden,
+        )
+    };
+    assert_eq!(look(&html("")), (false, false, true, false));
+    assert_eq!(look(&html("muted loop")), (true, true, true, false));
+    for (fit, fills) in [("cover", true), ("contain", false), ("fill", false)] {
+        let html =
+            html("muted").replace("display:block", &format!("display:block;object-fit:{fit}"));
+        assert_eq!(open(&html, 80).painting.media[0].fills, fills, "{fit}");
+    }
+    // Many pages show them only while the mouse is there.
+    for hidden in ["opacity:0", "visibility:hidden"] {
+        let html = html("muted").replace("display:block", &format!("display:block;{hidden}"));
+        assert_eq!(look(&html), (true, false, true, true), "{hidden}");
+    }
+    assert_eq!(
+        look("<video src=a.mp4 muted style='display:none'></video>"),
+        (true, false, false, false)
+    );
+    // The box around it can be what cannot be seen, but not a whole dialog.
+    let around = |style: &str| {
+        format!(
+            "<div style='{style}'><div style='opacity:0'>{}</div></div>",
+            html("muted")
+        )
+    };
+    assert_eq!(look(&around("width:160px")), (true, false, true, true));
+    let dialog = format!(
+        "<div style='opacity:0;height:600px'>{}</div>",
+        html("muted")
+    );
+    assert_eq!(look(&dialog), (true, false, false, false));
 }

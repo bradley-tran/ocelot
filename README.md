@@ -114,6 +114,11 @@ element that kept changing.
 | Wheel | Scroll what is under the mouse, or move in a list |
 | Drag | [Select text](#selecting-text). At the edge of the page or of an area, that scrolls |
 | Rest on a link | See in the status bar where it leads |
+| Rest on a video without sound | [Play it](#clips) as long as the mouse is there |
+
+On sites with [scripts](#scripts), a page learns where the mouse is once it has rested there for a moment. So menus that
+open like this in other browsers also do so here. Without scripts, nothing on a page changes because of the mouse, except
+for videos without sound.
 
 If you hold `Shift`, the terminal selects text itself, as in any program that uses the mouse. That takes whole
 rows, also what is beside the text. You can also turn the mouse off in the [settings](#settings).
@@ -310,7 +315,7 @@ videos = window
 # Gives titles the size of all other text.
 titles = small
 
-# Has GIFs and other pictures that move stand still until you press v.
+# Has GIFs and other pictures that move stand still until you press v, and no videos play because of the mouse.
 motion = off
 
 # Shows all that is in the areas of a page, instead of letting them scroll by themselves.
@@ -503,6 +508,10 @@ goes on to show how far it is, also in other tabs. It ends when you leave its pa
 when you play something else. Sounds only need the status bar. A video that has no place on its page fills the screen
 until you press `Esc`.
 
+If a page has several versions of a video, Ocelot plays the smallest one that fills its place, which starts sooner and
+needs less of your computer. With `f` and `w`, it goes on with a larger one if there is any. A video that its page wants to
+repeat (`loop`) starts again each time that it is over.
+
 Other terminals cannot show videos, and Kitty cannot do so over SSH, because Ocelot hands it the pictures in the memory
 that they share. A window opens for them instead, which stays when you go on browsing or quit Ocelot. If you like that
 better, write `videos = window` into the [settings](#settings). `pictures = blocks` has the same effect on videos.
@@ -513,10 +522,22 @@ video, the question whether to save it has `v` as a third answer.
 
 Some sites, such as YouTube, only give their videos to their own scripts. If you have
 [yt-dlp](https://github.com/yt-dlp/yt-dlp), `v` hands the address of the page to `mpv`, which can then find
-the video on most of them. A page can never start a video itself, and does not learn that you play one, so its site does
-not remember how much of it you have seen. If you press its play button, the status bar tells you to press `v`.
+the video on most of them. A page can never start a video with sound itself, and does not learn that you play one, so its
+site does not remember how much of it you have seen. If you press its play button, the status bar tells you to press `v`.
 
 `mpv` does not get your logins, so it cannot play videos that a site only shows to its members.
+
+#### Clips
+
+Lists of films or of photos to buy often have short videos without sound (`muted`), which play while the mouse is on
+them. In Kitty, they also do so here, with or without the scripts of the page. The mouse has to rest on one for 0.3
+seconds, and there is only one at a time. It ends when the mouse goes somewhere else, when it has scrolled away, or when
+you go to another window. The keys still belong to the page, a click does what the page says, and a video that you have
+started yourself is never stopped for a clip.
+
+`v` makes the clip under the mouse a video like any other, with its sound if it has one. `mpv` stays for 30 seconds
+after a clip, so that the next one starts at once. If you do not want clips to play, write `motion = off` into the
+[settings](#settings). They also do not play with `mouse = off`, `videos = window` or `pictures = blocks`.
 
 ### Uploading files
 
@@ -938,7 +959,7 @@ a page saves its drawing as a file.
 Scripts can open a page in a new tab, but only once each time that you click or type something, so pages
 cannot flood you with ads.
 
-Scripts cannot play videos and sounds themselves. Ocelot tells them which formats `mpv` knows, so that their
+Scripts can only play videos without sound, and only the one that the mouse is on, see [Clips](#clips). Ocelot tells them which formats `mpv` knows, so that their
 players choose a file that `v` can play.
 
 Pages cannot install programs that go on without them (service workers), as in the private windows of other

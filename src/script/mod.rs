@@ -37,7 +37,7 @@ use url::Url;
 
 use crate::formulas;
 use crate::page;
-use crate::paint::{Ground, Painting};
+use crate::paint::{Ground, Painting, Playing};
 use crate::wire::{self, Focus, FromPage, Stored, ToPage, View, Window};
 use crew::{Crew, Facts, News, PAGE};
 use diary::Diary;
@@ -404,9 +404,19 @@ impl Running {
             ToPage::Widen { node, is_wide } => {
                 self.stage.page.borrow_mut().widen(node, is_wide);
             }
-            ToPage::Play { node, is_on } => {
-                self.ground.playing = is_on.then_some(node);
+            ToPage::Play {
+                node,
+                is_on,
+                is_clip,
+            } => {
+                self.ground.playing = is_on.then_some(Playing { node, is_clip });
                 self.stage.page.borrow_mut().has_changed = true;
+                if is_clip {
+                    self.engine.call::<_, ()>("playClip", |ctx| {
+                        let node = (node.as_u64() as f64).into_js(ctx)?;
+                        Ok(vec![node, is_on.into_js(ctx)?])
+                    });
+                }
             }
             ToPage::Slide { node, col } => {
                 let has_moved = self.stage.page.borrow_mut().slide(node, col);
@@ -420,6 +430,19 @@ impl Running {
             ToPage::Click(node) => {
                 self.engine
                     .call::<_, ()>("click", one(node.as_u64() as f64));
+            }
+            ToPage::Point(place) => {
+                let found = self.stage.page.borrow_mut().point(place);
+                // What opens then should be there soon.
+                self.last_input = Some(Instant::now());
+                let can_play = place.is_some_and(|place| place.plays_clips);
+                self.engine.call::<_, ()>("rest", |ctx| {
+                    let (node, x, y) =
+                        found.map_or((0.0, 0.0, 0.0), |(node, x, y)| (node.as_u64() as f64, x, y));
+                    let numbers = [node, x, y].map(|number| number.into_js(ctx));
+                    let all = numbers.into_iter().chain([can_play.into_js(ctx)]);
+                    all.collect()
+                });
             }
             ToPage::Type(typed) => {
                 self.engine.call::<_, ()>("type", |ctx| {

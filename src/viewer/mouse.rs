@@ -129,9 +129,7 @@ impl Viewer {
             _ => WHEEL as isize,
         };
         self.scroll_at(place, rows);
-        // Something else has come under the mouse.
-        self.pointer = None;
-        self.hover(place);
+        self.hover_again(place);
     }
 
     fn click(&mut self, place: Place, in_tab: bool) -> Flow {

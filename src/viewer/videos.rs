@@ -19,6 +19,10 @@ impl Viewer {
     /// the rest of the page. Pictures all move or stand still together, unless there is a video too. If one of the videos
     /// plays already, its player gets the keys again.
     pub(super) fn play_here(&mut self) {
+        if self.plays_clip() {
+            self.take_player();
+            return;
+        }
         let mut found = self.playable();
         if found.iter().all(|(_, it)| self.plays(it)) && self.take_player() {
             return;
@@ -91,9 +95,12 @@ impl Viewer {
             let mut media = page.painting.all_media();
             let own =
                 media.find(|(inner, media)| *inner == 0 && media.source.as_deref() == Some(source));
-            let node = own.and_then(|(_, media)| media.node);
+            let own = own.map(|(_, media)| media);
+            let node = own.and_then(|media| media.node);
             let element = node.map(|node| Element { frame, node });
-            video(page, source).map(|video| (video, element))
+            let known = own.and_then(|media| video_of(page, media));
+            let video = known.map_or_else(|| video(page, source), Ok);
+            video.map(|video| (video, element))
         });
         match found {
             Some(Ok((video, element))) => self.play(&video, element),
@@ -173,9 +180,9 @@ impl Viewer {
         let part = |frame| page.part(frame).unwrap_or(&page);
         let painting = &page.painting;
         let players = painting.all_media().filter_map(|(frame, media)| {
-            let area = media.area.as_ref()?;
+            let area = media.seen()?;
             let is_seen = area.rows.start < rows.end && area.rows.end > rows.start;
-            let video = video(part(frame), media.source.as_ref()?).ok()?;
+            let video = video_of(part(frame), media)?;
             let spot = Spot {
                 id: 0,
                 col: area.cols.start,
@@ -206,6 +213,25 @@ impl Viewer {
         found
     }
 
+    /// The video without sound in a cell of the page.
+    pub(super) fn clip_at(&self, row: usize, col: usize) -> Option<(Video, Element)> {
+        let page = self.page()?;
+        let page = page.borrow();
+        let clips = page.painting.all_media().filter_map(|(frame, media)| {
+            let area = media.area.as_ref().filter(|_| media.is_clip)?;
+            let Area { cols, rows } = area;
+            let is_there = cols.contains(&col) && rows.contains(&row);
+            let (least_cols, least_rows) = playing::SMALLEST_CLIP;
+            let is_large = cols.len() >= least_cols && rows.len() >= least_rows;
+            (is_there && is_large).then_some((frame, media, cols.len() * rows.len()))
+        });
+        // Some pages have a large one behind everything.
+        let (frame, media, _) = clips.min_by_key(|(.., size)| *size)?;
+        let node = media.node?;
+        let video = video_of(page.part(frame).unwrap_or(&page), media)?;
+        Some((video, Element { frame, node }))
+    }
+
     /// What to play if there is nothing with an address on screen.
     fn playable_elsewhere(&self) -> Result<(Video, Option<Element>), &'static str> {
         const NOTHING: &str = "There is nothing to play on this page";
@@ -215,7 +241,7 @@ impl Viewer {
         let rows = scroll..scroll + self.rows;
         // The user probably means a player that they see, even if only its page knows what is in there.
         let shown = page.painting.all_media().find(|(_, media)| {
-            let area = media.area.as_ref();
+            let area = media.seen();
             area.is_some_and(|it| it.rows.start < rows.end && it.rows.end > rows.start)
         });
         let part = |frame| page.part(frame).unwrap_or(&page);
@@ -226,16 +252,16 @@ impl Viewer {
             let mut media = page.painting.all_media();
             media.find(|(_, media)| !media.is_sound && media.node.is_some())
         };
-        let mut hidden = (page.painting.all_media()).filter(|(_, media)| media.area.is_none());
+        let mut hidden = (page.painting.all_media()).filter(|(_, media)| media.seen().is_none());
         let hidden = hidden.find_map(|(frame, media)| {
-            let video = video(part(frame), media.source.as_ref()?).ok()?;
+            let video = video_of(part(frame), media)?;
             let player = Some((frame, media)).filter(|_| media.node.is_some() || media.is_sound);
             Some((video, player.or_else(any_player).and_then(element)))
         });
         if shown.is_none() {
             let mut players = page.painting.all_media();
             let has_players =
-                players.any(|(_, media)| media.area.is_some() && media.source.is_some());
+                players.any(|(_, media)| media.seen().is_some() && media.source.is_some());
             let mut all = self
                 .videos(0..page.painting.grid.height())
                 .into_iter()
@@ -260,9 +286,8 @@ impl Viewer {
             return Err("No video found. If you install yt-dlp, mpv can look for one");
         }
         let video = Video {
-            url: url.clone(),
-            referer: None,
             is_page: true,
+            ..Video::new(url.clone(), None)
         };
         Ok((video, shown.or_else(any_player).and_then(element)))
     }
@@ -283,10 +308,20 @@ impl Viewer {
 /// What a page has at an address, if it may lead there.
 fn video(page: &Page, source: &str) -> Result<Video, String> {
     let url = page.resolve(source)?;
-    Ok(Video {
-        referer: forms::referer(&page.url, &url),
-        url,
-        is_page: false,
+    let referer = forms::referer(&page.url, &url);
+    Ok(Video::new(url, referer))
+}
+
+/// What a page has in a player, with all of its versions.
+fn video_of(page: &Page, media: &Media) -> Option<Video> {
+    let versions = media.versions.iter();
+    let versions =
+        versions.filter_map(|(height, source)| Some((*height, page.resolve(source).ok()?)));
+    Some(Video {
+        loops: media.loops,
+        fills: media.fills,
+        versions: versions.collect(),
+        ..video(page, media.source.as_ref()?).ok()?
     })
 }
 
@@ -298,11 +333,8 @@ pub(super) fn offered(offer: &Offer) -> Option<Video> {
         return None;
     }
     let referer = request.headers.get("referer");
-    Some(Video {
-        url: request.url.clone(),
-        referer: referer.and_then(|it| it.to_str().ok()).map(str::to_owned),
-        is_page: false,
-    })
+    let referer = referer.and_then(|it| it.to_str().ok()).map(str::to_owned);
+    Some(Video::new(request.url.clone(), referer))
 }
 
 #[cfg(test)]

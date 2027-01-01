@@ -269,6 +269,28 @@ fn only_some_areas_scroll_by_themselves() {
 }
 
 #[test]
+fn areas_in_dialogs_scroll_if_there_is_no_room() {
+    let dialog = |rest: &str| {
+        let lines = lines(9);
+        seen(&format!(
+            "<p>before</p>{rest}<div role=dialog style='position: fixed; top: 16px; width: 100%; background: navy'>
+            <div style='overflow: auto; height: 80px'>{lines}</div><button>Agree</button></div>"
+        ))
+    };
+    let (painting, text) = dialog("");
+    assert!(painting.panes.is_empty() && text.contains("line 9"));
+    // It would cover some of the page that could not be seen then.
+    let page = "<p>page</p>".repeat(20);
+    let (painting, text) = dialog(&page);
+    assert!(
+        painting.panes.len() == 1 && !text.contains("line 6"),
+        "{text}"
+    );
+    assert!(text.contains("line 5") && text.contains("Agree"), "{text}");
+    assert!(painting.whole().to_text().contains("line 9"));
+}
+
+#[test]
 fn areas_have_names() {
     let name = |start: &str| {
         let html = format!(

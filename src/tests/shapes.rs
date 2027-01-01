@@ -631,21 +631,6 @@ fn plain_text_has_no_shapes() {
 }
 
 #[test]
-fn pages_end_where_their_shapes_do() {
-    let text = "<br>text".repeat(30);
-    let rows = |style: &str| {
-        // The outer box does not cut off what is placed in front of it.
-        let html = format!(
-            "<div style='height: 32px; overflow: hidden; position: relative'>x<div style='position: absolute; \
-            top: 0; z-index: 1; {style}'>{text}</div></div>"
-        );
-        load(&html, 40).painting.grid.height()
-    };
-    assert!(rows("") >= 31);
-    assert!(rows("clip-path: inset(0 0 calc(100% - 64px) 0)") <= 5);
-}
-
-#[test]
 fn some_boxes_have_no_lines() {
     let count = |html: &str| text(html).len();
     let frame = "width: 80px; margin: 32px; padding: 16px; border: 1px solid";

@@ -659,8 +659,7 @@ pub fn measure(doc: &BaseDocument, mut see_box: impl FnMut(&Node, Rect)) -> f64 
     };
     let height = f64::from(root.final_layout().size.height);
     let height = root.scrollable_overflow().y1.max(height);
-    // What a box cuts off does not make the page longer. But if the page has moved something in there in
-    // front of others, it is drawn all the same, because it may be all that there is to read.
+    // What a box cuts off does not make the page longer, but what the page has placed somewhere else does.
     let (waiting, end) = Lifts::waiting(doc);
     let mut end = height.max(end);
     look_with(doc, &waiting, &mut |node, sight| match sight {
@@ -707,8 +706,8 @@ pub fn look_through(doc: &BaseDocument, area: &Node, see: &mut impl FnMut(&Node,
     let lifts = Lifts::default();
     for level in [Level::Behind, Level::InFront] {
         each_child(doc, &lifts, area, level, |child| {
-            let origin = origin_of_child(doc, &lifts, child, area, origin);
-            look_at(doc, &lifts, child, origin, everywhere, see);
+            let (origin, clip) = place_of_child(doc, &lifts, child, area, (origin, everywhere));
+            look_at(doc, &lifts, child, origin, clip, see);
         });
     }
 }
@@ -767,8 +766,8 @@ fn look_at(
     let origin = origin_inside(node, place);
     for level in [Level::Behind, Level::InFront] {
         each_child(doc, lifts, node, level, |child| {
-            let origin = origin_of_child(doc, lifts, child, node, origin);
-            look_at(doc, lifts, child, origin, inside, see);
+            let (origin, clip) = place_of_child(doc, lifts, child, node, (origin, inside));
+            look_at(doc, lifts, child, origin, clip, see);
         });
     }
 }
@@ -958,25 +957,33 @@ fn is_in_line(doc: &BaseDocument, node: &Node) -> bool {
 }
 
 /// Where the box starts that contains an element, or where it would start if the element has a place in the
-/// window. The element belongs to the drawing of `painter`, but may be laid out inside of something that
-/// comes in between.
-fn origin_of_child(
+/// window, and where the element can be seen. It belongs to the drawing of `painter`, but may be laid out inside
+/// of something that comes in between and that cuts it off.
+fn place_of_child(
     doc: &BaseDocument,
     lifts: &Lifts,
     node: &Node,
     painter: &Node,
-    mut origin: Point,
-) -> Point {
+    (mut origin, mut clip): (Point, Rect),
+) -> (Point, Rect) {
+    let mut between = Vec::new();
     let mut outer = node.containing_block();
-    while let Some(between) = outer.filter(|id| *id != painter.id) {
-        let Some(between) = doc.get_node(between) else {
-            break;
-        };
-        let (location, scroll) = (between.unrounded_layout().location, between.scroll_offset());
-        origin += Vec2::new(location.x.into(), location.y.into()) - Vec2::new(scroll.x, scroll.y);
-        outer = between.containing_block();
+    while let Some(node) = outer
+        .filter(|id| *id != painter.id)
+        .and_then(|id| doc.get_node(id))
+    {
+        between.push(node);
+        outer = node.containing_block();
     }
-    origin + Vec2::new(0.0, lifts.of(node.id).unwrap_or(0.0))
+    let lift = lifts.of(node.id);
+    for node in between.into_iter().rev() {
+        let place = flat_box(node, origin);
+        if let Some(style) = node.primary_styles().filter(|_| lift.is_none()) {
+            clip = clip_inside(doc, node, &style, place, clip);
+        }
+        origin = origin_inside(node, place);
+    }
+    (origin + Vec2::new(0.0, lift.unwrap_or(0.0)), clip)
 }
 
 struct Painter<'a> {
@@ -1804,7 +1811,7 @@ impl<'a> Painter<'a> {
     fn children(&mut self, node: &Node, level: Level, origin: Point, clip: Rect) {
         let lifts = &self.unfolded.lifts;
         each_child(self.doc, lifts, node, level, |child| {
-            let origin = origin_of_child(self.doc, lifts, child, node, origin);
+            let (origin, clip) = place_of_child(self.doc, lifts, child, node, (origin, clip));
             self.child(child, node, origin, clip);
         });
     }
@@ -2087,7 +2094,8 @@ impl<'a> Painter<'a> {
         let lifts = &self.unfolded.lifts;
         each_child(doc, lifts, inline_root, Level::InFront, |child| {
             if let Some(height) = height_in(doc, child, inline_root) {
-                let origin = origin_of_child(doc, lifts, child, inline_root, box_origin);
+                let place = (box_origin, Rect::ZERO);
+                let (origin, _) = place_of_child(doc, lifts, child, inline_root, place);
                 boxes.push((height, border_box(child, origin)));
             }
         });

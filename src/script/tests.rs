@@ -2509,11 +2509,12 @@ fn the_height_of_a_page_follows_what_boxes_cut_off() {
     let log = logged(
         "<div style='height:32px;overflow:auto'><div id=front style='position:relative;height:3200px'><br>text<p style='margin-top:3000px'>last</div></div><script>
         const height = () => document.documentElement.scrollHeight > 3000;
-        console.log(height()); front.style.zIndex = 1; console.log(height()); scrollTo(0, 2000); console.log(scrollY);
-        front.style.zIndex = 'auto'; console.log(height()); scrollTo(0, 2000); console.log(scrollY);
+        console.log(height()); front.style.zIndex = 1; console.log(height()); front.style.position = 'absolute'; console.log(height());
+        scrollTo(0, 2000); console.log(scrollY);
+        front.style.position = 'relative'; console.log(height()); scrollTo(0, 2000); console.log(scrollY);
         </script>",
     );
-    assert_eq!(log, ["false", "true", "2000", "false", "0"]);
+    assert_eq!(log, ["false", "false", "true", "2000", "false", "0"]);
 }
 
 #[test]

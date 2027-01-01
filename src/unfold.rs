@@ -251,6 +251,7 @@ impl Unfolded {
         if !has_panes {
             doc.isolate(&[]);
         }
+        let mut cutting = Vec::new();
         for round in 0..MAX_ROUNDS {
             let mut areas = self.find(doc);
             loop {
@@ -274,6 +275,7 @@ impl Unfolded {
             }
             if self.opened.is_empty() {
                 self.height = paint::height(doc);
+                cutting = find_cutting(doc);
             }
             for area in areas {
                 let found = self.describe(doc, area);
@@ -287,6 +289,12 @@ impl Unfolded {
             lay_out(doc);
             for _ in 0..MAX_DEPTH {
                 if !self.stretch(doc) {
+                    break;
+                }
+                lay_out(doc);
+            }
+            for _ in 0..MAX_DEPTH {
+                if !self.keep_height(doc, &cutting) {
                     break;
                 }
                 lay_out(doc);
@@ -359,7 +367,8 @@ impl Unfolded {
         is_wanted
             && (length > height * VIRTUAL || has_more(doc, node))
             && !is_lifted(doc, &self.lifts, id)
-            && !is_in_dialog(doc, node)
+            // What dialogs show at once cannot be missed, but there is not always room for that.
+            && (refused.contains(&id) || !is_in_dialog(doc, node))
             && std::iter::once(node)
                 .chain(shown_around(doc, id))
                 .all(can_have_panes)
@@ -618,6 +627,39 @@ impl Unfolded {
         !changed.is_empty()
     }
 
+    /// Makes boxes as tall as before that would cut more off now. They were as tall as something around them that
+    /// is open, and has no height of its own any more. Tells whether there were any.
+    fn keep_height(&mut self, doc: &mut BaseDocument, cutting: &[(NodeId, Rect)]) -> bool {
+        let mut kept: Vec<NodeId> = Vec::new();
+        for (id, place) in cutting {
+            let Some(node) = doc.get_node(*id) else {
+                continue;
+            };
+            let height = f64::from(node.unrounded_layout().size.height);
+            if height > place.height() - CELL_H
+                || !is_too_small(node)
+                || self.opened.contains_key(id)
+                // Those around it come first, and can be enough.
+                || around_box(doc, *id).any(|around| kept.contains(&around.id))
+            {
+                continue;
+            }
+            let opened = Opened {
+                place: *place,
+                style: (node.element_data()).and_then(|it| it.style_attribute.clone()),
+                least: height_in_style(node, place.height()),
+                top: None,
+                is_item: false,
+                has_rows: false,
+                is_frame: false,
+            };
+            opened.mark(doc, *id);
+            self.opened.insert(*id, opened);
+            kept.push(*id);
+        }
+        !kept.is_empty()
+    }
+
     /// The areas in boxes that would hide something now that they have grown. Boxes with a place of
     /// their own do not move anything out of the way.
     fn covering(&self, doc: &BaseDocument) -> HashSet<NodeId> {
@@ -699,6 +741,22 @@ impl Opened {
         doc.set_style_property(id, "--ocelot-least", &format!("{}px", self.least));
         doc.mutate().set_attribute(id, name(), &kinds);
     }
+}
+
+/// The boxes that cut off what is too tall for them, and where they are. The outer ones come first.
+fn find_cutting(doc: &BaseDocument) -> Vec<(NodeId, Rect)> {
+    let mut cutting = Vec::new();
+    paint::look(doc, &mut |node, sight| {
+        let style = node.primary_styles();
+        if let Sight::Box { place, .. } = sight
+            && place.height() >= 2.0 * CELL_H
+            && style.is_some_and(|it| !matches!(it.get_box().overflow_y, Overflow::Visible))
+            && !paint::is_page(doc, node)
+        {
+            cutting.push((node.id, place));
+        }
+    });
+    cutting
 }
 
 /// Whether what comes after an element on the page has to make room for it, wherever that is.

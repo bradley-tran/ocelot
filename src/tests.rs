@@ -260,6 +260,26 @@ fn what_boxes_cut_off_does_not_make_pages_longer() {
 }
 
 #[test]
+fn boxes_in_open_areas_stay_as_tall_as_they_were() {
+    // The box is as tall as the area, which has no height of its own while it is open.
+    let html = |css: &str| {
+        let rows = rows("row", 12);
+        app(
+            &format!(
+                ".area {{ overflow: auto; height: 160px }} .box {{ position: relative; height: 100%; {css} }}
+                .in {{ position: absolute; inset: 0 }}"
+            ),
+            &format!(
+                "<div class=area><div class=box><div class=in>{rows}</div></div><p>more</p></div><p>end</p>"
+            ),
+        )
+    };
+    let text = lines(&html("overflow: hidden"), 30);
+    let shown: Vec<_> = (1..=10).map(|row| format!("row {row}")).collect();
+    assert_eq!(text, [shown, vec!["more".into(), "end".into()]].concat());
+}
+
+#[test]
 fn pages_are_long_enough_for_all_that_is_drawn() {
     // Some sites have everything in an area of their own that scrolls.
     let html = |area: &str, inner: &str| {
@@ -271,18 +291,20 @@ fn pages_are_long_enough_for_all_that_is_drawn() {
     };
     let in_front = html("overflow:auto", "z-index:1");
     assert_eq!(lines(&in_front, 20).last().unwrap(), "last");
-    let deeper = html("overflow:hidden", "z-index:1;height:100%;overflow:visible");
-    assert_eq!(lines(&deeper, 20).last().unwrap(), "last");
+    // This is not placed in the box that would cut it off.
+    let placed = html("overflow:hidden", "position:absolute;z-index:1");
+    assert_eq!(lines(&placed, 20).last().unwrap(), "last");
     // Nothing of this can be read.
-    for inner in [
-        "z-index:1;opacity:0",
-        "z-index:1;visibility:hidden",
-        "z-index:1;left:-9999px",
+    for (area, inner) in [
+        ("overflow:hidden", "z-index:1"),
+        ("overflow:auto", "z-index:1;opacity:0"),
+        ("overflow:auto", "z-index:1;visibility:hidden"),
+        ("overflow:auto", "z-index:1;left:-9999px"),
     ] {
-        let page = open(&html("overflow:auto", inner), 20);
+        let page = open(&html(area, inner), 20);
         assert!(page.painting.is_valid());
         let height = page.painting.grid.height();
-        assert!(height <= 40, "{inner}: {height}");
+        assert!(height <= 40, "{area} {inner}: {height}");
     }
 }
 

@@ -150,3 +150,35 @@ fn placed_boxes_are_in_the_order_of_the_page() {
         white
     );
 }
+
+#[test]
+fn what_is_in_front_is_cut_off_with_the_boxes_around_it() {
+    let shown = |outer: &str, inner: &str| {
+        let html = format!(
+            "<style>p {{ margin: 0 }} .a {{ position: relative; z-index: 0 }} .a > div {{ {outer} }}</style>
+            <div class=a><div><p>one</p><p>two</p><p>three</p><p style='{inner}'>four</p></div><p>after</p></div>"
+        );
+        lines(&html, 20)
+    };
+    let cut = ["one", "two", "after"];
+    for z_index in [-1, 0, 1] {
+        let inner = format!("position: relative; z-index: {z_index}");
+        assert_eq!(shown("height: 32px; overflow: hidden", &inner), cut);
+        // Boxes that do not cut anything off
+        let whole = shown("height: 64px", &inner);
+        assert_eq!(whole, ["one", "two", "three", "four", "after"]);
+        // What is placed somewhere else does not belong to the box.
+        let free = format!("position: absolute; z-index: {z_index}; top: 32px; left: 48px");
+        let text = shown("height: 32px; overflow: hidden", &free);
+        assert_eq!(text, ["one", "two", "after four"]);
+        let text = shown("height: 32px; overflow: hidden; position: relative", &free);
+        assert_eq!(text, cut);
+    }
+    // Nobody can see these arrows, so they do not need the names of their buttons.
+    let html = "<style>p { margin: 0 } .a { height: 32px; overflow: hidden }
+        button { position: relative; display: block; border: 0; padding: 0 }
+        button::after { content: ''; position: absolute; z-index: -1; right: 0; width: 8px; height: 16px; background: red }</style>
+        <div style='position: relative; z-index: 0'><div class=a><p>one</p><p>two</p><button>three</button><button>four</button></div>
+        <p>after</p><p>after</p></div>";
+    assert_eq!(lines(html, 20), ["one", "two", "after", "after"]);
+}

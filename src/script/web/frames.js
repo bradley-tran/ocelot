@@ -166,6 +166,9 @@ const nameFrame = (el) => {
 };
 /** Whether a script of the page waits for messages from other windows. */
 const hearsMessages = () => g[LISTENERS]?.get("message")?.length > 0 || Boolean(g[HANDLERS]?.get("message")?.run);
+/** Whether an address asks who is logged in without showing anything. This is how OpenID Connect says that. Other frames
+ * that hide first, such as questions about cookies, come to the front when they have loaded. */
+const asksSilently = (src) => /[?&]prompt=none(?:[&#]|$)/.test(src);
 const loadFrame = (el) => {
   nameFrame(el);
   const src = (host.attr(el[ID], "src") ?? "").trim(), hasFile = /^blob:/i.test(src) && !el.hasAttribute("srcdoc");
@@ -176,8 +179,8 @@ const loadFrame = (el) => {
   const file = hasFile ? localFile(address(src)) : null;
   host.fill_frame(el[ID], file ? host.read_text(file[BYTES], file.type, "utf-8") : undefined);
   const isWaiting = () => state.wish === wish && el[HAS_LOADED] === false;
-  // Many logins ask another site in a frame that nobody can see, and it answers with a message.
-  setTimer(() => {
+  // Such a login answers with a message.
+  if (asksSilently(src)) setTimer(() => {
     if (!isWaiting() || !el.isConnected || !hearsMessages() || isSeen(el)) return;
     state.isAwaited = true;
     host.await_frame(el[ID]);

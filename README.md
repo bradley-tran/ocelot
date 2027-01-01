@@ -798,8 +798,8 @@ own if it runs scripts. If it comes from another site than the page around it, i
 and stored data, and it forgets everything afterwards. So nobody can see on which pages you meet their ads
 and buttons, but you are not logged in there either. Such a frame can only send you to another page after
 you have used it, and it cannot ask you anything in the status bar. Up to 16 frames are loaded. Tiny or
-hidden ones are only loaded if a script of the page listens for messages, because some sites log in or look for
-a login that way and show nothing until they have an answer. Scripts can send messages to the pages in other frames, but not look into them, even
+hidden ones are only loaded if they ask whether you are logged in (`prompt=none` in their address), because some shops
+show nothing until they have an answer. Scripts can send messages to the pages in other frames, but not look into them, even
 if they belong to the same site. If such a page is not loaded yet, it gets its messages later. Pages can also
 give each other direct lines (message channels), which embedded logins and payment forms often use.
 

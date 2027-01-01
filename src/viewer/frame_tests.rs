@@ -1009,11 +1009,12 @@ fn frames_that_nobody_sees_load_if_a_script_waits_for_them() {
         html(match request.split(' ').nth(1).unwrap() {
             // This is how many logins find out who the user is.
             "/" => {
-                "<p id=p>waiting</p><iframe style='display: none' src=/pixel></iframe><script>
+                "<p id=p>waiting</p><iframe style='display: none' src=/pixel></iframe>
+                 <iframe style='display: none' id=q src=/question></iframe><script>
                  const ask = () => {
                    const f = document.createElement('iframe');
                    f.style.display = 'none';
-                   f.src = '/login';
+                   f.src = '/authorize?prompt=none&x=1';
                    addEventListener('message', function heard(e) {
                      if (e.source !== f.contentWindow) return;
                      removeEventListener('message', heard);
@@ -1026,7 +1027,7 @@ fn frames_that_nobody_sees_load_if_a_script_waits_for_them() {
                  };
                  setTimeout(ask, 300);</script>"
             }
-            "/login" => {
+            "/authorize?prompt=none&x=1" => {
                 "<p>secret</p><script>
                  onmessage = (e) => parent.postMessage(`${e.data}: nobody ${document.hidden}`, '*');</script>"
             }
@@ -1039,11 +1040,11 @@ fn frames_that_nobody_sees_load_if_a_script_waits_for_them() {
     });
     assert!(!text(&session.viewer).contains("secret"));
     let asked: Vec<_> = requests.try_iter().collect();
-    assert!(asked.iter().any(|request| request.contains(" /login ")));
+    assert!(asked.iter().any(|request| request.contains(" /authorize?")));
     let lines = asked.iter().filter_map(|request| request.lines().next());
     let lines: Vec<_> = lines.collect();
     assert!(
-        !lines.iter().any(|line| line.contains(" /pixel ")),
+        !(lines.iter()).any(|line| line.contains(" /pixel ") || line.contains(" /question ")),
         "{lines:?}"
     );
 }

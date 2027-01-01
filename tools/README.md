@@ -18,7 +18,7 @@ never touch your own data: each run has folders of its own, which are gone after
 | `chromium.mjs` | Takes pictures of pages in Chromium |
 | `term.py` | The terminal that `speed.py`, `clicks.py` and `starts.py` use |
 
-- The sites are in `sites.txt`, and the results of the last survey in `survey-6.md`.
+- The sites are in `sites.txt`, and the results of the last survey in `survey-7.md`.
 - `survey.mjs` and `chromium.mjs` need the Chromium of Playwright, `kitty.sh` needs Kitty, Xvfb, xdotool and ImageMagick.
 - **Programs that talk to the desktop must not see your session.** `kitty.sh` starts everything with an empty environment and its own
   `XDG_RUNTIME_DIR`. Without that, a test can replace services of your desktop.

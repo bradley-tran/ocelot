@@ -344,6 +344,10 @@ const fragmentOf = (html, mayRun = false, hasTrees = false) => {
   return content;
 };
 
+let hasOtherDocuments = false;
+/** A document that nobody sees. */
+const emptyDocument = () => { hasOtherDocuments = true; return wrap(host.create("#document", "")); };
+
 class Node extends EventTarget {
   constructor() { super(); illegal(); }
   get nodeType() { return this[KIND]; }
@@ -360,7 +364,12 @@ class Node extends EventTarget {
   get childNodes() { return keep(this, "childNodes", () => liveList(NodeList.prototype, () => wrapAll(host.children(this[ID])))); }
   hasChildNodes() { return host.first(this[ID]) !== 0; }
   get isConnected() { return host.is_shown(this[ID]) || host.kind(host.top(this[ID])) === 9; }
-  get ownerDocument() { return this[KIND] === 9 ? null : document; }
+  get ownerDocument() {
+    if (this[KIND] === 9) return null;
+    if (!hasOtherDocuments || host.is_shown(this[ID])) return document;
+    const top = wrap(host.top(this[ID]));
+    return top[KIND] === 9 ? top : document;
+  }
   get baseURI() { return document.baseURI; }
   get textContent() { return this[KIND] === 9 ? null : host.text(this[ID]); }
   set textContent(value) { refill(this, () => host.set_text(this[ID], value === null || value === undefined ? "" : String(value))); }
@@ -1119,7 +1128,7 @@ class Range extends AbstractRange {
   surroundContents(parent) { parent.append(this.extractContents()); this.insertNode(parent); this.selectNode(parent); }
   getClientRects() { const node = this.commonAncestorContainer; return (node[KIND] === 1 ? node : node.parentElement)?.getClientRects() ?? []; }
   getBoundingClientRect() { const node = this.commonAncestorContainer; return (node[KIND] === 1 ? node : node.parentElement)?.getBoundingClientRect() ?? new DOMRect(); }
-  createContextualFragment(html) { return fragmentOf(html, true); }
+  createContextualFragment(html) { const made = fragmentOf(html, true); g.customElements.upgrade(made); return made; }
 }
 hide(Range, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
 class StaticRange extends AbstractRange { constructor(init) { super(); Object.assign(this, init); } }

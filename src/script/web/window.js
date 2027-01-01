@@ -6,7 +6,7 @@ class DOMImplementation {
     if (title !== undefined) made.title = title;
     return made;
   }
-  createDocument(_, name) { const made = wrap(host.create("#document", "")); if (name) made.append(document.createElementNS(null, name)); return made; }
+  createDocument(_, name) { const made = emptyDocument(); if (name) made.append(document.createElementNS(null, name)); return made; }
   createDocumentType(name) { return makeDoctype(name); }
   hasFeature() { return true; }
 }
@@ -191,7 +191,7 @@ const selection = new Selection();
 
 /** A document that is never shown. */
 const otherDocument = (html, hasTrees = false) => {
-  const made = wrap(host.create("#document", "")), root = makeElement("html");
+  const made = emptyDocument(), root = makeElement("html");
   host.insert(made[ID], [root[ID]], 0);
   setHtml(root, html, hasTrees);
   return made;
@@ -201,7 +201,7 @@ class DOMParser {
   parseFromString(text, type) {
     text = String(text);
     if (type === "text/html") return otherDocument(text);
-    const made = wrap(host.create("#document", "")), content = fragmentOf(text.replace(/^\s*<\?xml[^>]*\?>/, "").replace(/<!DOCTYPE[^>]*>/i, ""));
+    const made = emptyDocument(), content = fragmentOf(text.replace(/^\s*<\?xml[^>]*\?>/, "").replace(/<!DOCTYPE[^>]*>/i, ""));
     made.append(...content.children);
     return Object.setPrototypeOf(made, XMLDocument.prototype);
   }

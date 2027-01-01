@@ -627,3 +627,30 @@ fn there_are_no_plugins_and_service_workers() {
         "true 0 null null 0 0\ntrue 0\ntrue true null\n0 undefined\nSecurityError"
     );
 }
+
+#[test]
+fn nodes_know_the_document_that_they_are_in() {
+    // Turbo only makes a part of an answer its own component if that is from another document.
+    let html = "<div id=a></div><script>
+        class Part extends HTMLElement { constructor() { super(); this.isMade = true; } }
+        customElements.define('x-part', Part);
+        const alone = document.createElement('p'); console.log(alone.ownerDocument === document);
+        const other = new DOMParser().parseFromString('<x-part><b>New</b></x-part>', 'text/html');
+        const part = other.querySelector('x-part'), text = part.firstChild.firstChild;
+        console.log(part.ownerDocument === other, text.ownerDocument === other, other.ownerDocument, part instanceof Part);
+        const own = document.importNode(part, true); console.log(own.ownerDocument === document, own instanceof Part, own.isMade);
+        a.append(own, part); console.log(part.ownerDocument === document, a.ownerDocument === document, alone.ownerDocument === document);
+        const made = document.createRange().createContextualFragment('<x-part></x-part>');
+        console.log(made.firstChild instanceof Part, made.ownerDocument === document);
+    </script>";
+    assert_eq!(
+        logged(html),
+        [
+            "true",
+            "true true null false",
+            "true true true",
+            "true true true",
+            "true true",
+        ]
+    );
+}

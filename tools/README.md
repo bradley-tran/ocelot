@@ -8,6 +8,7 @@ never touch your own data: each run has folders of its own, which are gone after
 | `tests.sh` | Builds the tests and runs all of them in four parts at once. With names, only those |
 | `speed.py` | How long it takes until the first text, on 12 sites with and without scripts |
 | `clicks.py` | How long it takes until something changes after a click or a key, on 7 sites with scripts, and with `local` on the pages of `pages.py` |
+| `starts.py` | How long it takes from the start until there are words of the page, with made-up data |
 | `pages.py` | The pages with 5 to 3000 cards for that, which are only in memory |
 | `profile.sh` | What the process of a page computes during clicks, by kind of work |
 | `survey.mjs` | Shows 40 sites with two builds, and counts the words that Chromium shows too |
@@ -15,7 +16,7 @@ never touch your own data: each run has folders of its own, which are gone after
 | `show.sh` | Prints one page |
 | `kitty.sh` | Uses a build in a real Kitty on a screen that nobody sees, and takes pictures of it |
 | `chromium.mjs` | Takes pictures of pages in Chromium |
-| `term.py` | The terminal that `speed.py` and `clicks.py` use |
+| `term.py` | The terminal that `speed.py`, `clicks.py` and `starts.py` use |
 
 - The sites are in `sites.txt`, and the results of the last survey in `survey-6.md`.
 - `survey.mjs` and `chromium.mjs` need the Chromium of Playwright, `kitty.sh` needs Kitty, Xvfb, xdotool and ImageMagick.

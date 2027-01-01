@@ -4,9 +4,10 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Hiding {
     rules: Vec<Rule>,
     /// What not to hide after all, although another rule says so.
@@ -14,12 +15,14 @@ pub struct Hiding {
 }
 
 /// A line like `a.test,~b.a.test##.ad`.
+#[derive(Serialize, Deserialize)]
 struct Rule {
     /// Where it applies, or does not. A rule without any is for all sites.
     sites: Vec<Site>,
     selector: String,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Site {
     /// Such as `a.test`, or `a.*` for all endings.
     name: String,

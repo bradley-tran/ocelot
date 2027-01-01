@@ -5,12 +5,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use std::{fs, thread};
 
 use adblock::lists::{ParseOptions, RuleTypes};
 use adblock::request::Request;
 use adblock::{Engine, FilterSet};
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use url::Url;
@@ -31,6 +32,11 @@ const LISTS: [(&str, &str); 2] = [
 ];
 /// The lists say themselves that this is how often to look for new ones.
 const MAX_AGE: Duration = Duration::from_secs(4 * 24 * 60 * 60);
+
+/// What has been made from the lists, so that it does not have to be made again at every start.
+const PREPARED: &str = "prepared";
+/// Changes when older files of this kind are of no use any more.
+const FORMAT: u32 = 1;
 
 /// How long it may take to get a list.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -58,6 +64,59 @@ struct Lists {
     hiding: Hiding,
 }
 
+/// The same in a file.
+#[derive(Serialize, Deserialize)]
+struct Prepared<T, H> {
+    format: u32,
+    /// What it has been made from: how long each list was, and when it has changed.
+    made_from: Vec<(u64, SystemTime)>,
+    engine: T,
+    hiding: H,
+}
+
+impl Lists {
+    /// Reads what has been made from the same lists before.
+    fn read(dir: &Path, made_from: &[(u64, SystemTime)]) -> Option<Self> {
+        let content = fs::read(dir.join(PREPARED)).ok()?;
+        let prepared: Prepared<&[u8], Hiding> = postcard::from_bytes(&content).ok()?;
+        if prepared.format != FORMAT || prepared.made_from != made_from {
+            return None;
+        }
+        let mut engine = Engine::default();
+        // This finds out if the file is broken, or from another version.
+        engine.deserialize(prepared.engine).ok()?;
+        let hiding = prepared.hiding;
+        Some(Self { engine, hiding })
+    }
+
+    fn write(&self, dir: &Path, made_from: Vec<(u64, SystemTime)>) {
+        let prepared = Prepared {
+            format: FORMAT,
+            made_from,
+            engine: &self.engine.serialize()[..],
+            hiding: &self.hiding,
+        };
+        // Without it, the next start only takes longer.
+        if let Ok(content) = postcard::to_stdvec(&prepared) {
+            let _ = files::update(&dir.join(PREPARED), |_| Ok(Some(content)));
+        }
+    }
+
+    fn new(lists: Vec<String>) -> Self {
+        let (mut set, mut hiding) = (FilterSet::new(false), Hiding::default());
+        for list in lists {
+            let options = ParseOptions {
+                rule_types: RuleTypes::NetworkOnly,
+                ..ParseOptions::default()
+            };
+            hiding.add(&list);
+            set.add_filter_list(list, options);
+        }
+        let engine = Engine::new_with_filter_set(set);
+        Self { engine, hiding }
+    }
+}
+
 impl Blocker {
     pub fn open(dir: Option<PathBuf>, allowed: Sites) -> Arc<Self> {
         let is_there = dir.is_some();
@@ -79,29 +138,34 @@ impl Blocker {
         blocker
     }
 
-    /// Reads the lists that are there. This takes about a tenth of a second.
+    /// Reads the lists that are there. This takes about a tenth of a second if they are new, and otherwise a tenth
+    /// of that.
     fn load(&self) {
-        let mut set = FilterSet::new(false);
-        let mut hiding = Hiding::default();
-        let mut is_empty = true;
-        for (name, _) in LISTS {
-            let file = self.dir.as_ref().map(|dir| dir.join(name));
-            if let Some(list) = file.and_then(|file| fs::read_to_string(file).ok()) {
-                let options = ParseOptions {
-                    rule_types: RuleTypes::NetworkOnly,
-                    ..ParseOptions::default()
-                };
-                hiding.add(&list);
-                set.add_filter_list(list, options);
-                is_empty = false;
-            }
-        }
-        self.rules.send_replace(if is_empty {
-            Rules::Missing
-        } else {
-            let engine = Engine::new_with_filter_set(set);
-            Rules::Ready(Arc::new(Lists { engine, hiding }))
+        let Some(dir) = &self.dir else { return };
+        let found = LISTS.iter().map(|(name, _)| dir.join(name));
+        let found = found.filter_map(|file| {
+            let about = fs::metadata(&file).ok()?;
+            Some((file, (about.len(), about.modified().ok()?)))
         });
+        let (found, made_from): (Vec<_>, Vec<_>) = found.unzip();
+        if let Some(lists) = Lists::read(dir, &made_from) {
+            self.rules.send_replace(Rules::Ready(Arc::new(lists)));
+            return;
+        }
+        let texts = found
+            .iter()
+            .filter_map(|file| fs::read_to_string(file).ok());
+        let texts: Vec<_> = texts.collect();
+        if texts.is_empty() {
+            self.rules.send_replace(Rules::Missing);
+            return;
+        }
+        let is_all = texts.len() == made_from.len();
+        let lists = Arc::new(Lists::new(texts));
+        self.rules.send_replace(Rules::Ready(lists.clone()));
+        if is_all {
+            lists.write(dir, made_from);
+        }
     }
 
     /// The lists, if they are there and count for this page.

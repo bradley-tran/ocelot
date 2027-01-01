@@ -72,6 +72,49 @@ fn lists_decide_what_is_blocked() {
 }
 
 #[test]
+fn what_is_made_from_the_lists_is_kept() {
+    let temp = Temp::new("blocker-prepared");
+    let (list, prepared) = (temp.0.join(LISTS[0].0), temp.0.join(PREPARED));
+    let open = || Blocker::open(Some(temp.0.clone()), Sites::open(None));
+    let news = "https://news.test/";
+    let found = |blocker: &Blocker| {
+        ["https://ads.test/a", "https://new.test/a"]
+            .map(|url| blocks(blocker, news, url, Kind::Script))
+    };
+    let set_time = |time| {
+        let file = fs::File::options().append(true).open(&list).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    write(&temp, LISTS[0].0, ADS);
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    set_time(time);
+    assert_eq!(found(&open()), [true, false]);
+    while !prepared.exists() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Nobody reads a list again that looks the same.
+    write(&temp, LISTS[0].0, &ADS.replace("||ads.test", "||new.test"));
+    set_time(time);
+    let blocker = open();
+    assert_eq!(found(&blocker), [true, false]);
+    let page = Url::parse(news).unwrap();
+    let hidden = Runtime::new()
+        .unwrap()
+        .block_on(blocker.hiding(&page, &page));
+    assert!(hidden.contains(".ad{") && hidden.contains(".any-ad{"));
+    set_time(time + Duration::from_secs(1));
+    assert_eq!(found(&open()), [false, true]);
+    // Files can be broken in any way.
+    let whole = fs::read(&prepared).unwrap();
+    let mut wrong = whole.clone();
+    wrong[whole.len() / 2] ^= 1;
+    for broken in [&whole[..whole.len() / 2], &wrong, b""] {
+        fs::write(&prepared, broken).unwrap();
+        assert_eq!(found(&open()), [false, true]);
+    }
+}
+
+#[test]
 fn lists_decide_what_is_hidden() {
     let temp = Temp::new("blocker-hiding");
     write(&temp, LISTS[0].0, ADS);

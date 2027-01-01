@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
 use std::time::Duration;
 
 use blitz_traits::net::{Body as Content, Bytes, Request};
@@ -215,6 +216,14 @@ impl Body {
         }
         Ok(body)
     }
+}
+
+/// Gets random numbers ready in the background. The first ones take a while, which the first connection would have to
+/// wait for.
+pub fn warm_up() {
+    thread::spawn(|| {
+        let _ = aws_lc_rs::rand::fill(&mut [0; 32]);
+    });
 }
 
 /// What all connections have in common.
@@ -467,21 +476,29 @@ impl Client {
 }
 
 impl Connections {
-    fn new(http: impl Fn() -> reqwest::ClientBuilder) -> Result<Self, String> {
+    fn new(http: impl Fn() -> reqwest::ClientBuilder + Sync) -> Result<Self, String> {
         let build = |builder: reqwest::ClientBuilder| {
             let built = builder.redirect(redirect::Policy::none()).build();
             built.map_err(|error| format!("could not set up the network: {}", cause(&error)))
         };
-        Ok(Self {
-            internet: build(http().dns_resolver(Arc::new(Internet)))?,
-            everywhere: build(http())?,
+        // Each of them reads the certificates of the system, which takes longer than everything else at the start.
+        thread::scope(|scope| {
+            let internet = scope.spawn(|| build(http().dns_resolver(Arc::new(Internet))));
+            let everywhere = build(http())?;
+            let internet = internet
+                .join()
+                .map_err(|_| "could not set up the network")??;
+            Ok(Self {
+                internet,
+                everywhere,
+            })
         })
     }
 
     /// The ones that are kept in a place, which are made when they are needed for the first time.
     fn first(
         place: &OnceLock<Self>,
-        http: impl Fn() -> reqwest::ClientBuilder,
+        http: impl Fn() -> reqwest::ClientBuilder + Sync,
     ) -> Result<&Self, String> {
         if let Some(connections) = place.get() {
             return Ok(connections);

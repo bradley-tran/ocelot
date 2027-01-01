@@ -207,6 +207,7 @@ fn main() -> ExitCode {
         eprintln!("ocelot: {message}");
         return ExitCode::FAILURE;
     }
+    net::warm_up();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

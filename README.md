@@ -10,9 +10,15 @@ on the sites where you turn it on, which so far only works on Linux.
 
 ## Usage
 
+Install Ocelot as a command, with [Rust](https://rustup.rs) and from the folder with this file:
+
 ```sh
-cargo run -- news.ycombinator.com
+cargo install --path .
+ocelot news.ycombinator.com
 ```
+
+Do the same again after an update. `cargo run` is only for working on Ocelot itself: it makes a build that loads pages
+many times slower.
 
 | Key | Action | [Name in the settings](#your-own-keys-and-colors) |
 |---|---|---|
@@ -84,14 +90,14 @@ and `Delete` to remove it. `Esc` goes back to the page.
 To print a page as colored text instead, with `--js` to run its scripts first:
 
 ```sh
-cargo run -- --dump --color news.ycombinator.com | less -R
+ocelot --dump --color news.ycombinator.com | less -R
 ```
 
 `--article` prints only the article of the page, as in the [reading view](#reading-view). Without `--color`
 that is plain text, which you can also save:
 
 ```sh
-cargo run -- --dump --article en.wikipedia.org/wiki/Margay > margay.txt
+ocelot --dump --article en.wikipedia.org/wiki/Margay > margay.txt
 ```
 
 The text is at most 80 columns wide. It has the captions of pictures but not the pictures, and Ocelot only
@@ -231,7 +237,7 @@ can go back to and the place where you were reading. Ocelot loads a page when yo
 do not cost anything. It does not matter how the last time ended: you can also just close the terminal.
 
 ```sh
-cargo run
+ocelot
 ```
 
 `Q` quits and forgets the tabs of this window. To forget only some of them, close them with `x`. What you have
@@ -679,7 +685,7 @@ What Ocelot can get again is in `~/.cache/ocelot`, or in `$XDG_CACHE_HOME/ocelot
 | File | Content |
 |---|---|
 | `files/` | Images, scripts and other files of pages, up to 300 MB |
-| `lists/` | The lists of ads and trackers |
+| `lists/` | The lists of ads and trackers, and what Ocelot has made from them so that it starts sooner |
 
 ## How it works
 

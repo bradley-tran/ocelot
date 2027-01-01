@@ -42,7 +42,7 @@ class Terminal:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             time.sleep(0.05)  # Until the size is there.
-            os.execve(program, ["ocelot", address or f"file://{home.dir}/start.html"], home.env())
+            os.execve(program, ["ocelot", *([f"file://{home.dir}/start.html"] if address is None else [address] if address else [])], home.env())
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, self.cols * CELL[0], self.rows * CELL[1]))
 
     def send(self, text):

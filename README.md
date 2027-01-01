@@ -878,6 +878,9 @@ process of its own, which cannot open files, connect to servers or start program
 Ocelot, which follows the same rules between sites as other browsers do. A script is stopped after
 10 seconds without a break, and a page can use up to 1 GB of memory for its scripts.
 
+QuickJS is a changed copy too, in [vendor/rquickjs-sys](vendor/rquickjs-sys). If Clang is installed when you build Ocelot,
+it makes those parts of QuickJS faster that pages use most. Scripts then run about a quarter faster.
+
 On newer sites, how something looks can depend on the room that it has, and not only on the size of the window
 (container queries). Ocelot follows that, so cards are beside each other where there is room for it, for example.
 

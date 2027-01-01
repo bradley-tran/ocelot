@@ -101,3 +101,5 @@ blitz-dom = { path = "vendor/blitz-dom" }
 # A copy of the part of Firefox that works out styles, which also reads container queries here, see its
 # README.md.
 stylo = { path = "vendor/stylo" }
+# A copy of the script engine that is built for the work that pages give it, see its README.md.
+rquickjs-sys = { path = "vendor/rquickjs-sys" }

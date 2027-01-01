@@ -1,0 +1,30 @@
+[package]
+name = "rquickjs-sys"
+version = "0.15.0"
+edition = "2021"
+authors = ["Mees Delzenne <mees.delzenne@gmail.com>"]
+description = "QuickJS bindings for rquickjs, changed for Ocelot"
+license = "MIT"
+repository = "https://github.com/DelSkayn/rquickjs.git"
+
+# The features that the original has, since the crates that use it pass them on. Only the first one does something.
+[features]
+disable-assertions = []
+bindgen = []
+dump-atoms = []
+dump-bytecode = []
+dump-free = []
+dump-gc = []
+dump-gc-free = []
+dump-leaks = []
+dump-mem = []
+dump-module-resolve = []
+dump-objects = []
+dump-promise = []
+dump-read-object = []
+dump-shapes = []
+logging = []
+update-bindings = []
+
+[build-dependencies]
+cc = "1"

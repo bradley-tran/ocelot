@@ -125,6 +125,32 @@ impl Cut<'_, '_> {
 }
 
 impl<'a> Painter<'a> {
+    /// Whether a mask hides nothing at all. Many pages have one of a single color, which only tells Safari to cut off
+    /// round corners.
+    pub(super) fn is_idle_mask(
+        &mut self,
+        node: &Node,
+        style: &ComputedValues,
+        edges: Edges,
+    ) -> bool {
+        let node = self.doc.get_node(node.id);
+        let Some(cuts) = node.and_then(|node| cuts(node, style, edges)) else {
+            return false;
+        };
+        let current = style.clone_color();
+        cuts.iter().all(|cut| {
+            let Some(part) = cut.part.as_ref().filter(|part| part.is_gradient()) else {
+                return false;
+            };
+            !cut.by_light
+                && matches!(cut.composite, MaskComposite::Add)
+                && part.shown.intersect(edges.border) == edges.border
+                && self
+                    .layer(part, part.area, &current)
+                    .is_some_and(|layer| layer.hides(edges.border))
+        })
+    }
+
     /// What the mask of an element leaves of it. Nothing if it has none, if that is not known yet, or if
     /// nobody would recognize it.
     pub(super) fn mask(
@@ -145,7 +171,6 @@ impl<'a> Painter<'a> {
             let layer = |part: &Part<'a, '_>| self.layer(part, part.area, &current);
             layers.push((cut, cut.part.as_ref().and_then(layer)));
         }
-
         // Pictures show nothing in other places than their own. Gradients are not there to be recognized.
         let places = layers.iter().filter_map(|(cut, layer)| {
             let part = cut.part.as_ref().filter(|part| !part.is_gradient())?;

@@ -358,6 +358,13 @@ fn many_masks_do_not_take_much_memory() {
     let grid = grid.painting.grid;
     assert_eq!(grid.background(119, 500), WHITE);
     is_near(grid.background(0, 1500), [128; 3]);
+    // Those of a single color hide nothing, and leave all the room to others.
+    let solid = "<div style='height: 26400px; background: #000; \
+        mask-image: -webkit-radial-gradient(#fff, #000)'></div>";
+    let grid = load(&[solid, &html(640)].concat(), 120).painting.grid;
+    assert_eq!(grid.background(119, 1600), [0; 3]);
+    assert_eq!(grid.background(0, 1660), [0; 3]);
+    assert_eq!(grid.background(119, 1660), WHITE);
 }
 
 #[test]

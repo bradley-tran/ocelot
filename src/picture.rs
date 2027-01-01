@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::hash::Hasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -67,6 +67,9 @@ struct Seen {
     pictures: FxHashMap<Shown, Cells>,
     /// How many cells all of them have.
     count: usize,
+    /// How much of a part of a picture disappears on a dark ground, for its content, the part, and what happens to
+    /// its colors.
+    darkness: FxHashMap<(u64, [u64; 4], u64), f32>,
 }
 
 thread_local! {
@@ -85,7 +88,7 @@ impl Seen {
         let count = width
             .checked_mul(height)
             .filter(|count| *count <= Self::MOST)?;
-        let source = [source.x0, source.y0, source.x1, source.y1].map(f64::to_bits);
+        let source = bits(*source);
         SEEN.with_borrow_mut(|seen| {
             let key = (content, source, width, rows);
             if let Some(cells) = seen.pictures.get(&key).filter(|cells| cells.len() == count) {
@@ -100,6 +103,11 @@ impl Seen {
             Some(cells)
         })
     }
+}
+
+/// Something like an area that can be compared exactly.
+fn bits(area: Rect) -> [u64; 4] {
+    [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits)
 }
 
 /// Where a picture goes on the grid, and which part of it.
@@ -344,6 +352,26 @@ impl<'a> Picture<'a> {
         if !self.has_clear_spots(part) {
             return 0.0;
         }
+        let Some(file) = self.file else {
+            return self.work_out_darkness(part, filter);
+        };
+        let mut hasher = FxHasher::default();
+        filter.hash(&mut hasher);
+        let key = (file, bits(part), hasher.finish());
+        if let Some(darkness) = SEEN.with_borrow(|seen| seen.darkness.get(&key).copied()) {
+            return darkness;
+        }
+        let darkness = self.work_out_darkness(part, filter);
+        SEEN.with_borrow_mut(|seen| {
+            if seen.darkness.len() >= Seen::MOST / 10 {
+                seen.darkness.clear();
+            }
+            seen.darkness.insert(key, darkness);
+        });
+        darkness
+    }
+
+    fn work_out_darkness(&self, part: Rect, filter: &Filter) -> f32 {
         let size = Size::new(part.width() / PARTS as f64, part.height() / PARTS as f64);
         let places = (0..PARTS).flat_map(|row| (0..PARTS).map(move |col| (col, row)));
         let colors = places.map(|(col, row)| {

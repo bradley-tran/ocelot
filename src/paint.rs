@@ -1217,7 +1217,9 @@ impl<'a> Painter<'a> {
         };
         let opacity = opacity_of(&style);
         let is_in_line = is_in_line(self.doc, node);
-        let is_masked = visible && has_mask(&style);
+        let is_masked = visible
+            && has_mask(&style)
+            && !self.is_idle_mask(node, &style, Edges::new(border_box, layout));
         let icon = is_masked
             .then(|| self.cut_icon(node, &style, Edges::new(border_box, layout), clip))
             .flatten();

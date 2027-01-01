@@ -60,6 +60,9 @@ const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
 
 /// The page is not drawn more often than this.
 const VIEW_PAUSE: Duration = Duration::from_millis(50);
+/// For this long after the user has done something in the page, it is drawn as often as it can be. The answer often
+/// comes in several steps.
+const ANSWER_TIME: Duration = Duration::from_secs(1);
 /// Animations get to move this often.
 const FRAME_PAUSE: Duration = Duration::from_millis(60);
 /// The first drawing waits this long for scripts, because most of them change a lot at the start.
@@ -170,6 +173,7 @@ pub fn run(
         heard: 0,
         last_view: Instant::now(),
         view_pause: VIEW_PAUSE,
+        last_input: None,
         last_frame: Instant::now(),
         last_change: Instant::now(),
         changing_since: Instant::now(),
@@ -210,6 +214,8 @@ struct Running {
     last_view: Instant,
     /// How long to wait between views, so that drawing leaves time for scripts.
     view_pause: Duration,
+    /// When the user has last done something in the page.
+    last_input: Option<Instant>,
     last_frame: Instant,
     last_change: Instant,
     /// When the page has begun to change without a break and without anything from outside.
@@ -279,7 +285,7 @@ impl Running {
         }
         if self.is_seen && self.stage.page.borrow().is_new() {
             let pause = if self.has_view && !self.waits_for_scripts() {
-                self.view_pause.saturating_sub(self.last_view.elapsed())
+                self.pause().saturating_sub(self.last_view.elapsed())
             } else {
                 Duration::from_millis(10)
             };
@@ -304,6 +310,7 @@ impl Running {
             }
             News::Ocelot(message) if message.is_input() => {
                 self.changing_since = Instant::now();
+                self.last_input = Some(Instant::now());
                 self.handled = self.handled.wrapping_add(1);
                 let mut page = self.stage.page.borrow_mut();
                 // Ocelot waits for a view that says so, even if nothing else is new.
@@ -612,6 +619,15 @@ impl Running {
         self.has_early_view == Some(true) && !self.is_ready()
     }
 
+    /// How long to wait now between views.
+    fn pause(&self) -> Duration {
+        let is_waiting = (self.last_input).is_some_and(|input| input.elapsed() < ANSWER_TIME);
+        match is_waiting {
+            true => self.view_pause.min(VIEW_PAUSE),
+            false => self.view_pause,
+        }
+    }
+
     /// Whether the next drawing waits for these scripts, because they change a lot.
     fn waits_for_scripts(&self) -> bool {
         self.is_early() && self.last_view.elapsed() < NEXT_PATIENCE
@@ -700,8 +716,7 @@ impl Running {
         self.was_settled &= is_endless;
         let is_ready = self.is_ready();
         let is_due = if self.has_view {
-            self.is_urgent
-                || !self.waits_for_scripts() && self.last_view.elapsed() >= self.view_pause
+            self.is_urgent || !self.waits_for_scripts() && self.last_view.elapsed() >= self.pause()
         } else {
             is_ready
         };

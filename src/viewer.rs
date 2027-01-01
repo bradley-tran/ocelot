@@ -106,7 +106,9 @@ const PICTURE_KEYS: KeyList = &[
 /// What the user reads when the process of a page has ended.
 const STOPPED: &str = "This page has stopped working";
 /// How long a page waits for images before it is shown without them.
-const IMAGE_PATIENCE: Duration = Duration::from_millis(500);
+const IMAGE_PATIENCE: Duration = Duration::from_millis(100);
+/// How soon those that were a bit late are added.
+const FIRST_REFRESH: Duration = Duration::from_millis(250);
 /// How often a page is laid out again while images arrive.
 const REFRESH: Duration = Duration::from_millis(700);
 /// The user waits this long at most for a new layout of a page before they go on with the old one.
@@ -585,7 +587,7 @@ async fn browse(
             }
             result = finished(viewer.tab.loading.as_mut().map(|loading| &mut loading.page)) => {
                 viewer.loaded(result);
-                refresh_at = Instant::now() + REFRESH;
+                refresh_at = Instant::now() + FIRST_REFRESH;
             }
             (index, result) = unseen_loaded(&mut viewer.others, viewer.last_key) => {
                 viewer.loaded_unseen(index, result);

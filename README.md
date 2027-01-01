@@ -772,9 +772,10 @@ numbers beside a chart, the names in a diagram, or the badges of a software proj
 the same place, the one that was drawn last gets it. Small pictures get a little larger if their words need
 the room. Thin lines are made stronger, because they would hardly be visible in blocks of this size.
 
-What a page needs to work comes before its pictures: stylesheets and scripts are loaded first, and then a
-few pictures at a time. So you can read a page early on a slow connection too, and its pictures appear one
-after the other. A picture is only given up if its server sends nothing at all for 10 seconds.
+What a page needs to work comes before its pictures: stylesheets and scripts are loaded first, and then a few
+pictures at a time. So you can read a page early on a slow connection too, and its pictures appear one after the
+other. Ocelot only waits a tenth of a second for them before it shows the page. A picture is only given up if
+its server sends nothing at all for 10 seconds.
 
 If a picture cannot be loaded, you see its description on a gray background instead, as a part of the text or
 the link that the picture belongs to. Ocelot leaves the description out if the same words are beside the picture

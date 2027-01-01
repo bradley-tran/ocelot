@@ -1002,3 +1002,48 @@ fn pages_are_not_done_while_they_work_on_a_message() {
     session.until("the end", is_quiet);
     assert!(has_all(&session.viewer, &["at last"]));
 }
+
+#[test]
+fn frames_that_nobody_sees_load_if_a_script_waits_for_them() {
+    let (server, requests) = serve_with(|request| {
+        html(match request.split(' ').nth(1).unwrap() {
+            // This is how many logins find out who the user is.
+            "/" => {
+                "<p id=p>waiting</p><iframe style='display: none' src=/pixel></iframe><script>
+                 const ask = () => {
+                   const f = document.createElement('iframe');
+                   f.style.display = 'none';
+                   f.src = '/login';
+                   addEventListener('message', function heard(e) {
+                     if (e.source !== f.contentWindow) return;
+                     removeEventListener('message', heard);
+                     f.remove();
+                     p.textContent = `${e.data}, ${seen}`;
+                   });
+                   let seen = 'not loaded';
+                   f.onload = () => { seen = 'loaded'; f.contentWindow.postMessage('who', '*'); };
+                   document.body.append(f);
+                 };
+                 setTimeout(ask, 300);</script>"
+            }
+            "/login" => {
+                "<p>secret</p><script>
+                 onmessage = (e) => parent.postMessage(`${e.data}: nobody ${document.hidden}`, '*');</script>"
+            }
+            _ => "<p>tracker</p>",
+        })
+    });
+    let mut session = Session::open(&server);
+    session.until("the answer", |viewer| {
+        text(viewer).contains("who: nobody false, loaded") && is_quiet(viewer)
+    });
+    assert!(!text(&session.viewer).contains("secret"));
+    let asked: Vec<_> = requests.try_iter().collect();
+    assert!(asked.iter().any(|request| request.contains(" /login ")));
+    let lines = asked.iter().filter_map(|request| request.lines().next());
+    let lines: Vec<_> = lines.collect();
+    assert!(
+        !lines.iter().any(|line| line.contains(" /pixel ")),
+        "{lines:?}"
+    );
+}

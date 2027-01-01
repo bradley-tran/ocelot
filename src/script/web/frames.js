@@ -33,7 +33,7 @@ const isSeen = (el) => {
   return host.rects(el[ID]).length > 0 && width >= 32 && height >= 16;
 };
 const frameOf = (el) => {
-  if (!el[FRAME]) hide(el, { [FRAME]: { window: makeWindow("inside", String(el[ID]), el), document: null, isWritten: false, isAway: false, isTelling: false, wish: null } });
+  if (!el[FRAME]) hide(el, { [FRAME]: { window: makeWindow("inside", String(el[ID]), el), document: null, isWritten: false, isAway: false, isTelling: false, isAwaited: false, wish: null } });
   return el[FRAME];
 };
 /** The document of an empty frame. Changes to it make a new page of all that is in there. */
@@ -164,17 +164,25 @@ const nameFrame = (el) => {
   add(name, () => frameNamed(name));
   add(String(number), () => document.querySelectorAll(FRAMES)[number]);
 };
+/** Whether a script of the page waits for messages from other windows. */
+const hearsMessages = () => g[LISTENERS]?.get("message")?.length > 0 || Boolean(g[HANDLERS]?.get("message")?.run);
 const loadFrame = (el) => {
   nameFrame(el);
   const src = (host.attr(el[ID], "src") ?? "").trim(), hasFile = /^blob:/i.test(src) && !el.hasAttribute("srcdoc");
   const wish = {}, state = frameOf(el);
-  [state.wish, state.isAway] = [wish, false];
+  [state.wish, state.isAway, state.isAwaited] = [wish, false, false];
   el[HAS_LOADED] = false;
   if (isEmptyFrame(el)) { later(() => tellFrame(el)); return; }
   const file = hasFile ? localFile(address(src)) : null;
   host.fill_frame(el[ID], file ? host.read_text(file[BYTES], file.type, "utf-8") : undefined);
   const isWaiting = () => state.wish === wish && el[HAS_LOADED] === false;
-  setTimer(() => { if (isWaiting() && !(el.isConnected && isSeen(el))) tellFrame(el); }, 200, false, []);
+  // Many logins ask another site in a frame that nobody can see, and it answers with a message.
+  setTimer(() => {
+    if (!isWaiting() || !el.isConnected || !hearsMessages() || isSeen(el)) return;
+    state.isAwaited = true;
+    host.await_frame(el[ID]);
+  }, 10, false, []);
+  setTimer(() => { if (isWaiting() && !state.isAwaited && !(el.isConnected && isSeen(el))) tellFrame(el); }, 200, false, []);
   // Ocelot does not load all of them, which a page should not wait for.
   setTimer(() => { if (isWaiting()) tellFrame(el); }, 10_000, false, []);
 };

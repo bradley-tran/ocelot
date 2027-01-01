@@ -164,6 +164,8 @@ pub struct Document {
     pub frame_rows: FrameRows,
     /// The pages that scripts have put in frames.
     frame_pages: HashMap<NodeId, String>,
+    /// The frames that scripts wait for, although nobody can see them.
+    awaited_frames: Vec<NodeId>,
     /// Which videos scripts have made silent, or not silent any more.
     silenced: HashMap<NodeId, bool>,
 }
@@ -224,6 +226,7 @@ impl Document {
             has_other_rows: false,
             frame_rows: FrameRows::default(),
             frame_pages: HashMap::new(),
+            awaited_frames: Vec::new(),
             silenced: HashMap::new(),
         }
     }
@@ -328,6 +331,20 @@ impl Document {
             None => self.frame_pages.remove(&frame.0).is_some(),
         };
         self.has_changed |= has_changed;
+    }
+
+    /// Lets a frame load that nobody can see, because a script waits for what it says.
+    pub fn await_frame(&mut self, frame: Id) {
+        let doc = &self.doc;
+        let is_there = |id: &NodeId| {
+            doc.get_node(*id)
+                .is_some_and(|it| it.flags.is_in_document())
+        };
+        self.awaited_frames.retain(is_there);
+        if !self.awaited_frames.contains(&frame.0) {
+            self.awaited_frames.push(frame.0);
+            self.has_changed = true;
+        }
     }
 
     /// Learns how tall the content of its frames is.
@@ -486,6 +503,7 @@ impl Document {
                 is_clickable: &is_clickable,
                 drawings: &page.drawings,
                 frames: &page.frame_pages,
+                awaited: &page.awaited_frames,
                 silenced: &page.silenced,
             };
             let (doc, entered) = (&page.doc, &page.entered);

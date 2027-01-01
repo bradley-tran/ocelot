@@ -176,6 +176,8 @@ pub struct Opening {
     pub title: String,
     /// What the page allows it to do, or nothing if there is no limit.
     pub sandbox: Option<String>,
+    /// Whether nobody can see it, but a script waits for a message from there.
+    pub is_unseen: bool,
 }
 
 /// What is in a frame at first.
@@ -468,6 +470,8 @@ pub struct Scripted<'a> {
     pub drawings: &'a Drawings,
     /// What scripts have put in frames.
     pub frames: &'a HashMap<NodeId, String>,
+    /// The frames that are needed even if nobody can see them.
+    pub awaited: &'a [NodeId],
     /// Which videos scripts have made silent, or not silent any more.
     pub silenced: &'a HashMap<NodeId, bool>,
 }
@@ -638,6 +642,7 @@ pub fn paint_rows(
         painter.note_torn();
         painter.name_icons();
         painter.close_panes();
+        painter.unseen_frames();
         painter.grid.draw_lines();
         let numbers = in_reading_order(doc, &painter.owners);
         painter.grid.number_pieces(&numbers);
@@ -3110,9 +3115,40 @@ impl<'a> Painter<'a> {
             },
             sandbox: attr(node, "sandbox").map(str::to_owned),
             area: area.clone(),
+            is_unseen: false,
         });
         if !is_clear {
             self.grid.set_frame(area.cols, area.rows, id);
+        }
+    }
+
+    /// Notes the frames that are only there for scripts.
+    fn unseen_frames(&mut self) {
+        /// The page in there should not find out that it has no room at all.
+        const SIZE: (usize, usize) = (80, 24);
+        let awaited = self.scripted.map_or(&[][..], |it| it.awaited);
+        for id in awaited {
+            let is_known = self.openings.iter().any(|opening| opening.node == *id);
+            let is_there = |node: &&Node| node.flags.is_in_document();
+            let node = self.doc.get_node(*id).filter(is_there);
+            if let Some(node) = node.filter(|_| !is_known && self.openings.len() < MOST_OPENINGS) {
+                self.openings.push(Opening {
+                    node: node.id,
+                    corner: (0, 0),
+                    area: Area {
+                        cols: 0..0,
+                        rows: 0..0,
+                    },
+                    size: SIZE,
+                    background: self.grid.background(0, 0),
+                    is_dark: is_dark(self.doc, node),
+                    content: self.frame_content(node),
+                    name: attr(node, "name").unwrap_or_default().trim().to_owned(),
+                    title: String::new(),
+                    sandbox: attr(node, "sandbox").map(str::to_owned),
+                    is_unseen: true,
+                });
+            }
         }
     }
 

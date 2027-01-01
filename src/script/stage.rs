@@ -207,6 +207,7 @@ pub fn define<'js>(
         fill_frame = |it, frame: Id, page: Option<Text>| {
             it.page.borrow_mut().fill_frame(frame, page.map(|page| page.0));
         };
+        await_frame = |it, frame: Id| it.page.borrow_mut().await_frame(frame);
         // The name of the window that a link or the form of a button leads to.
         window_of = |it, link: Id| forms::window(&it.page.borrow().doc, link.0);
         send_form = |it, address: Text, form: Id, button: Id, entries: Entries, to: Text, name: Text| {

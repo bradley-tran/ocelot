@@ -242,6 +242,7 @@ impl Near {
     fn has(&self, opening: &Opening) -> bool {
         let (start, rows) = (opening.corner.1, opening.size.1 as i64);
         match self {
+            _ if opening.is_unseen => true,
             Self::Unknown => false,
             Self::Rows(near) => start < near.end && start + rows > near.start,
             Self::All => true,
@@ -351,7 +352,8 @@ impl Frames {
 
     /// How tall the frames are whose content is known.
     pub fn rows(&self) -> FrameRows {
-        let shown = self.list.iter().filter(|frame| !frame.is_hidden);
+        let shown = self.list.iter();
+        let shown = shown.filter(|frame| !frame.is_hidden && !frame.opening.is_unseen);
         let rows =
             shown.filter_map(|frame| Some((frame.opening.node, frame.shown()?.grid.height())));
         rows.collect()
@@ -776,7 +778,10 @@ impl Page {
             let is_hidden = !openings.iter().any(|it| it.node == frame.opening.node);
             if frame.is_hidden != is_hidden {
                 frame.is_hidden = is_hidden;
-                if let Some(page) = &mut frame.page {
+                if is_hidden && frame.opening.is_unseen {
+                    // It was only there for its message.
+                    frame.start_over();
+                } else if let Some(page) = &mut frame.page {
                     page.set_shown(!is_hidden);
                 }
             }
@@ -1035,8 +1040,10 @@ impl Page {
                 notice.grid.darken(|_| InTheDark::Fits);
             }
         }
-        let nodes: Vec<_> = self.painting.openings.iter().map(|it| it.node).collect();
-        let shown = nodes.into_iter().enumerate().filter_map(|(index, node)| {
+        let openings = self.painting.openings.iter().enumerate();
+        let seen = openings.filter(|(_, opening)| !opening.is_unseen);
+        let nodes: Vec<_> = seen.map(|(index, opening)| (index, opening.node)).collect();
+        let shown = nodes.into_iter().filter_map(|(index, node)| {
             let frame = self.frames.at(node)?;
             Some((index, frame.id, frame.shown()?))
         });

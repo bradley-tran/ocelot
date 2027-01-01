@@ -42,9 +42,9 @@ use crate::media::{self, Media, is_media};
 use crate::overlays::Lifts;
 use crate::page::frames::FrameId;
 use crate::panes::{Laid, MOST_PANES, Pane};
-use crate::picture::{Look, Picture, part_of};
+use crate::picture::{Look, OnTerminal, Picture, part_of};
 use crate::pins::{Pin, View};
-use crate::prints::{Negative, Negatives, Original, Print, Source};
+use crate::prints::{Below, Negative, Negatives, Original, Print, Source, TILE};
 use crate::prompt::{mask, wrap};
 use crate::screen::{fit, shorten_middle, width};
 use crate::shapes::{Cut, Rest, Shape};
@@ -2279,7 +2279,8 @@ impl<'a> Painter<'a> {
         clip: Rect,
     ) {
         let wanted = &style.get_text().text_overflow.second;
-        let is_wanted = !matches!(wanted, TextOverflowSide::Clip) && cuts_overflow(style);
+        let is_cut = !matches!(style.get_box().overflow_x, Overflow::Visible);
+        let is_wanted = !matches!(wanted, TextOverflowSide::Clip) && is_cut;
         if !is_wanted || self.turn.is_some() || text.is_rtl() {
             return;
         }
@@ -2997,6 +2998,68 @@ impl<'a> Painter<'a> {
         Some(self.prints.len() as Id - 1)
     }
 
+    /// Has a picture bring along those that it lies on, if the terminal draws all of them, and gives their places on the
+    /// list. Play signs and hearts often lie on photos.
+    fn lay_on_pictures(&mut self, id: Id) -> Vec<Id> {
+        const DEEPEST: usize = 4;
+        const MOST: usize = 4;
+        let own = &self.prints[id as usize];
+        if own.film.is_some() || own.size.0 > TILE.0 || own.size.1 > TILE.1 {
+            return Vec::new();
+        }
+        let (key, corner, size) = (own.key, own.corner, own.size);
+        let cells = |more: i64| {
+            let rows = corner.1 - more..corner.1 + i64::from(size.1) + more;
+            let cols = corner.0 - more..corner.0 + i64::from(size.0) + more;
+            rows.flat_map(move |row| cols.clone().map(move |col| (col, row)))
+        };
+        let (mut ids, mut others) = (Vec::new(), Vec::new());
+        for (col, row) in cells(0) {
+            let Some(other) = self.grid.sharp(col, row).map(|sharp| sharp.print) else {
+                continue;
+            };
+            if ids.contains(&other) {
+                continue;
+            }
+            let print = &self.prints[other as usize];
+            // What moves would stand still there, and what becomes dark with the page would stay light.
+            let stays = print.film.is_none() && !print.is_screen;
+            let stays = stays && !print.is_sheet && print.light.is_none();
+            let negative = self.negatives.get(print.key).filter(|_| stays);
+            let Some(negative) = negative.filter(|negative| negative.depth() < DEEPEST) else {
+                continue;
+            };
+            let washes = cells(1).map(|(col, row)| {
+                let sharp = self.grid.sharp(col, row);
+                Some(sharp.filter(|sharp| sharp.print == other)?.wash)
+            });
+            let below = Below {
+                negative: negative.clone(),
+                place: (corner.0 - print.corner.0, corner.1 - print.corner.1),
+                washes: washes.collect(),
+            };
+            others.push((print.key, below));
+            ids.push(other);
+            if ids.len() == MOST {
+                break;
+            }
+        }
+        let Some(negative) = self.negatives.get(key).filter(|_| !ids.is_empty()) else {
+            return Vec::new();
+        };
+        let (key, negative) = negative.clone().on(key, others);
+        self.negatives.keep(key, negative);
+        let others = || ids.iter().map(|id| &self.prints[*id as usize]);
+        let is_dark = others().any(|print| print.is_dark);
+        let is_lively = others().any(|print| print.is_lively);
+        let own = &mut self.prints[id as usize];
+        own.key = key;
+        own.is_dark = is_dark;
+        own.is_lively |= is_lively;
+        own.light = None;
+        ids
+    }
+
     /// Draws the part of a picture that is shown. `look` tells what each cell is for, and `print` is what
     /// [`Self::print`] says.
     fn picture(
@@ -3008,8 +3071,14 @@ impl<'a> Painter<'a> {
         look: impl Fn((i64, i64)) -> Look,
     ) {
         let place = picture.placement(whole, shown, cells);
-        let moves = |print: Id| self.prints[print as usize].film.is_some();
-        let print = print.map(|print| (print, moves(print)));
+        let print = print.map(|id| OnTerminal {
+            id,
+            moves: self.prints[id as usize].film.is_some(),
+            below: match picture.is_opaque() {
+                true => Vec::new(),
+                false => self.lay_on_pictures(id),
+            },
+        });
         picture.draw(&mut self.grid, &place, &self.filter, print, |col, row| {
             look((col, row))
         });

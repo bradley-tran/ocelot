@@ -1295,6 +1295,12 @@ impl Grid {
         Some(self.rows.get(row)?.look(col)?.sharp?.print)
     }
 
+    /// The part of a picture of the terminal that is in a cell.
+    pub fn sharp(&self, col: i64, row: i64) -> Option<Sharp> {
+        let (col, row) = self.index(col, row)?;
+        self.rows[row].look(col)?.sharp
+    }
+
     /// The cells in the given rows that the terminal can draw better, with the picture that each belongs to.
     pub fn sharp_cells(&self, rows: Range<usize>) -> impl Iterator<Item = (usize, usize, Id)> {
         let visible = self.rows.iter().enumerate().take(rows.end).skip(rows.start);

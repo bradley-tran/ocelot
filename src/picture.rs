@@ -537,10 +537,10 @@ impl<'a> Picture<'a> {
         grid: &mut Grid,
         place: &Placement,
         filter: &Filter,
-        print: Option<(Id, bool)>,
+        print: Option<OnTerminal>,
         look: impl Fn(i64, i64) -> Look,
     ) {
-        let moves = print.is_some_and(|(_, moves)| moves);
+        let moves = print.as_ref().is_some_and(|print| print.moves);
         // Rows outside the grid cost nothing, however tall the picture is.
         let rows = place.rows.start.max(0)..place.rows.end.min(grid.height() as i64);
         let blocks_at = self.blocks_in(place, rows.clone());
@@ -553,8 +553,8 @@ impl<'a> Picture<'a> {
                 let blocks = filter.blocks(blocks_at(col, row));
                 // Pages put clear pictures over text to make a link of it.
                 if blocks.iter().all(|[.., alpha]| *alpha < LEAST_ALPHA) {
-                    if let Some((print, true)) = print {
-                        grid.reserve((col, row), print);
+                    if let Some(print) = print.as_ref().filter(|print| print.moves) {
+                        grid.reserve((col, row), print.id);
                     }
                     continue;
                 }
@@ -574,12 +574,22 @@ impl<'a> Picture<'a> {
                 let under = under.unwrap_or([grid.background(col, row).map(f32::from); BLOCKS]);
                 let is_opaque = blocks.iter().all(|[.., alpha]| *alpha > 1.0 - LEAST_ALPHA);
                 // The terminal can only have a single color behind it.
-                let can_be_sharp = is_opaque || under.iter().all(|it| *it == under[0]);
+                // But the picture can have brought along another one that is there.
+                let below = grid.sharp(col, row).filter(|sharp| {
+                    (print.as_ref()).is_some_and(|print| print.below.contains(&sharp.print))
+                });
+                let can_be_sharp =
+                    is_opaque || below.is_some() || under.iter().all(|it| *it == under[0]);
                 let blocks = over(&blocks, &under);
-                let sharp = print.filter(|_| can_be_sharp).map(|(print, _)| Sharp {
-                    print,
-                    // Later frames can be clear where this one is not.
-                    under: (!is_opaque || moves).then(|| under[0].map(|part| part.round() as u8)),
+                let sharp = print.as_ref().filter(|_| can_be_sharp).map(|print| Sharp {
+                    print: print.id,
+                    under: match below {
+                        Some(below) => below.under,
+                        // Later frames can be clear where this one is not.
+                        None => {
+                            (!is_opaque || moves).then(|| under[0].map(|part| part.round() as u8))
+                        }
+                    },
                     wash: match look {
                         Look::Behind => {
                             let [r, g, b] = main_color(&blocks).map(|part| f32::from(part) / 255.0);
@@ -610,6 +620,16 @@ impl<'a> Picture<'a> {
             }
         }
     }
+}
+
+/// A picture that the terminal can draw itself.
+#[derive(Clone)]
+pub struct OnTerminal {
+    /// Its place on the list of those.
+    pub id: Id,
+    pub moves: bool,
+    /// Those that it lies on, as far as its pixels have them as well.
+    pub below: Vec<Id>,
 }
 
 /// The part of a picture with the given size that is seen in the area `shown`, if all of it fills `whole`.

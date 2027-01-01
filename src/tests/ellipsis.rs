@@ -30,6 +30,9 @@ fn lines_that_do_not_fit_end_with_dots() {
             format!("<div style='overflow: hidden'><p class=cut style='{style}'>one two three");
         assert_eq!(lines(&text, 9), ["one two t"], "{style}");
     }
+    // GitLab only cuts off what is too wide, and not what is too high.
+    let text = "<p class=cut style='overflow: clip visible'>one two three";
+    assert_eq!(lines(text, 9), ["one two …"]);
 }
 
 #[test]

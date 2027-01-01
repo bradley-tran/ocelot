@@ -203,3 +203,37 @@ fn pages_can_wait_until_a_clip_has_loaded() {
     assert_eq!(page.log, ["log: true", "log: plays"]);
     assert_eq!(look(&page), (true, false));
 }
+
+#[test]
+fn only_players_that_need_it_can_put_videos_together() {
+    let html = "<video id=v></video><script>
+        if (!window.MediaSource) console.log('none');
+        else {
+            const source = new MediaSource(), url = URL.createObjectURL(source);
+            const kinds = ['video/mp4; codecs=\"avc1.42E01E\"', 'video/strange'];
+            console.log(...kinds.map((kind) => MediaSource.isTypeSupported(kind)), url.startsWith('blob:https://'));
+            v.src = url;
+            console.log(source.readyState, source.sourceBuffers.length, v.currentSrc === url);
+            try { source.addSourceBuffer(kinds[0]) } catch (error) { console.log(error.name) }
+            source.onsourceopen = () => console.log('open');
+            v.play().catch((error) => console.log(error.name));
+        }
+        </script>";
+    for (url, wanted) in [
+        ("https://a.test/", &["log: none"][..]),
+        ("https://notyoutube.com/", &["log: none"]),
+        (
+            "https://www.youtube.com/watch?v=1",
+            &[
+                "log: true false true",
+                "log: closed 0 true",
+                "log: InvalidStateError",
+                "log: NotAllowedError",
+            ],
+        ),
+    ] {
+        let mut page = Running::begin_at(url, html, &[], Databases::default(), false);
+        page.settle();
+        assert_eq!(page.log, wanted, "{url}");
+    }
+}

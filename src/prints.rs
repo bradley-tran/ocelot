@@ -18,6 +18,7 @@ use crate::film::{self, Recipe, Reel, can_be_made};
 use crate::filters::Filter;
 use crate::picture::{LEAST_ALPHA, Picture};
 use crate::shapes::Cut;
+use crate::wash::{Wash, Washes};
 
 /// How many columns and rows a tile has. Kitty can tell 297 of each apart. Fewer rows arrive sooner.
 pub const TILE: (u32, u32) = (256, 32);
@@ -226,6 +227,7 @@ impl Source {
 }
 
 /// What a page keeps of a picture to work out its pixels later.
+#[derive(Clone)]
 pub struct Negative {
     source: Source,
     /// The part of it that fills the cells, in its own coordinates.
@@ -237,6 +239,87 @@ pub struct Negative {
     cuts: Vec<Cut>,
     /// The same as in [`Original`].
     content: u64,
+    /// The pictures that it lies on.
+    below: Vec<Below>,
+}
+
+/// The part of a picture that another one lies on. The terminal can only draw one picture in a cell, so the one on top
+/// takes along what is under it.
+#[derive(Clone)]
+pub struct Below {
+    pub negative: Negative,
+    /// The column and row in this picture where the other one starts.
+    pub place: (i64, i64),
+    /// What lies over it in each cell of the other one and in those around that, row by row. Nothing where one cannot
+    /// see it.
+    pub washes: Vec<Option<Wash>>,
+}
+
+impl Below {
+    /// Its pixels for a picture with this many columns and rows. They are clear where one cannot see it.
+    fn pixels(
+        &self,
+        (cols, rows): (u32, u32),
+        cell: (u16, u16),
+        drawings: Option<&Drawings>,
+    ) -> Option<Vec<u8>> {
+        let (cols, rows) = (cols as usize, rows as usize);
+        let (width, height) = (usize::from(cell.0), usize::from(cell.1));
+        let mut pixels = vec![0; cols * width * rows * height * 4];
+        let wash = |col: usize, row: usize| *self.washes.get(row * (cols + 2) + col)?;
+        let places = (0..rows + 2).flat_map(|row| (0..cols + 2).map(move |col| (col, row)));
+        let seen: Vec<_> = places
+            .filter(|(col, row)| wash(*col, *row).is_some())
+            .collect();
+        let all_cols =
+            seen.iter().map(|(col, _)| *col).min()?..seen.iter().map(|(col, _)| *col).max()? + 1;
+        let all_rows = seen.first()?.1..seen.last()?.1 + 1;
+        let mut washes = Washes::default();
+        for (col, row) in &seen {
+            let (x, y) = ((col - all_cols.start) as u32, (row - all_rows.start) as u32);
+            washes.add(y, x..x + 1, wash(*col, *row)?);
+        }
+        let on_it = |cells: &Range<usize>, start: i64, side: u16| {
+            let place = |cell: usize| u32::try_from(start + cell as i64 - 1).ok();
+            Some(place(cells.start)? * u32::from(side)..place(cells.end)? * u32::from(side))
+        };
+        let (xs, ys) = (
+            on_it(&all_cols, self.place.0, cell.0)?,
+            on_it(&all_rows, self.place.1, cell.1)?,
+        );
+        let mut own = self.negative.pixels(&xs, &ys, cell, drawings)?;
+        washes.color(&mut own, (all_cols.len(), all_rows.len()), cell);
+        for (col, row) in seen {
+            if !(1..=cols).contains(&col) || !(1..=rows).contains(&row) {
+                continue;
+            }
+            for y in 0..height {
+                let from = ((row - all_rows.start) * height + y) * all_cols.len() * width
+                    + (col - all_cols.start) * width;
+                let to = ((row - 1) * height + y) * cols * width + (col - 1) * width;
+                pixels[to * 4..(to + width) * 4]
+                    .copy_from_slice(own.get(from * 4..(from + width) * 4)?);
+            }
+        }
+        Some(pixels)
+    }
+}
+
+/// Puts pixels in front of others. Red, green and blue are not multiplied by alpha.
+fn put_over(front: &mut [u8], behind: &[u8]) {
+    let behind = behind.as_chunks::<4>().0;
+    for (front, behind) in front.as_chunks_mut::<4>().0.iter_mut().zip(behind) {
+        let [own, other] = [front[3], behind[3]].map(|alpha| f32::from(alpha) / 255.0);
+        let rest = other * (1.0 - own);
+        let alpha = own + rest;
+        if rest == 0.0 || alpha == 0.0 {
+            continue;
+        }
+        for (value, other) in front[..3].iter_mut().zip(behind) {
+            *value = ((f32::from(*value) * own + f32::from(*other) * rest) / alpha).round() as u8;
+        }
+        front[3] = (alpha * 255.0).round() as u8;
+    }
 }
 
 impl Negative {
@@ -268,8 +351,25 @@ impl Negative {
             filter: filter.clone(),
             cuts,
             content: *content,
+            below: Vec::new(),
         };
         (hasher.finish(), negative)
+    }
+
+    /// How many pictures lie on each other here.
+    pub fn depth(&self) -> usize {
+        1 + (self.below.iter().map(|below| below.negative.depth()).max()).unwrap_or(0)
+    }
+
+    /// This picture on others, which come with their keys. Its own key was `key`.
+    pub fn on(self, key: u64, others: Vec<(u64, Below)>) -> (u64, Self) {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        for (key, below) in &others {
+            (key, below.place, &below.washes).hash(&mut hasher);
+        }
+        let below = others.into_iter().map(|(_, below)| below).collect();
+        (hasher.finish(), Self { below, ..self })
     }
 
     /// The pixels of a tile, with four bytes for each. Red, green and blue are not multiplied by alpha.
@@ -284,15 +384,55 @@ impl Negative {
             cells.start * cell..cells.end * cell
         };
         let (cols, rows) = (pixels(cols, width), pixels(rows, height));
+        self.pixels(&cols, &rows, tile.cell, drawings)
+    }
+
+    /// Some of its pixels. These are their places, from its corner.
+    fn pixels(
+        &self,
+        cols: &Range<u32>,
+        rows: &Range<u32>,
+        cell: (u16, u16),
+        drawings: Option<&Drawings>,
+    ) -> Option<Vec<u8>> {
+        if self.below.is_empty() {
+            return self.own_pixels(cols, rows, cell, drawings);
+        }
+        // These are never larger than a tile.
+        let width = self.size.0 * u32::from(cell.0);
+        let height = self.size.1 * u32::from(cell.1);
+        let mut all = self.own_pixels(&(0..width), &(0..height), cell, drawings)?;
+        for below in &self.below {
+            put_over(&mut all, &below.pixels(self.size, cell, drawings)?);
+        }
+        if (cols.len(), rows.len()) == (width as usize, height as usize) {
+            return Some(all);
+        }
+        let part = |row: u32| {
+            let start = row as usize * width as usize * 4;
+            all.get(start + cols.start as usize * 4..start + cols.end as usize * 4)
+        };
+        let parts: Option<Vec<_>> = rows.clone().map(part).collect();
+        Some(parts?.concat())
+    }
+
+    /// The same without what is under it.
+    fn own_pixels(
+        &self,
+        cols: &Range<u32>,
+        rows: &Range<u32>,
+        (width, height): (u16, u16),
+        drawings: Option<&Drawings>,
+    ) -> Option<Vec<u8>> {
         let whole = Size::new(
             f64::from(self.size.0) * f64::from(width),
             f64::from(self.size.1) * f64::from(height),
         );
         let mut colors = match &self.source {
             Source::Raster(image) | Source::Shape(image) => {
-                Picture::from_raster(image).pixels(self.part, whole, &cols, &rows)
+                Picture::from_raster(image).pixels(self.part, whole, cols, rows)
             }
-            Source::Vector(svg) => self.draw(svg, whole, &cols, &rows)?,
+            Source::Vector(svg) => self.draw(svg, whole, cols, rows)?,
             Source::Canvas(node, _) => {
                 let drawing = drawings?.get(node)?.borrow();
                 let picture = Picture::from_drawing(drawing.picture()?);
@@ -300,12 +440,12 @@ impl Negative {
                 if picture.digest() != self.content {
                     return None;
                 }
-                picture.pixels(self.part, whole, &cols, &rows)
+                picture.pixels(self.part, whole, cols, rows)
             }
         };
-        self.clear_around(&mut colors, whole, &cols, &rows);
+        self.clear_around(&mut colors, whole, cols, rows);
         for cut in &self.cuts {
-            cut.trim(&mut colors, &cols, &rows, tile.cell);
+            cut.trim(&mut colors, cols, rows, (width, height));
         }
         Some(to_bytes(colors, &self.filter))
     }
@@ -417,6 +557,10 @@ pub fn to_bytes(colors: Vec<[f32; 4]>, filter: &Filter) -> Vec<u8> {
 pub struct Negatives(FxHashMap<u64, Negative>);
 
 impl Negatives {
+    pub fn get(&self, key: u64) -> Option<&Negative> {
+        self.0.get(&key)
+    }
+
     pub fn keep(&mut self, key: u64, negative: Negative) {
         self.0.insert(key, negative);
     }

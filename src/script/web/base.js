@@ -266,6 +266,9 @@ class URLSearchParams {
   toString() { return this.#list.map(([name, value]) => `${encodeForm(name)}=${encodeForm(value)}`).join("&"); }
 }
 
+/** Marks videos that scripts put together. */
+const IS_STREAM = Symbol("stream");
+
 class URL {
   #parts;
   #query = null;
@@ -277,6 +280,7 @@ class URL {
   static parse(url, base) { return URL.canParse(url, base) ? new URL(url, base) : null; }
   static createObjectURL(blob) {
     const url = `blob:${g.origin}/${crypto.randomUUID()}`;
+    if (blob[IS_STREAM]) return url;
     // Everything that belongs to the page can use this address, also its workers.
     if (!host.keep_file(url, blob.type, blob[BYTES])) throw new DOMException("There is no more room", "QuotaExceededError");
     return url;

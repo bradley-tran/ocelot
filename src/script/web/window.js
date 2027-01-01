@@ -272,6 +272,7 @@ for (const part of ["protocol", "host", "hostname", "port", "pathname", "search"
   });
 }
 const location = Object.create(Location.prototype);
+if (NEED_STREAMS.test(location.hostname)) expose({ MediaSource });
 class History {
   constructor() { illegal(); }
   get length() { return entries.size; }

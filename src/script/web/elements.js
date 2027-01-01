@@ -880,6 +880,22 @@ expose({ TimeRanges });
 for (const [name, value] of Object.entries({ volume: 1, currentTime: 0, playbackRate: 1, defaultPlaybackRate: 1, srcObject: null })) {
   Object.defineProperty(HTMLMediaElement.prototype, name, { configurable: true, enumerable: true, get() { return this[KEPT]?.[name] ?? value; }, set(changed) { keep(this, name, () => changed); this[KEPT][name] = changed; } });
 }
+/**
+ * Videos that scripts put together. They never open here, because other programs play the videos. Only sites whose players
+ * show nothing but an error without it get this. All others then use an address that these programs understand.
+ */
+class MediaSource extends EventTarget {
+  static isTypeSupported(type) { return HTMLMediaElement.prototype.canPlayType(type) !== ""; }
+  static get canConstructInDedicatedWorker() { return false; }
+  get [IS_STREAM]() { return true; }
+  get readyState() { return "closed"; } get duration() { return NaN; } set duration(_) { notOpen(); }
+  get sourceBuffers() { return keep(this, "buffers", () => Object.assign(new EventTarget(), { length: 0 })); }
+  get activeSourceBuffers() { return this.sourceBuffers; }
+  addSourceBuffer() { notOpen(); } removeSourceBuffer() { notOpen(); } endOfStream() { notOpen(); }
+  setLiveSeekableRange() { notOpen(); } clearLiveSeekableRange() { notOpen(); }
+}
+const notOpen = () => { throw new DOMException("The stream is not open", "InvalidStateError"); };
+const NEED_STREAMS = /(^|\.)youtube(-nocookie)?\.com$/;
 const HTMLVideoElement = elementKind("HTMLVideoElement", "video", HTMLMediaElement);
 hide(HTMLVideoElement.prototype, givenSize);
 hide(HTMLVideoElement.prototype, { [SHEET]: null, get videoWidth() { return 0; }, get videoHeight() { return 0; }, requestVideoFrameCallback() { return 0; }, cancelVideoFrameCallback() {} });

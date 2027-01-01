@@ -529,7 +529,8 @@ video, the question whether to save it has `v` as a third answer.
 Some sites, such as YouTube, only give their videos to their own scripts. If you have
 [yt-dlp](https://github.com/yt-dlp/yt-dlp), `v` hands the address of the page to `mpv`, which can then find
 the video on most of them. A page can never start a video with sound itself, and does not learn that you play one, so its
-site does not remember how much of it you have seen. If you press its play button, the status bar tells you to press `v`.
+site does not remember how much of it you have seen. If you press its play button, the status bar tells you to press
+`v`. YouTube's player is told that it could play something, because it shows the preview of the video only then.
 
 `mpv` does not get your logins, so it cannot play videos that a site only shows to its members.
 
@@ -778,8 +779,8 @@ a page has in the background, and for those with a see-through color or gradient
 colors like that, so Ocelot does it before it sends the picture. If a script changes such a color, the picture follows a
 moment later. The lines of a chart are faint behind its words, because these are larger here than in the chart.
 
-A picture still consists of blocks where one can see another picture through it, and at the edges of masks. What scripts
-draw consists of blocks as long as it moves. If you like blocks better, write `pictures = blocks` into the
+What lies on a picture is sharp as well, such as play signs and hearts. A picture still consists of blocks at the edges of
+masks, and where it lies on one that moves or that becomes dark with the page. What scripts draw consists of blocks as long as it moves. If you like blocks better, write `pictures = blocks` into the
 [settings](#settings).
 
 GIFs move in Kitty, and so do WebP and PNG files with several frames. Ocelot works out the frames once a picture has been

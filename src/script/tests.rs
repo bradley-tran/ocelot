@@ -116,6 +116,16 @@ impl Running {
         databases: Databases,
         is_dark: bool,
     ) -> Self {
+        Self::begin_at(URL, html, files, databases, is_dark)
+    }
+
+    fn begin_at(
+        url: &str,
+        html: &str,
+        files: &[(&str, &str, &str)],
+        databases: Databases,
+        is_dark: bool,
+    ) -> Self {
         let (page, there) = UnixStream::pair().unwrap();
         page.set_read_timeout(Some(Duration::from_secs(12)))
             .unwrap();
@@ -142,7 +152,7 @@ impl Running {
             readers: HashMap::new(),
         };
         running.tell(ToPage::Start(Box::new(Start {
-            url: URL.into(),
+            url: url.into(),
             markup: html.to_owned().into(),
             hiding: ".an-ad{display:none!important}".into(),
             has_pictures: true,

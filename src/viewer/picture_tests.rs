@@ -678,6 +678,65 @@ fn red(screen: &RgbaImage) -> Option<[u32; 4]> {
 }
 
 #[test]
+fn icons_on_pictures_are_sharp() {
+    let source = RgbaImage::from_fn(160, 96, |x, y| Rgba([x as u8, y as u8 * 2, 90, 255]));
+    let sign = |style: &str, shape: &str| {
+        format!(
+            "<svg style='position: absolute; width: 32px; height: 32px; {style}' viewBox='0 0 32 32'>{shape}</svg>"
+        )
+    };
+    let bar = "<rect x=6 y=11 width=21 height=3 fill=red />";
+    let pillar = "<rect x=15 y=3 width=3 height=25 fill=lime />";
+    let veil = "<div style='position: absolute; inset: 0; background: rgba(0, 0, 0, 0.5)'></div>";
+    let places = [
+        format!("<img src=/picture>{}", sign("left: 64px; top: 32px", bar)),
+        format!(
+            "<div style='position: absolute; inset: 0; background: url(/picture)'></div>{}",
+            sign("left: 64px; top: 32px", bar)
+        ),
+        // Two of them lie on each other.
+        format!(
+            "<img src=/picture>{}{}",
+            sign("left: 64px; top: 32px", pillar),
+            sign("left: 64px; top: 32px", bar)
+        ),
+        // Something dark is over the picture, but not over the icon.
+        format!(
+            "<img src=/picture>{veil}{}",
+            sign("left: 64px; top: 32px", bar)
+        ),
+        // Only a part of it is on the picture.
+        format!("<img src=/picture>{}", sign("left: 144px; top: 32px", bar)),
+    ];
+    for (index, place) in places.iter().enumerate() {
+        let body = format!(
+            "<body bgcolor=#102030><div style='position: relative; width: 160px; height: 96px'>{place}</div>"
+        );
+        let screen = Show::of(&body, &source).see();
+        let left = if index == 4 { 144 } else { 64 };
+        assert_eq!(red(&screen), Some([left + 6, 43, 21, 3]), "{index}");
+        for (x, y, color) in screen.enumerate_pixels().filter(|(.., y, _)| *y < 96) {
+            let [r, g, b, _] = color.0;
+            let is_icon = (r > 200 && g < 60) || (index == 2 && g > 250 && r == 0);
+            let wanted = match source.get_pixel_checked(x, y) {
+                Some(color) if !is_icon => color.0,
+                _ => continue,
+            };
+            let wanted = if index == 3 {
+                wanted.map(|part| part / 2)
+            } else {
+                wanted
+            };
+            let is_near = [r, g, b]
+                .iter()
+                .zip(wanted)
+                .all(|(own, other)| own.abs_diff(other) <= 1);
+            assert!(is_near, "{index}: {x}, {y}: {:?}, not {wanted:?}", color.0);
+        }
+    }
+}
+
+#[test]
 fn icons_keep_their_shape() {
     let red_picture = RgbaImage::from_pixel(32, 32, Rgba([255, 0, 0, 255]));
     let icons = [

@@ -220,6 +220,38 @@ fn fields_have_a_size_of_their_own() {
 }
 
 #[test]
+fn words_stay_apart_by_small_spaces() {
+    let show = |start: usize, gap: usize, html: &str| {
+        let html = format!("<div style='margin-left: {start}px; white-space: nowrap'>{html}</div>");
+        let html = html.replace("GAP", &format!("{gap}px"));
+        rows(&html).join("").trim().to_owned()
+    };
+    let label =
+        "<div style='display: inline-block; margin-right: GAP'>Oslo</div><b>New year</b>. <i>x</i>";
+    let inside = "<div style='display: inline-block; padding: 0 GAP'><p style='margin: 0'>Oslo</p></div><b>New year</b>. <i>x</i>";
+    let flex = "<div style='display: flex; gap: GAP'><b>Oslo</b><i>New</i><b>year</b></div>";
+    for start in 0..8 {
+        for gap in 2..8 {
+            let place = format!("{start} {gap}");
+            assert_eq!(show(start, gap, label), "Oslo New year. x", "{place}");
+            assert_eq!(show(start, gap, inside), "Oslo New year. x", "{place}");
+            assert_eq!(show(start, gap, flex), "Oslo New year", "{place}");
+        }
+        // These belong together.
+        assert_eq!(show(start, 0, label), "OsloNew year. x");
+        assert_eq!(show(start, 0, flex), "OsloNewyear");
+    }
+    // No letter gets lost, even if there are too many of them to move all.
+    let many = "<div style='display: flex; gap: 4px'>".to_owned() + &"<b>ab</b>".repeat(12);
+    for start in 0..8 {
+        assert_eq!(show(start, 4, &many).replace(' ', ""), "ab".repeat(12));
+    }
+    // The last letter can still be seen if the page cuts off what is beside the box.
+    let cut = "<div style='display: flex; gap: 3px; width: 75px; overflow: hidden'><b>Oslo</b><i>Paris</i></div>";
+    assert_eq!(show(0, 3, cut), "Oslo Paris");
+}
+
+#[test]
 fn pictures_shrink_with_their_box() {
     // The text is as far to the right as the picture is wide.
     let col = |html: &str| {

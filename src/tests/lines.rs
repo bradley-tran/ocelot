@@ -281,12 +281,12 @@ fn tables_have_lines() {
     // The lines of rows are drawn as well.
     let html = "<table style='border-collapse: collapse'><thead style='border-bottom: 1px solid'><tr><td>aaa<td>b</thead>
         <tr><td style='padding-top: 16px'>c<td>d</table>";
-    assert_eq!(drawn(html, 20)[..2], ["aaab", "▔▔▔▔▔"]);
+    assert_eq!(drawn(html, 20)[..2], ["aaa b", "▔▔▔▔▔"]);
     let html = html.replace(
         "<td>b</thead>",
         "<td>b<tr><td style='padding-top: 16px'>e<td>f</thead>",
     );
-    assert_eq!(drawn(&html, 20)[..4], ["aaab", "", "e  f", "▔▔▔▔▔"]);
+    assert_eq!(drawn(&html, 20)[..4], ["aaa b", "", "e  f", "▔▔▔▔▔"]);
 }
 
 #[test]

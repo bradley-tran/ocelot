@@ -682,6 +682,9 @@ terminals show the name of what they are in. An icon goes away if the page write
 Letters are wider here than in the small print that maps and drawings use for their labels. A label
 that would cover other text moves to the nearest free place.
 
+Pages often have only a few pixels between two words, such as a label and the title that it belongs to. Where that would
+round to nothing, the second word moves on by one column.
+
 Pages space things in pixels, which rarely add up to whole rows of a terminal. The leftovers would
 show as empty rows in the middle of a list, so vertical spacing is rounded to whole rows before the
 layout. This needs a changed copy of a small part of Blitz, which is in

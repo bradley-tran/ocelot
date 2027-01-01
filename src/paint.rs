@@ -13,7 +13,7 @@ use blitz_dom::node::{
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::{Affine, Point, Rect, Size, Vec2};
 use parley::layout::BreakReason;
-use parley::{GlyphRun, Layout, Line as TextLine, PositionedLayoutItem};
+use parley::{GlyphRun, Layout, Line as TextLine, PositionedInlineBox, PositionedLayoutItem};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use style::color::{AbsoluteColor, ColorSpace};
@@ -1002,6 +1002,8 @@ struct Painter<'a> {
     backed: FxHashSet<NodeId>,
     drawn: Drawn<'a>,
     emblems: Vec<Emblem>,
+    /// Where the texts end that have been drawn, by their row and the column after them.
+    ends: FxHashMap<(i64, i64), End>,
     /// The backgrounds that are only shown in the letters in front of them.
     inks: FxHashMap<NodeId, Ink<'a>>,
     openings: Vec<Opening>,
@@ -1122,6 +1124,7 @@ impl<'a> Painter<'a> {
             backed: FxHashSet::default(),
             drawn: Drawn::default(),
             emblems: Vec::new(),
+            ends: FxHashMap::default(),
             inks: FxHashMap::default(),
             openings: Vec::new(),
             prints: Vec::new(),
@@ -2035,9 +2038,14 @@ impl<'a> Painter<'a> {
             starts,
         });
         let mut bits = Vec::new();
-        each_run(layout, text, origin, |stretch| {
+        each_item(layout, text, origin, |item| {
+            let stretch = match item {
+                LineItem::Text(stretch) => stretch,
+                LineItem::Box(inside) => return self.expect_text_in(&inside, origin),
+            };
             self.piece.line = starts.starts[stretch.line].1;
-            self.stretch(stretch, inline_root, clip);
+            let (stretch, clip) = self.set_apart(stretch, clip, true);
+            self.stretch(&stretch, inline_root, clip);
             if stretch.node != inline_root {
                 let (cols, rows) = cells(stretch.area());
                 bits.push(Bit {
@@ -2052,6 +2060,120 @@ impl<'a> Painter<'a> {
             self.pieces(&bits, layout, inline_root, clip);
         }
         starts
+    }
+
+    /// Pages often have only a few pixels between two words, such as an icon or a label and what it belongs to. That
+    /// can round to nothing here, so the second word moves on by one column. What follows it in the same row moves as
+    /// well, until there is a larger space.
+    fn set_apart<'s, 't>(
+        &mut self,
+        stretch: &Stretch<'s, 't>,
+        clip: Rect,
+        is_drawn: bool,
+    ) -> (Stretch<'s, 't>, Rect) {
+        /// Words with less space between them belong together.
+        const LEAST_SPACE: f64 = 2.0;
+        /// How many columns a text can move. It would leave its box otherwise.
+        const FARTHEST: i64 = 3;
+        let Some((first, last)) = stretch.outermost() else {
+            return (*stretch, clip);
+        };
+        // A text can also have no size at all.
+        if stretch.size > 1 || stretch.width < 1.0 || self.turn.is_some() || self.is_label {
+            return (*stretch, clip);
+        }
+        let row = stretch.rows().start;
+        let start = cell_col(stretch.left);
+        let needed = (0..=FARTHEST).rev().find_map(|moved| {
+            let end = self.ends.get(&(row, start + moved))?;
+            let space = stretch.left - end.x;
+            let is_beside = (-0.5..2.0 * CELL_W).contains(&space)
+                // Something can have covered it.
+                && (!end.is_seen || self.grid.has_text(start + moved - 1, row));
+            let are_words = end.is_word && first.is_alphanumeric();
+            let is_apart = space >= LEAST_SPACE && are_words && moved < FARTHEST;
+            is_beside.then_some((moved, i64::from(is_apart)))
+        });
+        let (moved, space) = needed.unwrap_or_default();
+        let letters = stretch.letters(row, Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX));
+        let end = letters.last().map(|(col, c)| col + char_width(c) as i64);
+        let (end, room) = (end.unwrap_or(start), self.end_of_row(row, clip));
+        // The last letter is worth more than the space.
+        let is_full = end + moved <= room && end + moved + space > room;
+        let moved = moved + if is_full { 0 } else { space };
+        let space = moved as f64 * CELL_W;
+        let right = stretch.left + stretch.width;
+        let is_whole = right <= clip.x1 + 0.5;
+        let clip = Rect {
+            x1: clip.x1 + if is_whole { space } else { 0.0 },
+            ..clip
+        };
+        let last_cell = end + moved - 1;
+        let end_of_text = End {
+            x: right,
+            is_word: last.is_alphanumeric(),
+            is_seen: is_drawn
+                && !last.is_whitespace()
+                && last_cell < self.grid.cols as i64
+                && (clip.x0..clip.x1).contains(&((last_cell as f64 + 0.5) * CELL_W)),
+        };
+        self.ends.insert((row, end + moved), end_of_text);
+        let stretch = Stretch {
+            left: stretch.left + space,
+            ..*stretch
+        };
+        (stretch, clip)
+    }
+
+    /// The column after the last one that a text with this `clip` can be in. Boxes with their original width go on beyond
+    /// what is shown of them.
+    fn end_of_row(&self, row: i64, clip: Rect) -> i64 {
+        let mut wide = self.sliders.iter().rev().filter(|slider| slider.last > 0);
+        let around = wide.find(|Slider { area, .. }| {
+            let (cols, _) = cells(clip);
+            usize::try_from(row).is_ok_and(|row| area.rows.contains(&row))
+                && usize::try_from(cols.start).is_ok_and(|col| area.cols.contains(&col))
+        });
+        let room = around.map_or(self.grid.cols, |slider| {
+            slider.area.cols.end + slider.last - slider.col
+        });
+        room as i64
+    }
+
+    /// Finds out where the text in a box ends that is in a line, if it is a single line itself. What comes after it is
+    /// drawn first.
+    fn expect_text_in(&mut self, inside: &PositionedInlineBox, origin: Point) {
+        let id = NodeId::from_u64(inside.id);
+        let Some(mut node) = self.doc.get_node(id) else {
+            return;
+        };
+        let layout = node.unrounded_layout();
+        let start = origin + Vec2::new(inside.x.into(), inside.y.into());
+        let mut start = start + Vec2::new(layout.margin.left.into(), layout.margin.top.into());
+        while !node.flags.is_inline_root() {
+            let children = node.layout_children.borrow();
+            let only = match children.as_deref() {
+                Some([only]) => self.doc.get_node(*only),
+                _ => None,
+            };
+            let Some(only) = only else {
+                return;
+            };
+            drop(children);
+            node = only;
+            let place = node.unrounded_layout().location;
+            start += Vec2::new(place.x.into(), place.y.into());
+        }
+        let layout = node.unrounded_layout();
+        let inset = layout.border + layout.padding;
+        start += Vec2::new(inset.left.into(), inset.top.into());
+        let text = (node.element_data()).and_then(|element| element.inline_layout_data.as_deref());
+        if let Some(text) = text.filter(|text| text.layout.len() == 1) {
+            start.y += f64::from(text.block_offset);
+            each_run(&text.layout, &text.text, start, |stretch| {
+                self.set_apart(stretch, Rect::ZERO, false);
+            });
+        }
     }
 
     /// Ends the lines of an element with `…` that do not fit into it, if the page wants that.
@@ -2120,13 +2242,17 @@ impl<'a> Painter<'a> {
             };
             let mut clusters = stretch.clusters.iter();
             let shows = clusters.any(|(text, _)| !text.trim().is_empty());
-            if shows && !boxes.iter().any(is_below) && !self.is_over_text(stretch, clip) {
+            if !shows || boxes.iter().any(is_below) {
+                return;
+            }
+            let (stretch, clip) = self.set_apart(stretch, clip, true);
+            if !self.is_over_text(&stretch, clip) {
                 self.piece = Piece {
                     id: lines.piece,
                     line: lines.starts[stretch.line].1,
                     half: None,
                 };
-                self.stretch(stretch, inline_root.id, clip);
+                self.stretch(&stretch, inline_root.id, clip);
             }
         });
     }
@@ -3133,7 +3259,17 @@ fn in_reading_order(doc: &BaseDocument, owners: &[Option<NodeId>]) -> Vec<Id> {
     numbers
 }
 
+/// Where a part of a text ends, and whether that is in a word.
+#[derive(Clone, Copy)]
+struct End {
+    x: f64,
+    is_word: bool,
+    /// Whether there is a letter now. Boxes in a line are drawn after all of the text around them.
+    is_seen: bool,
+}
+
 /// A part of a text that is in one line and has the same style everywhere.
+#[derive(Clone, Copy)]
 struct Stretch<'a, 't> {
     /// The index of its line.
     line: usize,
@@ -3156,6 +3292,12 @@ impl Stretch<'_, '_> {
     fn rows(&self) -> Range<i64> {
         let first = cell_row(self.top);
         first..first + self.size
+    }
+
+    /// The first and the last character.
+    fn outermost(&self) -> Option<(char, char)> {
+        let first = self.clusters.first()?.0.chars().next()?;
+        Some((first, self.clusters.last()?.0.chars().next_back()?))
     }
 
     /// The characters that can be seen in one of the rows, with their columns.
@@ -3205,12 +3347,32 @@ fn depth_of(largest: i64, size: i64) -> f64 {
     BASELINE * largest as f64 - (largest - size) as f64 * CELL_H
 }
 
+/// What a line consists of.
+enum LineItem<'a, 'b, 't> {
+    Text(&'a Stretch<'b, 't>),
+    Box(PositionedInlineBox),
+}
+
 /// Visits the parts of a text, which starts at `origin`.
 fn each_run<'t>(
     layout: &Layout<TextBrush>,
     text: &'t str,
     origin: Point,
     mut visit: impl FnMut(&Stretch<'_, 't>),
+) {
+    each_item(layout, text, origin, |item| {
+        if let LineItem::Text(stretch) = item {
+            visit(stretch);
+        }
+    });
+}
+
+/// The same with the boxes between them.
+fn each_item<'t>(
+    layout: &Layout<TextBrush>,
+    text: &'t str,
+    origin: Point,
+    mut visit: impl FnMut(LineItem<'_, '_, 't>),
 ) {
     let (mut clusters, mut styles) = (Vec::new(), Vec::new());
     for (index, line) in layout.lines().enumerate() {
@@ -3219,8 +3381,12 @@ fn each_run<'t>(
         let (mut shaped_run, mut covered) = (None, 0);
         let largest = size_of_line(&line);
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(run) = item else {
-                continue;
+            let run = match item {
+                PositionedLayoutItem::GlyphRun(run) => run,
+                PositionedLayoutItem::InlineBox(inside) => {
+                    visit(LineItem::Box(inside));
+                    continue;
+                }
             };
             if shaped_run.replace(run.run().index()) != Some(run.run().index()) {
                 covered = 0;
@@ -3237,7 +3403,7 @@ fn each_run<'t>(
             let start = covered;
             covered += count.count();
             let size = size_of(&run);
-            visit(&Stretch {
+            visit(LineItem::Text(&Stretch {
                 line: index,
                 node: run.style().brush.id,
                 clusters: &clusters[start..covered],
@@ -3245,7 +3411,7 @@ fn each_run<'t>(
                 top: origin.y + f64::from(run.baseline()) - depth_of(largest, size),
                 width: f64::from(run.advance()),
                 size,
-            });
+            }));
         }
     }
 }

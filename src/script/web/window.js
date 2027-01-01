@@ -20,6 +20,9 @@ class DocumentType {
 }
 const makeDoctype = (name) => Object.assign(Object.create(DocumentType.prototype), { name });
 const collect = (doc, name, selector) => keep(doc, name, () => liveList(HTMLCollection.prototype, () => wrapAll(host.find_all(doc[ID], selector) ?? [])));
+/** Scripts compare values with `document.all`, so that nothing that only claims to be empty gets past them. */
+class HTMLAllCollection extends HTMLCollection {}
+expose({ HTMLAllCollection });
 
 class Document extends Node {
   constructor() { return document.implementation.createHTMLDocument(); }
@@ -75,6 +78,7 @@ class Document extends Node {
   get pictureInPictureEnabled() { return false; }
   get pointerLockElement() { return null; }
 
+  get all() { return keep(this, "all", () => host.deny(liveList(HTMLAllCollection.prototype, () => wrapAll(host.find_all(this[ID], "*") ?? [])))); }
   get forms() { return collect(this, "forms", "form"); }
   get images() { return collect(this, "images", "img"); }
   get links() { return collect(this, "links", "a[href],area[href]"); }
@@ -668,7 +672,7 @@ expose({
   find: () => false,
   scrollTo: function (...args) { const { top } = scrollPlace(args); if (top !== undefined) scrollTo(top); },
   scrollBy: function (...args) { const { top } = scrollPlace(args); if (top) scrollTo(g.scrollY + top); },
-  HTMLAllCollection: emptyClass("HTMLAllCollection"), External: emptyClass("External"),
+  External: emptyClass("External"),
 });
 expose({ scroll: g.scrollTo });
 hide(g, { [Symbol.toStringTag]: "Window" });

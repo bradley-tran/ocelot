@@ -17,7 +17,7 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{
     Array, CatchResultExt, Context, Ctx, Error, Exception, FromJs, Function, IntoJs, Module,
-    Object, Persistent, Result, Runtime, TypedArray, Value,
+    Object, Persistent, Result, Runtime, TypedArray, Value, qjs,
 };
 use url::{Origin, Url};
 
@@ -1299,6 +1299,7 @@ fn define<'js>(ctx: &Ctx<'js>, host: &Object<'js>, shared: &Rc<Shared>) -> Resul
     )?;
     set("decoder", Function::new(ctx.clone(), decoder)?)?;
     set("packing", Function::new(ctx.clone(), packing)?)?;
+    set("deny", Function::new(ctx.clone(), deny)?)?;
     crypto::define(ctx, host, shared)?;
     programs::define(ctx, host, shared)?;
     canvas::define(ctx, host, shared)?;
@@ -1425,6 +1426,13 @@ fn packing<'js>(ctx: Ctx<'js>, format: Text, is_packing: bool) -> Result<Option<
         Ok::<_, Error>(list)
     };
     Function::new(ctx, work).map(Some)
+}
+
+/// Makes an object claim that it is `undefined`, as `document.all` has to. Only `===` can tell that it is there.
+fn deny<'js>(ctx: Ctx<'js>, object: Object<'js>) -> Object<'js> {
+    // SAFETY: Both belong to the same engine, which only notes this in the object.
+    unsafe { qjs::JS_SetIsHTMLDDA(ctx.as_raw().as_ptr(), object.as_raw()) };
+    object
 }
 
 /// A copy of the bytes in an array.

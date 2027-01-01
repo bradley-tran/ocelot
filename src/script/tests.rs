@@ -405,6 +405,29 @@ fn a_script_changes_the_page() {
 }
 
 #[test]
+fn old_lists_claim_that_they_are_not_there() {
+    let out = js(r#"
+        const { all } = document;
+        console.log(typeof all, all ? 'yes' : 'no', all == null, all === undefined, undefined !== document.all, 'all' in document);
+        console.log(all === document.all, all.length > 3, all[0].tagName, all.p === p, all.namedItem('p') === p, all.nobody);
+        const before = all.length; document.body.append(document.createElement('i'));
+        console.log(all.length - before, all ?? 'nothing', all instanceof HTMLAllCollection);
+        // What YouTube does with everything that it puts into its page.
+        const clean = (value) => (!value && value !== document.all ? value : 'not safe');
+        console.log(clean(undefined), clean(null), clean(false), clean(''), clean(all));
+    "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "undefined no true false true true",
+            "true true HTML true true undefined",
+            "1 [object HTMLAllCollection] true",
+            "undefined null false  not safe",
+        ]
+    );
+}
+
+#[test]
 fn elements_can_be_found_and_changed() {
     let out = js(r#"
         const p = document.querySelector('#p');

@@ -294,6 +294,18 @@ impl StandIn {
         panic!("{wanted} is not in {heard}");
     }
 
+    /// Waits until Ocelot has taken this many frames from it, or has thrown them away.
+    pub fn waits_for_frames(&self, count: usize) {
+        for _ in 0..1000 {
+            let taken = fs::read_to_string(self.dir.0.join("taken")).unwrap_or_default();
+            if taken.lines().count() >= count {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("Ocelot has not taken {count} frames");
+    }
+
     /// What it has been told to play.
     pub fn played(&self) -> String {
         self.told().pop().unwrap()

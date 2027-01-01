@@ -102,14 +102,14 @@ fn the_terminal_gets_each_frame_for_the_picture_that_is_there() {
 fn frames_that_nobody_can_see_are_removed() {
     let mut show = Show::new(
         "inside-hidden",
-        "hear go; frame 4 2; hear go; frame 8 8; hear go; frame 4 2; hear go; frame 4 2",
+        "for size in 4 8 4 4; do hear go; frame $size $((size == 8 ? 8 : 2)); taken; done",
     );
     let mut control = show.inside.control.try_clone().unwrap();
+    let mut count = 0;
     let mut go = |show: &Show| {
         control.write_all(b"go\n").unwrap();
-        // It hears the next one only after it has written the frame.
-        thread::sleep(Duration::from_millis(50));
-        wait_until(|| !has_frame_of(&show.inside.child));
+        count += 1;
+        show.stand_in.waits_for_frames(count);
     };
     // Nothing says where it goes.
     go(&show);
@@ -130,13 +130,12 @@ fn frames_that_nobody_can_see_are_removed() {
 fn a_slow_terminal_gets_fewer_frames() {
     let show = Show::new(
         "inside-slow",
-        "hear go; for i in 1 2 3 4 5; do frame 4 2; sleep 0.05; done; hear go; frame 4 2",
+        "hear go; for i in 1 2 3 4 5; do frame 4 2; taken; done; hear go; frame 4 2",
     );
     show.inside.show_in(Some(7));
     let mut control = show.inside.control.try_clone().unwrap();
     control.write_all(b"go\n").unwrap();
-    show.frames(MOST_WAITING);
-    thread::sleep(Duration::from_millis(400));
+    show.stand_in.waits_for_frames(5);
     let frames = show.frames(MOST_WAITING);
     // It takes one of them.
     fs::remove_file(&frames[0]).unwrap();
@@ -148,7 +147,7 @@ fn a_slow_terminal_gets_fewer_frames() {
 fn a_terminal_that_takes_nothing_does_not_stop_the_video_forever() {
     let show = Show::new(
         "inside-stuck",
-        "hear go; frame 4 2; sleep 0.05; frame 4 2; hear go; frame 4 2",
+        "hear go; frame 4 2; taken; frame 4 2; hear go; frame 4 2",
     );
     show.inside.show_in(Some(7));
     let mut control = show.inside.control.try_clone().unwrap();
@@ -170,7 +169,7 @@ fn only_frames_get_to_the_terminal() {
         head -c 24 /dev/zero > /dev/shm/other-$$; command "other-$$" 4 2
         command "mpv-kitty-nothing" 4 2
         head -c 5 /dev/zero > /dev/shm/mpv-kitty-$$; command "mpv-kitty-$$" 4 2
-        rm -f /dev/shm/mpv-kitty-$$
+        taken
         frame 4 2; say 1 1; hear go; rm "/dev/shm/other-$$" && say 1 2"#,
     );
     show.inside.show_in(Some(7));

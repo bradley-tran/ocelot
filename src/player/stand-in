@@ -30,6 +30,13 @@ frame() {
     command "mpv-kitty-$$" "$1" "$2"
 }
 
+# Waits until Ocelot has taken the last frame, or has thrown it away. Notes that this has happened. mpv does not wait,
+# but if Ocelot is late, it only gets the next frame.
+taken() {
+    while [ -e "/dev/shm/mpv-kitty-$$" ]; do sleep 0.01; done
+    echo taken >> "$here/taken"
+}
+
 # Waits until Ocelot has said something, and writes down everything up to there.
 hear() {
     while IFS= read -r line <&"$control"; do

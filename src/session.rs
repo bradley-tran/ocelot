@@ -260,11 +260,19 @@ impl Session {
 /// have a copy of every lock for a moment.
 #[cfg(test)]
 pub fn wait_for_locks(dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let file = entry.path();
-        while file.extension().is_some_and(|end| end == "tabs")
-            && Window::lock(file.clone()).unwrap().is_none()
-        {
+        let Ok(about) = entry.metadata() else {
+            continue;
+        };
+        // Taking the lock to find out would make another one that such a process can get a copy of. Lines are like
+        // `1: FLOCK ADVISORY WRITE <process> <device>:<file> 0 EOF`.
+        let (own, end) = (process::id().to_string(), format!(":{}", about.ino()));
+        let is_locked = |line: &str| {
+            let mut parts = line.split_whitespace().skip(4);
+            parts.next() == Some(&own) && parts.next().is_some_and(|file| file.ends_with(&end))
+        };
+        while fs::read_to_string("/proc/locks").is_ok_and(|locks| locks.lines().any(is_locked)) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }

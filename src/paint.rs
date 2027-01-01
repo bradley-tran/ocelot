@@ -70,7 +70,7 @@ use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, area_of, color_behind, 
 pub use backdrops::{has_mask, has_picture};
 use lines::is_underlined;
 use parts::Part as Piecework;
-pub use parts::{Form, join_rows};
+pub use parts::{Form, Moves, join_rows};
 use pieces::Bit;
 use stage::Stage;
 pub use turned::is_turned;
@@ -396,6 +396,7 @@ impl Painting {
         let fits = |range: &Range<usize>, end| range.start <= range.end && range.end <= end;
         self.grid.is_valid()
             && self.has_valid_panes()
+            && self.has_valid_part()
             && self.rows.iter().all(|start| start.row <= height)
             && self.anchors.values().all(|row| *row <= height)
             && self.fields.iter().all(|field| {
@@ -602,15 +603,14 @@ pub fn paint(
     paint_rows(doc, entered, scripted, unfolded, ground, None)
 }
 
-/// The same, but if some rows are given, only what can be seen there is drawn, see `paint/parts.rs`. That needs a page
-/// that is as long as in the last drawing, which comes with them.
+/// The same, but if some rows are given, only what can be seen there is drawn, see `paint/parts.rs`.
 pub fn paint_rows(
     doc: &BaseDocument,
     entered: &Entered,
     scripted: Option<Scripted<'_>>,
     unfolded: &Unfolded,
     ground: Ground,
-    part: Option<(Range<usize>, &Form)>,
+    part: Option<Range<usize>>,
 ) -> Painting {
     let mut painter = Painter::new(doc, entered, scripted, unfolded, ground);
     let (mut page_rows, mut wide_texts) = (0, Vec::new());
@@ -619,8 +619,7 @@ pub fn paint_rows(
             .ceil()
             .clamp(0.0, MAX_ROWS) as usize;
         page_rows = rows;
-        let part = part.filter(|(_, form)| form.has_rows(rows));
-        painter.part = part.map(|(seen, _)| {
+        painter.part = part.map(|seen| {
             // What comes after the page are its areas.
             let seen = seen.start.min(rows)..seen.end.min(rows);
             Piecework::new(doc, unfolded, seen)

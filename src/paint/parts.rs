@@ -13,42 +13,119 @@ use crate::grid::Same;
 /// others.
 const AROUND: f64 = 6.0 * CELL_H;
 
-/// What a drawing has to have in common with another one, so that rows of it fit in there.
-#[derive(PartialEq)]
+/// What a drawing has in it from afar.
 pub struct Form {
     cols: usize,
+    /// How many rows there are in all.
     rows: usize,
-    page_rows: Option<usize>,
-    panes: Vec<Pane>,
+    /// Those of the page, and then those of each area.
+    sections: Vec<Range<usize>>,
+    /// Each area with the one that it is in, its columns, and whether it is a box that stays in sight.
+    panes: Vec<(NodeId, Option<usize>, Range<usize>, bool)>,
     openings: Vec<NodeId>,
 }
 
 impl Form {
     pub fn of(painting: &Painting) -> Self {
-        let panes = painting.panes.iter().map(|pane| Pane {
-            scroll: 0,
-            is_moved: false,
-            is_main: false,
-            name: String::new(),
-            ..pane.clone()
+        let panes = painting.panes.iter().map(|pane| {
+            let cols = pane.area.cols.clone();
+            (pane.node, pane.outer, cols, pane.pin.is_some())
         });
+        let sections = painting.panes.iter().map(|pane| pane.rows.clone());
         Self {
             cols: painting.grid.cols,
             rows: painting.whole().height(),
-            page_rows: painting.page_rows,
+            sections: std::iter::once(0..painting.height())
+                .chain(sections)
+                .collect(),
             panes: panes.collect(),
             openings: painting.openings.iter().map(|it| it.node).collect(),
         }
     }
 
-    /// Whether the page itself has as many rows as this.
-    pub fn has_rows(&self, rows: usize) -> bool {
-        self.page_rows.unwrap_or(self.rows) == rows
+    /// Whether rows of a drawing can be put in another one. The lengths can be different, see [`Moves`].
+    pub fn fits(&self, other: &Self) -> bool {
+        (self.cols, &self.panes, &self.openings) == (other.cols, &other.panes, &other.openings)
+    }
+
+    /// How many rows the page itself has.
+    pub fn page_rows(&self) -> usize {
+        self.sections[0].end
     }
 
     /// How many rows there are with those of the areas.
     pub fn rows(&self) -> usize {
         self.rows
+    }
+}
+
+/// Where the rows of an older drawing go if the page or its areas have another length now. What is above the rows that
+/// are drawn again stays where it was, and what is below them moves with the end.
+pub struct Moves {
+    rows: usize,
+    sections: Vec<Section>,
+}
+
+struct Section {
+    old: Range<usize>,
+    new: Range<usize>,
+    /// How many of its old rows stay at the start, and how many at the end.
+    kept: (usize, usize),
+    /// Where the rows start that are drawn again.
+    seen: usize,
+}
+
+impl Moves {
+    /// Takes the rows that are drawn again. Gives nothing if everything stays where it is.
+    pub fn new(old: &Form, new: &Form, part: &[Range<usize>]) -> Option<Self> {
+        if old.sections == new.sections {
+            return None;
+        }
+        let places = old.sections.iter().zip(&new.sections).zip(part);
+        let sections = places.map(|((old, new), seen)| {
+            let above = (seen.start - new.start).min(old.len());
+            let below = (new.end - seen.end).min(old.len() - above);
+            Section {
+                old: old.clone(),
+                new: new.clone(),
+                kept: (above, below),
+                seen: seen.start,
+            }
+        });
+        Some(Self {
+            rows: new.rows,
+            sections: sections.collect(),
+        })
+    }
+
+    /// Where a row is now. What has gone is where something new is drawn.
+    pub fn place(&self, row: usize) -> usize {
+        let section = self.sections.partition_point(|it| it.old.start <= row);
+        let Some(it) = section.checked_sub(1).map(|last| &self.sections[last]) else {
+            return row;
+        };
+        let (inside, left) = (row - it.old.start, it.old.end.saturating_sub(row));
+        match () {
+            () if inside < it.kept.0 => it.new.start + inside,
+            () if left <= it.kept.1 => it.new.end - left,
+            () => it.seen,
+        }
+    }
+
+    fn move_area(&self, area: &mut Area) {
+        let start = self.place(area.rows.start);
+        area.rows = start..(start + area.rows.len()).min(self.rows);
+    }
+
+    /// Which rows stay, and where they go.
+    fn kept(&self) -> impl Iterator<Item = (Range<usize>, usize)> {
+        self.sections.iter().flat_map(|it| {
+            let (above, below) = it.kept;
+            [
+                (it.old.start..it.old.start + above, it.new.start),
+                (it.old.end - below..it.old.end, it.new.end - below),
+            ]
+        })
     }
 }
 
@@ -193,9 +270,22 @@ impl Painter<'_> {
 }
 
 impl Painting {
-    /// Puts the rows of another drawing in here that it has. Both must have the same [`Form`].
+    /// Whether the rows that are there are where they can be. The process of a page can say anything.
+    pub fn has_valid_part(&self) -> bool {
+        let Some(part) = &self.part else {
+            return true;
+        };
+        let sections = Form::of(self).sections;
+        let is_in = |(rows, section): (&Range<usize>, &Range<usize>)| {
+            section.start <= rows.start && rows.start <= rows.end && rows.end <= section.end
+        };
+        part.len() == sections.len() && part.iter().zip(&sections).all(is_in)
+    }
+
+    /// Puts the rows of another drawing in here that it has. This must [fit](Form::fits).
     pub fn put_in(&mut self, mut new: Self) {
         let rows = new.part.take().unwrap_or_default();
+        let moves = Moves::new(&Form::of(self), &Form::of(&new), &rows);
         let stays = |(old, new): (&Pane, &Pane)| old.scroll == new.scroll;
         let has_scrolled = !self.panes.iter().zip(&new.panes).all(stays);
         self.panes = std::mem::take(&mut new.panes);
@@ -204,7 +294,11 @@ impl Painting {
             Some(rows) if !has_scrolled => rows.clone(),
             _ => 0..self.height(),
         };
-        self.change_whole(|this| this.take_rows(new, &rows));
+        self.page_rows = new.page_rows;
+        self.change_whole(|this| this.take_rows(new, &rows, moves.as_ref()));
+        if moves.is_some() && self.laid.is_some() {
+            self.take_apart();
+        }
         self.arrange_rows(seen);
     }
 
@@ -225,10 +319,37 @@ impl Painting {
         }
     }
 
-    fn take_rows(&mut self, mut new: Self, rows: &[Range<usize>]) {
+    /// Moves everything to where it is in a drawing of another length.
+    fn move_all(&mut self, moves: &Moves) {
+        self.grid.move_rows(moves.rows, moves.kept());
+        let fields = self.fields.iter_mut().map(|it| &mut it.area);
+        let sliders = self.sliders.iter_mut().map(|it| &mut it.area);
+        let texts = self.wide_texts.iter_mut().map(|it| &mut it.area);
+        let media = self.media.iter_mut().filter_map(|it| it.area.as_mut());
+        for area in fields.chain(sliders).chain(texts).chain(media) {
+            moves.move_area(area);
+        }
+        for start in &mut self.rows {
+            start.row = moves.place(start.row);
+        }
+        for row in self.anchors.values_mut() {
+            *row = moves.place(*row);
+        }
+        for print in &mut self.prints {
+            // More of a large picture can be seen below the new rows than above them.
+            let end = print.corner.1 + i64::from(print.size.1);
+            let last = usize::try_from(end - 1).unwrap_or(0);
+            print.corner.1 += moves.place(last) as i64 - last as i64;
+        }
+    }
+
+    fn take_rows(&mut self, mut new: Self, rows: &[Range<usize>], moves: Option<&Moves>) {
         if let Some(own) = self.own.take() {
             self.parts.clear();
             self.leave_frames(own);
+        }
+        if let Some(moves) = moves {
+            self.move_all(moves);
         }
         let shift = Shift {
             action: self.actions.len() as Id,

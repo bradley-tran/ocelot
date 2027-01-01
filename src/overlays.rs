@@ -18,7 +18,7 @@ use style::computed_values::position::T as Position;
 use crate::cell_font::CELL_H;
 use crate::dom::shown_around;
 use crate::filters::opacity_of;
-use crate::paint::{self, SMALLEST_ICON, Sight, Start, cell_row};
+use crate::paint::{self, Moves, SMALLEST_ICON, Sight, Start, cell_row};
 use crate::unfold::{Unfolded, is_in_flow, place, place_in};
 
 /// A box that opens later than this has nothing to do with what the user has done last.
@@ -245,6 +245,18 @@ impl Overlays {
             area.now += lift_of(doc, lifts, area.id);
         }
         back
+    }
+
+    /// Where everything starts in the last drawing.
+    pub fn rows(&self) -> &[Start] {
+        &self.rows
+    }
+
+    /// Moves that to where it is in a drawing of another length.
+    pub fn move_all(&mut self, moves: &Moves) {
+        for start in &mut self.rows {
+            start.row = moves.place(start.row);
+        }
     }
 
     /// Remembers what a drawing looks like. If that has only some of the rows of the page, they come with it.

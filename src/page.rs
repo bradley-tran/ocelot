@@ -1114,7 +1114,7 @@ impl Page {
         let is_kept = |pane: &crate::panes::Pane| !pane.is_moved || !knows_all;
         view.painting.scroll_like(&self.painting, is_kept);
         let is_part = view.painting.part.is_some();
-        if is_part && Form::of(&self.painting) != Form::of(&view.painting) {
+        if is_part && !Form::of(&self.painting).fits(&Form::of(&view.painting)) {
             if let Some(live) = self.as_live() {
                 live.tell(ToPage::Seen);
                 live.tell(ToPage::Whole);

@@ -1192,6 +1192,19 @@ impl Grid {
         }
     }
 
+    /// Moves some rows to other places, and leaves the others empty. Takes how many there are afterwards.
+    pub fn move_rows(&mut self, rows: usize, moved: impl Iterator<Item = (Range<usize>, usize)>) {
+        let mut old = std::mem::take(&mut self.rows);
+        self.rows.resize_with(rows, Row::default);
+        for (from, to) in moved {
+            for (row, to) in from.zip(to..) {
+                if let (Some(old), Some(new)) = (old.get_mut(row), self.rows.get_mut(to)) {
+                    *new = std::mem::take(old);
+                }
+            }
+        }
+    }
+
     /// Takes some rows from another grid of the same size.
     pub fn take_rows(&mut self, from: &mut Self, rows: Range<usize>, shift: Shift) {
         let end = rows.end.min(self.rows.len()).min(from.rows.len());

@@ -35,8 +35,8 @@ use crate::formulas::{self, Drafts, TextWriter};
 use crate::html;
 use crate::overlays::{Lifts, Overlays};
 use crate::page::{self, NO_TRANSITIONS, guarded, lay_out};
-use crate::paint::{self, Form, Ground, Painting, Scripted, text_place};
-use crate::panes::Pane;
+use crate::paint::{self, Form, Ground, Moves, Painting, Scripted, text_place};
+use crate::panes::{Pane, follow};
 use crate::pins;
 use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
@@ -496,8 +496,7 @@ impl Document {
                 .flatten();
             let mut painting = draw(part);
             if painting.part.is_some() {
-                let form = Form::of(&painting);
-                if page.last.as_ref().is_none_or(|(last, _)| *last != form) {
+                if !page.takes_part(&painting) {
                     painting = draw(None);
                 } else if cfg!(debug_assertions) {
                     painting.check_part(&draw(None));
@@ -508,7 +507,13 @@ impl Document {
                 true => page.negatives.add(negatives),
                 false => page.negatives = negatives,
             }
-            page.last = Some((Form::of(&painting), ground));
+            let form = Form::of(&painting);
+            if let Some((part, (last, _))) = painting.part.as_ref().zip(page.last.as_ref())
+                && let Some(moves) = Moves::new(last, &form, part)
+            {
+                page.overlays.move_all(&moves);
+            }
+            page.last = Some((form, ground));
             page.fresh = (painting.part.as_ref()).and_then(|rows| rows.first().cloned());
             (page.shows_old, page.needs_all) = (false, false);
             for pane in &mut painting.panes {
@@ -565,7 +570,7 @@ impl Document {
     }
 
     /// The rows that the user can see now or will soon, if it is enough to draw these again.
-    fn rows_near(&self, ground: Ground) -> Option<(Range<usize>, &Form)> {
+    fn rows_near(&self, ground: Ground) -> Option<Range<usize>> {
         /// How much longer a page has to be. Otherwise it takes more time to draw the rest later.
         const LONGER: usize = if cfg!(test) { 1 } else { 2 };
         let (form, _) = self.last.as_ref().filter(|(_, last)| *last == ground)?;
@@ -576,7 +581,27 @@ impl Document {
         }
         let window = self.window_rows();
         let rows = self.row.saturating_sub(window / 2)..self.row + window + window / 2;
-        (form.rows() > rows.len() * LONGER).then_some((rows, form))
+        (form.rows() > rows.len() * LONGER).then_some(rows)
+    }
+
+    /// Whether the rows of a drawing can be put into the last one, and have everything that the user sees then.
+    fn takes_part(&self, painting: &Painting) -> bool {
+        let Some(((last, _), rows)) = self.last.as_ref().zip(painting.part.as_ref()) else {
+            return false;
+        };
+        let form = Form::of(painting);
+        if !last.fits(&form) {
+            return false;
+        }
+        if self.row == 0 || Moves::new(last, &form, rows).is_none() {
+            return true;
+        }
+        // The screen stays at what it shows if there is something new above.
+        let (old, new) = (0..last.page_rows(), 0..form.page_rows());
+        let starts = (self.overlays.rows(), &painting.rows[..]);
+        let row = follow((starts.0, &old), (starts.1, &new), self.row, true);
+        let end = (row + self.window_rows()).min(new.end);
+        rows[0].start <= row && end <= rows[0].end
     }
 
     /// Whether parts of the last drawing are out of date that the user cannot see.

@@ -642,8 +642,8 @@ impl Painting {
             if scroll > 0 && self.grid.cols != other.grid.cols {
                 // Text has wrapped differently.
                 let row = follow(
-                    (other, &old.rows),
-                    (self, &pane.rows),
+                    (&other.rows, &old.rows),
+                    (&self.rows, &pane.rows),
                     old.rows.start + scroll,
                     false,
                 );
@@ -660,31 +660,31 @@ impl Painting {
         if !has_other_extent {
             let (all, now) = (0..self.height(), 0..new.height());
             let is_as_wide = self.grid.cols == new.grid.cols;
-            return follow((self, &all), (new, &now), row, is_as_wide);
+            return follow((&self.rows, &all), (&new.rows, &now), row, is_as_wide);
         }
         // An article is not in any area while it is shown by itself.
         let main = self.main_pane().map(|main| &self.panes[main]);
         let first = main.map_or(row, |main| main.rows.start + main.scroll);
         let (all, now) = (0..self.whole().height(), 0..new.whole().height());
-        let row = follow((self, &all), (new, &now), first, false);
+        let row = follow((&self.rows, &all), (&new.rows, &now), first, false);
         new.show_at_top(row)
     }
 }
 
 /// Finds the row of a new drawing that shows what is in a row of an old one. Takes which rows of both have the same
 /// part of the page, and whether its texts are as wide in both.
-fn follow(
-    (old, old_rows): (&Painting, &Range<usize>),
-    (new, new_rows): (&Painting, &Range<usize>),
+pub fn follow(
+    (old, old_rows): (&[Start], &Range<usize>),
+    (new, new_rows): (&[Start], &Range<usize>),
     row: usize,
     is_as_wide: bool,
 ) -> usize {
     let is_in =
         |rows: &Range<usize>, start: &Start| rows.start <= start.row && start.row <= rows.end;
-    let starts = new.rows.iter().filter(|start| is_in(new_rows, start));
+    let starts = new.iter().filter(|start| is_in(new_rows, start));
     let starts: HashMap<NodeId, &Start> = starts.map(|start| (start.node, start)).collect();
     // Boxes that open and close can go far, but what is behind them stays.
-    let moved = old.rows.iter().filter_map(|start| {
+    let moved = old.iter().filter_map(|start| {
         let new = starts.get(&start.node).filter(|_| is_in(old_rows, start))?;
         (start.is_lifted == new.is_lifted).then_some((start.row, new.row))
     });

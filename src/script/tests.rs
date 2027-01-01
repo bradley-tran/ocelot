@@ -66,6 +66,9 @@ struct Running {
     readers: HashMap<u32, Reader>,
 }
 
+/// What a page has in it if its areas should scroll by themselves.
+const PANES: &str = "<!-- panes -->";
+
 impl Running {
     fn start(html: &str) -> Self {
         Self::with_files(html, &[])
@@ -156,7 +159,7 @@ impl Running {
             has_backdrops: true,
             density: None,
             has_large_titles: false,
-            has_panes: false,
+            has_panes: html.contains(PANES),
             is_dark,
             is_ground_dark: false,
             framing: None,
@@ -234,7 +237,7 @@ impl Running {
                 }
                 if is_part {
                     let mut painting = self.view.take().unwrap().painting;
-                    assert!(Form::of(&painting) == Form::of(&view.painting));
+                    assert!(Form::of(&painting).fits(&Form::of(&view.painting)));
                     painting.put_in(view.painting);
                     view.painting = painting;
                 }

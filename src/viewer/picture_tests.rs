@@ -784,6 +784,31 @@ fn one_file_can_have_many_icons() {
 }
 
 #[test]
+fn low_logos_are_sharp() {
+    let sprite = RgbaImage::from_fn(192, 64, |x, y| match (x, y) {
+        (66..69, 2..30) => Rgba([255, 0, 0, 255]),
+        (60..180, 0..32) => Rgba([255, 255, 255, 255]),
+        _ => Rgba([0, 0, 0, 0]),
+    });
+    let see = |top: u32, text: &str| {
+        let body = format!(
+            "<a href=/x aria-label='Our shop' style='position: absolute; left: 16px; top: 16px; width: 96px; height: 32px; \
+             background: url(/picture) -64px -{top}px'>{text}</a>"
+        );
+        let mut show = Show::of(&body, &sprite);
+        let screen = show.see();
+        let words = show.text().replace(|c: char| !c.is_ascii(), "");
+        (red(&screen), words.trim().to_owned())
+    };
+    let logo = Some([18, 18, 3, 28]);
+    assert_eq!(see(0, ""), (logo, String::new()));
+    // It stays where it is if there is a text in front of it.
+    assert_eq!(see(0, "&nbsp; Sale"), (logo, "Sale".to_owned()));
+    // There is nothing in this part of the file.
+    assert_eq!(see(32, ""), (None, "Our shop".to_owned()));
+}
+
+#[test]
 fn icons_make_room_for_texts() {
     let red_picture = RgbaImage::from_pixel(32, 32, Rgba([255, 0, 0, 255]));
     let see = |body: &str| {

@@ -425,31 +425,44 @@ impl<'a> Painter<'a> {
         let is_small = seen.width() < least.width || seen.height() < least.height;
         // It can still be what a button or the title of a list looks like.
         let is_area = is_small && is_opaque && seen.width() >= least.width;
+        // The user picks something from a list with an arrow that is already there.
+        let is_select = matches!(Control::of(part.owner), Some(Control::Select));
+        let is_emblem = seen.height() < LARGEST_EMBLEM;
+        let only = ((is_small || is_emblem) && self.ground.has_prints && !is_select)
+            .then(|| only_place(layer.places(place), place))
+            .flatten();
         if is_small
-            && let Some(picture) = layer.any_picture()
-            && let Some(whole) = only_place(layer.places(place), place)
+            && let (Some(picture), Some(whole)) = (layer.any_picture(), only)
             && self.icon_behind(part, picture, (whole, place), !is_area)
         {
             return true;
         }
+        // Many logos are only a few rows high. One can read them if the terminal draws them itself.
+        let logo = only.filter(|whole| {
+            let seen = whole.intersect(place);
+            seen.width() >= SMALLEST_PHOTO.width && layer.mean(seen)[3] >= LEAST_ALPHA
+        });
         let (cols, rows) = cells(seen);
         let Some(Area { cols, rows }) = self.visible_cells(cols, rows, seen) else {
             return false;
         };
-        if is_small {
+        if is_small && logo.is_none() {
             if is_area {
                 self.shade(&layer, seen, cover);
             }
             return is_area;
         }
         let count = cols.len() * rows.len();
-        let picture = layer.picture().cloned();
+        let picture = match logo {
+            Some(_) => layer.any_picture(),
+            None => layer.picture(),
+        };
+        let picture = picture.cloned();
         let Some(picture) = picture.filter(|_| self.shades + count <= MOST_SHADES) else {
             self.shade(&layer, place, cover);
             return true;
         };
         self.shades += count;
-        let is_emblem = seen.height() < LARGEST_EMBLEM;
         if is_emblem {
             self.note_emblem(Area { cols, rows }, seen, false);
         }
@@ -461,9 +474,29 @@ impl<'a> Painter<'a> {
         let (width, height) = (self.grid.cols as f64, self.grid.height() as f64);
         let place = place.intersect(Rect::new(0.0, 0.0, width * CELL_W, height * CELL_H));
         let (source, svg) = part.source();
-        let original = (source.filter(|_| self.ground.has_prints))
-            .map(|source| Original::behind(source, &picture, &self.filter));
-        for whole in layer.places(place) {
+        let original = match (source, logo) {
+            (Some(source), Some(whole)) => {
+                let all = Rect::new(0.0, 0.0, picture.width as f64, picture.height as f64);
+                let place = picture.placement(whole, whole.intersect(place), cells);
+                let original = self.original(source, &picture, place.source.intersect(all));
+                original.map(Original::still)
+            }
+            (Some(source), None) if self.ground.has_prints => {
+                Some(Original::behind(source, &picture, &self.filter))
+            }
+            _ => None,
+        };
+        if logo.is_some()
+            && original.is_some()
+            && let Some(actor) = self.actor(part.owner)
+        {
+            self.shown.insert(actor.id);
+        }
+        let all = match logo {
+            Some(_) => 0,
+            None => usize::MAX,
+        };
+        for whole in logo.into_iter().chain(layer.places(place).take(all)) {
             let shown = whole.intersect(place);
             let drawn = svg.map_or(whole, |svg| area_of(svg, whole));
             let print = (original.as_ref()).and_then(|it| self.print(it, drawn, shown));
@@ -484,9 +517,7 @@ impl<'a> Painter<'a> {
         /// Wider ones are mostly edges and shadows.
         const WIDEST: f64 = 6.0 * CELL_W;
         let seen = whole.intersect(place);
-        // The user picks something from a list with an arrow that is already there.
-        let is_select = matches!(Control::of(part.owner), Some(Control::Select));
-        if seen.width() > WIDEST || is_select {
+        if seen.width() > WIDEST {
             return false;
         }
         let Some((drawn, area)) = self.place_icon(whole.size(), whole, seen, place) else {

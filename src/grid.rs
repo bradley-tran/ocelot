@@ -919,17 +919,42 @@ impl Grid {
 
     /// Puts a color in the place of a small picture, where nothing has covered that.
     pub fn clear_emblem(&mut self, col: usize, row: usize, color: Rgb) {
-        let blank = self.blank;
-        let row = &mut self.rows[row];
-        if row.is_text(col) || row.look(col).is_none_or(|it| it.behind != Behind::Emblem) {
+        if self.is_emblem(col, row) && !self.rows[row].is_text(col) {
+            self.rows[row].clear(col..col + 1);
+            self.fill_emblem(col, row, color);
+        }
+    }
+
+    /// Takes a small picture away if texts have taken at least half of its cells. These stay.
+    pub fn clear_torn(&mut self, cells: &[((usize, usize), Rgb)]) {
+        let cells: Vec<_> = (cells.iter())
+            .filter(|((col, row), _)| self.is_emblem(*col, *row))
+            .collect();
+        let is_text = |&&((col, row), _): &&((usize, usize), Rgb)| self.rows[row].is_text(col);
+        let texts = cells.iter().copied().filter(is_text).count();
+        if texts == 0 || texts * 2 < cells.len() {
             return;
         }
-        row.clear(col..col + 1);
-        row.change(col..col + 1, blank, |look| {
-            look.style = Style {
-                bg: color,
-                ..blank.style
-            };
+        for ((col, row), color) in cells {
+            if !self.rows[*row].is_text(*col) {
+                self.rows[*row].clear(*col..*col + 1);
+            }
+            self.fill_emblem(*col, *row, *color);
+        }
+    }
+
+    fn is_emblem(&self, col: usize, row: usize) -> bool {
+        self.rows[row]
+            .look(col)
+            .is_some_and(|look| look.behind == Behind::Emblem)
+    }
+
+    /// Has only a color behind a cell with a small picture.
+    fn fill_emblem(&mut self, col: usize, row: usize, color: Rgb) {
+        let blank = self.blank;
+        self.rows[row].change(col..col + 1, blank, |look| {
+            // Texts keep their own color.
+            look.style.bg = color;
             look.behind = Behind::Color;
             look.sharp = None;
         });

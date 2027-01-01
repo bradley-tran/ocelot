@@ -22,9 +22,10 @@ use super::{
 use crate::cell_font::{CELL_H, CELL_W};
 use crate::colors::stand_out;
 use crate::dom::{shown_around, tag};
+use crate::forms::Control;
 use crate::grid::{Grid, Rgb, blend, mix};
 use crate::layer::{Layer, Natural, Placing};
-use crate::picture::{Look, Picture};
+use crate::picture::{LEAST_ALPHA, Look, Picture};
 use crate::prints::{Original, Source};
 
 /// How many cells of a page can have colors of their own from gradients and pictures. In what is drawn after
@@ -128,6 +129,7 @@ impl Shell {
 
 /// A gradient or picture that an element has behind it, or that is a part of its mask.
 pub(super) struct Part<'a, 's> {
+    pub owner: &'a Node,
     pub image: &'s Image,
     /// How many of its pixels are beside each other in one of the page.
     pub density: f64,
@@ -142,9 +144,18 @@ pub(super) struct Part<'a, 's> {
     pub is_fixed: bool,
 }
 
-impl Part<'_, '_> {
+impl<'a> Part<'a, '_> {
     pub fn is_gradient(&self) -> bool {
         matches!(self.image, Image::Gradient(_))
+    }
+
+    /// What the terminal needs to draw it itself, and the vector picture that it is, if it is one.
+    fn source(&self) -> (Option<Source>, Option<&'a SvgImageData>) {
+        match self.picture {
+            Some(ImageData::Raster(image)) => (Some(Source::Raster(image.clone())), None),
+            Some(ImageData::Svg(svg)) => (Some(Source::Vector(svg.clone())), Some(svg)),
+            _ => (None, None),
+        }
     }
 }
 
@@ -176,6 +187,8 @@ impl Ink<'_> {
 pub(super) struct Emblem {
     place: Rect,
     cells: Vec<((usize, usize), Rgb)>,
+    /// Whether it goes away if it is mostly behind texts.
+    makes_room: bool,
 }
 
 impl Emblem {
@@ -189,6 +202,7 @@ impl Emblem {
         Self {
             place: place_of(area),
             cells: cells.collect(),
+            makes_room: false,
         }
     }
 
@@ -401,10 +415,6 @@ impl<'a> Painter<'a> {
             return false;
         };
         let seen = layer.reach(place);
-        let (cols, rows) = cells(seen);
-        let Some(Area { cols, rows }) = self.visible_cells(cols, rows, seen) else {
-            return false;
-        };
         // Icons are mostly see-through, and need more room to be recognized than photos.
         let is_opaque = layer.mean(seen)[3] > 0.5;
         let least = if is_opaque {
@@ -412,9 +422,21 @@ impl<'a> Painter<'a> {
         } else {
             SMALLEST_ICON
         };
-        if seen.width() < least.width || seen.height() < least.height {
-            // It can still be what a button or the title of a list looks like.
-            let is_area = is_opaque && seen.width() >= least.width;
+        let is_small = seen.width() < least.width || seen.height() < least.height;
+        // It can still be what a button or the title of a list looks like.
+        let is_area = is_small && is_opaque && seen.width() >= least.width;
+        if is_small
+            && let Some(picture) = layer.any_picture()
+            && let Some(whole) = only_place(layer.places(place), place)
+            && self.icon_behind(part, picture, (whole, place), !is_area)
+        {
+            return true;
+        }
+        let (cols, rows) = cells(seen);
+        let Some(Area { cols, rows }) = self.visible_cells(cols, rows, seen) else {
+            return false;
+        };
+        if is_small {
             if is_area {
                 self.shade(&layer, seen, cover);
             }
@@ -429,10 +451,7 @@ impl<'a> Painter<'a> {
         self.shades += count;
         let is_emblem = seen.height() < LARGEST_EMBLEM;
         if is_emblem {
-            let places = rows.flat_map(|row| cols.clone().map(move |col| (col, row)));
-            let color = |(col, row)| self.grid.background(col as i64, row as i64);
-            let cells = places.map(|place| (place, color(place))).collect();
-            self.emblems.push(Emblem { place: seen, cells });
+            self.note_emblem(Area { cols, rows }, seen, false);
         }
         let look = Look::Backdrop {
             hides: cover == Cover::All,
@@ -441,17 +460,9 @@ impl<'a> Painter<'a> {
         // Boxes can be much larger than what the user sees of them.
         let (width, height) = (self.grid.cols as f64, self.grid.height() as f64);
         let place = place.intersect(Rect::new(0.0, 0.0, width * CELL_W, height * CELL_H));
-        let svg = match part.picture {
-            Some(ImageData::Svg(svg)) => Some(svg),
-            _ => None,
-        };
-        let source = match part.picture {
-            Some(ImageData::Raster(image)) => Some(Source::Raster(image.clone())),
-            _ => svg.map(|svg| Source::Vector(svg.clone())),
-        };
-        let all = Rect::new(0.0, 0.0, picture.width as f64, picture.height as f64);
+        let (source, svg) = part.source();
         let original = (source.filter(|_| self.ground.has_prints))
-            .map(|source| Original::behind(source, &picture).of_shape(&picture, all, &self.filter));
+            .map(|source| Original::behind(source, &picture, &self.filter));
         for whole in layer.places(place) {
             let shown = whole.intersect(place);
             let drawn = svg.map_or(whole, |svg| area_of(svg, whole));
@@ -461,10 +472,91 @@ impl<'a> Painter<'a> {
         true
     }
 
+    /// Draws a picture that is only as large as an icon, if the terminal can do that itself. It fills `whole` and ends
+    /// at the edges of `place`.
+    fn icon_behind(
+        &mut self,
+        part: &Part<'a, '_>,
+        picture: &Picture<'_>,
+        (whole, place): (Rect, Rect),
+        makes_room: bool,
+    ) -> bool {
+        /// Wider ones are mostly edges and shadows.
+        const WIDEST: f64 = 6.0 * CELL_W;
+        let seen = whole.intersect(place);
+        // The user picks something from a list with an arrow that is already there.
+        let is_select = matches!(Control::of(part.owner), Some(Control::Select));
+        if seen.width() > WIDEST || is_select {
+            return false;
+        }
+        let Some((drawn, area)) = self.place_icon(whole.size(), whole, seen, place) else {
+            return false;
+        };
+        let (Some(source), svg) = part.source() else {
+            return false;
+        };
+        let drawn = svg.map_or(drawn, |svg| area_of(svg, drawn));
+        self.icon(part.owner, picture, source, (drawn, area), makes_room)
+    }
+
+    /// Draws a picture where [`Self::place_icon`] has found room for it, and tells whether there is anything to see.
+    /// It can make room again for a text that comes later.
+    pub(super) fn icon(
+        &mut self,
+        node: &Node,
+        picture: &Picture<'_>,
+        source: Source,
+        (whole, area): (Rect, Rect),
+        makes_room: bool,
+    ) -> bool {
+        let all = Rect::new(0.0, 0.0, picture.width as f64, picture.height as f64);
+        let part = picture.placement(whole, area, cells).source.intersect(all);
+        // Pages also use clear pictures, or show a part of one that is empty.
+        if part.is_zero_area() || picture.average(part)[3] < LEAST_ALPHA {
+            return false;
+        }
+        let (cols, rows) = cells(area);
+        let Some(seen) = self.visible_cells(cols, rows, area) else {
+            return false;
+        };
+        self.note_emblem(seen, area, makes_room);
+        if let Some(actor) = self.actor(node) {
+            self.shown.insert(actor.id);
+        }
+        let original = self.original(source, picture, part).map(Original::still);
+        let print = original.and_then(|original| self.print(&original, whole, area));
+        let look = Look::Backdrop {
+            hides: true,
+            is_emblem: true,
+        };
+        self.picture(picture, whole, area, print, |_| look);
+        true
+    }
+
+    /// Notes what is in some cells before a small picture is drawn there.
+    fn note_emblem(&mut self, area: Area, place: Rect, makes_room: bool) {
+        let Area { cols, rows } = area;
+        let places = rows.flat_map(|row| cols.clone().map(move |col| (col, row)));
+        let color = |(col, row)| self.grid.background(col as i64, row as i64);
+        let cells = places.map(|place| (place, color(place))).collect();
+        self.emblems.push(Emblem {
+            place,
+            cells,
+            makes_room,
+        });
+    }
+
+    /// Takes the icons away that are mostly behind texts by now.
+    pub(super) fn clear_torn_icons(&mut self) {
+        for emblem in self.emblems.iter().filter(|emblem| emblem.makes_room) {
+            self.grid.clear_torn(&emblem.cells);
+        }
+    }
+
     /// Takes the small pictures in an area away again, to make room for something that says more.
     pub(super) fn clear_emblems(&mut self, area: Rect) {
         let area = area.inflate(CELL_W, CELL_H);
-        for Emblem { place, cells } in &self.emblems {
+        for Emblem { place, cells, .. } in &self.emblems {
             if area.union(*place) == area {
                 for ((col, row), color) in cells {
                     self.grid.clear_emblem(*col, *row, *color);
@@ -569,7 +661,7 @@ impl<'a> Painter<'a> {
 
 /// The gradients and pictures of an element, from back to front. Some of them are only shown where the
 /// element has text.
-fn parts<'a, 's>(
+pub(super) fn parts<'a, 's>(
     node: &'a Node,
     style: &'s ComputedValues,
     edges: Edges,
@@ -598,6 +690,7 @@ fn parts<'a, 's>(
         };
         let attachment = of(&background.background_attachment.0, index);
         Some(Part {
+            owner: node,
             image,
             density,
             picture,
@@ -607,6 +700,20 @@ fn parts<'a, 's>(
             is_fixed: *attachment == ImageLayerAttachment::Fixed,
         })
     })
+}
+
+/// Where a picture is that fills its place only once. The layout makes boxes a bit taller than pages want them, and a
+/// picture that pages repeat starts again there.
+pub(super) fn only_place(places: impl Iterator<Item = Rect>, place: Rect) -> Option<Rect> {
+    const MOST: usize = 4;
+    let places: Vec<_> = places.take(MOST + 1).collect();
+    let seen = |whole: &Rect| whole.intersect(place).area();
+    let all: f64 = places.iter().map(seen).sum();
+    let largest = places
+        .iter()
+        .copied()
+        .max_by(|a, b| seen(a).total_cmp(&seen(b)))?;
+    (places.len() <= MOST && seen(&largest) > all * 0.7).then_some(largest)
 }
 
 /// What a list in a style has for a layer. Shorter lists are repeated.

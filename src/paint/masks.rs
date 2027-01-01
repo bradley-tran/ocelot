@@ -2,17 +2,18 @@
 //! let the ends of something fade.
 
 use std::ops::Range;
+use std::sync::Arc;
 
-use blitz_dom::node::{ImageData, NodeData};
+use blitz_dom::node::{ImageData, NodeData, RasterImageData};
 use blitz_dom::{CopyStyleGetters, Node};
-use kurbo::{Rect, Size};
+use kurbo::{Point, Rect, Size};
 use style::properties::ComputedValues;
 use style::values::computed::Image;
 use style::values::specified::svg::{MaskComposite, MaskMode};
 
 use super::backdrops::{
-    Edges, LARGEST_EMBLEM, MOST_SHADES, Part, SMALLEST_ICON, arrived, cell_at, chosen, has_picture,
-    of,
+    Edges, LARGEST_EMBLEM, MOST_SHADES, Part, SMALLEST_ICON, arrived, cell_at, chosen,
+    color_behind, has_picture, of, only_place, parts,
 };
 use super::{Area, Painter, cells, is_picture};
 use crate::cell_font::CELL_H;
@@ -20,7 +21,19 @@ use crate::colors::Behind;
 use crate::dom::shown_inside;
 use crate::grid::{Mask, Purpose, Share};
 use crate::layer::{Layer, Placing};
-use crate::picture::BLOCKS;
+use crate::picture::{BLOCKS, Picture};
+use crate::prints::Source;
+
+/// How many pixels an icon gets for each of the page, along a side. Terminals have more for their cells than
+/// pages expect.
+const SHARPNESS: f64 = 3.0;
+
+/// A small picture that a page has cut out of a color.
+pub(super) struct CutIcon {
+    image: RasterImageData,
+    /// Where all of it goes, and the cells that it is in.
+    place: (Rect, Rect),
+}
 
 /// One of the pictures or gradients that make a mask.
 struct Cut<'a, 's> {
@@ -125,13 +138,109 @@ impl<'a> Painter<'a> {
         Mask::new(area.cols, area.rows, shares?, purpose)
     }
 
-    /// Whether an element has more to show than a color.
-    fn has_content(&self, node: &Node, style: &ComputedValues) -> bool {
+    /// What a mask leaves of an element without content, if that is as small as an icon and the terminal can draw it
+    /// itself.
+    pub(super) fn cut_icon(
+        &mut self,
+        node: &Node,
+        style: &ComputedValues,
+        edges: Edges,
+        clip: Rect,
+    ) -> Option<CutIcon> {
+        if !self.ground.has_prints || self.has_words(node) {
+            return None;
+        }
+        let node = self.doc.get_node(node.id)?;
+        let cuts = cuts(node, style, edges)?;
+        let current = style.clone_color();
+        let mut layers = Vec::new();
+        let mut seen: Option<Rect> = None;
+        for cut in &cuts {
+            let part = cut.part.as_ref();
+            let mut layer = part.and_then(|part| self.layer(part, part.area, &current));
+            if let Some(part) = part.filter(|part| !part.is_gradient())
+                && let Some(found) = layer.take()
+            {
+                let area = edges.border.intersect(part.shown);
+                let found = match only_place(found.places(area), area) {
+                    Some(whole) => found.only_in(whole),
+                    None => found,
+                };
+                let place = found.reach(area);
+                seen = Some(seen.map_or(place, |seen| seen.union(place)));
+                layer = Some(found);
+            }
+            layers.push((cut, layer));
+        }
+        let seen = seen?;
+        let place = self.place_icon(seen.size(), seen, seen, clip)?;
+
+        let mut behind = Vec::new();
+        for part in parts(node, style, edges, false) {
+            behind.extend(self.layer(&part, part.area, &current));
+        }
+        let color = color_behind(style);
+        let (width, height) = (seen.width() * SHARPNESS, seen.height() * SHARPNESS);
+        let (width, height) = (width.ceil() as u32, height.ceil() as u32);
+        let step = Size::new(
+            seen.width() / f64::from(width),
+            seen.height() / f64::from(height),
+        );
+        let mut pixels = Vec::with_capacity((width * height) as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let corner = Point::new(f64::from(x) * step.width, f64::from(y) * step.height);
+                let pixel = Rect::from_origin_size(seen.origin() + corner.to_vec2(), step);
+                let mut share = None;
+                for (cut, layer) in &layers {
+                    let own =
+                        cut.part.as_ref().zip(layer.as_ref()).map_or(
+                            0.0,
+                            |(part, layer)| match part.shown.contains(pixel.center()) {
+                                true => {
+                                    let [r, g, b, alpha] = layer.mean(pixel);
+                                    cut.share([r * alpha, g * alpha, b * alpha, alpha])
+                                }
+                                false => 0.0,
+                            },
+                        );
+                    share = Some(share.map_or(own, |behind| cut.combine(own, behind)));
+                }
+                let color = behind
+                    .iter()
+                    .fold(color, |color, layer| over(layer.mean(pixel), color));
+                let [r, g, b, alpha] = color.map(|part| part.clamp(0.0, 1.0));
+                let alpha = alpha * share.unwrap_or(0.0);
+                pixels.extend([r, g, b, alpha].map(|part| (part * 255.0).round() as u8));
+            }
+        }
+        // Scripts often load the picture later, and choose the color.
+        let is_empty = pixels.iter().skip(3).step_by(4).all(|alpha| *alpha == 0);
+        (!is_empty).then(|| CutIcon {
+            image: RasterImageData::new(width, height, Arc::new(pixels)),
+            place,
+        })
+    }
+
+    /// Draws such an icon.
+    pub(super) fn cut_out_icon(&mut self, node: &Node, icon: CutIcon) {
+        let CutIcon { image, place } = icon;
+        let source = Source::Shape(image.clone());
+        self.icon(node, &Picture::from_raster(&image), source, place, true);
+    }
+
+    /// Whether there are texts or pictures in an element.
+    fn has_words(&self, node: &Node) -> bool {
         let is_content = |node: &Node| match &node.data {
             NodeData::Text(text) => !text.content.trim().is_empty(),
             _ => is_picture(node),
         };
-        has_picture(style) || is_content(node) || shown_inside(self.doc, node.id).any(is_content)
+        is_content(node) || shown_inside(self.doc, node.id).any(is_content)
+    }
+
+    /// Whether an element has more to show than a color.
+    fn has_content(&self, node: &Node, style: &ComputedValues) -> bool {
+        has_picture(style) || self.has_words(node)
     }
 }
 
@@ -187,6 +296,22 @@ impl Cut<'_, '_> {
     }
 }
 
+/// A color in front of another one. Both are not multiplied by their alpha, which comes last.
+fn over([r, g, b, alpha]: [f32; 4], behind: [f32; 4]) -> [f32; 4] {
+    let rest = behind[3] * (1.0 - alpha);
+    let whole = alpha + rest;
+    if whole <= 0.0 {
+        return [0.0; 4];
+    }
+    let mixed = |own: f32, behind: f32| (own * alpha + behind * rest) / whole;
+    [
+        mixed(r, behind[0]),
+        mixed(g, behind[1]),
+        mixed(b, behind[2]),
+        whole,
+    ]
+}
+
 /// What the mask of an element consists of, from back to front. Nothing if a part of it has not arrived.
 fn cuts<'a, 's>(
     node: &'a Node,
@@ -203,6 +328,7 @@ fn cuts<'a, 's>(
             _ => {
                 let repeat = of(&svg.mask_repeat.0, index);
                 Some(Part {
+                    owner: node,
                     image,
                     density,
                     picture: Some(match image {

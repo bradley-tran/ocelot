@@ -338,22 +338,14 @@ impl<'a> Picture<'a> {
         })
     }
 
-    /// Whether a part of it would disappear on a dark ground, because one can see through what is around that.
-    pub fn is_dark(&self, part: Rect, filter: &Filter) -> bool {
-        self.darkness(part, filter) > 0.05
-    }
-
-    /// Whether all that one can see of it is dark, as in most icons.
-    pub fn is_silhouette(&self, part: Rect, filter: &Filter) -> bool {
-        self.darkness(part, filter) > 0.95
-    }
-
-    /// How much of what one can see of it would disappear on a dark ground, from 0 to 1. Nothing of it does if one
-    /// cannot see through it anywhere.
-    fn darkness(&self, part: Rect, filter: &Filter) -> f32 {
+    /// How much of what one can see of a part of it would disappear on a dark ground, from 0 to 1. Nothing of it does
+    /// if one cannot see through it anywhere.
+    pub fn darkness(&self, part: Rect, filter: &Filter) -> f32 {
         let size = Size::new(part.width() / PARTS as f64, part.height() / PARTS as f64);
         let places = (0..PARTS).flat_map(|row| (0..PARTS).map(move |col| (col, row)));
         let (mut dark, mut all) = (0.0, 0.0);
+        // Most icons have a single color.
+        let mut last: Option<([u8; 3], bool)> = None;
         for (col, row) in places {
             let away = Vec2::new(col as f64 * size.width, row as f64 * size.height);
             let color = self.average(Rect::from_origin_size(part.origin() + away, size));
@@ -361,7 +353,12 @@ impl<'a> Picture<'a> {
             if alpha > LEAST_ALPHA {
                 all += alpha;
                 let color = [r, g, b].map(|part| (part / alpha).round() as u8);
-                dark += if fades_in_the_dark(color) { alpha } else { 0.0 };
+                let fades = match last {
+                    Some((same, fades)) if same == color => fades,
+                    _ => fades_in_the_dark(color),
+                };
+                last = Some((color, fades));
+                dark += if fades { alpha } else { 0.0 };
             }
         }
         let is_opaque = all > (PARTS * PARTS) as f32 * (1.0 - LEAST_ALPHA);
@@ -388,7 +385,7 @@ impl<'a> Picture<'a> {
     }
 
     /// The mean of these colors. Drawing a picture mostly consists of this, so it uses whole numbers.
-    fn average(&self, area: Rect) -> [f32; 4] {
+    pub fn average(&self, area: Rect) -> [f32; 4] {
         let mut sum = [0; 4];
         let mut count = 0;
         for y in samples(area.y0, area.y1, self.height) {

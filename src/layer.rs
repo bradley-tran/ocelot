@@ -285,8 +285,14 @@ impl<'a> Layer<'a> {
 
     /// The picture, if it is large enough to show more than its colors.
     pub fn picture(&self) -> Option<&Rc<Picture<'a>>> {
+        self.any_picture()
+            .filter(|_| !self.across.is_fine && !self.down.is_fine)
+    }
+
+    /// The picture, even if it is part of a fine pattern.
+    pub fn any_picture(&self) -> Option<&Rc<Picture<'a>>> {
         match &self.paint {
-            Paint::Picture(picture) if !self.across.is_fine && !self.down.is_fine => Some(picture),
+            Paint::Picture(picture) => Some(picture),
             _ => None,
         }
     }
@@ -296,6 +302,20 @@ impl<'a> Layer<'a> {
         let (x0, x1) = self.across.reach(area.x0, area.x1);
         let (y0, y1) = self.down.reach(area.y0, area.y1);
         Rect::new(x0, y0, x1, y1)
+    }
+
+    /// The same without any other repetitions than the one in this place.
+    pub fn only_in(mut self, place: Rect) -> Self {
+        for (tiles, start) in [(&mut self.across, place.x0), (&mut self.down, place.y0)] {
+            *tiles = Tiles {
+                start,
+                size: tiles.size,
+                step: None,
+                is_repeated: false,
+                is_fine: false,
+            };
+        }
+        self
     }
 
     /// Everywhere that it is to be drawn to fill an area.

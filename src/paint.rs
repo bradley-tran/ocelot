@@ -580,6 +580,7 @@ pub fn paint(
         painter.element(root, Point::ZERO, Rect::new(0.0, 0.0, f64::MAX, end));
         painter.grid.layer = None;
         painter.name_media();
+        painter.clear_torn_icons();
         painter.mark_toggles();
         painter.name_icons();
         painter.close_panes();
@@ -1212,7 +1213,10 @@ impl<'a> Painter<'a> {
         let opacity = opacity_of(&style);
         let is_in_line = is_in_line(self.doc, node);
         let is_masked = visible && has_mask(&style);
-        let mask = match is_masked {
+        let icon = is_masked
+            .then(|| self.cut_icon(node, &style, Edges::new(border_box, layout), clip))
+            .flatten();
+        let mask = match is_masked && icon.is_none() {
             true => self.mask(node, &style, Edges::new(border_box, layout), clip),
             false => None,
         };
@@ -1275,6 +1279,9 @@ impl<'a> Painter<'a> {
             self.filter = self.filter.within(&style);
             self.start_group(opacity, None);
             self.start_cut(shape);
+            if let Some(icon) = icon {
+                self.cut_out_icon(node, icon);
+            }
         }
         if visible {
             let (doc, entered) = (self.doc, self.entered);
@@ -2419,7 +2426,7 @@ impl<'a> Painter<'a> {
 
     /// Where a small picture goes if the terminal can draw it itself: all of it, and the cells that it is in. The
     /// difference between these and its real size would change its shape a lot, so some of their room stays empty.
-    fn place_icon(
+    pub(crate) fn place_icon(
         &self,
         natural: Size,
         whole: Rect,
@@ -2625,10 +2632,8 @@ impl<'a> Painter<'a> {
 
     /// What the terminal needs to draw a picture itself, if it can do that. `part` is what the page shows of it.
     fn original(&self, source: Source, picture: &Picture<'_>, part: Rect) -> Option<Original> {
-        let is_dark = || picture.is_dark(part, &self.filter);
-        (self.ground.has_prints).then(|| {
-            Original::new(source, picture, is_dark()).of_shape(picture, part, &self.filter)
-        })
+        let darkness = || picture.darkness(part, &self.filter);
+        (self.ground.has_prints).then(|| Original::new(source, picture, darkness()))
     }
 
     /// Notes that the terminal can draw a picture itself, and gives its place in the list of those.

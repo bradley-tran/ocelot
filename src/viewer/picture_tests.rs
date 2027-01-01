@@ -683,18 +683,31 @@ fn icons_keep_their_shape() {
     let icons = [
         "<svg viewBox='0 0 8 8'><rect width=8 height=8 fill=red /></svg>",
         "<img src=/picture>",
+        "<i class=behind></i>",
+        "<i class=cut></i>",
+        "<span class=behind></span>",
+        "<span class=cut></span>",
     ];
     for icon in icons {
         let shown = |left: u32, top: u32, size: u32| {
             let body = format!(
-                "<style>svg, img {{ display: block; width: {size}px; height: {size}px }}</style>\
+                "<style>\
+                 svg, img, i, span::before {{ display: block; width: {size}px; height: {size}px }}\
+                 span::before {{ content: '' }}\
+                 i.behind, span.behind::before {{ background: url(/picture) center / contain no-repeat }}\
+                 i.cut, span.cut::before {{ background: red; mask: url(/picture) center / contain no-repeat }}\
+                 </style>\
                  <a href=/x aria-label='Search for things' style='position: absolute; left: {left}px; top: {top}px'>\
                  {icon}</a>"
             );
             let mut show = Show::of(&body, &red_picture);
             let screen = show.see();
-            assert!(!show.text().contains("Search"), "{}", show.text());
-            red(&screen).unwrap()
+            assert!(
+                !show.text().contains("Search"),
+                "{icon} {size}: {}",
+                show.text()
+            );
+            red(&screen).unwrap_or_else(|| panic!("no icon: {icon}"))
         };
         assert_eq!(shown(16, 16, 16), [16, 16, 16, 16]);
         // These have more room than they need,
@@ -704,6 +717,70 @@ fn icons_keep_their_shape() {
         assert_eq!(shown(16, 16, 22)[1..], [16, 16, 16]);
         assert_eq!(shown(16, 16, 10), [16, 16, 16, 16]);
     }
+}
+
+#[test]
+fn icons_can_be_cut_out_of_a_color() {
+    let see = |style: &str| {
+        let body = format!(
+            "<style>body {{ background: #eee }} i {{ position: absolute; left: 16px; top: 16px; width: 32px; height: 32px; \
+             -webkit-mask: center / contain url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 4'%3E\
+             %3Cpath d='M.5 .5h3v3h-3z'/%3E%3C/svg%3E\") }}</style><i style='{style}'></i>"
+        );
+        let mut show = Show::of(&body, &picture(8, 8));
+        let screen = show.see();
+        let at = |x, y| {
+            let [r, g, b, _] = screen.get_pixel(x, y).0;
+            [r, g, b]
+        };
+        [at(18, 18), at(32, 32), at(46, 46)]
+    };
+    let grey = [0xee; 3];
+    assert_eq!(see("background: #f00"), [grey, [255, 0, 0], grey]);
+    assert_eq!(
+        see("color: #00f; background: currentColor"),
+        [grey, [0, 0, 255], grey]
+    );
+    assert_eq!(
+        see("background: linear-gradient(#0f0, #0f0) #f00"),
+        [grey, [0, 255, 0], grey]
+    );
+    assert_eq!(see("background: #f008"), [grey, [0xf7, 0x6f, 0x6f], grey]);
+    // Only what is there has pixels of its own.
+    assert!(!see("").contains(&[255, 0, 0]));
+}
+
+#[test]
+fn one_file_can_have_many_icons() {
+    let mut sprite = RgbaImage::from_pixel(64, 32, Rgba([0, 0, 0, 0]));
+    for (x, y, color) in sprite.enumerate_pixels_mut() {
+        if (20..28).contains(&x) && (4..12).contains(&y) {
+            *color = Rgba([255, 0, 0, 255]);
+        }
+    }
+    let see = |picture: &RgbaImage, place: &str| {
+        let body = format!(
+            "<style>a {{ position: absolute; left: 16px; top: 16px; width: 16px; height: 16px; \
+             background: url(/picture) {place} }}</style><a href=/x aria-label=Help></a>"
+        );
+        let mut show = Show::of(&body, picture);
+        let screen = show.see();
+        (red(&screen), show.text().contains("Help"))
+    };
+    assert_eq!(see(&sprite, "-16px 0"), (Some([20, 20, 8, 8]), false));
+    // There is nothing in this part of it.
+    assert_eq!(see(&sprite, "-32px 0"), (None, true));
+    // The layout makes the box as high as a row, so it starts again there. Old pages have something else for browsers
+    // that do not know vector pictures.
+    let old = "0 0 / 14px 14px; background-image: linear-gradient(transparent, transparent), url(/picture); \
+        background-size: 14px 14px; height: 14px";
+    let half = RgbaImage::from_fn(14, 14, |x, _| {
+        Rgba([255, 0, 0, if x < 7 { 255 } else { 0 }])
+    });
+    assert_eq!(see(&half, old), (Some([16, 16, 8, 16]), false));
+    let cut = "; background: red; mask: url(/picture); width: 14px; height: 14px";
+    let upper = RgbaImage::from_fn(14, 14, |_, y| Rgba([0, 0, 0, if y < 7 { 255 } else { 0 }]));
+    assert_eq!(see(&upper, cut), (Some([16, 16, 16, 8]), false));
 }
 
 #[test]
@@ -727,6 +804,20 @@ fn icons_make_room_for_texts() {
     let over = "<p>some words</p><img src=/picture width=16 height=16 style='position: absolute; left: 16px; top: 0'>";
     let (place, text) = see(over);
     assert_eq!((place, text.trim()), (None, "some words"));
+    // That is also true for what comes later.
+    for look in [
+        "background: url(/picture)",
+        "background: red; mask: url(/picture)",
+    ] {
+        let icon = |left: u32| {
+            see(&format!(
+                "<i style='{look}; display: block; width: 16px; height: 16px'></i>\
+                 <b style='position: absolute; left: {left}px; top: 0'>3</b>"
+            ))
+        };
+        assert_eq!(icon(8).0, None);
+        assert_eq!(icon(24).0, Some([0, 0, 16, 16]));
+    }
     // Something too small to recognize is left out.
     let (place, _) = see("<img src=/picture width=4 height=4>");
     assert_eq!(place, None);
@@ -983,26 +1074,30 @@ fn clear_parts_are_dark_on_dark_pages_unless_the_picture_is() {
 
 #[test]
 fn dark_icons_become_light_on_dark_pages() {
-    let icon = |rest: &str| {
-        format!(
-            "<p>Text<div style='margin: 0; width: 80px; background: {rest}'>\
-            <svg style='display: block' width=80 height=64><path fill=currentColor d='M0 0h4v64h-4zM8 0h4v64h-4z'/></svg></div>"
-        )
-    };
-    let colors = |rest: &str| {
+    let drawn = "<svg style='display: block' width=80 height=64><path fill=currentColor d='M0 0h4v64h-4zM8 0h4v64h-4z'/></svg>";
+    let cut = "<i style='display: block; width: 32px; height: 32px; background: currentColor; \
+        mask: linear-gradient(#000, #000), \
+        url(\"data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2732%27 height=%2732%27%3E\
+        %3Cpath d=%27M0 0h4v32h-4zM8 0h4v32h-4z%27/%3E%3C/svg%3E\"); mask-composite: intersect'></i>";
+    let show = |icon: &str, rest: &str| {
+        let body =
+            format!("<p>Text<div style='margin: 0; width: 80px; background: {rest}'>{icon}</div>");
         let mut show = Show::new();
         show.session.viewer.is_dark = true;
-        show.go(&serve_page(&icon(rest), &picture(8, 16)));
+        show.go(&serve_page(&body, &picture(8, 16)));
         let screen = show.see();
         [1, 6].map(|x| screen.get_pixel(x, 40).0[0])
     };
-    let [shape, ground] = colors("#fff");
-    assert!(shape > 200 && ground < 60, "{shape} on {ground}");
-    // It stays dark if what is behind it does not change, or if it has other colors as well.
-    let [shape, ground] = colors("rgb(200, 90, 90)");
-    assert!(shape < 10 && ground == 200, "{shape} on {ground}");
-    let [shape, ground] = colors("#fff; color: #c22");
-    assert!(shape == 204 && ground < 60, "{shape} on {ground}");
+    for icon in [drawn, cut] {
+        let colors = |rest: &str| show(icon, rest);
+        let [shape, ground] = colors("#fff");
+        assert!(shape > 200 && ground < 60, "{shape} on {ground}");
+        // It stays dark if what is behind it does not change, or if it has other colors as well.
+        let [shape, ground] = colors("rgb(200, 90, 90)");
+        assert!(shape < 10 && ground == 200, "{shape} on {ground}");
+        let [shape, ground] = colors("#fff; color: #c22");
+        assert!(shape == 204 && ground < 60, "{shape} on {ground}");
+    }
 }
 
 #[test]

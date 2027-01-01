@@ -670,13 +670,14 @@ headings are bold. A title that is only partly on screen, or under a label or me
 search and copy it like any other text. If you like small titles better, write `titles = small` into the
 [settings](#settings).
 
-Icons that a page draws with CSS are replaced by their name, where there is room for it, or by `◆`. A name can have up
+Icons that Ocelot cannot draw are replaced by their name, where there is room for it, or by `◆`. A name can have up
 to three rows if the icon is that high. If a page hides a text behind a small picture, such as the stars of a rating,
 Ocelot shows the text, such as “4 of 5”. Icons from Google's icon fonts become a character that looks like them, such
 as `▾` or `★`, or nothing if there is none. Letters that other icon fonts use for their icons are left out.
 
-Icons that are pictures of their own show what they are in Kitty, even if they are only one or two cells large. Blocks are
-too coarse for that, so other terminals show the name of what they are in.
+Kitty can show what icons look like, even if they are only one or two cells large. It does not matter whether they are
+pictures of their own, lie behind something empty, or are cut out of a color. Blocks are too coarse for that, so other
+terminals show the name of what they are in. An icon goes away if the page writes over half of it or more.
 
 Letters are wider here than in the small print that maps and drawings use for their labels. A label
 that would cover other text moves to the nearest free place.
@@ -828,9 +829,10 @@ a page that turns its colors around for a dark design. A blur and the shadows of
 are filters from an SVG picture. What a page does to the colors behind an element (`backdrop-filter`) is left out.
 
 Pages can also show only a part of an element with a mask. Ocelot draws the icons and logos that are cut out of a color
-like this under the same conditions as the pictures behind texts, and gives photos their shape. Ends that fade do so
-here too, but their texts stay readable. The same goes for a text behind an empty layer that fades, because you see the
-whole list that goes on there. Until its picture has arrived, a mask only hides the color of its element.
+like this under the same conditions as the pictures behind texts, and in Kitty also those that are smaller. It gives
+photos their shape. Ends that fade do so here too, but their texts stay readable. The same goes for a text behind an
+empty layer that fades, because you see the whole list that goes on there. Until its picture has arrived, a mask only
+hides the color of its element.
 
 Pictures that a page adds before or after a text, or in the place of an element, with its styles (`content`) are drawn
 like all others. Until such a picture has arrived, you see what the element has in it.

@@ -133,37 +133,43 @@ pub struct Original {
 }
 
 impl Original {
-    /// `drawn` is what the page has just drawn of it. `is_dark` is for [`Print::is_dark`].
-    pub fn new(source: Source, drawn: &Picture<'_>, is_dark: bool) -> Self {
+    /// `drawn` is what the page has just drawn of it, and `darkness` is that of the part that it shows.
+    pub fn new(source: Source, drawn: &Picture<'_>, darkness: f32) -> Self {
         let content = match &source {
             Source::Raster(image) => image.data.id(),
             // These can be made anew for each drawing of the page.
-            Source::Vector(_) | Source::Canvas(..) => drawn.digest(),
+            Source::Vector(_) | Source::Shape(_) | Source::Canvas(..) => drawn.digest(),
         };
         Self {
-            source,
             content,
-            is_dark,
-            is_silhouette: false,
+            is_dark: darkness > 0.05,
+            is_silhouette: source.is_shape() && darkness > 0.95,
             is_sheet: false,
             is_still: false,
+            source,
         }
     }
 
     /// The same for a picture behind something else on the page. If one can see through it, what is around it is
     /// what it was made for.
-    pub fn behind(source: Source, drawn: &Picture<'_>) -> Self {
+    pub fn behind(source: Source, drawn: &Picture<'_>, filter: &Filter) -> Self {
+        let all = Rect::new(0.0, 0.0, drawn.width as f64, drawn.height as f64);
+        let darkness = match source.is_shape() {
+            true => drawn.darkness(all, filter),
+            false => 0.0,
+        };
         Self {
-            is_still: true,
-            ..Self::new(source, drawn, !drawn.is_opaque())
+            is_dark: !drawn.is_opaque(),
+            ..Self::new(source, drawn, darkness).still()
         }
     }
 
-    /// Finds out whether it is a vector that only has a dark shape in the area `part` of what was drawn.
-    pub fn of_shape(mut self, drawn: &Picture<'_>, part: Rect, filter: &Filter) -> Self {
-        let is_vector = matches!(self.source, Source::Vector(_));
-        self.is_silhouette = is_vector && drawn.is_silhouette(part, filter);
-        self
+    /// The same picture without moving.
+    pub fn still(self) -> Self {
+        Self {
+            is_still: true,
+            ..self
+        }
     }
 
     /// How large it is, in its own coordinates.
@@ -183,7 +189,7 @@ impl Original {
 
     /// Whether scripts can change it.
     pub fn is_drawn(&self) -> bool {
-        !matches!(self.source, Source::Raster(_))
+        !matches!(self.source, Source::Raster(_) | Source::Shape(_))
     }
 }
 
@@ -192,15 +198,24 @@ impl Original {
 pub enum Source {
     Raster(RasterImageData),
     Vector(SvgImageData),
+    /// An icon that a page has cut out of its background. It is made anew for each drawing of the page.
+    Shape(RasterImageData),
     /// What scripts have drawn, with its size. It stays where it is, because it can be large.
     Canvas(NodeId, Size),
 }
 
 impl Source {
+    /// Whether it can be just a shape. Photos are never that.
+    fn is_shape(&self) -> bool {
+        matches!(self, Self::Vector(_) | Self::Shape(_))
+    }
+
     /// How large the picture is, in its own coordinates.
     fn size(&self) -> Size {
         match self {
-            Self::Raster(image) => Size::new(image.width.into(), image.height.into()),
+            Self::Raster(image) | Self::Shape(image) => {
+                Size::new(image.width.into(), image.height.into())
+            }
             Self::Vector(svg) => {
                 let size = svg.tree.size();
                 Size::new(size.width().into(), size.height().into())
@@ -274,7 +289,7 @@ impl Negative {
             f64::from(self.size.1) * f64::from(height),
         );
         let mut colors = match &self.source {
-            Source::Raster(image) => {
+            Source::Raster(image) | Source::Shape(image) => {
                 Picture::from_raster(image).pixels(self.part, whole, &cols, &rows)
             }
             Source::Vector(svg) => self.draw(svg, whole, &cols, &rows)?,

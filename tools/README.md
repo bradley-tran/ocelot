@@ -7,7 +7,9 @@ never touch your own data: each run has folders of its own, which are gone after
 |---|---|
 | `tests.sh` | Builds the tests and runs all of them in four parts at once. With names, only those |
 | `speed.py` | How long it takes until the first text, on 12 sites with and without scripts |
-| `clicks.py` | How long it takes until something changes after a click or a key, on 7 sites with scripts |
+| `clicks.py` | How long it takes until something changes after a click or a key, on 7 sites with scripts, and with `local` on the pages of `pages.py` |
+| `pages.py` | The pages with 5 to 3000 cards for that, which are only in memory |
+| `profile.sh` | What the process of a page computes during clicks, by kind of work |
 | `survey.mjs` | Shows 40 sites with two builds, and counts the words that Chromium shows too |
 | `compare.sh` | Which words only one of two builds shows, without Chromium |
 | `show.sh` | Prints one page |

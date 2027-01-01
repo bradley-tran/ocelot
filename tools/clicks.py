@@ -5,12 +5,15 @@ How long people wait after a click or a key on pages with scripts, in the real v
 does the same things in turns. Prints the middle of all times in milliseconds:
 
   first   until something changes on the screen
-  full    until the screen has its new words, or the new letter"""
+  full    until the screen has its new words, or the new letter
+
+Names like cards500 and cards500box are pages from pages.py, which need no network. "local" stands for all of them."""
 import statistics, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import pages
 from speed import site_of
 from term import Home, Terminal
 
@@ -24,6 +27,9 @@ STEPS = {
     "youtube": [("key", "Tìm ki", 0)],
     "regex101": [("click", "Python", 0), ("click", "PCRE2", 0)],
 }
+
+
+STEPS |= {name: [("click", "ZEROBUTTON", 0)] for name in pages.PAGES}
 
 
 def look(term):
@@ -50,9 +56,9 @@ def after(term, act, quiet=1.5, limit=8):
 
 
 def measure(name, address, programs, times):
-    row = f"{name:10}"
+    row = f"{name:12}"
     for program in programs:
-        home = Home([site_of(address)], "history = off\n")
+        home = Home(["127.0.0.1" if name in pages.PAGES else site_of(address)], "history = off\n")
         term = Terminal(program, home)
         found, missing = [], ""
         try:
@@ -105,10 +111,13 @@ def main():
         del args[at:at + 2]
     programs = [str(Path(arg).resolve()) for arg in args]
     sites = dict(line.split() for line in (Path(__file__).parent / "sites.txt").read_text().splitlines())
+    local = pages.serve()
+    sites |= {name: local + name for name in pages.PAGES}
+    names = [name for given in names for name in (pages.PAGES if given == "local" else [given])]
     print("site       | first (least–most)  full (least–most) valid, in ms, for each program")
     # Few at once, since this is about how long the computing takes.
     with ThreadPoolExecutor(3) as pool:
-        for name in names or STEPS:
+        for name in names or [name for name in STEPS if name not in pages.PAGES]:
             pool.submit(measure, name, sites[name], programs, times).add_done_callback(lambda done: done.result())
 
 

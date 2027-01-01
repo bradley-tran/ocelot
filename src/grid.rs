@@ -593,6 +593,22 @@ pub struct Shift {
     pub print: Id,
 }
 
+/// Whether two numbers from different grids stand for the same.
+pub type Same<'a> = &'a dyn Fn(Id, Id) -> bool;
+
+impl Shift {
+    fn apply(self, look: &mut Look) {
+        look.action = look.action.map(|id| id + self.action);
+        look.image = look.image.map(|id| id + self.image);
+        if let Some(piece) = &mut look.piece {
+            piece.id += self.piece;
+        }
+        if let Some(sharp) = &mut look.sharp {
+            sharp.print += self.print;
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Grid {
     pub cols: usize,
@@ -1155,14 +1171,7 @@ impl Grid {
                     let cell = usize::try_from(col as i64 - left).ok();
                     let cell = cell.and_then(|col| from.get(col));
                     let Cell { text, mut look } = cell.unwrap_or(&blank).clone();
-                    look.action = look.action.map(|id| id + shift.action);
-                    look.image = look.image.map(|id| id + shift.image);
-                    if let Some(piece) = &mut look.piece {
-                        piece.id += shift.piece;
-                    }
-                    if let Some(sharp) = &mut look.sharp {
-                        sharp.print += shift.print;
-                    }
+                    shift.apply(&mut look);
                     (look.frame, look.layer) = (Some(frame), place.look.layer);
                     *place = Cell { text, look };
                 }
@@ -1181,6 +1190,57 @@ impl Grid {
                 }
             });
         }
+    }
+
+    /// Takes some rows from another grid of the same size.
+    pub fn take_rows(&mut self, from: &mut Self, rows: Range<usize>, shift: Shift) {
+        let end = rows.end.min(self.rows.len()).min(from.rows.len());
+        for index in rows.start..end {
+            let mut row = std::mem::take(&mut from.rows[index]);
+            for Run { look, .. } in &mut row.runs {
+                shift.apply(look);
+            }
+            self.rows[index] = row;
+        }
+    }
+
+    /// The first of some rows that is not the same in another grid, as it is in both. The functions compare what two
+    /// actions, images and pictures of the terminal stand for.
+    pub fn difference(
+        &self,
+        other: &Self,
+        rows: &Range<usize>,
+        (actions, images, prints): (Same<'_>, Same<'_>, Same<'_>),
+    ) -> Option<(usize, String, String)> {
+        let same = |same: Same<'_>, own: Option<Id>, other: Option<Id>| match (own, other) {
+            (Some(own), Some(other)) => same(own, other),
+            (own, other) => own == other,
+        };
+        let is_same = |own: &Look, other: &Look| {
+            let print = |look: &Look| look.sharp.map(|sharp| sharp.print);
+            let rest = |look: &Look| Look {
+                action: None,
+                image: None,
+                piece: look.piece.map(|piece| Piece { id: 0, ..piece }),
+                sharp: look.sharp.map(|sharp| Sharp { print: 0, ..sharp }),
+                ..*look
+            };
+            same(actions, own.action, other.action)
+                && same(images, own.image, other.image)
+                && same(prints, print(own), print(other))
+                && rest(own) == rest(other)
+        };
+        let end = rows.end.min(self.rows.len());
+        (rows.start..end).find_map(|index| {
+            let (own, new) = (self.cells(index), other.cells(index));
+            let col = (own.iter().zip(&new))
+                .position(|(a, b)| a.text != b.text || !is_same(&a.look, &b.look))?;
+            let describe = |cells: &[Cell]| {
+                let text: String = cells.iter().map(|cell| &cell.text[..]).collect();
+                format!("{}\n{col}: {:?}", text.trim_end(), cells[col].look)
+            };
+            Some((index, describe(&own), describe(&new)))
+        })
     }
 
     /// What the cells of the page look like that something has been drawn in.

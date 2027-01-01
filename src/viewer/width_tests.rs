@@ -339,6 +339,12 @@ fn wide_boxes_are_searched_in_areas_and_on_pages_with_scripts() {
     press_key(&mut session.viewer, KeyCode::Enter);
     session.until("the text", |viewer| screen(viewer).contains("9abcdefgh"));
     assert_eq!(current(&session.viewer).unwrap(), "9abcdef");
+    // The page tells what has changed out of sight a little later.
+    session.until("the whole page", |viewer| {
+        let page = viewer.page().unwrap();
+        let text = page.borrow().painting.whole().to_text();
+        text.contains("at 16")
+    });
     press(&mut session.viewer, "/at 1");
     session.until("the event", |viewer| screen(viewer).contains("at 16"));
 }

@@ -98,6 +98,8 @@ pub enum ToPage {
     Explain,
     /// Whether the user wants to see only the article of the page.
     Read(bool),
+    /// Wants to have a drawing of the whole page now, and not only of what is on screen.
+    Whole,
     /// Wants to have the pixels of a part of a picture, as a [`FromPage::Developed`].
     Develop(Tile),
     /// Wants to have all frames of a picture that moves, as a [`FromPage::Filmed`].
@@ -478,6 +480,11 @@ pub enum FromPage {
         question: String,
         /// What to suggest as the answer. Nothing if it can only be yes or no.
         suggestion: Option<String>,
+    },
+    /// Says the same as a [`View`] about what the user has done, if that has changed nothing that one can see.
+    Handled {
+        focus: Focus,
+        handled: u32,
     },
     /// Lets the user choose files of their own.
     Pick(FileWish),

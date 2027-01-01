@@ -63,6 +63,10 @@ const VIEW_PAUSE: Duration = Duration::from_millis(50);
 /// For this long after the user has done something in the page, it is drawn as often as it can be. The answer often
 /// comes in several steps.
 const ANSWER_TIME: Duration = Duration::from_secs(1);
+/// After a drawing with only a part of the page, the rest follows once nothing has changed for this long,
+const PART_QUIET: Duration = Duration::from_millis(200);
+/// and after this time at the latest, unless drawing takes a lot of time.
+const PART_TIME: Duration = Duration::from_secs(1);
 /// Animations get to move this often.
 const FRAME_PAUSE: Duration = Duration::from_millis(60);
 /// The first drawing waits this long for scripts, because most of them change a lot at the start.
@@ -169,9 +173,12 @@ pub fn run(
         has_view: false,
         has_early_view: None,
         handled: 0,
+        owes_answer: false,
         scrolls: 0,
         heard: 0,
         last_view: Instant::now(),
+        partial_since: Instant::now(),
+        whole_time: Duration::ZERO,
         view_pause: VIEW_PAUSE,
         last_input: None,
         last_frame: Instant::now(),
@@ -207,11 +214,17 @@ struct Running {
     has_early_view: Option<bool>,
     /// How many things that the user did have been handled.
     handled: u32,
+    /// Whether Ocelot still has to learn that.
+    owes_answer: bool,
     /// How often they have scrolled an area.
     scrolls: u32,
     /// The same for what has happened in frames.
     heard: u32,
     last_view: Instant,
+    /// Since when only parts of the page have been drawn.
+    partial_since: Instant,
+    /// How long it took to draw all of it.
+    whole_time: Duration,
     /// How long to wait between views, so that drawing leaves time for scripts.
     view_pause: Duration,
     /// When the user has last done something in the page.
@@ -291,6 +304,11 @@ impl Running {
             };
             patience = patience.min(pause);
         }
+        let page = self.stage.page.borrow();
+        if self.is_seen && page.is_partial() {
+            patience = patience.min(self.time_for_rest(page.is_new()));
+        }
+        drop(page);
         if !self.was_settled {
             patience = patience.min(QUIET / 2);
         }
@@ -312,11 +330,10 @@ impl Running {
                 self.changing_since = Instant::now();
                 self.last_input = Some(Instant::now());
                 self.handled = self.handled.wrapping_add(1);
-                let mut page = self.stage.page.borrow_mut();
-                // Ocelot waits for a view that says so, even if nothing else is new.
-                page.has_changed = true;
+                // Ocelot waits for an answer, even if nothing else is new.
+                self.owes_answer = true;
                 if let Some(node) = message.used() {
-                    page.note_use(node);
+                    self.stage.page.borrow_mut().note_use(node);
                 }
             }
             News::Ocelot(message) if message.is_from_frames() => {
@@ -350,6 +367,8 @@ impl Running {
             }
             ToPage::Shown(is_shown) => {
                 self.is_shown = is_shown;
+                // A lot can have waited for this.
+                self.last_change = Instant::now();
                 self.engine.call::<_, ()>("showPage", one(is_shown));
             }
             ToPage::Resize { cols, rows } => {
@@ -361,6 +380,10 @@ impl Running {
                 let mut page = self.stage.page.borrow_mut();
                 page.reads = is_wanted;
                 page.has_changed = true;
+            }
+            ToPage::Whole => {
+                self.stage.page.borrow_mut().needs_all = true;
+                return;
             }
             ToPage::Explain => {
                 self.shared.outbox.send(&FromPage::Waits(self.waits()));
@@ -651,6 +674,26 @@ impl Running {
         }
     }
 
+    /// Where the page wants the user to type now, if that is new.
+    fn take_focus(&self) -> Focus {
+        let page = self.stage.page.borrow();
+        let focus = self.stage.focus.take();
+        focus.map_or(Focus::Same, |id| {
+            text_field(&page, id).map_or(Focus::Nothing, Focus::Field)
+        })
+    }
+
+    /// How long to wait until what the user cannot see is drawn as well, because the last drawing is only a part of
+    /// the page.
+    fn time_for_rest(&self, is_new: bool) -> Duration {
+        let longest = PART_TIME.max(self.whole_time * 10);
+        let longest = longest.saturating_sub(self.partial_since.elapsed());
+        match is_new {
+            true => longest,
+            false => longest.min(PART_QUIET.saturating_sub(self.last_change.elapsed())),
+        }
+    }
+
     /// Whether the next drawing waits for these scripts, because they change a lot.
     fn waits_for_scripts(&self) -> bool {
         self.is_early() && self.last_view.elapsed() < NEXT_PATIENCE
@@ -720,20 +763,34 @@ impl Running {
             self.shared.outbox.send(&FromPage::Refresh(refresh.clone()));
         }
         self.notice_drawings();
-        let (is_new, has_changed) = {
-            let page = self.stage.page.borrow();
-            (page.is_new(), page.has_changed)
+        let (is_new, has_changed, is_partial) = {
+            let mut page = self.stage.page.borrow_mut();
+            if self.owes_answer {
+                page::guarded(|| page.settle())?;
+            }
+            (page.is_new(), page.has_changed, page.is_partial())
         };
+        if self.owes_answer && self.has_view && !is_new {
+            self.owes_answer = false;
+            self.is_urgent = false;
+            let answer = FromPage::Handled {
+                focus: self.take_focus(),
+                handled: self.handled,
+            };
+            self.shared.outbox.send(&answer);
+        }
+        let is_whole = is_partial && self.time_for_rest(is_new).is_zero();
         // Something that moves all the time is always new.
         let is_endless = match has_changed {
             true => self.changing_since.elapsed() >= ENDLESS,
-            false => self.animated_since.elapsed() >= ANIMATION,
+            false => is_new && self.animated_since.elapsed() >= ANIMATION,
         };
-        if !self.was_settled && (!is_new || is_endless) && self.is_settled() {
+        let is_complete = !is_new && !is_partial;
+        if !self.was_settled && (is_complete || is_endless) && self.is_settled() {
             self.was_settled = true;
             self.shared.outbox.send(&FromPage::Settled(self.heard));
         }
-        if !is_new {
+        if !is_new && !is_whole {
             return Ok(());
         }
         self.was_settled &= is_endless;
@@ -749,7 +806,9 @@ impl Running {
         }
         let start = Instant::now();
         let mut page = self.stage.page.borrow_mut();
-        let (painting, scroll) = page.paint(self.ground)?;
+        let can_be_part = self.has_view && !self.is_framed && !is_whole && is_ready;
+        let (painting, scroll) = page.paint(self.ground, can_be_part)?;
+        let is_part = painting.part.is_some();
         if is_early {
             // Many pages hide their text until their scripts have run.
             let has_words = has_words(&painting);
@@ -760,13 +819,13 @@ impl Running {
             }
         }
         let title = page.title();
-        let focus = self.stage.focus.take();
+        drop(page);
+        let focus = self.take_focus();
+        let page = self.stage.page.borrow();
         let view = View {
             title,
             painting,
-            focus: focus.map_or(Focus::Same, |id| {
-                text_field(&page, id).map_or(Focus::Nothing, Focus::Field)
-            }),
+            focus,
             scroll,
             handled: self.handled,
             scrolls: self.scrolls,
@@ -774,6 +833,11 @@ impl Running {
         };
         drop(page);
         self.shared.outbox.send(&FromPage::View(Box::new(view)));
+        if !is_part {
+            self.whole_time = start.elapsed();
+        } else if !is_partial {
+            self.partial_since = start;
+        }
         // The next drawing is the first one with what scripts have done, so it does not have to wait.
         self.view_pause = match is_early {
             true => Duration::ZERO,
@@ -782,6 +846,7 @@ impl Running {
         self.last_view = Instant::now();
         self.is_seen = false;
         self.is_urgent = false;
+        self.owes_answer = false;
         self.has_view = true;
         Ok(())
     }

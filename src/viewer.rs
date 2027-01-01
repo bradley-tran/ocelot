@@ -1015,6 +1015,9 @@ impl Viewer {
                     };
                     self.tab.find = None;
                     self.load_all_frames();
+                    if let Some(page) = self.page() {
+                        page.borrow_mut().catch_up();
+                    }
                 }
             }
             Command::FindNext => self.find_next(false),
@@ -2137,6 +2140,7 @@ impl Viewer {
         let can_ask = self.look(frame, |page| page.is_home() && page.rights().can_ask);
         match message {
             FromPage::View(view) => self.show_view(&page, frame, *view),
+            FromPage::Handled { focus, handled } => self.note_handled(&page, frame, focus, handled),
             FromPage::Open(open) => {
                 let is_replacement = open.is_replacement;
                 let goal = page.borrow_mut().goal(frame, open);
@@ -2224,6 +2228,17 @@ impl Viewer {
         self.follow_found(before, shows_found);
         self.scroll_by(0);
         self.drop_lost_field();
+        self.note_handled(page, frame, focus, handled);
+    }
+
+    /// Learns what has become of what the user has done on a page with scripts.
+    fn note_handled(
+        &mut self,
+        page: &Rc<RefCell<Page>>,
+        frame: FrameId,
+        focus: Focus,
+        handled: u32,
+    ) {
         let state = page.borrow_mut().live_state(frame);
         let Some((is_touched, told)) = state else {
             return;

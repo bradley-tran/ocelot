@@ -96,6 +96,21 @@ fn is_slanted(transform: &Affine) -> bool {
     along.abs() > TINY || down.abs() > TINY
 }
 
+/// The rows of pixels that an element and what is in it take once it is turned, if those are not the same. `rows` are
+/// those that it would take otherwise.
+pub(super) fn turned_rows(node: &Node, origin: Point, rows: Range<f64>) -> Option<Range<f64>> {
+    let own = own_transform(node).filter(|own| !only_moves(own))?;
+    let flat = flat_box(node, origin);
+    let reach = (rows.end - rows.start).max(flat.width()).max(flat.height());
+    let [across, along, over, down, ..] = own.as_coeffs();
+    let scale = [across, along, over, down]
+        .map(f64::abs)
+        .iter()
+        .sum::<f64>();
+    let middle = (own * (flat.center() - flat.origin()).to_point() + flat.origin().to_vec2()).y;
+    Some(middle - reach * scale..middle + reach * scale)
+}
+
 /// Whether the page shows an element with slanted sides, or on its side.
 pub(super) fn is_tilted(node: &Node) -> bool {
     own_transform(node).as_ref().is_some_and(is_slanted)

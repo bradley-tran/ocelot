@@ -60,7 +60,7 @@ use crate::net::{
     self, Client, Jar, MAX_BODY, Response, decode_data, for_layout, lock, sending_time,
 };
 use crate::overlays::{Lifts, Overlays};
-use crate::paint::{self, Field, Ground, Painting, Playing};
+use crate::paint::{self, Field, Form, Ground, Painting, Playing};
 use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
@@ -563,6 +563,8 @@ pub struct Page {
     starts_at: Option<usize>,
     /// Whether it has got dark colors, as far as that is decided.
     is_darkened: Option<bool>,
+    /// Whether what is out of sight is from before the last change.
+    is_partial: bool,
     frames: Frames,
 }
 
@@ -976,6 +978,7 @@ impl Page {
             asked_at: None,
             starts_at: None,
             is_darkened: None,
+            is_partial: false,
             frames: Frames::default(),
         })
     }
@@ -1006,6 +1009,7 @@ impl Page {
             asked_at: None,
             starts_at: None,
             is_darkened: None,
+            is_partial: false,
             frames: Frames::default(),
         }
     }
@@ -1109,6 +1113,14 @@ impl Page {
         // What the user has done since counts more than what scripts have done.
         let is_kept = |pane: &crate::panes::Pane| !pane.is_moved || !knows_all;
         view.painting.scroll_like(&self.painting, is_kept);
+        let is_part = view.painting.part.is_some();
+        if is_part && Form::of(&self.painting) != Form::of(&view.painting) {
+            if let Some(live) = self.as_live() {
+                live.tell(ToPage::Seen);
+                live.tell(ToPage::Whole);
+            }
+            return top;
+        }
         let has_started = top == 0 && self.painting.main_scroll() == 0;
         let row = view.scroll.unwrap_or_else(|| match top {
             _ if is_start => top,
@@ -1119,7 +1131,11 @@ impl Page {
         self.extent = view.extent;
         self.asked_at.get_or_insert_with(Instant::now);
         (self.has_view, self.is_settled) = (true, false);
-        self.set_painting(view.painting);
+        self.is_partial = is_part;
+        match is_part {
+            true => self.add_part(view.painting),
+            false => self.set_painting(view.painting),
+        }
         let row = self.meet(row);
         if let Some(live) = self.as_live() {
             live.tell(ToPage::Seen);
@@ -1435,6 +1451,26 @@ impl Page {
         self.place_frames();
     }
 
+    /// Asks for everything that has changed out of sight, for someone who wants to go through all of the page.
+    pub fn catch_up(&mut self) {
+        if self.is_partial
+            && let Some(live) = self.as_live()
+        {
+            live.tell(ToPage::Whole);
+        }
+    }
+
+    /// Puts some rows that have been drawn again in their places.
+    fn add_part(&mut self, mut part: Painting) {
+        if self.frames.darkens() && self.is_darkened == Some(true) {
+            turn_dark(&mut part);
+        }
+        self.painting.put_in(part);
+        self.start_in_main(self.main_start);
+        self.drawings += 1;
+        self.place_frames();
+    }
+
     /// Scrolls the area that the page is about to where it was when the page was here the last time. If scripts still
     /// have to fill it, this happens later.
     pub fn start_in_main(&mut self, row: usize) {
@@ -1473,26 +1509,7 @@ impl Page {
         let is_light = self.painting.grid.lightness() >= least;
         self.is_darkened = Some(is_light);
         if is_light {
-            let Painting { grid, prints, .. } = &mut self.painting;
-            // Icons can become light, like texts.
-            for id in grid.prints_on_light() {
-                if let Some(print) = prints.get_mut(id as usize)
-                    && let Some(light) = print.light
-                {
-                    (print.key, print.is_dark) = (light, false);
-                }
-            }
-            // Drawings on light sheets are part of the page.
-            for print in prints.iter_mut().filter(|print| print.is_sheet) {
-                if let Some(light) = print.light {
-                    (print.key, print.is_dark) = (light, false);
-                }
-            }
-            grid.darken(|print| match prints.get(print as usize) {
-                Some(print) if print.is_sheet => InTheDark::Turns,
-                Some(print) if !print.is_dark => InTheDark::Fits,
-                _ => InTheDark::NeedsLight,
-            });
+            turn_dark(&mut self.painting);
         }
     }
 
@@ -3006,4 +3023,28 @@ fn cell_fonts() -> FontContext {
         collection,
         source_cache: SourceCache::new_shared(),
     }
+}
+
+/// Gives a light drawing dark colors.
+fn turn_dark(painting: &mut Painting) {
+    let Painting { grid, prints, .. } = painting;
+    // Icons can become light, like texts.
+    for id in grid.prints_on_light() {
+        if let Some(print) = prints.get_mut(id as usize)
+            && let Some(light) = print.light
+        {
+            (print.key, print.is_dark) = (light, false);
+        }
+    }
+    // Drawings on light sheets are part of the page.
+    for print in prints.iter_mut().filter(|print| print.is_sheet) {
+        if let Some(light) = print.light {
+            (print.key, print.is_dark) = (light, false);
+        }
+    }
+    grid.darken(|print| match prints.get(print as usize) {
+        Some(print) if print.is_sheet => InTheDark::Turns,
+        Some(print) if !print.is_dark => InTheDark::Fits,
+        _ => InTheDark::NeedsLight,
+    });
 }

@@ -354,6 +354,11 @@ impl Lifts {
         !self.places.is_empty()
     }
 
+    /// The boxes that are.
+    pub fn ids(&self) -> impl Iterator<Item = NodeId> {
+        self.places.keys().copied()
+    }
+
     /// How far below its place in the window a box is drawn, if it is not on the first screen.
     pub fn of(&self, id: NodeId) -> Option<f64> {
         self.places.get(&id).copied()

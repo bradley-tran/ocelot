@@ -421,6 +421,11 @@ impl Negatives {
         self.0.insert(key, negative);
     }
 
+    /// Takes those of another drawing as well.
+    pub fn add(&mut self, others: Self) {
+        self.0.extend(others.0);
+    }
+
     /// The pixels of a tile. There are none if the page no longer has that picture. `drawings` are those that the
     /// scripts of the page have made.
     pub fn develop(&self, tile: Tile, drawings: Option<&Drawings>) -> Vec<u8> {

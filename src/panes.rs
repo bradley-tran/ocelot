@@ -237,10 +237,17 @@ impl Painting {
 
     /// Puts the page together, with its areas where they are scrolled to.
     pub fn arrange(&mut self) {
+        self.arrange_rows(0..self.height());
+    }
+
+    /// The same if only these rows of the page can be different from the last time.
+    pub(crate) fn arrange_rows(&mut self, rows: Range<usize>) {
         if self.panes.is_empty() {
             return;
         }
+        let mut rows = rows;
         if self.laid.is_none() {
+            rows = 0..self.height();
             let page = self.grid.without_rows(self.height());
             let laid = Laid {
                 grid: std::mem::replace(&mut self.grid, page),
@@ -267,7 +274,7 @@ impl Painting {
         self.openings.clone_from(&laid.openings);
         self.sliders.clone_from(&laid.sliders);
         self.laid = Some(laid);
-        self.show_rows(0..self.height());
+        self.show_rows(rows);
     }
 
     /// Undoes [`Painting::arrange`].

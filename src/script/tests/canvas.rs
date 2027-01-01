@@ -138,7 +138,8 @@ fn hidden_drawings_are_shown_after_scrolling() {
         <canvas id=c width=160 height=96></canvas>
         <script>
             const pen = c.getContext('2d'); pen.fillText('above', 0, 12);
-            const draw = () => setTimeout(() => pen.fillText('below', 0, 44), 200);
+            // By then, the page has been drawn for the button.
+            const draw = () => setTimeout(() => setTimeout(() => pen.fillText('below', 0, 44), 350), 350);
         </script>",
     );
     assert!(page.text().contains("above"));

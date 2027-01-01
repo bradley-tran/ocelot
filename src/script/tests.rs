@@ -11,7 +11,7 @@ use url::Url;
 use super::{STACK, run};
 use crate::databases::{Databases, Reader};
 use crate::files::Temp;
-use crate::paint::{Action, WHITE};
+use crate::paint::{Action, Form, WHITE};
 use crate::policy::BLOCKED;
 use crate::wire::{
     self, Answer, Connect, Fetch, FileWish, Focus, FromPage, Goodbye, Listen, MOST_UNHEARD,
@@ -28,6 +28,7 @@ mod languages;
 mod order;
 mod overlays;
 mod packing;
+mod parts;
 mod paths;
 mod pictures;
 mod pointing;
@@ -51,6 +52,8 @@ struct Running {
     files: HashMap<String, (String, String)>,
     view: Option<View>,
     is_settled: bool,
+    /// Whether the last drawing was only a part of the page.
+    is_part: bool,
     /// How many things that the user did the page has been told of.
     told: u32,
     /// What scripts have logged, and what went wrong.
@@ -127,6 +130,7 @@ impl Running {
             files: files.collect(),
             view: None,
             is_settled: false,
+            is_part: false,
             told: 0,
             log: Vec::new(),
             said: Vec::new(),
@@ -221,8 +225,25 @@ impl Running {
         match wire::read(&mut self.page).unwrap() {
             FromPage::View(view) => {
                 assert!(view.painting.is_valid());
-                self.view = Some(*view);
+                let mut view = *view;
+                let is_part = view.painting.part.is_some();
+                if std::mem::replace(&mut self.is_part, is_part) {
+                    // This only adds what the last one did not have.
+                    let before = self.view.as_ref().and_then(|view| view.scroll);
+                    view.scroll = view.scroll.or(before);
+                }
+                if is_part {
+                    let mut painting = self.view.take().unwrap().painting;
+                    assert!(Form::of(&painting) == Form::of(&view.painting));
+                    painting.put_in(view.painting);
+                    view.painting = painting;
+                }
+                self.view = Some(view);
                 self.tell(ToPage::Seen);
+            }
+            FromPage::Handled { focus, handled } => {
+                let view = self.view.as_mut().unwrap();
+                (view.focus, view.handled, view.scroll) = (focus, handled, None);
             }
             FromPage::Fetch(fetch) => {
                 self.fetch(&fetch);

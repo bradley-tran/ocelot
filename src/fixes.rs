@@ -76,18 +76,19 @@ impl Fixes {
     /// Applies every correction. The page must have been laid out before, because the corrections
     /// depend on its computed styles. This can be repeated after the page has changed.
     pub fn apply(&mut self, doc: &mut BaseDocument) {
+        let kinds = Kinds::of(doc);
         let Said {
             formulas,
             pictures,
             marks,
-        } = said(doc, self.has_pictures);
-        mark_said(doc, &marks);
-        self.fill_controls(doc, formulas);
-        self.describe_pictures(doc);
+        } = said(doc, &kinds, self.has_pictures);
+        mark_said(doc, &kinds, &marks);
+        self.fill_controls(doc, &kinds, formulas);
+        self.describe(doc, &kinds.images);
         self.space_inline_elements(doc, pictures);
-        reserve_image_space(doc);
-        size_fields(doc);
-        stand_up_sideways_names(doc);
+        reserve_image_space(doc, &kinds.images);
+        size_fields(doc, &kinds.controls);
+        stand_up_sideways_names(doc, &kinds.cells);
         refit(doc);
     }
 
@@ -110,12 +111,89 @@ impl Fixes {
     }
 }
 
+/// The elements of a page that can need a correction, each in page order. Long pages have hundreds of thousands of
+/// others, so this only goes through all of them once.
+#[derive(Default)]
+struct Kinds {
+    images: Vec<NodeId>,
+    /// What can be a formula.
+    formulas: Vec<NodeId>,
+    /// What can have a mark that says something about a formula or a picture.
+    marked: Vec<NodeId>,
+    controls: Vec<NodeId>,
+    /// The cells of tables.
+    cells: Vec<NodeId>,
+}
+
+impl Kinds {
+    fn of(doc: &BaseDocument) -> Self {
+        let mut this = Self::default();
+        for node in inside(doc, doc.root_node().id).filter(|node| node.is_element()) {
+            let name = tag(node);
+            let is_image = name == "img";
+            if is_image {
+                this.images.push(node.id);
+            }
+            if is_image || matches!(name, "math" | "mjx-container" | "span") {
+                this.formulas.push(node.id);
+            }
+            // All elements in formulas that can have a mark start with this letter, apart from one.
+            if is_image || name.starts_with('m') || matches!(name, "semantics" | "span") {
+                this.marked.push(node.id);
+            }
+            if Control::of(node).is_some() {
+                this.controls.push(node.id);
+            }
+            let style = node.primary_styles();
+            if style.is_some_and(|it| it.clone_display().inside() == DisplayInside::TableCell) {
+                this.cells.push(node.id);
+            }
+        }
+        this
+    }
+}
+
+/// The nodes with these numbers.
+fn nodes<'a>(doc: &'a BaseDocument, ids: &'a [NodeId]) -> impl Iterator<Item = &'a Node> {
+    ids.iter().filter_map(|id| doc.get_node(*id))
+}
+
 /// A table or a cell of one that is too narrow for what is in it.
 struct Narrow {
     node: NodeId,
     /// Its width now, as the page can set it.
     width: f32,
     missing: f32,
+}
+
+/// The tables in a layout, each in page order.
+#[derive(Default)]
+struct Tables {
+    /// Those that are elements of the page.
+    own: Vec<NodeId>,
+    /// Also those around rows that the page has without a table.
+    all: Vec<NodeId>,
+    /// Those of formulas.
+    formulas: Vec<NodeId>,
+}
+
+impl Tables {
+    fn of(doc: &BaseDocument) -> Self {
+        let mut this = Self::default();
+        for node in inside(doc, doc.root_node().id).filter(|node| node.is_element()) {
+            if node.flags.is_table_root() {
+                this.own.push(node.id);
+                this.all.push(node.id);
+            }
+            let added = nodes(doc, &node.anonymous_blocks);
+            let added = added.filter(|node| node.flags.is_table_root());
+            this.all.extend(added.map(|node| node.id));
+            if attr(node, ROWS).is_some() {
+                this.formulas.push(node.id);
+            }
+        }
+        this
+    }
 }
 
 /// Lays out a corrected page again after its viewport changed.
@@ -125,13 +203,15 @@ pub fn refit(doc: &mut BaseDocument) {
     let mut widened = HashMap::new();
     for _ in 0..MAX_PASSES {
         lay_out(doc);
-        if set_rows(doc) {
+        let mut tables = Tables::of(doc);
+        if set_rows(doc, &tables.formulas) {
             lay_out(doc);
+            tables = Tables::of(doc);
         }
         // With wide enough columns, most tables need nothing else.
-        let columns = narrow_columns(doc);
+        let columns = narrow_columns(doc, &tables.all);
         let (property, narrow) = if columns.is_empty() {
-            ("min-width", narrow_tables(doc))
+            ("min-width", narrow_tables(doc, &tables.own))
         } else {
             ("width", columns)
         };
@@ -195,13 +275,13 @@ struct Said {
 
 /// The text for the formulas of a page, and for its pictures that say something in the middle of a text.
 /// Most small pictures only repeat what is beside them, as flags do, so these stay as they are.
-fn said(doc: &BaseDocument, has_pictures: bool) -> Said {
+fn said(doc: &BaseDocument, kinds: &Kinds, has_pictures: bool) -> Said {
     let Said {
         mut formulas,
         mut pictures,
         mut marks,
     } = Said::default();
-    for node in inside(doc, doc.root_node().id) {
+    for node in nodes(doc, &kinds.formulas) {
         if tag(node) == "math" {
             if let Some(aligned) = formulas::aligned(doc, node) {
                 let around = aligned.around.into_iter();
@@ -251,13 +331,13 @@ fn said(doc: &BaseDocument, has_pictures: bool) -> Said {
 }
 
 /// Sets these marks and no others.
-fn mark_said(doc: &mut BaseDocument, marks: &HashMap<(NodeId, &'static str), String>) {
+fn mark_said(
+    doc: &mut BaseDocument,
+    kinds: &Kinds,
+    marks: &HashMap<(NodeId, &'static str), String>,
+) {
     let mut wrong = Vec::new();
-    for node in inside(doc, doc.root_node().id) {
-        // All elements in formulas that can have a mark start with this letter, apart from one.
-        if !tag(node).starts_with('m') && !matches!(tag(node), "img" | "semantics" | "span") {
-            continue;
-        }
+    for node in nodes(doc, &kinds.marked) {
         for name in [SAID, AROUND, ROWS, CELL] {
             let (is, should_be) = (attr(node, name), marks.get(&(node.id, name)));
             let is_right = match should_be {
@@ -276,10 +356,9 @@ fn mark_said(doc: &mut BaseDocument, marks: &HashMap<(NodeId, &'static str), Str
 }
 
 /// Lets the rows of formulas line up where there is enough space, and says whether that changed something.
-fn set_rows(doc: &mut BaseDocument) -> bool {
+fn set_rows(doc: &mut BaseDocument, tables: &[NodeId]) -> bool {
     let mut wrong = Vec::new();
-    let tables = inside(doc, doc.root_node().id);
-    for table in tables.filter(|node| attr(node, ROWS).is_some()) {
+    for table in nodes(doc, tables) {
         let mut outside = around(doc, table.id);
         let Some(math) = outside.find(|node| tag(node) == "math") else {
             continue;
@@ -563,10 +642,15 @@ fn inline_edges(style: &ComputedValues) -> (f64, f64) {
 impl Fixes {
     /// Gives form controls a label, or empty space for the value that is drawn over it, where Blitz
     /// would leave them without a size. Formulas get their text in the same way.
-    fn fill_controls(&mut self, doc: &mut BaseDocument, formulas: HashMap<NodeId, String>) {
-        let (kinds, mut needed) = control_labels(doc, self);
+    fn fill_controls(
+        &mut self,
+        doc: &mut BaseDocument,
+        kinds: &Kinds,
+        formulas: HashMap<NodeId, String>,
+    ) {
+        let (wrong, mut needed) = control_labels(doc, &kinds.controls, self);
         needed.extend(formulas);
-        for (control, kind) in kinds {
+        for (control, kind) in wrong {
             doc.mutate()
                 .set_attribute(control, qual_name!("type"), &kind);
         }
@@ -577,11 +661,17 @@ impl Fixes {
     /// Shows the descriptions of the pictures that cannot be loaded, and only of those. This can be repeated
     /// on its own after more of them have failed.
     pub fn describe_pictures(&mut self, doc: &mut BaseDocument) {
+        let images = inside(doc, doc.root_node().id).filter(|node| tag(node) == "img");
+        let images: Vec<_> = images.map(|node| node.id).collect();
+        self.describe(doc, &images);
+    }
+
+    fn describe(&mut self, doc: &mut BaseDocument, images: &[NodeId]) {
         if !self.has_pictures {
             return;
         }
         let (mut needed, mut marks) = (HashMap::new(), Vec::new());
-        for image in inside(doc, doc.root_node().id).filter(|node| tag(node) == "img") {
+        for image in nodes(doc, images) {
             let text = description(image).filter(|text| !self.is_beside(doc, image, text));
             let mark = text.is_some().then(|| match is_out_of_flow(image) {
                 true => PLACED,
@@ -682,6 +772,7 @@ fn description(image: &Node) -> Option<String> {
 /// The kinds of controls that have to be written differently, and the text that controls need.
 fn control_labels(
     doc: &BaseDocument,
+    controls: &[NodeId],
     fixes: &Fixes,
 ) -> (Vec<(NodeId, String)>, HashMap<NodeId, String>) {
     const FIELD_WIDTH: usize = 20;
@@ -693,7 +784,7 @@ fn control_labels(
     ];
     let space = |cells| "\u{a0}".repeat(cells);
     let (mut kinds, mut labels) = (Vec::new(), HashMap::new());
-    for node in inside(doc, doc.root_node().id) {
+    for node in nodes(doc, controls) {
         let Some(control) = Control::of(node) else {
             continue;
         };
@@ -745,10 +836,10 @@ fn control_labels(
 
 /// Makes text fields as wide as the page says in characters, unless its styles set a width. Blitz
 /// only looks at the styles.
-fn size_fields(doc: &mut BaseDocument) {
+fn size_fields(doc: &mut BaseDocument, controls: &[NodeId]) {
     const DEFAULT: usize = 20;
     let mut widths = Vec::new();
-    for node in inside(doc, doc.root_node().id) {
+    for node in nodes(doc, controls) {
         let name = match Control::of(node) {
             Some(Control::Text { multiline, .. }) if multiline => "cols",
             Some(Control::Text { .. }) => "size",
@@ -779,9 +870,9 @@ fn size_fields(doc: &mut BaseDocument) {
 
 /// Gives images the shape that their `width` and `height` attributes promise. Blitz only learns it
 /// from the image itself, so the page would jump when an image arrives late.
-fn reserve_image_space(doc: &mut BaseDocument) {
+fn reserve_image_space(doc: &mut BaseDocument, images: &[NodeId]) {
     let mut shapes = Vec::new();
-    for node in inside(doc, doc.root_node().id).filter(|node| tag(node) == "img") {
+    for node in nodes(doc, images) {
         let size = |name: &str| {
             let value = node.element_data()?.size_attr(name.into())?;
             let value = value.trim().parse::<f64>().ok();
@@ -801,9 +892,8 @@ fn reserve_image_space(doc: &mut BaseDocument) {
 
 /// The tables that are too narrow. Blitz keeps the width the page asked for, so the content would
 /// spill over whatever is beside the table.
-fn narrow_tables(doc: &BaseDocument) -> Vec<Narrow> {
-    inside(doc, doc.root_node().id)
-        .filter(|node| node.flags.is_table_root())
+fn narrow_tables(doc: &BaseDocument, tables: &[NodeId]) -> Vec<Narrow> {
+    nodes(doc, tables)
         .filter_map(|table| {
             let width = table.unrounded_layout().size.width;
             narrow(table, width, needed_width(doc, table) - width)
@@ -825,14 +915,9 @@ fn narrow(node: &Node, width: f32, missing: f32) -> Option<Narrow> {
 /// The cells with a width that is too small for what is in their column. For a page such a width is
 /// only the least, but Blitz takes it as the final one, so a long word or a picture would cover the
 /// next column.
-fn narrow_columns(doc: &BaseDocument) -> Vec<Narrow> {
+fn narrow_columns(doc: &BaseDocument, tables: &[NodeId]) -> Vec<Narrow> {
     let mut columns = Vec::new();
-    // Rows without a table have one that is not an element of the page.
-    let tables = inside(doc, doc.root_node().id).flat_map(|node| {
-        let added = node.anonymous_blocks.iter();
-        std::iter::once(node).chain(added.filter_map(|id| doc.get_node(*id)))
-    });
-    for table in tables.filter(|node| node.flags.is_table_root()) {
+    for table in nodes(doc, tables) {
         let keeps_widths = table.primary_styles().is_none_or(|style| {
             style.clone_table_layout() == TableLayout::Fixed
                 && !style.get_position().width.is_auto()
@@ -929,19 +1014,14 @@ pub fn is_out_of_flow(node: &Node) -> bool {
 
 /// Marks names that a page has turned sideways to put them next to the rows of a table. The page
 /// leaves no room for their width, so they would cover what is there.
-fn stand_up_sideways_names(doc: &mut BaseDocument) {
-    let is_cell = |node: &Node| {
-        let style = node.primary_styles();
-        style.is_some_and(|style| style.clone_display().inside() == DisplayInside::TableCell)
-    };
+fn stand_up_sideways_names(doc: &mut BaseDocument, cells: &[NodeId]) {
     let is_sideways = |node: &Node| {
         node.transform().as_deref().is_some_and(|transform| {
             let [across, along, ..] = transform.as_coeffs();
             along.abs() > across.abs()
         })
     };
-    let names: Vec<_> = inside(doc, doc.root_node().id)
-        .filter(|node| is_cell(node))
+    let names: Vec<_> = nodes(doc, cells)
         .flat_map(|cell| cell.children.iter().filter_map(|id| doc.get_node(*id)))
         .filter(|node| is_out_of_flow(node) && is_sideways(node))
         .map(|node| node.id)

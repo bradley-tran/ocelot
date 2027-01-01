@@ -59,6 +59,7 @@ mod lines;
 mod marks;
 mod masks;
 mod names;
+mod parts;
 mod pieces;
 mod shadows;
 mod stage;
@@ -68,6 +69,8 @@ mod wide;
 use backdrops::{Cover, Drawn, Edges, Emblem, Ink, Shell, area_of, color_behind, letter_color};
 pub use backdrops::{has_mask, has_picture};
 use lines::is_underlined;
+pub use parts::Form;
+use parts::Part as Piecework;
 use pieces::Bit;
 use stage::Stage;
 pub use turned::is_turned;
@@ -134,6 +137,9 @@ pub struct Painting {
     pub wide_texts: Vec<WideText>,
     /// How many rows belong to the page itself, if there are any of these areas.
     pub page_rows: Option<usize>,
+    /// Which rows are there, if that is only a part: first those of the page, and then those of each area. See
+    /// `paint/parts.rs`.
+    pub part: Option<Vec<Range<usize>>>,
     /// What the user sees of it.
     #[serde(skip)]
     pub view: View,
@@ -229,6 +235,7 @@ impl Painting {
             sliders: Vec::new(),
             wide_texts: Vec::new(),
             page_rows: None,
+            part: None,
             view: View::default(),
             laid: None,
             parts: Vec::new(),
@@ -253,16 +260,8 @@ impl Painting {
             pieces: self.grid.last_piece(),
         });
         self.parts.clear();
-        self.actions.truncate(own.actions);
-        self.images.truncate(own.images);
-        self.fields.truncate(own.fields);
-        self.media.truncate(own.media);
-        self.prints.truncate(own.prints);
+        self.leave_frames(own);
         let mut pieces = own.pieces;
-        for (index, opening) in self.openings.iter().enumerate() {
-            let Area { cols, rows } = &opening.area;
-            self.grid.empty_frame(index as Id, (cols, rows));
-        }
         for (index, frame, content) in frames {
             let Some(opening) = self.openings.get(index) else {
                 continue;
@@ -324,6 +323,19 @@ impl Painting {
             self.images.extend(content.images.iter().cloned());
             self.parts.extend(parts);
             pieces += content.grid.last_piece();
+        }
+    }
+
+    /// Takes out what frames show.
+    fn leave_frames(&mut self, own: Own) {
+        self.actions.truncate(own.actions);
+        self.images.truncate(own.images);
+        self.fields.truncate(own.fields);
+        self.media.truncate(own.media);
+        self.prints.truncate(own.prints);
+        for (index, opening) in self.openings.iter().enumerate() {
+            let Area { cols, rows } = &opening.area;
+            self.grid.empty_frame(index as Id, (cols, rows));
         }
     }
 
@@ -469,7 +481,7 @@ pub struct Playing {
 }
 
 /// What a page is drawn on.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Ground {
     pub cols: usize,
     /// What can be seen where the page itself has no color.
@@ -587,6 +599,19 @@ pub fn paint(
     unfolded: &Unfolded,
     ground: Ground,
 ) -> Painting {
+    paint_rows(doc, entered, scripted, unfolded, ground, None)
+}
+
+/// The same, but if some rows are given, only what can be seen there is drawn, see `paint/parts.rs`. That needs a page
+/// that is as long as in the last drawing, which comes with them.
+pub fn paint_rows(
+    doc: &BaseDocument,
+    entered: &Entered,
+    scripted: Option<Scripted<'_>>,
+    unfolded: &Unfolded,
+    ground: Ground,
+    part: Option<(Range<usize>, &Form)>,
+) -> Painting {
     let mut painter = Painter::new(doc, entered, scripted, unfolded, ground);
     let (mut page_rows, mut wide_texts) = (0, Vec::new());
     if let Some(root) = doc.try_root_element() {
@@ -594,6 +619,12 @@ pub fn paint(
             .ceil()
             .clamp(0.0, MAX_ROWS) as usize;
         page_rows = rows;
+        let part = part.filter(|(_, form)| form.has_rows(rows));
+        painter.part = part.map(|(seen, _)| {
+            // What comes after the page are its areas.
+            let seen = seen.start.min(rows)..seen.end.min(rows);
+            Piecework::new(doc, unfolded, seen)
+        });
         painter.canvas(root, ground.cols, rows, ground_of(doc, root, ground));
         let end = match unfolded.panes.is_empty() && unfolded.pins.is_empty() {
             true => f64::MAX,
@@ -605,6 +636,7 @@ pub fn paint(
         painter.name_media();
         painter.clear_torn_icons();
         painter.mark_toggles();
+        painter.note_torn();
         painter.name_icons();
         painter.close_panes();
         painter.grid.draw_lines();
@@ -631,6 +663,7 @@ pub fn paint(
         panes: painter.panes,
         sliders: painter.sliders,
         wide_texts,
+        part: painter.part.map(|part| part.rows),
         view: View::default(),
         laid: None,
         parts: Vec::new(),
@@ -1091,6 +1124,8 @@ struct Painter<'a> {
     /// Which one of these it is in.
     pane: Option<usize>,
     stage: Stage,
+    /// What to draw, if that is not all.
+    part: Option<Piecework>,
 }
 
 /// A text with boxes in its lines. What a button in it says belongs to the sentence.
@@ -1187,6 +1222,7 @@ impl<'a> Painter<'a> {
             opened: None,
             pane: None,
             stage: Stage::new(doc, ground.playing),
+            part: None,
         }
     }
 
@@ -1198,6 +1234,9 @@ impl<'a> Painter<'a> {
         let Some(style) = node.primary_styles() else {
             return;
         };
+        if self.leaves_out(node, origin, clip) {
+            return;
+        }
         if let SpecialElementData::CopyOf(cell) = element.special_data {
             if let Some(cell) = self.doc.get_node(cell) {
                 self.copy(cell, border_box(node, origin), origin, clip);
@@ -1487,6 +1526,13 @@ impl<'a> Painter<'a> {
             cols: area.cols.clone(),
             rows: rows.clone(),
         });
+        let scroll = (scroll.max(0.0) as usize).min(length - height);
+        if let Some(part) = &mut self.part {
+            let first = rows.start + scroll;
+            let seen = first.saturating_sub(height / 2).max(rows.start)
+                ..(first + height + height / 2).min(rows.end);
+            part.open(self.pane, &area.rows, seen);
+        }
         self.panes.push(Pane {
             node: node.id,
             outer: self.pane,
@@ -1494,7 +1540,7 @@ impl<'a> Painter<'a> {
             top,
             rows,
             height,
-            scroll: (scroll.max(0.0) as usize).min(length - height),
+            scroll,
             is_main: border_box.width() >= f64::from(window.0) / 2.0
                 && border_box.height() >= f64::from(window.1) / 2.0,
             name: name_of(node),
@@ -1563,6 +1609,10 @@ impl<'a> Painter<'a> {
         let down = first..first + area.rows.len() as i64;
         self.grid.fill(across, down, [r, g, b, 1.0]);
         let index = self.panes.len();
+        if let Some(part) = &mut self.part {
+            // It can be anywhere on the screen.
+            part.open(None, &(0..usize::MAX), start..start + length);
+        }
         let in_rows = |length: f64| (length / CELL_H).round().clamp(0.0, MAX_ROWS) as usize;
         self.panes.push(Pane {
             node: node.id,
@@ -1877,6 +1927,7 @@ impl<'a> Painter<'a> {
         }
         let around = (self.is_label, self.is_lifted, self.shell, self.turn);
         let outer = (self.pane, self.grid.outer_groups);
+        let seen = self.part.as_ref().map(|part| part.seen.clone());
         let (lines, beside) = (self.lines.take(), self.beside.take());
         let filter = self.filter.clone();
         let groups = self.groups.len();
@@ -1903,6 +1954,9 @@ impl<'a> Painter<'a> {
         }
         self.grid.layer = layer;
         (self.pane, self.grid.outer_groups) = outer;
+        if let Some((part, seen)) = self.part.as_mut().zip(seen) {
+            part.seen = seen;
+        }
         self.filter = filter;
         (self.is_label, self.is_lifted, self.shell, self.turn) = around;
     }

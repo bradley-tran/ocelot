@@ -4,6 +4,7 @@
 //! events and custom elements, are written in JavaScript on top of them, in the `web` folder.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use blitz_dom::node::{Attribute, ImageData};
@@ -34,7 +35,7 @@ use crate::formulas::{self, Drafts, TextWriter};
 use crate::html;
 use crate::overlays::{Lifts, Overlays};
 use crate::page::{self, NO_TRANSITIONS, guarded, lay_out};
-use crate::paint::{self, Ground, Painting, Scripted, text_place};
+use crate::paint::{self, Form, Ground, Painting, Scripted, text_place};
 use crate::panes::Pane;
 use crate::pins;
 use crate::prints::{Negatives, Tile};
@@ -105,6 +106,15 @@ pub struct Document {
     drawings: Drawings,
     /// The pictures in the last drawing of the page, if the terminal can draw them.
     negatives: Negatives,
+    /// What the last drawing looked like from afar, and what it was on.
+    last: Option<(Form, Ground)>,
+    /// The rows that are up to date, if not all of the last drawing is. What is in the areas there is as well, as far
+    /// as it can be seen.
+    fresh: Option<Range<usize>>,
+    /// Whether the user can see others now.
+    pub shows_old: bool,
+    /// Whether the next drawing has to have everything in it.
+    pub needs_all: bool,
     /// The memory of everything that they have drawn, and how much of it was in use after the last
     /// cleaning up.
     memory: (Memory, usize),
@@ -113,6 +123,8 @@ pub struct Document {
     has_hidden_drawing: bool,
     /// Whether the last layout may be out of date.
     is_stale: bool,
+    /// Whether the page has been laid out again since it was last corrected.
+    needs_fixes: bool,
     /// What scripts have to learn about animations and transitions.
     motions: Vec<Motion>,
     /// How long the page is, if someone has asked since the last layout.
@@ -181,10 +193,15 @@ impl Document {
             in_use: 0,
             drawings: Drawings::new(),
             negatives: Negatives::default(),
+            last: None,
+            fresh: None,
+            shows_old: false,
+            needs_all: false,
             memory: (memory, 0),
             has_new_drawing: false,
             has_hidden_drawing: false,
             is_stale: true,
+            needs_fixes: true,
             motions: Vec::new(),
             height: None,
             has_changed: true,
@@ -283,7 +300,7 @@ impl Document {
     }
 
     /// Lets the styles know what has been entered and where the user is.
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         let mut changed = self.places.settle(&mut self.doc);
         // Looking at a long page takes a while, so this has to know when nothing can be different.
         if !self.is_settled || cfg!(debug_assertions) {
@@ -334,6 +351,7 @@ impl Document {
     fn lay_out(&mut self) {
         self.settle();
         if self.is_stale {
+            self.needs_fixes = true;
             self.fill_slots();
             lay_out(&mut self.doc);
             // It does nothing while the page's own stylesheets are missing.
@@ -415,10 +433,12 @@ impl Document {
     }
 
     /// Draws the page. The drawing also has the corrections that pages without scripts get. Tells
-    /// which row scripts want at the top of the screen, if they have scrolled.
+    /// which row scripts want at the top of the screen, if they have scrolled. If `is_part` is set, only what the
+    /// user can see is drawn, if that is enough.
     pub fn paint(
         &mut self,
         ground: Ground,
+        is_part: bool,
     ) -> std::result::Result<(Painting, Option<usize>), String> {
         let page = self;
         guarded(move || {
@@ -428,7 +448,9 @@ impl Document {
                 states::restyle(&mut page.doc);
             }
             page.lay_out();
-            page.fixes.apply(&mut page.doc);
+            if std::mem::take(&mut page.needs_fixes) {
+                page.fixes.apply(&mut page.doc);
+            }
             page.is_stale = false;
             page.has_changed = false;
             (page.has_new_drawing, page.has_hidden_drawing) = (false, false);
@@ -464,8 +486,28 @@ impl Document {
                 silenced: &page.silenced,
             };
             let (doc, entered) = (&page.doc, &page.entered);
-            let mut painting = paint::paint(doc, entered, Some(scripted), &unfolded, ground);
-            page.negatives = std::mem::take(&mut painting.negatives);
+            let draw =
+                |part| paint::paint_rows(doc, entered, Some(scripted), &unfolded, ground, part);
+            let part = (is_part && back.is_none() && reading.is_none())
+                .then(|| page.rows_near(ground))
+                .flatten();
+            let mut painting = draw(part);
+            if painting.part.is_some() {
+                let form = Form::of(&painting);
+                if page.last.as_ref().is_none_or(|(last, _)| *last != form) {
+                    painting = draw(None);
+                } else if cfg!(debug_assertions) {
+                    painting.check_part(&draw(None));
+                }
+            }
+            let negatives = std::mem::take(&mut painting.negatives);
+            match painting.part.is_some() {
+                true => page.negatives.add(negatives),
+                false => page.negatives = negatives,
+            }
+            page.last = Some((Form::of(&painting), ground));
+            page.fresh = (painting.part.as_ref()).and_then(|rows| rows.first().cloned());
+            (page.shows_old, page.needs_all) = (false, false);
             for pane in &mut painting.panes {
                 pane.is_moved = page.moved_panes.contains(&pane.node);
             }
@@ -493,6 +535,7 @@ impl Document {
                 let row = row.or(back.map(|back| (back / CELL_H).round() as usize));
                 if let Some(row) = row {
                     page.overlays.follow(&page.doc, row as f64 * CELL_H);
+                    page.note_sight();
                 }
                 row
             };
@@ -500,6 +543,38 @@ impl Document {
             while page.doc.pop_pending_event().is_some() {}
             (painting, row)
         })
+    }
+
+    /// How many rows the window has.
+    fn window_rows(&self) -> usize {
+        (f64::from(self.doc.viewport().window_size.1) / CELL_H).round() as usize
+    }
+
+    /// The rows that the user can see now or will soon, if it is enough to draw these again.
+    fn rows_near(&self, ground: Ground) -> Option<(Range<usize>, &Form)> {
+        /// How much longer a page has to be. Otherwise it takes more time to draw the rest later.
+        const LONGER: usize = if cfg!(test) { 1 } else { 2 };
+        let (form, _) = self.last.as_ref().filter(|(_, last)| *last == ground)?;
+        let has_moved = self.has_scrolled || self.has_other_rows || self.excerpt.is_some();
+        // A video can lie over much more than it did before.
+        if has_moved || self.reads || self.needs_all || ground.playing.is_some() {
+            return None;
+        }
+        let window = self.window_rows();
+        let rows = self.row.saturating_sub(window / 2)..self.row + window + window / 2;
+        (form.rows() > rows.len() * LONGER).then_some((rows, form))
+    }
+
+    /// Whether parts of the last drawing are out of date that the user cannot see.
+    pub fn is_partial(&self) -> bool {
+        self.fresh.is_some()
+    }
+
+    /// Finds out whether the user can see something that is out of date.
+    fn note_sight(&mut self) {
+        let rows = self.row..self.row + self.window_rows();
+        let fresh = self.fresh.as_ref();
+        self.shows_old |= fresh.is_some_and(|it| rows.start < it.start || rows.end > it.end);
     }
 
     /// The pixels of a part of a picture that the page has shown.
@@ -619,6 +694,7 @@ impl Document {
             // The user has gone where scripts wanted, which they know.
             return None;
         }
+        self.note_sight();
         self.overlays.leave(row as f64 * CELL_H);
         self.has_new_drawing |= self.has_hidden_drawing;
         self.lay_out();
@@ -648,6 +724,7 @@ impl Document {
     pub fn follow_pane(&mut self, node: NodeId, row: usize, is_end: bool) -> bool {
         if let Some(pane) = self.panes.iter_mut().find(|pane| pane.node == node) {
             pane.scroll = row.min(pane.last());
+            self.shows_old |= self.fresh.is_some();
         }
         self.has_new_drawing |= self.has_hidden_drawing;
         self.lay_out();
@@ -936,7 +1013,7 @@ impl Document {
 
     /// Whether the user may be looking at something that is out of date.
     pub fn is_new(&self) -> bool {
-        self.has_changed || self.has_new_drawing
+        self.has_changed || self.has_new_drawing || self.shows_old || self.needs_all
     }
 
     /// What a canvas shows. It is empty at first.

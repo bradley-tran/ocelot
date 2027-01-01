@@ -126,6 +126,9 @@ const start = async () => {
     check();
   }));
   host.start_layout();
+  // People can already read the page while its scripts run.
+  host.advance("styled");
+  await nextTurn();
   // These can run as soon as they have arrived. But until then, a browser runs what comes after them, up to
   // the next script that it has to wait for, and pages rely on that.
   const extra = [], waiting = [];

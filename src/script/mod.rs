@@ -36,7 +36,7 @@ use url::Url;
 
 use crate::formulas;
 use crate::page;
-use crate::paint::Ground;
+use crate::paint::{Ground, Painting};
 use crate::wire::{self, Focus, FromPage, Stored, ToPage, View, Window};
 use crew::{Crew, Facts, News, PAGE};
 use diary::Diary;
@@ -63,6 +63,8 @@ const VIEW_PAUSE: Duration = Duration::from_millis(50);
 const FRAME_PAUSE: Duration = Duration::from_millis(60);
 /// The first drawing waits this long for scripts, because most of them change a lot at the start.
 const START_PATIENCE: Duration = Duration::from_secs(2);
+/// Pages with fewer words than this are only worth a look once their scripts have run.
+const ENOUGH_WORDS: usize = 30;
 /// A page that has done nothing for this long is done.
 const QUIET: Duration = Duration::from_millis(100);
 /// The same if it has timers that keep going off.
@@ -157,6 +159,7 @@ pub fn run(
         is_urgent: false,
         was_settled: false,
         has_view: false,
+        has_early_view: None,
         handled: 0,
         scrolls: 0,
         heard: 0,
@@ -191,6 +194,8 @@ struct Running {
     is_urgent: bool,
     was_settled: bool,
     has_view: bool,
+    /// Whether the page was shown before its scripts have run. Nothing if that is not decided.
+    has_early_view: Option<bool>,
     /// How many things that the user did have been handled.
     handled: u32,
     /// How often they have scrolled an area.
@@ -260,7 +265,7 @@ impl Running {
             patience = patience.min(FRAME_PAUSE.saturating_sub(self.last_frame.elapsed()));
         }
         if self.is_seen && self.stage.page.borrow().is_new() {
-            let pause = if self.has_view {
+            let pause = if self.has_view && !self.waits_for_scripts() {
                 self.view_pause.saturating_sub(self.last_view.elapsed())
             } else {
                 Duration::from_millis(10)
@@ -516,7 +521,11 @@ impl Running {
         if self.engine.next_timer().is_some_and(|wait| wait.is_zero()) {
             self.call("run_timer");
         }
-        let motions = self.stage.page.borrow_mut().take_motions();
+        // What the early drawing has started is over before any script can listen.
+        let motions = match self.waits_for_scripts() {
+            true => Vec::new(),
+            false => self.stage.page.borrow_mut().take_motions(),
+        };
         if !motions.is_empty() {
             self.engine.call::<_, ()>("animated", |ctx| {
                 let to_values = |motion: Motion| {
@@ -566,6 +575,29 @@ impl Running {
         self.stage.page.borrow().has_styles()
             && (self.stage.progress.get() >= enough
                 || self.shared.start.elapsed() >= START_PATIENCE)
+    }
+
+    /// Whether to look if there is something to read before the scripts of the page run.
+    fn is_time_for_early_view(&mut self) -> bool {
+        if self.has_view
+            || self.is_framed
+            || self.has_early_view.is_some()
+            || self.stage.progress.get() != Progress::Styled
+        {
+            return false;
+        }
+        let is_worth_it =
+            !self.stage.leaves_at_once() && self.stage.page.borrow().has_words(ENOUGH_WORDS);
+        if !is_worth_it {
+            self.has_early_view = Some(false);
+        }
+        is_worth_it
+    }
+
+    /// Whether the user can read something for now, and the next drawing waits for the scripts as the first one would.
+    /// They change a lot at the start.
+    fn waits_for_scripts(&self) -> bool {
+        self.has_early_view == Some(true) && !self.is_ready()
     }
 
     /// Whether the page has loaded and stopped changing.
@@ -649,17 +681,29 @@ impl Running {
             return Ok(());
         }
         self.was_settled &= is_endless;
+        let is_ready = self.is_ready();
         let is_due = if self.has_view {
-            self.is_urgent || self.last_view.elapsed() >= self.view_pause
+            self.is_urgent
+                || !self.waits_for_scripts() && self.last_view.elapsed() >= self.view_pause
         } else {
-            self.is_ready()
+            is_ready
         };
-        if !self.is_seen || !is_due {
+        let is_early = !is_ready && self.is_time_for_early_view();
+        if !self.is_seen || !is_due && !is_early {
             return Ok(());
         }
         let start = Instant::now();
         let mut page = self.stage.page.borrow_mut();
         let (painting, scroll) = page.paint(self.ground)?;
+        if is_early {
+            // Many pages hide their text until their scripts have run.
+            let has_words = has_words(&painting);
+            self.has_early_view = Some(has_words);
+            if !has_words {
+                page.has_changed = true;
+                return Ok(());
+            }
+        }
         let title = page.title();
         let focus = self.stage.focus.take();
         let view = View {
@@ -675,11 +719,28 @@ impl Running {
         };
         drop(page);
         self.shared.outbox.send(&FromPage::View(Box::new(view)));
-        self.view_pause = VIEW_PAUSE.max(start.elapsed() * 3);
+        // The next drawing is the first one with what scripts have done, so it does not have to wait.
+        self.view_pause = match is_early {
+            true => Duration::ZERO,
+            false => VIEW_PAUSE.max(start.elapsed() * 3),
+        };
         self.last_view = Instant::now();
         self.is_seen = false;
         self.is_urgent = false;
         self.has_view = true;
         Ok(())
     }
+}
+
+/// Whether a drawing has enough text to read.
+fn has_words(painting: &Painting) -> bool {
+    let grid = &painting.grid;
+    let words = (0..grid.height()).flat_map(|row| {
+        let text = grid.text_in(row, 0..grid.cols);
+        let words = text.split_whitespace();
+        0..words
+            .filter(|word| word.contains(char::is_alphabetic))
+            .count()
+    });
+    words.take(ENOUGH_WORDS).count() == ENOUGH_WORDS
 }

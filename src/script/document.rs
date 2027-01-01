@@ -874,6 +874,26 @@ impl Document {
         is_seen
     }
 
+    /// Whether there are this many words in the page, no matter if one can see them.
+    pub fn has_words(&self, count: usize) -> bool {
+        const NO_TEXT: [&str; 5] = ["head", "script", "style", "noscript", "template"];
+        let mut left = count;
+        let mut nodes: Vec<_> = self.doc.try_root_element().into_iter().collect();
+        while let Some(node) = nodes.pop() {
+            match &node.data {
+                NodeData::Text(text) => {
+                    left = left.saturating_sub(text.content.split_whitespace().take(left).count());
+                }
+                _ if NO_TEXT.contains(&tag(node)) => {}
+                _ => nodes.extend(node.children.iter().filter_map(|id| self.doc.get_node(*id))),
+            }
+            if left == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether the user may be looking at something that is out of date.
     pub fn is_new(&self) -> bool {
         self.has_changed || self.has_new_drawing

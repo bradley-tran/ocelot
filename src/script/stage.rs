@@ -57,6 +57,8 @@ pub struct Stage {
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 pub enum Progress {
     Starting,
+    /// The styles are there, but no script of the page has run.
+    Styled,
     /// All scripts that belong to the page from the start have run.
     Read,
     Loaded,
@@ -273,6 +275,7 @@ pub fn define<'js>(
         want_frame = |it| it.wants_frame.set(true);
         advance = |it, progress: Text| it.progress.set(match progress.0.as_str() {
             "loaded" => Progress::Loaded,
+            "styled" => Progress::Styled,
             _ => Progress::Read,
         });
         // 0 if it was never asked for, 1 if it is on its way, 2 if it is here and 3 if it failed.

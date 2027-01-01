@@ -97,6 +97,18 @@ impl Running {
     }
 
     fn open(html: &str, files: &[(&str, &str, &str)], databases: Databases, is_dark: bool) -> Self {
+        let mut running = Self::begin(html, files, databases, is_dark);
+        running.settle();
+        running
+    }
+
+    /// A page that has only started to load.
+    fn begin(
+        html: &str,
+        files: &[(&str, &str, &str)],
+        databases: Databases,
+        is_dark: bool,
+    ) -> Self {
         let (page, there) = UnixStream::pair().unwrap();
         page.set_read_timeout(Some(Duration::from_secs(12)))
             .unwrap();
@@ -145,7 +157,6 @@ impl Running {
             framing: None,
             opener: None,
         })));
-        running.settle();
         running
     }
 
@@ -322,6 +333,36 @@ impl Running {
             }));
         }
         self.settle();
+    }
+}
+
+/// A page when it is first shown.
+fn first_view(html: &str) -> Running {
+    let mut page = Running::begin(html, &[], Databases::default(), false);
+    while page.view.is_none() {
+        page.next();
+    }
+    page
+}
+
+#[test]
+fn people_can_read_before_scripts_run() {
+    let text = "The margay is a small wild cat that lives in the forests of Central America. ";
+    let text = format!("<p>{}</p>", text.repeat(4));
+    let script =
+        "<script>console.log('runs'); document.querySelector('p').append('It climbs.')</script>";
+    let mut page = first_view(&format!("{text}{script}"));
+    assert!(page.log.is_empty() && !page.text().contains("climbs"));
+    page.settle();
+    assert!(page.text().contains("climbs"));
+    // There is nothing to read yet.
+    for html in [
+        format!("<style>p {{ opacity: 0 }}</style>{text}{script}"),
+        format!("<p hidden>Loading</p><template>{text}</template>{script}"),
+        format!("<p>Loading</p><noscript>{text}</noscript>{script}"),
+    ] {
+        let page = first_view(&html);
+        assert_eq!(page.log, ["log: runs"], "{html}");
     }
 }
 

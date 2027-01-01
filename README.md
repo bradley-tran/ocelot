@@ -542,6 +542,9 @@ Scripts are off until you press `s` on a site. Ocelot then remembers that for th
 `example.com` with all its subdomains. The status bar shows `JS` on pages that run scripts, and tells
 you when a page seems to need them.
 
+You can read a page while its scripts are still loading, if its text does not depend on them. Once they have run, the
+page can look different.
+
 A page with scripts reacts to every key you type in a field, and decides itself what `Enter` does.
 Pages can ask you something in the status bar: answer with `y` or `n`, or type an answer and press
 `Enter`. `Esc` says no.

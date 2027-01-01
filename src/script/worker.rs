@@ -11,7 +11,7 @@ use url::Url;
 
 use super::crew::{Job, Parcel, Word};
 use super::document::Text;
-use super::engine::{Engine, Inbox, Limits, Outbox, Shared, host_steps, nothing};
+use super::engine::{Blank, Engine, Inbox, Limits, Outbox, Shared, host_steps, nothing};
 
 /// The part of the web's interfaces that does not need a page.
 const WEB: &str = concat!(
@@ -53,8 +53,10 @@ pub fn run(outbox: Outbox, inbox: Inbox, job: &Job) {
     };
     // Scripts can take as long as they want, because nobody has to wait for them.
     let shared = Rc::new(Shared::new(base, UTF_8, None, outbox, inbox));
-    let engine = Engine::new(shared.clone(), WEB, &LIMITS, |ctx, host| {
-        define(ctx, host, &shared, job)
+    let engine = Blank::new(WEB, &LIMITS).and_then(|blank| {
+        Engine::new(blank, shared.clone(), |ctx, host| {
+            define(ctx, host, &shared, job)
+        })
     });
     match engine {
         Ok(engine) => work(&engine, &shared),

@@ -41,7 +41,7 @@ use crate::wire::{self, Focus, FromPage, Stored, ToPage, View, Window};
 use crew::{Crew, Facts, News, PAGE};
 use diary::Diary;
 use document::{Document, Files, Motion, text_field};
-use engine::{Engine, Limits, Outbox, Resources, Shared, nothing};
+use engine::{Blank, Engine, Limits, Outbox, Resources, Shared, nothing};
 use news::Rest;
 use stage::{Progress, Stage};
 
@@ -83,6 +83,8 @@ pub fn run(
     output: Box<dyn Write + Send>,
 ) -> Result<(), String> {
     let explain = |error: std::io::Error| format!("could not hear from Ocelot: {error}");
+    // The server may still be working on the page.
+    let blank = Blank::new(stage::WEB, &LIMITS)?;
     let ToPage::Start(start) = wire::read(&mut input).map_err(explain)? else {
         return Err("Ocelot did not say which page to run".into());
     };
@@ -143,7 +145,7 @@ pub fn run(
     let page = Rc::downgrade(&stage);
     let find_base = move || page.upgrade().map(|stage| stage.base()).unwrap_or_default();
     let _ = shared.find_base.set(Box::new(find_base));
-    let engine = Engine::new(shared.clone(), stage::WEB, &LIMITS, |ctx, host| {
+    let engine = Engine::new(blank, shared.clone(), |ctx, host| {
         stage::define(ctx, host, &stage, &start)
     })?;
     Running {

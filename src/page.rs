@@ -1820,6 +1820,14 @@ pub struct Manner {
 }
 
 impl Manner {
+    fn runs_scripts_of(&self, scripts: &Scripts, page: &Url) -> bool {
+        match self.scripts {
+            Allow::Chosen => lock(&scripts.sites).contains(page),
+            Allow::None => false,
+            Allow::All => true,
+        }
+    }
+
     /// The stylesheet that hides what nobody should see. Takes the one that hides ads.
     fn hiding(&self, ads: String) -> String {
         if self.has_pictures {
@@ -2101,6 +2109,9 @@ impl Loader {
         while !trail.has_ended() {
             let is_form = request.method == Method::POST;
             let asked = request.url.clone();
+            if manner.runs_scripts_of(&self.scripts, &asked) {
+                self.scripts.expect_page();
+            }
             let html = match self.load_html(request, manner.reuse).await? {
                 Loaded::Html(html) => *html,
                 Loaded::File(offer) => return Ok(Visit::File(offer)),
@@ -2108,11 +2119,7 @@ impl Loader {
             if !html.asker.is_local {
                 self.gate.blocker.keep_up();
             }
-            let is_on = match manner.scripts {
-                Allow::Chosen => lock(&self.scripts.sites).contains(&html.asker.page),
-                Allow::None => false,
-                Allow::All => true,
-            };
+            let is_on = manner.runs_scripts_of(&self.scripts, &html.asker.page);
             let mut manner = manner;
             if lock(&self.light_sites).contains(&html.asker.page) {
                 (manner.is_dark, manner.darkens) = (false, false);

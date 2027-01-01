@@ -304,3 +304,25 @@ fn pages_close_their_ports() {
     });
     assert_eq!(told.collect::<Vec<_>>(), ["posted", "hello"]);
 }
+
+#[test]
+fn the_process_for_the_next_page_is_ready_before_it() {
+    let scripts = Loader::forgetful().scripts;
+    let spare = || lock(&scripts.spare).as_ref().map(|it| it.child.id());
+    scripts.expect_page();
+    let first = spare().unwrap();
+    // One is enough, no matter how many pages have been asked for.
+    scripts.expect_page();
+    assert_eq!(spare(), Some(first));
+    assert_eq!(scripts.process().unwrap().child.id(), first);
+    assert_eq!(spare(), None);
+    // One that has ended is of no use.
+    scripts.expect_page();
+    let mut ended = lock(&scripts.spare).take().unwrap();
+    ended.child.kill().unwrap();
+    ended.child.wait().unwrap();
+    let id = ended.child.id();
+    *lock(&scripts.spare) = Some(ended);
+    let mut process = scripts.process().unwrap();
+    assert!(process.child.id() != id && process.is_running());
+}

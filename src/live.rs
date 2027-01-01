@@ -56,6 +56,34 @@ const MAX_REQUESTS: usize = 1000;
 /// unless the page is up to no good.
 const MAX_READERS: usize = 200;
 
+/// The process of a page, or of one that is still to come. That one knows nothing until it gets its page.
+struct Process {
+    child: Child,
+    /// Nothing once its page has it.
+    connection: Option<UnixStream>,
+}
+
+impl Process {
+    fn start(shows_log: bool) -> io::Result<Self> {
+        let (connection, theirs) = UnixStream::pair()?;
+        let child = sandbox::start(PROCESS_FLAG, theirs, shows_log)?;
+        let connection = Some(connection);
+        Ok(Self { child, connection })
+    }
+
+    fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // This only fails if it has ended by itself.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Everything that pages with scripts share.
 pub struct Scripts {
     pub gate: Arc<Gate>,
@@ -65,6 +93,8 @@ pub struct Scripts {
     pub databases: Databases,
     /// Where the user has turned scripts on.
     pub sites: Mutex<Sites>,
+    /// For the next page. There is never more than one.
+    spare: Mutex<Option<Process>>,
 }
 
 impl Scripts {
@@ -75,7 +105,23 @@ impl Scripts {
             ports: Arc::default(),
             databases,
             sites: Mutex::new(sites),
+            spare: Mutex::default(),
         }
+    }
+
+    /// Starts a process for a page that will probably come soon. It gets everything ready that is the same for all pages.
+    pub fn expect_page(&self) {
+        let mut spare = lock(&self.spare);
+        if !spare.as_mut().is_some_and(Process::is_running) {
+            // If this goes wrong, the page will say so when it comes.
+            *spare = Process::start(self.gate.shows_log).ok();
+        }
+    }
+
+    fn process(&self) -> io::Result<Process> {
+        let spare = lock(&self.spare).take();
+        let spare = spare.and_then(|mut spare| spare.is_running().then_some(spare));
+        spare.map_or_else(|| Process::start(self.gate.shows_log), Ok)
     }
 
     /// The same for a page that others know nothing of, unless they talk to each other. This remembers
@@ -95,7 +141,7 @@ impl Scripts {
 
 /// A page with scripts that is running.
 pub struct Live {
-    process: Child,
+    process: Process,
     office: Arc<Office>,
     messages: Receiver<FromPage>,
     /// Messages that arrived when nobody could use them yet.
@@ -189,8 +235,9 @@ impl Live {
         let glimpses = known.collect();
         let cols = ground.cols;
         let shows_log = scripts.gate.shows_log;
-        let (ours, theirs) = UnixStream::pair().map_err(explain)?;
-        let process = sandbox::start(PROCESS_FLAG, theirs, shows_log).map_err(explain)?;
+        let mut process = scripts.process().map_err(explain)?;
+        let ours = process.connection.take();
+        let ours = ours.ok_or("the page is already running")?;
 
         let (to, outgoing) = mpsc::channel();
         let (sender, messages) = channel(WAITING);
@@ -457,12 +504,12 @@ impl Live {
     /// Ends the process as if it had crashed.
     #[cfg(test)]
     pub fn crash(&mut self) {
-        self.process.kill().unwrap();
+        self.process.child.kill().unwrap();
     }
 
     /// The most memory that the page has used, in megabytes.
     pub fn memory(&self) -> Option<u64> {
-        let file = format!("/proc/{}/status", self.process.id());
+        let file = format!("/proc/{}/status", self.process.child.id());
         let status = std::fs::read_to_string(file).ok()?;
         let line = status
             .lines()
@@ -476,9 +523,6 @@ impl Drop for Live {
     fn drop(&mut self) {
         self.office.stop_requests();
         self.office.sockets.set_shown(false);
-        // This only fails if it has ended by itself.
-        let _ = self.process.kill();
-        let _ = self.process.wait();
     }
 }
 

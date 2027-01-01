@@ -748,6 +748,30 @@ pub fn nothing<'js>(_: &Ctx<'js>) -> Result<Vec<Value<'js>>> {
     Ok(Vec::new())
 }
 
+/// An engine that does not know yet what it is for. Reading our own program takes longer than anything else at the start.
+pub struct Blank {
+    // QuickJS insists that this goes first.
+    start: Persistent<Function<'static>>,
+    context: Context,
+}
+
+impl Blank {
+    /// Reads the web's interfaces without running them.
+    pub fn new(web: &str, limits: &Limits) -> std::result::Result<Self, String> {
+        let explain = |error: Error| format!("could not start JavaScript: {error}");
+        let runtime = Runtime::new().map_err(explain)?;
+        runtime.set_memory_limit(limits.memory);
+        runtime.set_max_stack_size(limits.stack);
+        let context = Context::full(&runtime).map_err(explain)?;
+        let start = context.with(|ctx| {
+            let start = eval::<Function>(&ctx, web, OWN_CODE).catch(&ctx);
+            let start = start.map_err(|error| error.to_string())?;
+            Ok::<_, String>(Persistent::save(&ctx, start))
+        })?;
+        Ok(Self { start, context })
+    }
+}
+
 pub struct Engine {
     pub shared: Rc<Shared>,
     context: Context,
@@ -770,15 +794,12 @@ pub struct Limits {
 impl Engine {
     /// Runs the web's interfaces, which get what `define` adds to what all threads have.
     pub fn new(
+        blank: Blank,
         shared: Rc<Shared>,
-        web: &str,
-        limits: &Limits,
         define_more: impl for<'js> FnOnce(&Ctx<'js>, &Object<'js>) -> Result<()>,
     ) -> std::result::Result<Self, String> {
-        let explain = |error: Error| format!("could not start JavaScript: {error}");
-        let runtime = Runtime::new().map_err(explain)?;
-        runtime.set_memory_limit(limits.memory);
-        runtime.set_max_stack_size(limits.stack);
+        let Blank { start, context } = blank;
+        let runtime = context.runtime();
         runtime.set_loader(Modules(shared.clone()), Modules(shared.clone()));
         let watched = shared.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || watched.has_to_stop())));
@@ -790,14 +811,12 @@ impl Engine {
                 }
             },
         )));
-        let context = Context::full(&runtime).map_err(explain)?;
         let engine = Self { shared, context };
         engine.context.with(|ctx| {
             let web = Object::new(ctx.clone()).and_then(|host| {
                 define(&ctx, &host, &engine.shared)?;
                 define_more(&ctx, &host)?;
-                let start: Function = eval(&ctx, web, OWN_CODE)?;
-                start.call::<_, Object>((host,))
+                start.restore(&ctx)?.call::<_, Object>((host,))
             });
             let web = web.catch(&ctx).map_err(|error| error.to_string())?;
             let web = Persistent::save(&ctx, web);

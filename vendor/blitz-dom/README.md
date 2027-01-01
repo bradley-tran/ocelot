@@ -43,7 +43,8 @@ What is different from the original:
 - `ColumnCursor` in `src/layout/table.rs` counts the rows of a cell with `rowspan` right. In the original,
   the rows after the first one could be in the wrong columns.
 - A cell or `<col>` with a percentage as its width gets that much of the table, if the table says how wide it is. In the
-  original, only tables with `table-layout: fixed` did that. See `share` in `src/layout/table.rs`.
+  original, only tables with `table-layout: fixed` did that. It is never narrower than its longest word, because pages
+  ask for 1% if a column should only be as wide as it has to. See `share` in `src/layout/table.rs`.
 - `Parts` in `src/layout/table.rs` puts a table that is too wide into parts below each other, like on
   paper. The attribute `ocelot-parts` says how, and `src/mutator.rs` notices when it changes. Cells that
   are in more than one part have `SpecialElementData::CopyOf` in `src/node/element.rs`, and Ocelot draws

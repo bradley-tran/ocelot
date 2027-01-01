@@ -399,7 +399,11 @@ pub(crate) fn build_table_context(
     let has_shares = !is_fixed && !style.size.width.is_auto();
     let share = |percent: f32| -> TrackSizingFunction {
         match has_shares {
-            true => style_helpers::minmax(style_helpers::auto(), style_helpers::percent(percent)),
+            // Pages ask for 1% if a column should only be as wide as it has to.
+            true => style_helpers::minmax(
+                style_helpers::min_content(),
+                style_helpers::percent(percent),
+            ),
             false => style_helpers::auto(),
         }
     };

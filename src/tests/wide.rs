@@ -499,6 +499,13 @@ fn columns_get_the_part_of_a_table_that_they_ask_for() {
     let all = "<td>one<td style='width: 100%'>two<td>three";
     let wanted = format!("onetwo{}three", " ".repeat(30));
     assert_eq!(page("width: 100%", all), wanted);
+    // Many pages ask for 1% if a column should only be as wide as it has to.
+    let narrow = "<td style='width: 1%; white-space: nowrap'>one two<td>three<td>four";
+    let shown = page("width: 100%", narrow);
+    assert!(shown.starts_with("one twothree"), "{shown}");
+    let words = "<td style='width: 1%'>one two<td>three<td>four";
+    let shown = page("width: 100%", words);
+    assert!(shown.starts_with("onethree"), "{shown}");
     // Without a width, the table is as wide as its content.
     assert_eq!(page("", all).replace(' ', ""), "onetwothree");
     assert!(page("", all).len() < 20);

@@ -6,7 +6,7 @@ use crate::tests::serve;
 
 const ADS: &str = "[Adblock Plus 2.0]\n! Title: Ads\n||ads.test^\n/banner/*$image\n@@||ads.test/fine.js$script\n\
      ||shop.test^$third-party\n||count.test/pixel$ping\n||only.test^$domain=news.test\nnews.test##.ad\n||talk.test^$websocket\n\
-     ##.any-ad\n@@||shop.test^$generichide\nshop.test##.own-ad\n";
+     ||type.test^$font\n##.any-ad\n@@||shop.test^$generichide\nshop.test##.own-ad\n";
 
 fn write(temp: &Temp, name: &str, list: &str) {
     files::update(&temp.0.join(name), |_| Ok(Some(list.into()))).unwrap();
@@ -38,6 +38,8 @@ fn lists_decide_what_is_blocked() {
         ("wss://ads.test/live", Kind::Socket, true),
         ("ws://talk.test/live", Kind::Socket, true),
         ("https://talk.test/live", Kind::Data, false),
+        ("https://type.test/icons.woff2", Kind::Font, true),
+        ("https://type.test/icons.css", Kind::Style, false),
         ("wss://www.news.test/live", Kind::Socket, false),
         ("https://www.news.test/a.js", Kind::Script, false),
     ] {

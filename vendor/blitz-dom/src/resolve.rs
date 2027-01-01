@@ -452,6 +452,11 @@ impl BaseDocument {
     }
 
     pub fn resolve_deferred_tasks(&mut self) {
+        self.build_deferred_texts();
+        self.fetch_icon_fonts();
+    }
+
+    fn build_deferred_texts(&mut self) {
         let mut deferred_construction_nodes = std::mem::take(&mut self.deferred_construction_nodes);
 
         // Deduplicate deferred tasks by node_id to avoid redundant work

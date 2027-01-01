@@ -25,7 +25,8 @@ use blitz_traits::shell::ShellProvider;
 use parley::FontContext;
 use url::Url;
 
-use crate::text::FaceDescriptors;
+use crate::text::icons::NotedFace;
+use crate::text::{FaceDescriptors, ReadIcon, only_font};
 pub use crate::moving::MovingFile;
 pub use crate::text::FontFaceOverrides;
 use crate::{document::DocumentEvent, util::ImageType};
@@ -58,6 +59,10 @@ pub enum Resource {
     /// Stylesheet loaded for an `@import` rule, to be attached to the rule on the document thread
     ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>),
     Font(Bytes, FontFaceOverrides),
+    /// Ocelot: the fonts in a stylesheet, which are only loaded for icons
+    Faces(Vec<NotedFace>),
+    /// Ocelot: a font for icons, with its index. Nothing if it cannot be used.
+    IconFont(usize, Option<ReadIcon>),
     /// HTML fetched for an `<iframe>` element's `src`
     DocumentSrc(String),
     None,
@@ -113,6 +118,10 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
             shell_provider,
             data,
         )) as _
+    }
+
+    pub(crate) fn data(&self) -> &T {
+        &self.data
     }
 
     pub(crate) fn request_id(&self) -> usize {
@@ -425,7 +434,7 @@ pub(crate) fn fetch_font_face_rules<'a>(
     read_guard: &SharedRwLockReadGuard,
     abort_signal: Option<&AbortSignal>,
 ) {
-    rules
+    let faces = rules
         .filter_map(|rule| match rule {
             CssRule::FontFace(font_face) => {
                 let descriptor = &font_face.read_with(read_guard).descriptors;
@@ -441,7 +450,22 @@ pub(crate) fn fetch_font_face_rules<'a>(
                 Some((src, overrides))
             }
             _ => None,
-        })
+        });
+    if only_font().is_some() {
+        let faces = faces.filter_map(|(sources, overrides)| {
+            let (url, _) = preferred_font_source(sources)?;
+            Some(NotedFace { url, overrides })
+        });
+        let faces: Vec<_> = faces.collect();
+        if let Some(first) = faces.first() {
+            let url = first.url.clone();
+            let name = url.to_string();
+            ResourceHandler::new(tx, doc_id, node_id, url, shell_provider.clone(), ())
+                .respond(name, Ok(Resource::Faces(faces)));
+        }
+        return;
+    }
+    faces
         .for_each(|(source_list, overrides)| {
             if let Some((url, format)) = preferred_font_source(source_list) {
                 network_provider.fetch(
@@ -490,7 +514,7 @@ fn preferred_font_source(source_list: &SourceList) -> Option<(Url, FontFaceSourc
             | FontFaceSourceFormatKeyword::Opentype
             | FontFaceSourceFormatKeyword::Truetype => true,
             FontFaceSourceFormatKeyword::Woff | FontFaceSourceFormatKeyword::Woff2 => {
-                cfg!(feature = "woff")
+                cfg!(feature = "woff") || only_font().is_some()
             }
             FontFaceSourceFormatKeyword::EmbeddedOpentype
             | FontFaceSourceFormatKeyword::Svg

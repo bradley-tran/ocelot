@@ -340,7 +340,7 @@ impl Gate {
     /// Gets something for a page, if the page may have it.
     pub async fn fetch(&self, asker: &Asker, fetch: Fetch) -> Result<Answer, String> {
         let limit = match fetch.kind {
-            Kind::Image | Kind::Style => MOST_PATIENCE,
+            Kind::Image | Kind::Style | Kind::Font => MOST_PATIENCE,
             Kind::Script | Kind::Data | Kind::Notice | Kind::Socket | Kind::Frame => Duration::MAX,
         };
         let note = self.note(&fetch);
@@ -1005,7 +1005,9 @@ impl<'a> Trip<'a> {
 
     /// Only a local page can show other local files, and even that cannot read them.
     fn read_file(&self) -> Result<Answer, String> {
-        if self.asker.page.scheme() != "file" || self.purpose != Purpose::Part {
+        // Fonts from other sites need permission, but a page only shows them.
+        let is_shown = self.purpose == Purpose::Part || self.kind == Kind::Font;
+        if self.asker.page.scheme() != "file" || !is_shown {
             return Err("local files are off limits to pages like this".into());
         }
         let explain = |error: std::io::Error| error.to_string();
@@ -1185,7 +1187,7 @@ impl<'a> Trip<'a> {
     /// How long a server may take to send something.
     fn patience(&self) -> Duration {
         let patience = match self.kind {
-            Kind::Image | Kind::Style | Kind::Notice => PATIENCE,
+            Kind::Image | Kind::Style | Kind::Font | Kind::Notice => PATIENCE,
             Kind::Script | Kind::Frame => SCRIPT_PATIENCE,
             Kind::Data | Kind::Socket => DATA_PATIENCE,
         };

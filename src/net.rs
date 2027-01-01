@@ -557,31 +557,24 @@ pub fn loses_body(status: StatusCode, method: &Method) -> bool {
     }
 }
 
-/// Turns what the layout wants for a page into the page's request. Gives nothing for fonts,
-/// because Ocelot has its own.
-pub fn for_layout(request: Request) -> Option<Fetch> {
-    const FONTS: [&str; 5] = [".woff2", ".woff", ".ttf", ".otf", ".eot"];
-    const FONT_DATA: [&str; 3] = ["font/", "application/font", "application/x-font"];
-    let path = request.url.path();
-    let is_font = if request.url.scheme() == "data" {
-        FONT_DATA.iter().any(|kind| path.starts_with(kind))
-    } else {
-        let start = path.len().saturating_sub(6);
-        let ending = path.get(start..).unwrap_or_default().to_ascii_lowercase();
-        FONTS.iter().any(|font| ending.ends_with(font))
-    };
-    if is_font {
-        return None;
-    }
+/// Turns what the layout wants for a page into the page's request.
+pub fn for_layout(request: Request) -> Fetch {
     let headers = request.headers.iter().filter_map(|(name, value)| {
         let value = value.to_str().ok()?;
         Some((name.to_string(), value.to_owned()))
     });
     let headers: Vec<_> = headers.collect();
-    let is_style = headers
-        .iter()
-        .any(|(name, value)| name == "accept" && value.starts_with("text/css"));
-    Some(Fetch {
+    let accepts = |kind: &str| {
+        let mut headers = headers.iter();
+        headers.any(|(name, value)| name == "accept" && value.starts_with(kind))
+    };
+    let (purpose, kind) = match () {
+        () if accepts("text/css") => (Purpose::Part, Kind::Style),
+        // Other sites have to allow this.
+        () if accepts("font/") => (Purpose::Data, Kind::Font),
+        () => (Purpose::Part, Kind::Image),
+    };
+    Fetch {
         id: 0,
         is_watched: false,
         in_parts: false,
@@ -592,11 +585,11 @@ pub fn for_layout(request: Request) -> Option<Fetch> {
             Content::Bytes(body) => body.to_vec(),
             _ => Vec::new(),
         },
-        purpose: Purpose::Part,
-        kind: if is_style { Kind::Style } else { Kind::Image },
+        purpose,
+        kind,
         credentials: Credentials::SameOrigin,
         reuse: Reuse::Allowed,
-    })
+    }
 }
 
 /// A content type without its details, such as the character set.

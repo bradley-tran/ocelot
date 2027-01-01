@@ -10,6 +10,7 @@ use std::rc::Rc;
 use blitz_dom::node::{
     ImageData, ListItemLayoutPosition, Marker, SpecialElementData, SvgImageData, TextBrush,
 };
+use blitz_dom::text::Icon;
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeId};
 use kurbo::{Affine, Point, Rect, Size, Vec2};
 use parley::layout::BreakReason;
@@ -28,13 +29,14 @@ use style::values::specified::box_::{AlignmentBaseline, DisplayOutside};
 use style::values::specified::color::{ColorSchemeFlags, SystemColor};
 use style::values::specified::text::{TextAlignKeyword, TextOverflowSide};
 
-use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width};
-use crate::colors::{is_readable, plain_on, readable};
+use crate::cell_font::{BASELINE, CELL_H, CELL_W, char_width, room_for};
+use crate::colors::{darkened_text, is_readable, plain_on, readable};
 use crate::corners::Corners;
 use crate::dom::{attr, is_described, is_frame, is_picture, shown_around, tag};
 use crate::drawing::{self, Drawings, Placed, Spot, scale_in};
 use crate::filters::{Filter, opacity_of};
 use crate::forms::{self, Choice, Control, Entered};
+use crate::glyphs;
 use crate::grid::{Grid, Half, Id, LineStart, Mask, Piece, Rgb, Shift, Style, blend};
 use crate::media::{self, Media, is_media};
 use crate::overlays::Lifts;
@@ -2096,7 +2098,7 @@ impl<'a> Painter<'a> {
         });
         let (moved, space) = needed.unwrap_or_default();
         let letters = stretch.letters(row, Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX));
-        let end = letters.last().map(|(col, c)| col + char_width(c) as i64);
+        let end = letters.last().map(|(col, c)| col + room_for(c) as i64);
         let (end, room) = (end.unwrap_or(start), self.end_of_row(row, clip));
         // The last letter is worth more than the space.
         let is_full = end + moved <= room && end + moved + space > room;
@@ -2340,6 +2342,7 @@ impl<'a> Painter<'a> {
             self.veil(stretch, clip, color);
         }
         let (mut shows, mut below) = (false, None);
+        let mut icons = Vec::new();
         let letters = rows.clone().flat_map(|row| {
             let letters = stretch.letters(row, clip);
             letters.map(move |(col, c)| (row, col, c))
@@ -2365,6 +2368,18 @@ impl<'a> Painter<'a> {
                     style.fg = plain_on(under);
                 }
             }
+            if let Some(icon) = self.doc.icon(c) {
+                if row == rows.start {
+                    let color = match has_ink {
+                        true => style.fg.map(|part| f32::from(part) / 255.0),
+                        false => [plain[0], plain[1], plain[2]],
+                    };
+                    let alpha = if has_ink { 1.0 } else { plain[3] };
+                    let size = (room_for(c) as i64 * stretch.size, stretch.size);
+                    icons.push((icon, [color[0], color[1], color[2], alpha], (col, size)));
+                }
+                continue;
+            }
             if color[3] == 0.0 && !has_ink {
                 if is_on_picture && char_width(c) == 1 {
                     c = ' ';
@@ -2376,6 +2391,14 @@ impl<'a> Painter<'a> {
             self.write(col, row, c, style, action);
         }
         self.piece.half = None;
+        for (icon, color, (col, (width, height))) in icons {
+            let (cols, rows) = (col..col + width, rows.start..rows.start + height);
+            if self.letter_icon(node, &icon, color, (&cols, &rows))
+                && let Some(action) = action
+            {
+                self.grid.set_action(cols, rows, action);
+            }
+        }
         if let Some(actor) = actor.filter(|_| shows) {
             self.shown.insert(actor.id);
         }
@@ -2599,6 +2622,60 @@ impl<'a> Painter<'a> {
         let corner = area.center() + Vec2::new(away.x * across, away.y * down);
         let size = Size::new(whole.width() * across, whole.height() * down);
         Some((Rect::from_origin_size(corner, size), area))
+    }
+
+    /// Draws an icon that is a letter in a font of the page, and tells whether there is anything to see.
+    fn letter_icon(
+        &mut self,
+        node: &Node,
+        icon: &Icon,
+        color: [f32; 4],
+        (cols, rows): (&Range<i64>, &Range<i64>),
+    ) -> bool {
+        /// How much larger than its place it is drawn to find out what it looks like.
+        const SHARPNESS: f64 = 3.0;
+        let area = Rect::new(
+            cols.start as f64 * CELL_W,
+            rows.start as f64 * CELL_H,
+            cols.end as f64 * CELL_W,
+            rows.end as f64 * CELL_H,
+        );
+        let is_free = |row| !cols.clone().any(|col| self.grid.has_text(col, row));
+        if !self.ground.has_prints || !rows.clone().all(is_free) {
+            return false;
+        }
+        let [_, _, width, height] = icon.area.map(f64::from);
+        let scale = (area.width() / width).min(area.height() / height);
+        let whole = Rect::from_center_size(area.center(), (width * scale, height * scale));
+        let size = whole.size() * SHARPNESS;
+        let draw = |color| {
+            let svg = glyphs::picture(icon, color)?;
+            Some((Picture::from_svg(&svg, size.width, size.height)?, svg))
+        };
+        let Some((picture, svg)) = draw(color) else {
+            return false;
+        };
+        let (_, under) = self.grid.behind(cols.start, rows.start);
+        let count = self.prints.len();
+        if !self.icon(node, &picture, Source::Vector(svg), (whole, area), true) {
+            return false;
+        }
+        // If the page gets dark, it has the same color as the text beside it.
+        let [r, g, b, alpha] = self.filter.color(color);
+        let (light, _) = darkened_text(blend([r, g, b, 1.0], WHITE), under);
+        let [r, g, b] = light.map(|part| f32::from(part) / 255.0);
+        if let Some(print) = self.prints.get_mut(count)
+            && let Some((picture, svg)) = draw([r, g, b, alpha])
+        {
+            let original = Original::new(Source::Vector(svg), &picture, 0.0);
+            let part = part_of(original.size(), whole, area);
+            let cuts = self.grid.cuts(print.corner);
+            let filter = Filter::default();
+            let (key, negative) = Negative::new(&original, part, print.size, &filter, cuts);
+            self.negatives.keep(key, negative);
+            print.light = Some(key);
+        }
+        true
     }
 
     /// Shows where a video or sound is, and lets the user play it.
@@ -3313,7 +3390,7 @@ impl Stretch<'_, '_> {
         clusters.flat_map(move |(mut end, text)| {
             text.chars().map(move |c| {
                 let col = end;
-                end += char_width(c) as i64 * size;
+                end += room_for(c) as i64 * size;
                 (col, c)
             })
         })

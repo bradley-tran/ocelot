@@ -561,7 +561,8 @@ impl BaseDocument {
         let device = make_device(&viewport, media_type.clone(), font_ctx.clone());
         let stylist = Stylist::new(device, QuirksMode::NoQuirks);
         let snapshots = SnapshotMap::new();
-        let nodes = Box::new(NodeTree::new());
+        let mut nodes = Box::new(NodeTree::new());
+        nodes.icons.is_on = config.has_icon_fonts;
         let guard = SharedRwLock::new();
         let nodes_to_id = HashMap::new();
 
@@ -1904,6 +1905,8 @@ impl BaseDocument {
             }
             #[cfg(feature = "svg")]
             Resource::Symbols(file) => self.symbols_arrived(res.request_url, file),
+            Resource::Faces(faces) => self.note_faces(faces),
+            Resource::IconFont(face, read) => self.icon_font_arrived(face, read),
             Resource::DocumentSrc(html) => {
                 let Some(node_id) = res.node_id else {
                     return;

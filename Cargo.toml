@@ -27,6 +27,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 getrandom = "0.4"
 # The parser that Blitz uses. It can also read pages like browsers that run scripts.
 html5ever = "0.40"
+# Reads the icons in the fonts of pages. Parley and usvg need it anyway.
+harfrust = "0.16"
 http-body = "1"
 httpdate = "1"
 icu_collator = { version = "2.4.1", default-features = false, features = ["compiled_data"] }
@@ -63,6 +65,8 @@ url = "2"
 wasmi = { version = "2", default-features = false, features = ["auto-dispatch", "simd", "std", "validate"] }
 # The part of wasmi that reads programs, in the same version.
 wasmparser = { version = "0.228", default-features = false }
+# Unpacks fonts. What they are packed with is above already.
+wuff = { version = "0.2.10", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"

@@ -48,6 +48,7 @@ use crate::film::{Made, Recipe, Reel};
 use crate::fixes::{self, Fixes};
 use crate::forms::{self, Choice, Control, Entered};
 use crate::formulas;
+use crate::glyphs;
 use crate::grid::InTheDark;
 use crate::html;
 use crate::icons;
@@ -2439,9 +2440,7 @@ impl Drop for InFlight {
 impl NetProvider for Resources {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url.clone();
-        let Some(fetch) = for_layout(request) else {
-            return handler.error(url.into(), "fonts are of no use here".into());
-        };
+        let fetch = for_layout(request);
         if fetch.kind == Kind::Image && !self.has_pictures {
             return handler.error(url.into(), "nobody would see this".into());
         }
@@ -2825,6 +2824,7 @@ pub struct Pane {
     viewport: Viewport,
     /// How many pixels of a picture there should be for one of the page.
     density: f32,
+    has_icon_fonts: bool,
     has_large_titles: bool,
 }
 
@@ -2834,6 +2834,7 @@ impl Pane {
         Self {
             viewport,
             density: density.unwrap_or(IMAGE_DENSITY),
+            has_icon_fonts: density.is_some(),
             has_large_titles,
         }
     }
@@ -2864,6 +2865,7 @@ fn parse(
     set_up_text(TextSetup {
         font: cell_font::FAMILY,
         symbol: icons::symbol,
+        read_icons: glyphs::read,
     });
     let config = DocumentConfig {
         viewport: Some(pane.viewport),
@@ -2881,6 +2883,7 @@ fn parse(
         subdocument_depth: usize::MAX,
         svg_zoom: Some(vector::zoom),
         image_density: Some(pane.density),
+        has_icon_fonts: pane.has_icon_fonts,
         style_threading: StyleThreading::Parallel,
         ..Default::default()
     };

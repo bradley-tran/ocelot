@@ -937,7 +937,7 @@ fn processes_cannot_ask_for_pages_of_other_sites() {
     for number in 3..=u8::MAX {
         assert!(postcard::from_bytes::<Purpose>(&[number]).is_err());
     }
-    for number in 6..=u8::MAX {
+    for number in 7..=u8::MAX {
         assert!(postcard::from_bytes::<Kind>(&[number]).is_err());
     }
 }

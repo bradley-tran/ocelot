@@ -481,6 +481,9 @@ pub(crate) fn vertical_align(style: &stylo::ComputedValues) -> parley::VerticalA
     parley::VerticalAlign::new(alignment, shift)
 }
 
+/// Ocelot: what is moved up or down by less than this stays where it is. It is half of a row.
+const SMALLEST_SHIFT: f32 = 8.0;
+
 /// Ocelot: like [`vertical_align`], for a box in a line. If the text in it has no size, there is nothing in the
 /// box that could be level with the text beside it. Its middle is then level with the middle of that.
 ///
@@ -500,6 +503,14 @@ pub(crate) fn vertical_align_of_box(
         (align.alignment, &mut align.shift)
     {
         *shift += middle;
+    }
+    // Pages move icons by a few pixels. In cells, that only makes the line higher.
+    if crate::text::only_font().is_some()
+        && let (parley::AlignmentBaseline::Baseline, parley::BaselineShift::Length(shift)) =
+            (align.alignment, &mut align.shift)
+        && shift.abs() < SMALLEST_SHIFT
+    {
+        *shift = 0.0;
     }
     align
 }

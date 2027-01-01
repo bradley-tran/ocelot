@@ -125,16 +125,14 @@ impl Outbox {
     }
 }
 
-/// Gets stylesheets and images for the layout.
+/// Gets stylesheets, images and fonts with icons for the layout.
 pub struct Resources(pub Arc<Outbox>);
 
 impl NetProvider for Resources {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let address = request.url.clone();
         let url = address.to_string();
-        let Some(fetch) = for_layout(request) else {
-            return handler.error(url, "fonts are of no use here".into());
-        };
+        let fetch = for_layout(request);
         let data = match address.scheme() {
             "data" => Some(decode_data(&address).map(|(_, body)| body)),
             // The page has made these itself.

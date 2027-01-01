@@ -639,6 +639,7 @@ pub enum Kind {
     Script,
     Style,
     Image,
+    Font,
     Data,
     Notice,
     /// A connection that stays open.

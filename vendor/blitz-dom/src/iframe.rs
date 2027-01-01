@@ -88,6 +88,7 @@ impl BaseDocument {
             #[cfg(feature = "svg")]
             svg_zoom: self.svg_zoom,
             image_density: self.image_density,
+            has_icon_fonts: self.nodes.icons.is_on,
             time_origin: self.frame_time,
             // A sub-document is a separate devtools target with its own provider
             #[cfg(feature = "devtools")]

@@ -673,7 +673,9 @@ search and copy it like any other text. If you like small titles better, write `
 Icons that Ocelot cannot draw are replaced by their name, where there is room for it, or by `◆`. A name can have up
 to three rows if the icon is that high. If a page hides a text behind a small picture, such as the stars of a rating,
 Ocelot shows the text, such as “4 of 5”. Icons from Google's icon fonts become a character that looks like them, such
-as `▾` or `★`, or nothing if there is none. Letters that other icon fonts use for their icons are left out.
+as `▾` or `★`. Kitty shows all other icons from the fonts of pages as they are, in the color of the text around them.
+They are one or two cells wide, and there is room for them before their font arrives. Other terminals, `--dump` and
+pages whose font is missing have nothing in their place.
 
 Kitty can show what icons and low logos look like, even if they are only one or two cells large. It does not matter
 whether they are pictures of their own, lie behind something empty, or are cut out of a color. Blocks are too coarse for
@@ -859,8 +861,9 @@ picture, you get the file that the server has sent. Animated ones stand still.
 
 Images, stylesheets and scripts are kept for as long as their servers allow, so that pages load faster
 the next time. Each site has its own copies, because otherwise a page could find out where else you
-have been from how fast a file arrives. Pages themselves are always loaded again. Web fonts
-are never loaded, since Ocelot does not show them. Cookies only go along with what a page loads from
+have been from how fast a file arrives. Pages themselves are always loaded again. Ocelot
+always writes with your own font, so it only loads the fonts of a page that have icons in them, once there is an icon to
+show. Other sites have to allow that, as in other browsers. Cookies only go along with what a page loads from
 its own site, and pages on the internet cannot reach your own network. When you click on a link to
 another site, that site is not told where you came from.
 

@@ -28,6 +28,7 @@ mod ellipsis;
 mod filters;
 mod frames;
 mod gradients;
+mod icon_fonts;
 mod inserted;
 mod levels;
 mod lines;

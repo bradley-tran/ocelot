@@ -23,6 +23,7 @@ mod fixes;
 mod forms;
 mod formulas;
 mod gallery;
+mod glyphs;
 mod gradient;
 mod grid;
 mod hiding;

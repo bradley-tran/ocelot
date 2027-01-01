@@ -3,6 +3,7 @@
 //! The layout engine measures text with this font, so a line that fits in the layout also fits in
 //! the terminal. The terminal draws the actual glyphs with the user's own font.
 
+use blitz_dom::text::{NARROW_ICONS, WIDE_ICONS};
 use unicode_width::UnicodeWidthChar;
 
 /// Size of one terminal cell in CSS pixels.
@@ -47,6 +48,15 @@ pub fn char_width(c: char) -> usize {
         0
     } else {
         c.width().unwrap_or(0)
+    }
+}
+
+/// Cells that the layout has for `c`. Unlike the terminal, it has characters for icons, see `glyphs.rs`.
+pub fn room_for(c: char) -> usize {
+    match c as u32 {
+        code if NARROW_ICONS.contains(&code) => 1,
+        code if WIDE_ICONS.contains(&code) => 2,
+        _ => char_width(c),
     }
 }
 
@@ -154,7 +164,7 @@ fn cmap() -> Vec<u8> {
     let mut previous_width = None;
     for c in '\0'..=char::MAX {
         let code = c as u32;
-        let width = char_width(c) as u32;
+        let width = room_for(c) as u32;
         match groups.last_mut() {
             Some([start, end, _])
                 if previous_width == Some(width) && *end + 1 == code && code - *start < BLOCK =>

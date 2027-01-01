@@ -136,6 +136,7 @@ impl Blocker {
             Kind::Script => &["script"],
             Kind::Style => &["stylesheet"],
             Kind::Image => &["image"],
+            Kind::Font => &["font"],
             Kind::Data => &["xhr"],
             // Lists mean both by this.
             Kind::Notice => &["ping", "xhr"],

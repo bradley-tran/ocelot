@@ -262,8 +262,11 @@ pub(crate) fn build_inline_layout_into(
             NodeData::Text(data) => {
                 let text = data.shown();
                 let parent = node.parent.and_then(|parent| nodes[parent].primary_styles());
-                let symbol = parent.and_then(|style| crate::text::symbol(&style, text));
-                builder.push_text(node_id.as_u64(), symbol.unwrap_or(text));
+                let parent = parent.as_ref().map(|style| &***style);
+                let symbol = parent.and_then(|style| crate::text::symbol(style, text));
+                let icons = nodes.icons.replace(node_id, parent, text, symbol);
+                let text = icons.as_deref().or(symbol).unwrap_or(text);
+                builder.push_text(node_id.as_u64(), text);
             }
             NodeData::Comment { .. } => {
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);

@@ -9,6 +9,7 @@ use slotmap::{Key as _, KeyData, SlotMap};
 use crate::Node;
 use crate::containers::Containers;
 use crate::slots::Slots;
+use crate::text::icons::Icons;
 
 slotmap::new_key_type! {
     /// The internal [`slotmap`] key for node storage. Only used at the
@@ -48,6 +49,8 @@ pub struct NodeTree {
     pub(crate) slots: Slots,
     /// Ocelot: how large the containers are that styles depend on.
     pub(crate) containers: Containers,
+    /// Ocelot: the fonts for icons. Texts are laid out with nodes only.
+    pub(crate) icons: Icons,
 }
 
 impl NodeTree {
@@ -58,6 +61,7 @@ impl NodeTree {
             viewport_scroll: crate::Point::ZERO,
             slots: Slots::default(),
             containers: Containers::default(),
+            icons: Icons::default(),
         }
     }
 

@@ -75,6 +75,8 @@ pub struct DocumentConfig {
     /// The least pixels that a picture should have for one of the page, if there are several versions of
     /// it. Defaults to the scale of the viewport.
     pub image_density: Option<f32>,
+    /// Ocelot: whether to load fonts for icons and to lay these out, if `set_up_text` has said how to read such fonts.
+    pub has_icon_fonts: bool,
     /// The time the document was created, on the embedder's clock. Animation times are
     /// measured from it. Defaults to [`Timestamp::ZERO`].
     pub time_origin: Timestamp,
@@ -102,6 +104,7 @@ impl Default for DocumentConfig {
             #[cfg(feature = "svg")]
             svg_zoom: None,
             image_density: None,
+            has_icon_fonts: false,
             time_origin: Timestamp::ZERO,
             #[cfg(feature = "devtools")]
             devtools_provider: None,

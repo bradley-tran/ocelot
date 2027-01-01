@@ -103,6 +103,9 @@ What is different from the original:
   `is_replaced_element` in `src/layout/replaced.rs`. The original leaves no room for it.
 - All text can be shown in one font while styles keep the fonts of the page. In fonts that draw a symbol for its
   name, another text can take the place of the name. `set_up_text` in `src/text/setup.rs` sets both up.
+- Then only the fonts are loaded that have icons in them, and not before there is an icon to show. The original loads all
+  fonts of a page. `src/text/icons.rs` notes the `@font-face` rules, chooses a font, and gives each icon a character of
+  its own in the layout, so that there is room for it. `BaseDocument::icon` has its outline.
 - What is in a component appears in the slots of its shadow tree. `set_shadow_trees` in `src/slots.rs` says what
   belongs where, and `fill_slots` and `empty_slots` swap the children only while boxes are made. Selectors and
   scripts see the page as it was written, but what is in a slot inherits from the slot.
@@ -173,7 +176,8 @@ What is different from the original:
 - `isolate` in `src/layout/paint_tree.rs` gives some boxes a list of their own for what is painted in them, as if they had
   a layer, but they keep their place among the others. Ocelot draws the areas that scroll by themselves with that.
 - With one font for everything, `vertical-align` does not move text, see `style` in
-  `src/text/parley/stylo_to_parley.rs`. A raised text would get a row of its own.
+  `src/text/parley/stylo_to_parley.rs`. A raised text would get a row of its own. Boxes in a line
+  stay where they are if they are moved by less than half of a row.
 - `build_on_threads` in `src/resolve.rs` builds the texts of long pages on several threads with large stacks.
 
 Ocelot uses this copy through `[patch.crates-io]` in its `Cargo.toml`. Another version of Blitz needs a new
@@ -195,6 +199,7 @@ copy with the same changes, unless it does this itself. These tests fail without
 `styles_only_count_as_part_of_the_page`, `pictures_are_only_as_detailed_as_cells_need`,
 `pictures_come_in_a_kind_and_shape_that_suits`, `versions_of_pictures_have_their_own_size`,
 `scripts_know_which_version_of_a_picture_is_shown`, `icon_fonts_do_not_show_the_names_of_icons`,
+those in `src/tests/icon_fonts.rs`,
 `missing_pictures_have_their_description`, `descriptions_come_and_go_in_every_kind_of_box`,
 `content_appears_where_its_slot_is`, `content_moves_between_slots`, `articles_can_be_made_of_components`,
 `boxes_with_a_layer_are_above_others`, `boxes_are_in_front_of_what_they_are_in`,

@@ -304,3 +304,95 @@ fn html_in_pictures_can_be_read() {
     assert_eq!(picture("", &format!("<switch>{asked}</switch>")), ["new"]);
     assert_eq!(picture("", &asked), ["new"]);
 }
+
+#[test]
+fn pictures_use_symbols_from_elsewhere() {
+    // The color of a row with a picture on a page that also has other pictures.
+    let color = |css: &str, elsewhere: &str, content: &str| {
+        let html = format!(
+            "<style>svg {{ display: block }} .hidden {{ position: absolute }} {css}</style>
+            <svg width=160 height=96 style='color: blue' viewBox='0 0 10 6'>{content}</svg>{elsewhere}"
+        );
+        render(&html, 20).background(9, 3)
+    };
+    let symbol = |content: &str| {
+        format!("<symbol id=a viewBox='0 0 4 4' preserveAspectRatio=none>{content}</symbol>")
+    };
+    let drawn = symbol("<path d='M0 0H4V4H0z' fill=currentColor />");
+    let styled = symbol("<path d='M0 0H4V4H0z' class=b />");
+    let none = [255; 3];
+    for how in ["style='display:none'", "width=0 height=0 class=hidden"] {
+        let sprite =
+            |content: &str| format!("<div style='color: red'><svg {how}>{content}</svg></div>");
+        // The color is the one where the symbol is shown.
+        for (css, content, expected) in [
+            ("", "<use href='#a' />", [0, 0, 255]),
+            ("", "<use xlink:href='#a' />", [0, 0, 255]),
+            ("", "<use href='page#a' />", [0, 0, 255]),
+            (
+                "",
+                "<use href='/dir/page#a' style='color: lime' />",
+                [0, 255, 0],
+            ),
+            ("", "<use href='#b' />", none),
+            // Another site's file
+            ("", "<use href='https://example.org/dir/page#a' />", none),
+        ] {
+            assert_eq!(
+                color(css, &sprite(&drawn), content),
+                expected,
+                "{how} {content}"
+            );
+        }
+        let gradient = "<linearGradient id=g><stop stop-color=red /></linearGradient>";
+        let shade = symbol("<path d='M0 0H4V4H0z' fill='url(#g)' />");
+        let content = "<use href='#a' />";
+        assert_eq!(
+            color("", &sprite(&(gradient.to_owned() + &shade)), content),
+            [255, 0, 0]
+        );
+        let other = symbol("<use href='#c' />")
+            + "<g id=c><use href='#d' /></g><path id=d d='M0 0H4V4H0z' fill=red />";
+        assert_eq!(color("", &sprite(&other), content), [255, 0, 0]);
+        // Some go around in circles.
+        let endless = symbol("<use href='#c' />") + "<g id=c><use href='#a' /></g>";
+        assert_eq!(color("", &sprite(&endless), content), none);
+    }
+    let sprite = format!("<svg width=0 height=0 class=hidden style='color: red'>{styled}</svg>");
+    let css = ".b { fill: currentColor }";
+    assert_eq!(color(css, &sprite, "<use href='#a' />"), [0, 0, 255]);
+    let css = ".b { fill: rgb(0, 255, 0) }";
+    assert_eq!(color(css, &sprite, "<use href='#a' />"), [0, 255, 0]);
+}
+
+#[test]
+fn pictures_use_symbols_in_files() {
+    const SYMBOLS: &str = "200 OK\r\nContent-Type: image/svg+xml\r\n\r\n<?xml version='1.0'?>
+        <svg xmlns='http://www.w3.org/2000/svg' xmlns:x='urn:other' xmlns:xlink='http://www.w3.org/1999/xlink'>
+        <defs><linearGradient id='shade'><stop stop-color='red'/></linearGradient></defs>
+        <symbol id='a' viewBox='0 0 4 4' x:name='first'><path d='M0 0H4V4H0z' fill='currentColor'/></symbol>
+        <symbol id='b' viewBox='0 0 4 4'><path d='M0 0H4V4H0z' fill='url(#shade)'/></symbol>
+        <symbol id='c' viewBox='0 0 4 4'><use xlink:href='#b'/></symbol></svg>";
+    const PAGE: &str = "200 OK\r\nContent-Type: text/html\r\n\r\n<!doctype html><style>
+        body { margin: 0 } svg { display: block; width: 64px; height: 64px; color: blue }</style>
+        <svg><use href='/icons.svg#a' /></svg><svg><use xlink:href='icons.svg#b' /></svg>
+        <svg><use href='icons.svg#c' /></svg><svg><use href='icons.svg#d' /></svg>
+        <svg><use href='none.svg#a' /></svg>";
+    let (server, requests) = serve_and_tell(&[("/", PAGE), ("/icons.svg", SYMBOLS)]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let loaded = page::Loader::forgetful().load(Request::get(server), manner(40));
+    let page = runtime.block_on(async {
+        let mut page = loaded.await.unwrap();
+        crate::finish(&mut page).await.unwrap();
+        page
+    });
+    let grid = &page.painting.grid;
+    let colors = [1, 5, 9, 13, 17].map(|row| grid.background(3, row));
+    let none = [255; 3];
+    assert_eq!(colors, [[0, 0, 255], [255, 0, 0], [255, 0, 0], none, none]);
+    // Each file is only asked for once.
+    let asked = requests
+        .try_iter()
+        .filter(|request| request.contains(".svg"));
+    assert_eq!(asked.count(), 2);
+}

@@ -9,7 +9,7 @@ use markup5ever::local_name;
 use style::color::{AbsoluteColor, ColorSpace};
 use style::properties::ComputedValues;
 use style::values::computed::effects::Filter;
-use style::values::computed::{CSSPixelLength, SVGPaint, SVGPaintKind};
+use style::values::computed::{CSSPixelLength, Color, SVGPaint, SVGPaintKind};
 use style::values::generics::svg::SVGPaintFallback;
 use style::values::specified::box_::DisplayInside;
 use style_traits::{CssWriter, ToCss};
@@ -18,7 +18,15 @@ use stylo_taffy::CopyStyleGetters;
 use super::Node;
 
 /// Writes the declarations that usvg would not find otherwise.
-pub(super) fn write_declarations(node: &Node, is_root: bool, has_sheet: bool, out: &mut String) {
+///
+/// Those of an element that another `<svg>` borrows depend on the color there.
+pub(super) fn write_declarations(
+    node: &Node,
+    is_root: bool,
+    has_sheet: bool,
+    is_borrowed: bool,
+    out: &mut String,
+) {
     let Some(element) = node.element_data() else {
         return;
     };
@@ -38,6 +46,13 @@ pub(super) fn write_declarations(node: &Node, is_root: bool, has_sheet: bool, ou
     };
     // What an element says itself can be overruled, so it has to be repeated.
     let is_own = |name: &str| has_sheet || own_style.contains(name) || attribute(name).is_some();
+
+    // What is borrowed still says `currentColor`, and so do the files with symbols.
+    let color = style.clone_color();
+    let is_other = || parent.is_none_or(|parent| parent.clone_color() != color);
+    if !is_borrowed && tag == "use" || is_borrowed && is_other() {
+        put("color", &color_css(color), out);
+    }
 
     if tag != "stop" {
         let (new, old) = (
@@ -62,7 +77,7 @@ pub(super) fn write_declarations(node: &Node, is_root: bool, has_sheet: bool, ou
                 if (old != Some(paint) || is_own(name))
                     && !(is_address && matches!(paint.kind, SVGPaintKind::PaintServer(_)))
                 {
-                    put(name, &paint_css(paint, &style), out);
+                    put(name, &paint_css(paint, &style, is_borrowed), out);
                 }
             }
             inherited! {
@@ -88,8 +103,7 @@ pub(super) fn write_declarations(node: &Node, is_root: bool, has_sheet: bool, ou
         write_font(&style, parent, &is_own, out);
     } else {
         let svg = style.get_svg();
-        let color = svg.stop_color.resolve_to_absolute(&style.clone_color());
-        put("stop-color", &color_css(color), out);
+        put("stop-color", &lasting_css(&svg.stop_color, &style, is_borrowed), out);
         put("stop-opacity", &css(&svg.stop_opacity), out);
     }
 
@@ -194,10 +208,16 @@ fn color_css(color: AbsoluteColor) -> String {
     format!("rgba({r},{g},{b},{alpha})")
 }
 
-fn paint_css(paint: &SVGPaint, style: &ComputedValues) -> String {
-    let color = |color: &style::values::computed::Color| {
-        color_css(color.resolve_to_absolute(&style.clone_color()))
-    };
+/// A color, which stays `currentColor` in what is borrowed
+fn lasting_css(color: &Color, style: &ComputedValues, is_borrowed: bool) -> String {
+    if is_borrowed && color.is_currentcolor() {
+        return "currentColor".into();
+    }
+    color_css(color.resolve_to_absolute(&style.clone_color()))
+}
+
+fn paint_css(paint: &SVGPaint, style: &ComputedValues, is_borrowed: bool) -> String {
+    let color = |color: &Color| lasting_css(color, style, is_borrowed);
     match &paint.kind {
         SVGPaintKind::None => "none".into(),
         SVGPaintKind::Color(value) => color(value),

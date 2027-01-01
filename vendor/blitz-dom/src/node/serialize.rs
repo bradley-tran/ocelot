@@ -32,6 +32,8 @@ struct SerializeOpts {
     has_sheet: bool,
     /// The width and height of the root, instead of what it says itself
     root_size: Option<(f32, f32)>,
+    /// Whether it becomes part of another `<svg>`, which says what `currentColor` is
+    is_borrowed: bool,
 }
 
 impl SerializeOpts {
@@ -45,6 +47,7 @@ impl SerializeOpts {
             page_styles: false,
             has_sheet: false,
             root_size: None,
+            is_borrowed: false,
         }
     }
 }
@@ -185,13 +188,27 @@ impl Node {
             page_styles: true,
             has_sheet: self.has_style_element(),
             root_size,
+            is_borrowed: false,
         };
         self.write_outer_html_in_style(&mut output, opts, 0);
         output
     }
 
+    /// Writes this element for another `<svg>` that refers to it. What it inherits comes from there.
     #[cfg(feature = "svg")]
-    fn has_style_element(&self) -> bool {
+    pub(super) fn write_borrowed_source(&self, has_sheet: bool, writer: &mut String) {
+        let opts = SerializeOpts {
+            xml_namespaces: true,
+            page_styles: true,
+            has_sheet,
+            is_borrowed: true,
+            ..SerializeOpts::html(OutputStyle::Normal)
+        };
+        self.write_outer_html_in_style(writer, opts, 1);
+    }
+
+    #[cfg(feature = "svg")]
+    pub(super) fn has_style_element(&self) -> bool {
         let mut children = self.children.iter().map(|child| &self.tree()[*child]);
         children.any(|child| {
             child.data.is_element_with_tag_name(&local_name!("style")) || child.has_style_element()
@@ -291,6 +308,7 @@ impl Node {
                         self,
                         is_root,
                         opts.has_sheet,
+                        opts.is_borrowed,
                         &mut declarations,
                     );
                 }
@@ -320,6 +338,15 @@ impl Node {
                         write_attr_name(&attr.name, writer);
                     }
                     writer.push_str("=\"");
+                    // The symbols of other files become part of this source.
+                    let is_reference = opts.xml_namespaces
+                        && data.name.expanded() == nsname!(svg:"use")
+                        && attr.name.local == local_name!("href");
+                    if is_reference && let Some(start) = attr.value.find('#') {
+                        encode_quoted_attribute_to_string(&attr.value[start..], writer);
+                        writer.push('"');
+                        continue;
+                    }
                     #[allow(clippy::unnecessary_unwrap)] // Convert to if-let chain once stabilised
                     if current_color.is_some() && attr.value.contains("currentColor") {
                         let value = attr

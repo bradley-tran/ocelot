@@ -11,6 +11,8 @@ mod stylo_data;
 #[cfg(feature = "svg")]
 mod svg;
 #[cfg(feature = "svg")]
+pub(crate) mod svg_borrowed;
+#[cfg(feature = "svg")]
 mod svg_foreign;
 #[cfg(feature = "svg")]
 mod svg_style;

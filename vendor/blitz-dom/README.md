@@ -60,6 +60,9 @@ What is different from the original:
 - HTML in a `<foreignObject>` is written as text into the picture, because usvg leaves it out. Many diagrams
   have their labels there. `write_foreign_texts` in `src/node/svg_foreign.rs` does this, unless the picture
   has another text for programs that do not know HTML.
+- Inline `<svg>`s can show symbols from elsewhere: of another `<svg>` on the page, or of a file from the same
+  site. Many sites have all their icons there, and the original left these empty. `src/node/svg_borrowed.rs`
+  adds what is missing to the source for usvg, and draws the picture again when a symbol arrives later.
 - An inline `<svg>` without a size of its own can be read again for the place that it gets, with `svg_in` in
   `src/document.rs`. Before, it was stretched.
 - `SvgImageData::zoom` in `src/node/svg.rs` makes an `<img>` larger than its file says. Ocelot decides how

@@ -432,6 +432,10 @@ pub struct BaseDocument {
     /// elements without re-fetching from the network.
     pub(crate) image_cache: HashMap<String, ImageData>,
 
+    /// Ocelot: the symbols that the `<svg>`s of the page use from elsewhere
+    #[cfg(feature = "svg")]
+    pub(crate) borrowed: crate::node::svg_borrowed::Borrowed,
+
     /// Ocelot: the numbers and quotation marks that styles ask for
     pub(crate) counted: crate::layout::counters::Counted,
 
@@ -640,6 +644,8 @@ impl BaseDocument {
             has_changes: false,
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
+            #[cfg(feature = "svg")]
+            borrowed: Default::default(),
             counted: Default::default(),
             #[cfg(feature = "svg")]
             svg_zoom: config.svg_zoom,
@@ -927,7 +933,8 @@ impl BaseDocument {
         width: f32,
         height: f32,
     ) -> Option<crate::node::SvgImageData> {
-        let source = self.get_node(node_id)?.sized_svg_source(Some((width, height)));
+        self.get_node(node_id)?;
+        let source = self.svg_source(node_id, Some((width, height))).text;
         let images = Some((&self.url, &self.image_cache));
         crate::util::parse_svg(source.as_bytes(), &self.font_ctx, images).ok()
     }
@@ -1895,6 +1902,8 @@ impl BaseDocument {
                 let image = ImageData::Svg(crate::node::SvgImageData { zoom, ..svg });
                 self.apply_loaded_image(&res.request_url, res.request_id, image);
             }
+            #[cfg(feature = "svg")]
+            Resource::Symbols(file) => self.symbols_arrived(res.request_url, file),
             Resource::DocumentSrc(html) => {
                 let Some(node_id) = res.node_id else {
                     return;

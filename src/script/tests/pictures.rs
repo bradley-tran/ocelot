@@ -214,3 +214,37 @@ fn scripts_can_change_the_picture_of_a_border() {
         assert_eq!(color(&page), expected, "{button}");
     }
 }
+
+#[test]
+fn symbols_can_arrive_late() {
+    let mut page = Running::with_files(
+        "<style>* { margin: 0 } svg { display: block; width: 64px; height: 32px }</style>
+        <svg viewBox='0 0 4 2'><use href='#late'></use></svg>
+        <svg viewBox='0 0 4 2'><use id=i href='#none'></use></svg>
+        <p><button onclick='add()'>Add</button>
+        <button onclick=\"i.setAttribute('href', 'icons.svg#red')\">Change</button></p>
+        <script>
+            function add() {
+                const sprite = document.createElement('div');
+                sprite.style.display = 'none';
+                sprite.innerHTML = '<svg><symbol id=late viewBox=\"0 0 4 2\"><path d=\"M0 0H4V2H0z\" fill=blue /></symbol></svg>';
+                document.body.append(sprite);
+            }
+        </script>",
+        &[(
+            "https://a.test/dir/icons.svg",
+            "image/svg+xml",
+            "<svg xmlns='http://www.w3.org/2000/svg'><symbol id='red' viewBox='0 0 4 2'><path d='M0 0H4V2H0z' fill='red'/></symbol></svg>",
+        )],
+    );
+    let colors = |page: &Running| {
+        let grid = &page.view().painting.grid;
+        [0, 2].map(|row| grid.background(3, row))
+    };
+    let none = [255; 3];
+    assert_eq!(colors(&page), [none, none]);
+    page.click("Add");
+    assert_eq!(colors(&page), [[0, 0, 255], none]);
+    page.click("Change");
+    assert_eq!(colors(&page), [[0, 0, 255], [255, 0, 0]]);
+}

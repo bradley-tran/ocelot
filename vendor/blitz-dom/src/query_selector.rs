@@ -47,6 +47,8 @@ impl BaseDocument {
         let node_ids = self.nodes_to_id.entry(id.to_string()).or_default();
         if !node_ids.contains(&node_id) {
             node_ids.push(node_id);
+            #[cfg(feature = "svg")]
+            self.redraw_svgs_with_reference(id);
         }
     }
 

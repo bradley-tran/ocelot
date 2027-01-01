@@ -51,6 +51,9 @@ pub enum Resource {
     Image(ImageType, u32, u32, Arc<Vec<u8>>, Option<MovingFile>),
     #[cfg(feature = "svg")]
     Svg(ImageType, crate::node::SvgImageData),
+    /// A file with symbols for `<use>`
+    #[cfg(feature = "svg")]
+    Symbols(Arc<crate::node::svg_borrowed::SymbolFile>),
     Css(DocumentStyleSheet),
     /// Stylesheet loaded for an `@import` rule, to be attached to the rule on the document thread
     ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>),
@@ -116,7 +119,7 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
         self.request_id
     }
 
-    fn respond(&self, resolved_url: String, result: Result<Resource, String>) {
+    pub(crate) fn respond(&self, resolved_url: String, result: Result<Resource, String>) {
         let response = ResourceLoadResponse {
             request_id: self.request_id,
             node_id: self.node_id,

@@ -56,6 +56,7 @@ use areas::{Chosen, Places};
 use leads::{Hints, Pointer};
 use lists::{List, Listing};
 use mouse::{Place, Press};
+use notes::Reading;
 use playing::{Loudness, Pick, Show, show_news, terminal_out};
 use selecting::{DRAG_PAUSE, Selection};
 use suggestions::Suggestions;
@@ -304,6 +305,8 @@ enum Mode {
     Files(FrameId, Picker),
     /// Looking at a list instead of the page.
     List(Listing),
+    /// Reading a note that somebody has put on a page of a PDF.
+    Note(Reading),
     /// Answering something that the page wants to know.
     Question {
         /// Where the page is that wants to know.
@@ -928,6 +931,7 @@ impl Viewer {
             Mode::Choose(menu) => self.menu_key(key, menu),
             Mode::Files(frame, picker) => self.file_key(key, frame, picker),
             Mode::List(listing) => self.key_in_list(key, listing),
+            Mode::Note(reading) => return self.note_key(key, reading),
             Mode::Question { frame, text, reply } => self.question_key(key, frame, text, reply),
             Mode::Login {
                 name,
@@ -1033,6 +1037,7 @@ impl Viewer {
             Command::History => self.show_list(List::History),
             Command::Files => self.show_list(List::Files),
             Command::Contents => self.show_contents(),
+            Command::Notes => self.show_notes(),
             Command::Forget => self.ask_to_forget(),
             Command::Find => {
                 if let Some(start) = self.start_of_find() {
@@ -1832,6 +1837,7 @@ impl Viewer {
             Action::Use(node) => self.use_control(Element { frame, node }),
             Action::Click { node, .. } => page.borrow_mut().tell(frame, ToPage::Click(node)),
             Action::Play(source) => self.play_source(frame, &source),
+            Action::Read(page, number) => self.read_note(page, number),
         }
     }
 
@@ -3129,6 +3135,7 @@ impl Viewer {
             self.write_cuts(&mut out);
         }
         self.write_suggestions(&mut out);
+        self.write_note(&mut out);
         if let (Mode::Hints(hints), Some(entry)) = (&self.mode, entry) {
             for (index, label) in hints.shown() {
                 let is_picked = hints.picked == Some(index);
@@ -3246,6 +3253,9 @@ impl Viewer {
             Mode::Choose(menu) => self
                 .menu_area(menu)
                 .map_or(Vec::new(), |list| areas(list.rows, list.cols)),
+            Mode::Note(_) => self
+                .note_sheet()
+                .map_or(Vec::new(), |sheet| areas(sheet.rows, 0..self.cols)),
             _ => self
                 .suggestion_rows()
                 .map_or(Vec::new(), |(rows, _)| areas(rows, 0..self.cols)),
@@ -3418,6 +3428,7 @@ impl Viewer {
                         " Contents: ",
                         "Type to search, Enter to go there, Esc: close ",
                     ),
+                    List::Notes => (" Notes: ", "Type to search, Enter to read, Esc: close "),
                 };
                 (label.into(), filter, help)
             }
@@ -3510,8 +3521,10 @@ impl Viewer {
             .filter(|_| matches!(self.mode, Mode::Normal));
         let has_room =
             pointed.is_none() && self.message.is_none() && selection.is_none() && area.is_none();
-        let has_keys =
-            self.cols >= enough && has_room && !is_asking && !matches!(self.mode, Mode::Hints(_));
+        let has_keys = self.cols >= enough
+            && has_room
+            && !is_asking
+            && !matches!(self.mode, Mode::Hints(_) | Mode::Note(_));
         let keys = match has_keys {
             true => self.keys.list(keys),
             false => String::new(),
@@ -3528,6 +3541,8 @@ impl Viewer {
             shorten(&pointed, space.saturating_sub(1))
         } else if let Some(message) = &self.message {
             message.clone()
+        } else if let Some(note) = self.note_text() {
+            note
         } else if let Some(selection) = selection {
             selection
         } else if let Some(loading) = &self.tab.loading {
@@ -3649,6 +3664,7 @@ mod areas;
 mod leads;
 mod lists;
 mod mouse;
+mod notes;
 mod pictures;
 mod playing;
 mod saving;

@@ -56,6 +56,7 @@ pub enum Command {
     History,
     Files,
     Contents,
+    Notes,
     Forget,
     Quit,
     QuitAndForget,
@@ -115,6 +116,7 @@ const COMMANDS: &[(Command, &str, &[&str])] = &[
     (C::History, "history", &["h"]),
     (C::Files, "files", &["l"]),
     (C::Contents, "contents", &["p"]),
+    (C::Notes, "notes", &["P"]),
     (C::Forget, "forget", &["D"]),
     (C::Quit, "quit", &["q"]),
     (C::QuitAndForget, "quit and forget", &["Q"]),
@@ -262,6 +264,11 @@ const HELP: &[(&[Command], &str, &str)] = &[
         &[C::Contents],
         "",
         "Show the table of contents of a PDF: type to search, Enter to go there",
+    ),
+    (
+        &[C::Notes],
+        "",
+        "Show the notes that people have put on a PDF: type to search, Enter to read one",
     ),
     (
         &[C::Forget],

@@ -105,6 +105,12 @@ impl Viewer {
         if row >= self.rows || matches!(self.mode, Mode::List(_) | Mode::Files(..)) {
             return None;
         }
+        if self
+            .note_sheet()
+            .is_some_and(|sheet| sheet.rows.contains(&row))
+        {
+            return None;
+        }
         let row = self.tab.history.get(self.tab.current)?.scroll + row;
         let id = self.page()?.borrow().painting.grid.action_at(row, col)?;
         Some(Spot { id, col, row })
@@ -117,6 +123,17 @@ impl Viewer {
                     self.key(direction.into());
                 }
                 return;
+            }
+            Mode::Note(_) => {
+                let down = if direction == KeyCode::Up { -1 } else { 1 };
+                let is_on_it = self
+                    .note_sheet()
+                    .is_some_and(|sheet| sheet.rows.contains(&place.row));
+                if is_on_it {
+                    self.scroll_note(down * WHEEL as isize);
+                    return;
+                }
+                self.mode = Mode::Normal;
             }
             // What the user has been asked stays where they can read it.
             Mode::Question { .. } | Mode::Confirm(_) => {}
@@ -137,6 +154,13 @@ impl Viewer {
             return self.click_status(place.col);
         }
         if matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_)) {
+            return Flow::Continue;
+        }
+        // The text of a note stays there until the user clicks somewhere else.
+        if self
+            .note_sheet()
+            .is_some_and(|sheet| sheet.rows.contains(&place.row))
+        {
             return Flow::Continue;
         }
         self.message = None;

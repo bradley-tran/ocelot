@@ -7,7 +7,7 @@ use hayro::kurbo::Rect;
 use super::links::{Goal, Link};
 use crate::grid::LineStart;
 use crate::page::escape;
-use crate::paper::{Kind, Leaf, Line, PAGE, Passage, WIDTH};
+use crate::paper::{Kind, Leaf, Line, Note, PAGE, Passage, WIDTH};
 
 /// Lines are not longer than this, in pixels of a page. Nobody likes to read longer ones.
 const STYLE: &str = "body { margin: 0 auto; max-width: 640px } td { padding: 0 16px 0 0; \
@@ -18,6 +18,7 @@ const STYLE: &str = "body { margin: 0 auto; max-width: 640px } td { padding: 0 1
 pub struct Sheet<'a> {
     pub leaf: &'a Leaf,
     pub links: &'a [Link],
+    pub notes: Vec<&'a Note>,
     /// How wide the page is, in the units of its links.
     pub width: f64,
 }
@@ -52,9 +53,23 @@ pub fn write<'a>(sheets: impl Iterator<Item = Sheet<'a>>, title: &str) -> String
             let _ = write!(out, "</{tag}>");
             passages = &passages[1..];
         }
+        sheet.notes.iter().for_each(|it| note(&mut out, it));
         out.push_str("</section>");
     }
     out
+}
+
+/// Writes a note below the text of its page, because nobody can say which words it is about.
+fn note(out: &mut String, note: &Note) {
+    for said in &note.said {
+        let edge = 16 * (usize::from(said.depth) + 1);
+        let head = escape(&said.head());
+        let _ = write!(out, "<p style='margin-left: {edge}px'><b>{head}:</b>");
+        for line in said.text.split('\n') {
+            let _ = write!(out, "<br>{}", escape(line));
+        }
+        out.push_str("</p>");
+    }
 }
 
 /// Where a passage starts and ends across the page.

@@ -5,6 +5,7 @@
 //! for other sharp pictures. The letters follow on their own, because several of them can be in one cell.
 
 mod links;
+mod notes;
 mod outline;
 mod plain;
 mod text;
@@ -38,6 +39,7 @@ use crate::prints::{Print, TILE, Tile};
 use crate::sheets;
 use crate::wire::{self, Extent, Focus, FromPage, Start, ToPage, View};
 use links::{Goal, Guide, Link, Spot};
+use notes::OnPage;
 use text::Reader;
 
 /// What is between two pages.
@@ -221,6 +223,8 @@ struct Running<'a> {
     guide: Guide<'a>,
     /// Nothing for the pages that it has not looked at.
     links: Vec<Option<Vec<Link>>>,
+    /// The notes on these pages.
+    notes: Vec<OnPage>,
     leaves: Vec<Option<Leaf>>,
     /// Those that Ocelot does not have yet.
     unsent: Vec<u32>,
@@ -281,6 +285,7 @@ impl<'a> Running<'a> {
             drawn: 0,
             guide: Guide::new(pdf),
             links: vec![None; count],
+            notes: vec![OnPage::default(); count],
             leaves: vec![None; count],
             unsent: Vec::new(),
             batch: 4,
@@ -549,23 +554,35 @@ impl<'a> Running<'a> {
     /// Sends the places of all pages. If it takes long to find the links, this does not wait for all of them.
     fn show_pages(&mut self) {
         let begun = Instant::now();
-        let work = self.watch.work();
-        for (page, links) in self.pdf.pages().iter().zip(&mut self.links) {
-            if links.is_none() {
-                let found = guarded(|| self.guide.links(page));
-                *links = Some(found.unwrap_or_default());
-            }
+        for page in 0..self.links.len() {
+            self.look_around(page);
             if begun.elapsed() > ROUND {
                 break;
             }
         }
-        drop(work);
         let was_drawn =
             std::mem::replace(&mut self.has_links, self.links.iter().all(Option::is_some));
         // The first one comes soon, and after that only the whole.
         if self.has_links || !was_drawn {
             let painting = self.pages();
             self.send_view(painting, Extent::Whole);
+        }
+    }
+
+    /// Finds the links and notes of a page, if nobody has done that yet.
+    fn look_around(&mut self, index: usize) {
+        if self.links[index].is_some() {
+            return;
+        }
+        let _work = self.watch.work();
+        let page = &self.pdf.pages()[index];
+        let links = guarded(|| self.guide.links(page));
+        self.links[index] = Some(links.unwrap_or_default());
+        self.notes[index] = guarded(|| notes::read(page, index)).unwrap_or_default();
+        let notes = self.notes[index].notes.iter();
+        let notes: Vec<_> = notes.map(|(_, note)| note.clone()).collect();
+        if !notes.is_empty() {
+            self.desk.send(&FromPage::Notes(index as u32, notes));
         }
     }
 
@@ -594,6 +611,12 @@ impl<'a> Running<'a> {
                 is_screen: false,
             });
             anchors.insert(format!("{PAGE}{}", index + 1), place.row);
+            for (number, at) in self.notes[index].places().enumerate() {
+                let (cols, rows) = self.cells(place, &at);
+                // Links in a text that somebody has marked still work.
+                grid.set_action(cols, rows, actions.len() as u32);
+                actions.push(Action::Read(index as u32, number as u32));
+            }
             let mut last: Option<&Goal> = None;
             for link in self.links[index].iter().flatten() {
                 let address = plain::address(&link.goal);
@@ -672,8 +695,10 @@ impl<'a> Running<'a> {
     /// Sends the text that is known so far as a drawing of its own.
     fn show_text(&mut self) {
         let count = self.leaves.iter().take_while(|leaf| leaf.is_some()).count();
+        (0..count).for_each(|page| self.look_around(page));
         let known = self.leaves[..count].iter().flatten();
-        let has_text = known.clone().any(|leaf| !leaf.passages.is_empty());
+        let has_text = known.clone().any(|leaf| !leaf.passages.is_empty())
+            || self.notes[..count].iter().any(|its| !its.notes.is_empty());
         self.written = count;
         if !has_text {
             if count < self.leaves.len() {
@@ -693,18 +718,12 @@ impl<'a> Running<'a> {
             }
             return;
         }
-        let pages = self.pdf.pages().iter().take(count);
-        for (page, links) in pages.zip(&mut self.links) {
-            if links.is_none() {
-                let _work = self.watch.work();
-                let found = guarded(|| self.guide.links(page));
-                *links = Some(found.unwrap_or_default());
-            }
-        }
-        let sheets = known.zip(&self.links).zip(self.pdf.pages().iter());
-        let sheets = sheets.map(|((leaf, links), page)| plain::Sheet {
+        let around = self.links.iter().zip(&self.notes);
+        let sheets = known.zip(around).zip(self.pdf.pages().iter());
+        let sheets = sheets.map(|((leaf, (links, notes)), page)| plain::Sheet {
             leaf,
             links: links.as_deref().unwrap_or_default(),
+            notes: notes.notes.iter().map(|(_, note)| note).collect(),
             width: page.render_dimensions().0.into(),
         });
         let html = plain::write(sheets, &self.title);
@@ -795,6 +814,7 @@ impl<'a> Running<'a> {
         let Some((page, is_dark)) = self.page_of(&tile) else {
             return Vec::new();
         };
+        self.look_around(page);
         let place = self.places[page];
         let (cols, rows) = tile.cells((place.cols as u32, place.rows as u32));
         let on_side = |cells: &Range<u32>, cell: u16| {
@@ -847,6 +867,8 @@ impl<'a> Running<'a> {
         let settings = InterpreterSettings::default();
         let how = RenderSettings::default();
         render_into(page, &self.cache, &settings, &how, &mut context, transform);
+        let scaled = Affine::translate((-corner.0, -corner.1)) * Affine::scale(scale);
+        self.notes[index].draw(&mut context, scaled);
         context.flush();
         let mut pixmap = Pixmap::new(width, height);
         let clear = RasterizerSettings {

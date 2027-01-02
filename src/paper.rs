@@ -1,6 +1,7 @@
 //! A PDF as the viewer knows it: its file, and the letters on its pages with their places. The pages themselves are
 //! sharp pictures, which its process draws. See `pdf.rs` for that side.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -101,9 +102,65 @@ impl Chapter {
 
     /// The end of an address that leads there.
     pub fn address(&self) -> String {
-        match self.down {
-            0.0 => format!("{PAGE}{}", self.page + 1),
-            down => format!("{PAGE}{}&{PART}{down:.3}", self.page + 1),
+        address_of(self.page, self.down)
+    }
+}
+
+/// The end of an address that leads to a place on a page.
+fn address_of(page: u32, down: f32) -> String {
+    match down {
+        0.0 => format!("{PAGE}{}", page + 1),
+        down => format!("{PAGE}{}&{PART}{down:.3}", page + 1),
+    }
+}
+
+/// What people have written at one place of a page: a note, and the answers to it.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Note {
+    /// The number of its page, beginning with zero.
+    pub page: u32,
+    /// How far down it is on that page, from 0 to 1.
+    pub down: f32,
+    /// Everything that somebody has said there, which is at least one thing.
+    pub said: Vec<Said>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Said {
+    /// How many others this is an answer to.
+    pub depth: u8,
+    /// Who and when, if the file says so.
+    pub author: String,
+    pub time: String,
+    pub text: String,
+}
+
+impl Note {
+    pub fn is_valid(&self) -> bool {
+        let is_plain = |text: &str| !text.chars().any(char::is_control);
+        let is_right = |said: &Said| {
+            is_plain(&said.author) && is_plain(&said.time) && said.text.split('\n').all(is_plain)
+        };
+        (0.0..=1.0).contains(&self.down) && !self.said.is_empty() && self.said.iter().all(is_right)
+    }
+
+    /// The end of an address that leads there.
+    pub fn address(&self) -> String {
+        address_of(self.page, self.down)
+    }
+}
+
+impl Said {
+    /// Who has said it and when, such as `Anna, 15 Mar 2024, 10:30`.
+    pub fn head(&self) -> String {
+        let name = match (self.author.is_empty(), self.depth) {
+            (false, _) => &self.author,
+            (true, 0) => "Note",
+            (true, _) => "Answer",
+        };
+        match self.time.is_empty() {
+            true => name.to_owned(),
+            false => format!("{name}, {}", self.time),
         }
     }
 }
@@ -236,6 +293,8 @@ pub struct Paper {
     height: usize,
     /// The table of contents. Nothing as long as its process looks for one.
     pub chapters: Option<Rc<[Chapter]>>,
+    /// The notes that are known so far, by the numbers of their pages.
+    pub notes: BTreeMap<u32, Rc<[Note]>>,
     zoom: u16,
 }
 
@@ -248,6 +307,7 @@ impl Paper {
             starts: Vec::new(),
             height: 0,
             chapters: None,
+            notes: BTreeMap::new(),
             zoom: NORMAL,
         }
     }

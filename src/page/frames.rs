@@ -1280,6 +1280,11 @@ impl Page {
                     paper.chapters = Some(chapters.into());
                 }
             }
+            News::Message(FromPage::Notes(number, notes)) => {
+                if let Some(paper) = &mut self.part_mut(frame)?.paper {
+                    paper.notes.insert(number, notes.into());
+                }
+            }
             News::Message(FromPage::Loaded) => {
                 self.hand_over_mail(frame);
                 self.tell_loaded(frame);

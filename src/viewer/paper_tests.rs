@@ -1,5 +1,6 @@
 //! Uses PDFs as a person would, in a terminal that draws pictures and in one that does not.
 
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use image::{Rgba, RgbaImage};
 
 use super::frame_tests::open_plain;
@@ -690,4 +691,188 @@ fn what_is_found_or_picked_comes_on_screen_in_large_pages() {
         panic!("no links");
     };
     assert_eq!(hints.labels.len(), 1);
+}
+
+/// Two pages with notes: one with answers, a marked text, one that nobody can see, and a long one.
+fn discussed() -> Vec<u8> {
+    let note = |more: &str| format!("<< /Type /Annot /Rect [300 700 320 720] {more} >>");
+    let long = "All of this is long. ".repeat(40);
+    made(
+        &[
+            Made::new(write(50.0, 740.0, 20.0, "The first page"))
+                .with("/Annots [11 0 R 12 0 R 13 0 R 14 0 R 15 0 R 16 0 R 17 0 R]"),
+            Made::new(write(50.0, 740.0, 20.0, "The second page")).with("/Annots [18 0 R]"),
+        ],
+        &[
+            "<< >>",
+            &note(
+                "/Subtype /Text /T (Anna) /CreationDate (D:20240315103000+07'00') \
+                 /Contents (Is this right?\\rI am not sure.)",
+            ),
+            // It comes before the one that it answers.
+            &note("/Subtype /Text /T (Cem) /IRT 13 0 R /Contents (Thanks)"),
+            &note("/Subtype /Text /T <FEFF004201A10069> /IRT 11 0 R /Contents <FEFF0043 00F3>"),
+            &note(
+                "/Subtype /Text /T (Dan) /IRT 11 0 R /State (Accepted) /StateModel (Review) /Contents (Accepted set by Dan)",
+            ),
+            &note("/Subtype /Text /F 2 /T (Eve) /Contents (Nobody can see this)"),
+            "<< /Type /Annot /Subtype /Highlight /Rect [48 735 200 760] /C [1 0 0] \
+             /QuadPoints [48 760 200 760 48 735 200 735] >>",
+            "<< /Type /Annot /Subtype /Link /Rect [50 300 200 340] /Contents (Only a link) /Dest [103 0 R /Fit] >>",
+            &format!(
+                "<< /Type /Annot /Subtype /Square /Rect [50 400 200 440] /Contents ({long}) >>"
+            ),
+        ],
+    )
+}
+
+#[test]
+fn notes_can_be_read_with_their_answers() {
+    let mut show = Show::new();
+    show.set_room(8 << 20);
+    show.go(&serve_paper(discussed(), ""));
+    show.until_read();
+    // It has no look of its own, so there is a sign.
+    let seen = show.see();
+    let [r, g, b] = color_at(&seen, (301.0 + 1.0, 718.0), 0);
+    assert!(r > 200 && g > 150 && b < 150, "{r} {g} {b}");
+    let [r, g, b] = color_at(&seen, (195.0, 758.0), 0);
+    assert!(r == 255 && (130..150).contains(&g) && b == g, "{r} {g} {b}");
+
+    show.session.viewer.rows = 20;
+    let rows = |show: &Show| -> Vec<String> {
+        let screen = screen(&show.session.viewer);
+        let rows = screen.lines().map(|row| row.trim_end().to_owned());
+        // The first line only takes markers away.
+        rows.filter(|row| !row.starts_with('\x1b')).collect()
+    };
+    // Each note has one label, and what only marks a text has none.
+    show.session.press("f");
+    let Mode::Hints(hints) = &show.session.viewer.mode else {
+        panic!("no labels");
+    };
+    assert_eq!(hints.shown().count(), 1);
+    show.session.press("s");
+    let note = [
+        " Anna, 15 Mar 2024, 10:30",
+        " Is this right?",
+        " I am not sure.",
+        "",
+        "   Bơi",
+        "   Có",
+        "",
+        "     Cem",
+        "     Thanks",
+    ];
+    let ends_with = |show: &Show, note: &[&str]| {
+        let seen = rows(show);
+        let status = seen.len() - 1;
+        assert_eq!(seen[status - note.len()..status], *note);
+        seen[status].clone()
+    };
+    assert!(ends_with(&show, &note).contains("A note  (Esc: close)"));
+    show.session.press("\x1b");
+    assert!(!rows(&show).contains(&note[1].to_owned()));
+
+    // In a list, they are in the order of the file.
+    show.session.press("P");
+    let seen = rows(&show);
+    assert!(
+        seen[0].starts_with(" Anna  Is this right? I am not sure. ")
+            && seen[0].ends_with("2 answers  1"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[1].contains("All of this is long. All")
+            && seen[1].ends_with(" 2")
+            && seen[2].is_empty(),
+        "{seen:?}"
+    );
+    show.session.press("long\n");
+    let viewer = &show.session.viewer;
+    let (top, page) = (viewer.top(), viewer.page().unwrap());
+    let start = page.borrow().painting.anchors["page=2"];
+    assert!(top > start && viewer.tab.history.len() == 2);
+    // It is longer than half of the screen.
+    let more = |show: &Show| rows(show).last().unwrap().clone();
+    assert!(
+        more(&show).contains("A note, and 2 more lines"),
+        "{}",
+        more(&show)
+    );
+    show.session.press("j");
+    assert!(more(&show).contains("one more line"), "{}", more(&show));
+    show.session.press("jj");
+    assert!(more(&show).contains("The end of the note  (k: up, Esc: close)"));
+    assert_eq!(show.session.viewer.top(), top);
+    // Other keys are for the page again.
+    show.session.press("g");
+    assert!(matches!(show.session.viewer.mode, Mode::Normal) && show.session.viewer.top() == 0);
+
+    // The text of each page has its notes at the end.
+    show.session.press("a");
+    show.session
+        .until("the text", |viewer| viewer.shows_article());
+    let text = rows(&show).join("\n");
+    let places = [
+        "The first page",
+        "Anna, 15 Mar 2024, 10:30:",
+        "I am not sure.",
+        "Bơi:",
+        "Thanks",
+        "The second page",
+        "Note:",
+    ]
+    .map(|part| {
+        text.find(part)
+            .unwrap_or_else(|| panic!("{part} is not in {text}"))
+    });
+    assert!(places.is_sorted() && !text.contains("Accepted") && !text.contains("Nobody"));
+
+    let mut show = open(paper());
+    show.until_read();
+    show.session.press("P");
+    assert!(
+        show.status()
+            .contains("Nobody has written a note in this PDF")
+    );
+}
+
+#[test]
+fn notes_can_be_clicked() {
+    let mut show = Show::new();
+    show.set_room(8 << 20);
+    show.go(&serve_paper(discussed(), ""));
+    show.until_read();
+    show.see();
+    // The sign is at 300 of 600 points across, and 80 of 800 down.
+    let at = |show: &Show| {
+        (
+            show.session.viewer.cols / 2 + 1,
+            80 * show.session.viewer.cols * CELL.0 / 600 / CELL.1,
+        )
+    };
+    let (col, row) = at(&show);
+    let click = |show: &mut Show, col: usize, row: usize| {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            show.session.viewer.event(Event::Mouse(MouseEvent {
+                kind,
+                column: col as u16,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+    };
+    let is_open = |show: &Show| matches!(show.session.viewer.mode, Mode::Note(_));
+    click(&mut show, col, row);
+    assert!(is_open(&show));
+    // Somebody who selects or reads it does not want to lose it.
+    let inside = show.session.viewer.rows - 1;
+    click(&mut show, 3, inside);
+    assert!(is_open(&show));
+    click(&mut show, 3, 1);
+    assert!(!is_open(&show));
 }

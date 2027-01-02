@@ -1,12 +1,12 @@
 //! Lists that the user can see instead of the page: their bookmarks, the pages that they have been to, the files that
-//! they have saved, and the chapters of a PDF.
+//! they have saved, and the chapters and notes of a PDF.
 
 use jiff::tz::TimeZone;
 
 use super::*;
 use crate::bookmarks::Bookmark;
 use crate::find::{Letters, has_words};
-use crate::paper::Chapter;
+use crate::paper::{Chapter, Note};
 use crate::saved::{SavedFile, name_of};
 use crate::times::{WIDEST, when};
 use crate::visited::{Known, now};
@@ -19,6 +19,8 @@ pub enum List {
     Files,
     /// The chapters of the PDF on screen.
     Contents,
+    /// What people have written on its pages.
+    Notes,
 }
 
 /// A list that is on screen.
@@ -43,11 +45,15 @@ enum Item<'a> {
     File(&'a SavedFile),
     /// A chapter with the address of the file.
     Chapter(Rc<[Chapter]>, usize, &'a Url),
+    /// The same for a note on a page.
+    Note(Rc<[Note]>, usize, &'a Url),
 }
 
 /// The same, for doing something with it.
 enum Thing {
     Page(Url),
+    /// A note, by the number of its page and its own.
+    Note(Url, u32, u32),
     Download(PathBuf),
     Start(Box<Unfinished>),
     File(PathBuf),
@@ -66,12 +72,17 @@ impl Item<'_> {
                 url.set_fragment(Some(&all[*index].address()));
                 Thing::Page(url)
             }
+            Self::Note(all, index, file) => {
+                let mut url = (*file).clone();
+                url.set_fragment(Some(&all[*index].address()));
+                Thing::Note(url, all[*index].page, *index as u32)
+            }
         })
     }
 
     fn file(&self) -> Option<PathBuf> {
         match self {
-            Self::Bookmark(_) | Self::Page(_) | Self::Chapter(..) => None,
+            Self::Bookmark(_) | Self::Page(_) | Self::Chapter(..) | Self::Note(..) => None,
             Self::Download(download) => Some(download.path()),
             Self::Start(start) => Some(start.path()),
             Self::File(file) => Some(file.path.clone()),
@@ -100,7 +111,7 @@ impl Viewer {
                 self.starts = self.shelf.free();
                 self.saved_files.refresh()
             }
-            List::Contents => Ok(()),
+            List::Contents | List::Notes => Ok(()),
         };
         if let Err(message) = result {
             self.message = Some(message);
@@ -113,6 +124,7 @@ impl Viewer {
                 List::History => "You have not been to any page yet".into(),
                 List::Files => "No file has been saved yet".into(),
                 List::Contents => "This PDF has no table of contents".into(),
+                List::Notes => "Nobody has written a note in this PDF".into(),
             });
         } else {
             self.show_listing(list, Prompt::default(), 0);
@@ -136,6 +148,27 @@ impl Viewer {
         self.show_list(List::Contents);
         if let Mode::List(listing) = &mut self.mode {
             listing.picked = chapter.unwrap_or(0);
+        }
+    }
+
+    /// Shows what people have written on the pages of a PDF. The first note is picked that is not above the screen.
+    pub(super) fn show_notes(&mut self) {
+        let first = {
+            let page = self.page();
+            let page = page.as_ref().map(|page| page.borrow());
+            let Some(paper) = page.as_ref().and_then(|page| page.paper.as_ref()) else {
+                return self.message = Some("Only a PDF can have notes here".into());
+            };
+            if paper.notes.is_empty() && page.as_ref().is_some_and(|page| page.awaits_letters()) {
+                return self.message = Some("The notes are not there yet".into());
+            }
+            let mut notes = paper.notes.values().flat_map(|notes| notes.iter());
+            let top = self.top();
+            notes.position(|note| paper.row_of(&note.address()).is_some_and(|row| row >= top))
+        };
+        self.show_list(List::Notes);
+        if let Mode::List(listing) = &mut self.mode {
+            listing.picked = first.unwrap_or(0);
         }
     }
 
@@ -194,7 +227,35 @@ impl Viewer {
                     .map(|index| Item::Chapter(all.clone(), index, &entry.url))
                     .collect()
             }
+            List::Notes => self.notes(words),
         }
+    }
+
+    fn notes(&self, words: &str) -> Vec<Item<'_>> {
+        let notes = self.page().and_then(|page| {
+            let page = page.borrow();
+            let notes = page.paper.as_ref()?.notes.values().cloned();
+            Some(notes.collect::<Vec<_>>())
+        });
+        let entry = self.tab.history.get(self.tab.current);
+        let (Some(pages), Some(entry)) = (notes, entry) else {
+            return Vec::new();
+        };
+        let has_words = |note: &Note| {
+            let said = note.said.iter();
+            let all: Vec<_> = said
+                .map(|said| format!("{} {}", said.author, said.text))
+                .collect();
+            has_words(&all.join(" "), words)
+        };
+        let on_page = |all: Rc<[Note]>| {
+            let found: Vec<_> = (0..all.len())
+                .filter(|index| has_words(&all[*index]))
+                .collect();
+            let items = found.into_iter();
+            items.map(move |index| Item::Note(all.clone(), index, &entry.url))
+        };
+        pages.into_iter().flat_map(on_page).collect()
     }
 
     pub(super) fn key_in_list(&mut self, key: KeyEvent, listing: Listing) {
@@ -211,6 +272,10 @@ impl Viewer {
             (KeyCode::Enter, Some(Thing::Page(url))) => {
                 return self.open_in(url, key.modifiers.contains(KeyModifiers::ALT));
             }
+            (KeyCode::Enter, Some(Thing::Note(url, page, number))) => {
+                self.open(url);
+                return self.read_note(page, number);
+            }
             (KeyCode::Enter, Some(Thing::File(file))) => return self.show_file(file),
             (KeyCode::Enter, Some(Thing::Start(start))) => {
                 self.go_on_saving(&start);
@@ -220,7 +285,7 @@ impl Viewer {
                 let name = shorten_middle(&name_of(&file), saving::LONGEST_NAME);
                 self.message = Some(format!("{name} is not saved yet"));
             }
-            (KeyCode::Delete, Some(thing)) if list != List::Contents => {
+            (KeyCode::Delete, Some(thing)) if !matches!(list, List::Contents | List::Notes) => {
                 self.remove(list, thing);
                 picked = picked.min(count.saturating_sub(2));
                 if self.items(list, "").is_empty() {
@@ -228,7 +293,7 @@ impl Viewer {
                 }
             }
             (KeyCode::Enter | KeyCode::Delete, None) => {}
-            (KeyCode::Delete, _) if list == List::Contents => {}
+            (KeyCode::Delete, _) if matches!(list, List::Contents | List::Notes) => {}
             _ => self.list_key(key, &mut filter, &mut picked, count),
         }
         self.show_listing(list, filter, picked);
@@ -254,6 +319,7 @@ impl Viewer {
                 Ok(())
             }
             Thing::File(file) => self.saved_files.forget(&file),
+            Thing::Note(..) => Ok(()),
         };
         self.report(result);
     }
@@ -319,6 +385,11 @@ impl Viewer {
             List::Files => {
                 let names: Vec<_> = items.iter().map(|item| self.entry(item).name).collect();
                 title_cols(names.iter().map(String::as_str), self.cols)
+            }
+            // Who has written it comes first.
+            List::Notes => {
+                let names = items.iter().map(|item| width(&self.entry(item).name));
+                names.max().unwrap_or(0).min(self.cols / 4)
             }
             // There is nothing else but the numbers of the pages.
             List::Contents => {
@@ -410,6 +481,21 @@ impl Viewer {
                     name: "  ".repeat(chapter.depth.into()) + &chapter.title,
                     more: String::new(),
                     end: (chapter.page + 1).to_string(),
+                    is_faint: false,
+                }
+            }
+            Item::Note(all, index, _) => {
+                let note = &all[*index];
+                let (first, answers) = (&note.said[0], note.said.len() - 1);
+                let answers = match answers {
+                    0 => String::new(),
+                    1 => "1 answer  ".into(),
+                    count => format!("{count} answers  "),
+                };
+                Entry {
+                    name: first.author.clone(),
+                    more: first.text.split_whitespace().collect::<Vec<_>>().join(" "),
+                    end: format!("{answers}{}", note.page + 1),
                     is_faint: false,
                 }
             }

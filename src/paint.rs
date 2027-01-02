@@ -537,6 +537,8 @@ pub enum Action {
     },
     /// Play a video or sound, with an address as the page wrote it.
     Play(String),
+    /// Read a note in a PDF, by the number of its page and its own on there.
+    Read(u32, u32),
 }
 
 impl Action {
@@ -545,7 +547,7 @@ impl Action {
         match self {
             Self::Open { address, .. } => Some(address),
             Self::Click { address, .. } => address.as_deref(),
-            Self::Use(_) | Self::Play(_) => None,
+            Self::Use(_) | Self::Play(_) | Self::Read(..) => None,
         }
     }
 

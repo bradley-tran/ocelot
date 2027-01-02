@@ -11,7 +11,7 @@ use crate::film::{Made, Reel};
 use crate::grid::Rgb;
 use crate::page::Markup;
 use crate::paint::Painting;
-use crate::paper::{Chapter, Leaf};
+use crate::paper::{Chapter, Leaf, Note};
 use crate::prints::Tile;
 use crate::refresh::Refresh;
 
@@ -523,6 +523,8 @@ pub enum FromPage {
     Leaves(Vec<(u32, Leaf)>),
     /// The table of contents of a PDF, which has nothing in it if the file has none.
     Chapters(Vec<Chapter>),
+    /// The notes on a page of a PDF with this number.
+    Notes(u32, Vec<Note>),
     /// A PDF cannot be shown, for this reason.
     Unfit(String),
     /// A PDF has another password.
@@ -541,6 +543,9 @@ impl FromPage {
             Self::Filmed { made, .. } => made.is_valid(),
             Self::Leaves(leaves) => leaves.iter().all(|(_, leaf)| leaf.is_valid()),
             Self::Chapters(chapters) => chapters.iter().all(Chapter::is_valid),
+            Self::Notes(page, notes) => notes
+                .iter()
+                .all(|note| note.page == *page && note.is_valid()),
             _ => true,
         }
     }
@@ -554,6 +559,7 @@ impl FromPage {
                 | Self::Developed { .. }
                 | Self::Leaves(_)
                 | Self::Chapters(_)
+                | Self::Notes(..)
                 | Self::Unfit(_)
                 | Self::Locked
         )

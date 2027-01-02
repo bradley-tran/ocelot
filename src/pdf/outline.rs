@@ -96,7 +96,7 @@ impl<'a> Reader<'a, '_> {
 }
 
 /// A title in one line, without letters that only say how to write something.
-fn tidy(title: &str) -> String {
+pub fn tidy(title: &str) -> String {
     let title: String = title
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })

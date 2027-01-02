@@ -1725,7 +1725,9 @@ impl Grid {
             };
             let mut next = cols.start;
             while next < cols.end {
-                let seat_of = |col| seat(print, col);
+                // Not all terminals can have a part of a picture behind a letter.
+                let can_show = |seat: &Seat| look.piece.is_none() || seat.can_lie_behind();
+                let seat_of = |col| seat(print, col).filter(can_show);
                 let found = seat_of(next);
                 let is_there = found.is_some();
                 if !is_there || look.piece.is_some() {
@@ -1799,7 +1801,8 @@ impl Grid {
         let cells = sharp.flat_map(|(cols, print)| cols.map(move |col| (col, print)));
         let seats = cells
             .filter(|(col, _)| is_plain(col))
-            .filter_map(|(col, print)| Some((col, seat(print, col)?)));
+            .filter_map(|(col, print)| Some((col, seat(print, col)?)))
+            .filter(|(_, seat)| seat.can_lie_behind());
         let mut parts: Vec<(Range<usize>, Seat)> = Vec::new();
         for (col, seat) in seats {
             match parts.last_mut() {

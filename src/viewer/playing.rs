@@ -536,7 +536,9 @@ impl Viewer {
             return String::new();
         };
         let picture = show.picture.as_ref().filter(|_| show.rest.is_none());
-        show.inside.show_in(picture.map(|picture| picture.id));
+        let frames = self.gallery.skills().frames;
+        show.inside
+            .show_in(picture.map(|picture| (picture.id, frames)));
         for id in show.old.drain(..) {
             self.gallery.close_screen(id);
         }

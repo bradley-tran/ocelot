@@ -134,6 +134,11 @@ impl Film {
         weights.sum()
     }
 
+    /// The same for a terminal that makes a whole picture of each frame.
+    pub fn whole_weight(&self) -> usize {
+        bytes(self.size).saturating_mul(self.frames.len())
+    }
+
     /// How long it takes to show all of it once, in milliseconds.
     pub fn length(&self) -> u64 {
         self.frames

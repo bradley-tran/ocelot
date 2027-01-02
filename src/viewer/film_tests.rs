@@ -7,6 +7,7 @@ use super::picture_tests::{CELL, Show, assert_shows, serve_file};
 use super::*;
 use crate::film::tests::{gif, step};
 use crate::player::StandIn;
+use crate::terminal::{Films, Skills};
 
 /// Six frames with 160x96 pixels, which take 100 ms each.
 fn frames() -> Vec<RgbaImage> {
@@ -18,9 +19,13 @@ fn file(frames: &[RgbaImage], repeat: Option<Repeat>) -> Vec<u8> {
     gif(&frames, repeat)
 }
 
+fn new_show() -> Show {
+    Show::that(|it| it.films != Films::Never)
+}
+
 /// A page where `/picture` moves without an end.
 fn show(body: &str) -> Show {
-    let mut show = Show::new();
+    let mut show = new_show();
     show.go(&url(body));
     show
 }
@@ -87,6 +92,17 @@ fn pictures_with_several_frames_move() {
 }
 
 #[test]
+fn they_stand_still_if_the_terminal_cannot_play_them() {
+    let mut show = Show::like(Skills::RIO);
+    show.go(&url("<img src=/picture><p>Bye"));
+    assert_rests(&mut show, 0);
+    assert_eq!(show.kitty.films(), (0, 0));
+    // There is nothing to stop.
+    show.session.press("v");
+    assert!(message(&show).starts_with("No video found"));
+}
+
+#[test]
 fn they_move_on_pages_with_scripts_and_in_frames() {
     let framed = "<p>Out<iframe width=320 height=128 srcdoc=\"<style>* { margin: 0 } img { display: block }</style>\
         <img src=/picture>\"></iframe>";
@@ -95,7 +111,7 @@ fn they_move_on_pages_with_scripts_and_in_frames() {
         (framed, false, 1),
         (framed, true, 1),
     ] {
-        let mut show = Show::new();
+        let mut show = new_show();
         let url = url(body);
         let sites = &show.session.viewer.loader.scripts.sites;
         lock(sites).set(&url, has_scripts).unwrap();
@@ -137,7 +153,7 @@ fn the_user_can_stop_them() {
 
 #[test]
 fn they_can_stand_still_until_the_user_wants_them_to_move() {
-    let mut show = Show::new();
+    let mut show = new_show();
     show.session.viewer.gallery.let_move(false);
     show.go(&url("<p>Hi<img src=/picture>"));
     assert_rests(&mut show, 1);
@@ -149,7 +165,7 @@ fn they_can_stand_still_until_the_user_wants_them_to_move() {
 
 #[test]
 fn some_have_an_end() {
-    let mut show = Show::new();
+    let mut show = new_show();
     let twice = file(&frames(), Some(Repeat::Finite(1)));
     show.go(&serve_file("<p>Hi<img src=/picture>", "gif", &twice).0);
     for at in 0..20 {
@@ -216,7 +232,7 @@ fn menus_and_marks_can_cover_them() {
 #[test]
 fn videos_and_pictures_get_labels() {
     let stand_in = StandIn::new("film");
-    let mut show = Show::new();
+    let mut show = new_show();
     show.session.viewer.player = stand_in.player();
     let body = "<style>video { display: block; width: 160px; height: 32px }</style>\
         <video src=/a.mp4></video><img src=/picture><a href=/b.mp3>Sound</a>";
@@ -249,14 +265,14 @@ fn videos_and_pictures_get_labels() {
 
 #[test]
 fn the_terminal_never_has_too_many_films() {
-    // Each of them needs 400 KB, and there is only room for 1 MB.
+    // There is only room for 1 MB. Kitty needs 200 KB for each of them, and Ghostty the same for each frame.
     let frames: Vec<_> = (0..3).map(|at| step(320, 160, at * 3)).collect();
     let file = file(&frames, Some(Repeat::Infinite));
     let pictures: String = (0..8)
         .map(|at| format!("<img src=/picture?{at}>"))
         .collect();
     let body = format!("{pictures}<div style='height: 100px'></div>");
-    let mut show = Show::new();
+    let mut show = new_show();
     show.go(&serve_file(&body, "gif", &file).0);
     let mut most = 0;
     for step in 0..14 {
@@ -266,7 +282,8 @@ fn the_terminal_never_has_too_many_films() {
         assert_shows(&screen, &frames[0], (0, 0), 0..1);
         most = most.max(show.kitty.films().0);
     }
-    assert_eq!(most, 5);
+    let has_whole_frames = show.session.viewer.gallery.skills().films == Films::Whole;
+    assert_eq!(most, if has_whole_frames { 1 } else { 5 });
 }
 
 #[test]
@@ -284,7 +301,14 @@ fn films_come_again_after_the_window_has_changed() {
         page.painting.grid.cols == 40
     });
     assert_moves(&mut show, 0);
-    assert_eq!(show.kitty.films(), (2, 1200));
+    // There is only room for both where the terminal keeps the changes.
+    let has_whole_frames = show.session.viewer.gallery.skills().films == Films::Whole;
+    let films = if has_whole_frames {
+        (1, 600)
+    } else {
+        (2, 1200)
+    };
+    assert_eq!(show.kitty.films(), films);
 }
 
 #[test]
@@ -300,7 +324,7 @@ fn clear_parts_can_get_something_later() {
         .collect();
     let body = "<body bgcolor=#204060><p style='position: absolute; top: 80px'>one two \
         three</p><img src=/picture style='position: relative'><p>Bye";
-    let mut show = Show::new();
+    let mut show = new_show();
     show.go(&serve_file(body, "gif", &file(&frames, Some(Repeat::Infinite))).0);
     for step in 0..8 {
         let screen = show.see();

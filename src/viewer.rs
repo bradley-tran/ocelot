@@ -483,8 +483,8 @@ pub async fn run(url: Option<Url>) -> Result<(), String> {
     let wants_blocks = settings
         .as_ref()
         .is_ok_and(|settings| !settings.sharp_pictures);
-    if terminal.draws_pictures() && !wants_blocks {
-        viewer.gallery.open();
+    if let Some(skills) = terminal.skills().filter(|_| !wants_blocks) {
+        viewer.gallery.open(skills);
     }
     let wants_window = settings.as_ref().is_ok_and(|settings| settings.windows);
     viewer.plays_inside = terminal.shows_videos() && !wants_window;

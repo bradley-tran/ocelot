@@ -27,9 +27,9 @@ impl Viewer {
             return Hung::default();
         };
         let (Some(page), Some(entry)) = (page, entry) else {
-            return Hung::new(cell);
+            return Hung::new(cell, self.gallery.skills());
         };
-        let mut hung = Hung::new(cell);
+        let mut hung = Hung::new(cell, self.gallery.skills());
         if page.borrow().is_printed() && (self.tab.find.is_some() || self.selection.is_some()) {
             for color in self.palette.shades {
                 hung.add_marker(color, self.gallery.marker(color));

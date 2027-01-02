@@ -20,7 +20,7 @@ use crate::grid::{Id, Rgb};
 use crate::page::PageId;
 use crate::paper::Mark;
 use crate::prints::{Print, Tile};
-use crate::terminal;
+use crate::terminal::{self, Skills};
 use crate::wash::Washes;
 
 /// How many bytes of pictures the terminal gets to keep. Kitty allows 320 MB, and forgets some of them by itself
@@ -149,6 +149,8 @@ pub struct Seat {
     row: u32,
     /// How wide and high a cell is, in pixels.
     cell: (u16, u16),
+    /// Whether the terminal can draw the picture behind letters.
+    lays_behind: bool,
 }
 
 impl Seat {
@@ -156,6 +158,11 @@ impl Seat {
     pub fn color(self) -> Rgb {
         let [_, r, g, b] = self.id.to_be_bytes();
         [r, g, b]
+    }
+
+    /// Whether the terminal can show it in a cell that has a letter.
+    pub fn can_lie_behind(self) -> bool {
+        self.lays_behind
     }
 
     /// Writes the text of the cell. A terminal could also take the column from the cell to the left, but there can
@@ -199,6 +206,8 @@ pub fn clear_behind_texts() -> String {
 
 /// How far in front of everything else a marker is.
 const OVER_TEXTS: i32 = 1;
+/// What is added to the number of a marker that lies under everything else, see [`Hung::write_marker`].
+const UNDERLAY: u32 = 1 << 20;
 /// How many pixels a marker has. What is larger needs several.
 const MARKER: (u32, u32) = (1024, 128);
 /// How much of the color of a marker one sees, from 0 to 255.
@@ -220,17 +229,19 @@ pub struct Hung {
     /// A video in front of everything else, with its columns and rows.
     screen: Option<(u32, (u32, u32))>,
     cell: (u16, u16),
+    lays_behind: bool,
 }
 
 impl Hung {
     /// Without any picture. A cell has the given size, in pixels.
-    pub fn new(cell: (u16, u16)) -> Self {
+    pub fn new(cell: (u16, u16), skills: Skills) -> Self {
         Self {
             ids: FxHashMap::default(),
             films: FxHashMap::default(),
             markers: FxHashMap::default(),
             screen: None,
             cell,
+            lays_behind: skills.lays_behind,
         }
     }
 
@@ -241,6 +252,9 @@ impl Hung {
 
     /// Has the terminal color a part of the screen, in cells, so that one still sees what is there. `count` is how many
     /// of them there are so far.
+    ///
+    /// Rio forgets as many pictures under the letters as there are markers over them: it writes where the markers are
+    /// over its list of these pictures. They get the same markers as their first ones, so that nothing is lost.
     pub fn write_marker(&self, out: &mut String, place: Mark, color: Rgb, count: &mut u32) {
         let Some(id) = self.markers.get(&color) else {
             return;
@@ -258,12 +272,14 @@ impl Hung {
                 let (w, h) = ((cols.end - x).min(MARKER.0), (rows.end - y).min(MARKER.1));
                 let (col, left) = (x / u32::from(width), x % u32::from(width));
                 let (row, top) = (y / u32::from(height), y % u32::from(height));
-                let _ = write!(
-                    out,
-                    "\x1b[{};{}H\x1b_Ga=p,q=2,C=1,z={OVER_TEXTS},i={id},p={count},w={w},h={h},X={left},Y={top}\x1b\\",
-                    row + 1,
-                    col + 1,
-                );
+                let _ = write!(out, "\x1b[{};{}H", row + 1, col + 1);
+                let under = (!self.lays_behind).then_some((BEHIND_TEXTS, *count + UNDERLAY));
+                for (height, number) in [(OVER_TEXTS, *count)].into_iter().chain(under) {
+                    let _ = write!(
+                        out,
+                        "\x1b_Ga=p,q=2,C=1,z={height},i={id},p={number},w={w},h={h},X={left},Y={top}\x1b\\",
+                    );
+                }
             }
         }
     }
@@ -286,10 +302,9 @@ impl Hung {
     /// The rows of the screen, if there is only a video on it.
     pub fn screen_rows(&self, cols: usize) -> Option<Vec<String>> {
         let (id, (width, height)) = self.screen?;
-        let cell = self.cell;
         let left = cols.saturating_sub(width as usize) / 2;
         let rows = (0..height).map(|row| {
-            let seat = |col| Seat { id, col, row, cell };
+            let seat = |col| self.seat_in(id, col, row);
             let [r, g, b] = seat(0).color();
             let blank = "\x1b[0;48;2;0;0;0m";
             let mut out = format!("{blank}{}\x1b[38;2;{r};{g};{b}m", " ".repeat(left));
@@ -303,17 +318,22 @@ impl Hung {
     /// What to write for a column and row of a picture, if the terminal has it.
     pub fn seat(&self, print: Id, (col, row): (u32, u32)) -> Option<Seat> {
         if let Some(id) = self.films.get(&print) {
-            let (id, cell) = (*id, self.cell);
-            return Some(Seat { id, col, row, cell });
+            return Some(self.seat_in(*id, col, row));
         }
         let (cols, rows) = crate::prints::TILE;
         let id = *self.ids.get(&(print, (col / cols, row / rows)))?;
-        Some(Seat {
+        Some(self.seat_in(id, col % cols, row % rows))
+    }
+
+    fn seat_in(&self, id: u32, col: u32, row: u32) -> Seat {
+        let (cell, lays_behind) = (self.cell, self.lays_behind);
+        Seat {
             id,
-            col: col % cols,
-            row: row % rows,
-            cell: self.cell,
-        })
+            col,
+            row,
+            cell,
+            lays_behind,
+        }
     }
 }
 
@@ -346,8 +366,8 @@ enum State {
 type Name = (PageId, Tile);
 
 /// Knows what the terminal has.
-#[derive(Default)]
 pub struct Gallery {
+    skills: Skills,
     /// How wide and high a cell is in pixels. Nothing if the terminal does not draw pictures.
     cell: Option<(u16, u16)>,
     tiles: FxHashMap<Name, State>,
@@ -367,10 +387,35 @@ pub struct Gallery {
     arrived: usize,
 }
 
+impl Default for Gallery {
+    /// The terminal draws no pictures until [`Gallery::open`].
+    fn default() -> Self {
+        Self {
+            skills: Skills::KITTY,
+            cell: None,
+            tiles: FxHashMap::default(),
+            films: Films::default(),
+            markers: FxHashMap::default(),
+            weight: 0,
+            last_id: 0,
+            round: 0,
+            news: String::new(),
+            pause: None,
+            #[cfg(test)]
+            arrived: 0,
+        }
+    }
+}
+
 impl Gallery {
     /// Starts to have the terminal draw pictures, if that says how large its cells are.
-    pub fn open(&mut self) {
+    pub fn open(&mut self, skills: Skills) {
+        self.skills = skills;
         self.cell = terminal::cell_size();
+    }
+
+    pub fn skills(&self) -> Skills {
+        self.skills
     }
 
     /// Finds out whether cells have another size now.
@@ -382,8 +427,8 @@ impl Gallery {
 
     /// Has the terminal draw pictures without asking it about anything.
     #[cfg(test)]
-    pub fn open_with(&mut self, cell: (u16, u16)) {
-        self.cell = Some(cell);
+    pub fn open_with(&mut self, cell: (u16, u16), skills: Skills) {
+        (self.cell, self.skills) = (Some(cell), skills);
     }
 
     pub fn cell(&self) -> Option<(u16, u16)> {

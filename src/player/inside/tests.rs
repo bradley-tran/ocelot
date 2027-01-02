@@ -77,7 +77,7 @@ fn has_frame_of(child: &Mutex<Child>) -> bool {
 #[test]
 fn the_terminal_gets_each_frame_for_the_picture_that_is_there() {
     let show = Show::new("inside-frames", "hear go; frame 4 2; hear go; frame 4 2");
-    show.inside.show_in(Some(7));
+    show.inside.show_in(Some((7, Frames::Change)));
     let mut inside = show.inside.control.try_clone().unwrap();
     inside.write_all(b"go\n").unwrap();
     let first = show.frames(1).remove(0);
@@ -99,6 +99,20 @@ fn the_terminal_gets_each_frame_for_the_picture_that_is_there() {
 }
 
 #[test]
+fn a_terminal_without_frames_gets_the_picture_again() {
+    let show = Show::new("inside-again", "hear go; frame 4 2");
+    show.inside.show_in(Some((7, Frames::Replace)));
+    let mut inside = show.inside.control.try_clone().unwrap();
+    inside.write_all(b"go\n").unwrap();
+    show.frames(1);
+    let command = lock(&show.told)[0].clone();
+    assert!(
+        command.starts_with("\x1b_Ga=t,q=2,i=7,f=24,t=s,s=4,v=2;"),
+        "{command:?}"
+    );
+}
+
+#[test]
 fn frames_that_nobody_can_see_are_removed() {
     let mut show = Show::new(
         "inside-hidden",
@@ -115,7 +129,7 @@ fn frames_that_nobody_can_see_are_removed() {
     go(&show);
     show.frames(0);
     // This has another size.
-    show.inside.show_in(Some(7));
+    show.inside.show_in(Some((7, Frames::Change)));
     go(&show);
     show.frames(0);
     go(&show);
@@ -132,7 +146,7 @@ fn a_slow_terminal_gets_fewer_frames() {
         "inside-slow",
         "hear go; for i in 1 2 3 4 5; do frame 4 2; taken; done; hear go; frame 4 2",
     );
-    show.inside.show_in(Some(7));
+    show.inside.show_in(Some((7, Frames::Change)));
     let mut control = show.inside.control.try_clone().unwrap();
     control.write_all(b"go\n").unwrap();
     show.stand_in.waits_for_frames(5);
@@ -149,7 +163,7 @@ fn a_terminal_that_takes_nothing_does_not_stop_the_video_forever() {
         "inside-stuck",
         "hear go; frame 4 2; taken; frame 4 2; hear go; frame 4 2",
     );
-    show.inside.show_in(Some(7));
+    show.inside.show_in(Some((7, Frames::Change)));
     let mut control = show.inside.control.try_clone().unwrap();
     control.write_all(b"go\n").unwrap();
     let old = show.frames(2);
@@ -172,7 +186,7 @@ fn only_frames_get_to_the_terminal() {
         taken
         frame 4 2; say 1 1; hear go; rm "/dev/shm/other-$$" && say 1 2"#,
     );
-    show.inside.show_in(Some(7));
+    show.inside.show_in(Some((7, Frames::Change)));
     let mut control = show.inside.control.try_clone().unwrap();
     control.write_all(b"go\n").unwrap();
     show.frames(1);

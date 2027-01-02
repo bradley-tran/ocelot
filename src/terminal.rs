@@ -10,22 +10,93 @@ use crate::player;
 /// Asks for the color of the background, for the name of the terminal, and then for something that all
 /// terminals answer.
 const QUESTIONS: &[u8] = b"\x1b]11;?\x1b\\\x1b[>q\x1b[c";
-/// Asks Kitty to have a look at a pixel in shared memory. That only works on the same computer, and if it knows how to
-/// change frames without keeping them. After that comes the last question again.
+/// Asks the terminal to have a look at a pixel in shared memory. That only works on the same computer, and Kitty also
+/// has to know how to change frames without keeping them. After that comes the last question again.
 const VIDEO_QUESTION: (&str, &str) = ("\x1b_Gi=1,a=q,N=1,t=s,f=24,s=1,v=1;", "\x1b\\\x1b[c");
 const VIDEO_ANSWER: &[u8] = b"\x1b_Gi=1;OK\x1b\\";
-/// The first version of Kitty where letters can stand for the parts of a picture.
-const LEAST_KITTY: (u32, u32) = (0, 28);
-/// The first one that can draw letters over several cells.
+/// The terminals that can draw pictures in the way that `gallery.rs` needs. Others that know the same commands do not
+/// know everything about them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Kitty,
+    Ghostty,
+    Rio,
+}
+
+impl Kind {
+    /// How each of them starts its answer, and the first version where letters can stand for the parts of a picture.
+    /// Ghostty could do this before, but that is the first one with pictures that move.
+    const ALL: [(Self, &str, (u32, u32)); 3] = [
+        (Self::Kitty, "kitty(", (0, 28)),
+        (Self::Ghostty, "ghostty ", (1, 4)),
+        (Self::Rio, "Rio ", (0, 6)),
+    ];
+
+    fn skills(self) -> Skills {
+        match self {
+            Self::Kitty => Skills::KITTY,
+            Self::Ghostty => Skills::GHOSTTY,
+            Self::Rio => Skills::RIO,
+        }
+    }
+}
+
+/// The first version of Kitty that can draw letters over several cells.
 const LEAST_FOR_LARGE_LETTERS: (u32, u32) = (0, 40);
+
+/// What a terminal can do with pictures, beyond showing them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Skills {
+    /// Whether pictures can lie between the background and the letters of cells.
+    pub lays_behind: bool,
+    pub films: Films,
+    pub frames: Frames,
+}
+
+/// Whether a terminal can play pictures with several frames by itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Films {
+    Never,
+    /// It has a lot of room for the changes in the frames.
+    Changes,
+    /// It keeps whole frames, in the same room as all other pictures.
+    Whole,
+}
+
+/// How a picture on screen gets the next frame of a video.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Frames {
+    /// Its first frame changes.
+    Change,
+    /// The whole picture is sent again. All pictures with the same number change then.
+    Replace,
+}
+
+impl Skills {
+    pub const KITTY: Self = Self {
+        lays_behind: true,
+        films: Films::Changes,
+        frames: Frames::Change,
+    };
+    pub const GHOSTTY: Self = Self {
+        films: Films::Whole,
+        ..Self::KITTY
+    };
+    /// It says that it can do this as well, but draws such pictures over the letters.
+    pub const RIO: Self = Self {
+        lays_behind: false,
+        films: Films::Never,
+        frames: Frames::Replace,
+    };
+}
 
 /// What is known about the terminal.
 #[derive(Clone, PartialEq, Default, Debug)]
 pub struct Terminal {
     /// Nothing if it does not say.
     background: Option<Rgb>,
-    /// The version of Kitty, if it is that.
-    kitty: Option<(u32, u32)>,
+    /// Which one it is and its version, if it can draw pictures.
+    kind: Option<(Kind, (u32, u32))>,
     /// Whether it can show the frames that mpv makes.
     shows_videos: bool,
 }
@@ -35,7 +106,7 @@ impl Terminal {
     pub fn ask() -> Self {
         let mut this = Self::parse(&answers(QUESTIONS));
         // Others could show this question to the user.
-        this.shows_videos = this.draws_pictures() && can_share_frames();
+        this.shows_videos = this.kind.is_some() && can_share_frames();
         this
     }
 
@@ -43,10 +114,9 @@ impl Terminal {
         self.background.is_some_and(is_dark)
     }
 
-    /// Whether it can draw pictures in the way that `gallery.rs` needs. Others that know the same commands do not
-    /// know everything about them.
-    pub fn draws_pictures(&self) -> bool {
-        self.kitty.is_some_and(|version| version >= LEAST_KITTY)
+    /// What it can do with pictures. Nothing if it cannot draw any.
+    pub fn skills(&self) -> Option<Skills> {
+        self.kind.map(|(kind, _)| kind.skills())
     }
 
     /// Whether videos can be on the page. This does not work if the terminal is on another computer.
@@ -56,7 +126,9 @@ impl Terminal {
 
     /// Whether it can draw letters that are two rows high.
     pub fn draws_large_letters(&self) -> bool {
-        (self.kitty).is_some_and(|version| version >= LEAST_FOR_LARGE_LETTERS)
+        (self.kind).is_some_and(|(kind, version)| {
+            kind == Kind::Kitty && version >= LEAST_FOR_LARGE_LETTERS
+        })
     }
 
     fn parse(answers: &[u8]) -> Self {
@@ -65,7 +137,7 @@ impl Terminal {
         let background = commands().filter_map(|command| command.strip_prefix("]11;"));
         Self {
             background: background.filter_map(color).next_back(),
-            kitty: commands().find_map(kitty_version),
+            kind: commands().find_map(kind),
             shows_videos: false,
         }
     }
@@ -85,11 +157,17 @@ fn color(text: &str) -> Option<Rgb> {
     Some([parts.next()??, parts.next()??, parts.next()??])
 }
 
-/// Reads an answer like `P>|kitty(0.51.1)`.
-fn kitty_version(answer: &str) -> Option<(u32, u32)> {
-    let version = answer.strip_prefix("P>|kitty(")?;
-    let mut parts = version.split(['.', ')']).map(|part| part.parse().ok());
-    Some((parts.next()??, parts.next()??))
+/// Reads an answer like `P>|kitty(0.51.1)` or `P>|ghostty 1.4.0-arch2.1`. Gives nothing for a version that is too old.
+fn kind(answer: &str) -> Option<(Kind, (u32, u32))> {
+    let answer = answer.strip_prefix("P>|")?;
+    Kind::ALL.into_iter().find_map(|(kind, start, least)| {
+        let version = answer.strip_prefix(start)?;
+        let mut parts = version
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|part| part.parse().ok());
+        let version = (parts.next()??, parts.next()??);
+        (version >= least).then_some((kind, version))
+    })
 }
 
 /// How wide and high a cell is in pixels, if the terminal says so.
@@ -193,26 +271,36 @@ mod tests {
     }
 
     #[test]
-    fn only_new_versions_of_kitty_draw_pictures() {
-        let draws = |answers: &str| Terminal::parse(answers.as_bytes()).draws_pictures();
-        assert!(draws(
-            "\x1b]11;rgb:0/0/0\x1b\\\x1bP>|kitty(0.51.1)\x1b\\\x1b[?62;52;c"
-        ));
-        assert!(draws("\x1bP>|kitty(1.0)\x1b\\\x1b[?62;c"));
-        assert!(draws("\x1bP>|kitty(0.28.0)\x1b\\\x1b[?62;c"));
+    fn only_some_terminals_draw_pictures() {
+        let skills = |answers: &str| Terminal::parse(answers.as_bytes()).skills();
+        let named = |name: &str| skills(&format!("\x1bP>|{name}\x1b\\\x1b[?62;c"));
+        assert_eq!(
+            skills("\x1b]11;rgb:0/0/0\x1b\\\x1bP>|kitty(0.51.1)\x1b\\\x1b[?62;52;c"),
+            Some(Skills::KITTY)
+        );
+        for (name, its) in [
+            ("kitty(1.0)", Skills::KITTY),
+            ("kitty(0.28.0)", Skills::KITTY),
+            ("ghostty 1.4.0-arch2.1", Skills::GHOSTTY),
+            ("ghostty 1.10.0", Skills::GHOSTTY),
+            ("Rio 0.6.0", Skills::RIO),
+        ] {
+            assert_eq!(named(name), Some(its), "{name}");
+        }
         for other in [
             "kitty(0.27.9)",
+            "ghostty 1.3.1",
+            "Rio 0.5.32",
             "WezTerm 20240203",
+            "Konsole 26.12.0",
             "tmux 3.5a",
             "kitty",
             "kitty(x.y)",
+            "ghostty",
         ] {
-            assert!(
-                !draws(&format!("\x1bP>|{other}\x1b\\\x1b[?62;c")),
-                "{other}"
-            );
+            assert_eq!(named(other), None, "{other}");
         }
-        assert!(!draws(""));
+        assert_eq!(skills(""), None);
     }
 
     #[test]
@@ -224,6 +312,7 @@ mod tests {
         assert!(draws("0.40.0"));
         assert!(draws("0.51.1"));
         assert!(!draws("0.39.1"));
+        assert!(!Terminal::parse(b"\x1bP>|ghostty 1.4.0\x1b\\\x1b[?62;c").draws_large_letters());
         assert!(!Terminal::parse(b"\x1b[?62;c").draws_large_letters());
     }
 }

@@ -5,9 +5,13 @@ use std::vec::IntoIter;
 
 use super::*;
 use crate::film::{Film, Frame, Made, Reel};
+use crate::terminal;
 
 /// How many bytes of frames the terminal gets to keep. Kitty has more room for these than for other pictures.
 const MOST: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
+/// The same for terminals that have one room for all. Ghostty and its like have 320 MB, also for the pictures that do
+/// not move, and for a video.
+const MOST_IN_ONE_ROOM: usize = if cfg!(test) { 1 << 20 } else { 144 << 20 };
 /// How many letters of frames are sent at once. The user can do something in between.
 const PORTION: usize = if cfg!(test) { 1 << 14 } else { 1 << 20 };
 /// Large films take a while. After this time, a page has forgotten about one.
@@ -119,12 +123,12 @@ impl Films {
     }
 
     /// Whether there is still room for so many bytes beside all that is on screen.
-    fn has_room(&self, weight: usize, round: u64) -> bool {
+    fn has_room(&self, weight: usize, round: u64, most: usize) -> bool {
         let shows = self.states.values().filter_map(|state| match state {
             State::Here(show) if show.seen + 1 >= round => Some(show.weight),
             _ => None,
         });
-        shows.sum::<usize>() + weight <= MOST
+        shows.sum::<usize>() + weight <= most
     }
 
     #[cfg(test)]
@@ -135,6 +139,22 @@ impl Films {
 }
 
 impl Gallery {
+    fn most_films(&self) -> usize {
+        match self.skills.films {
+            terminal::Films::Never => 0,
+            terminal::Films::Changes => MOST,
+            terminal::Films::Whole => MOST_IN_ONE_ROOM,
+        }
+    }
+
+    /// How many bytes of films the terminal has then.
+    fn weight_of(&self, film: &Film) -> usize {
+        match self.skills.films {
+            terminal::Films::Whole => film.whole_weight(),
+            _ => film.weight(),
+        }
+    }
+
     /// Decides whether pictures move by themselves.
     pub fn let_move(&mut self, may_move: bool) {
         self.films.are_still = !may_move;
@@ -168,8 +188,12 @@ impl Gallery {
         drawing: usize,
         is_wanted: &mut bool,
     ) -> Option<u32> {
+        if self.skills.films == terminal::Films::Never {
+            return None;
+        }
         let name = (mover.page, mover.reel);
         let may_move = self.films.may_move(mover);
+        let most = self.most_films();
         let now = Instant::now();
         match self.films.states.get(&name) {
             Some(State::Here(_)) => return self.go_on_showing(name, may_move),
@@ -181,7 +205,7 @@ impl Gallery {
             }
             _ if !may_move => return None,
             Some(State::Missing { drawing: last }) if *last == drawing => return None,
-            Some(State::Crowded { weight }) if !self.films.has_room(*weight, self.round) => {
+            Some(State::Crowded { weight }) if !self.films.has_room(*weight, self.round, most) => {
                 return None;
             }
             Some(State::Fresh { since }) if since.elapsed() < CALM => {
@@ -281,8 +305,8 @@ impl Gallery {
     }
 
     fn hang_film(&mut self, film: Film, cells: (u32, u32)) -> State {
-        let weight = film.weight();
-        if weight > MOST {
+        let weight = self.weight_of(&film);
+        if weight > self.most_films() {
             return State::Still;
         }
         if !self.make_room_for_film(weight) {
@@ -306,7 +330,7 @@ impl Gallery {
     /// Has the terminal forget the films that were not on screen for the longest time, until there is enough room.
     /// Tells whether there is.
     fn make_room_for_film(&mut self, weight: usize) -> bool {
-        let round = self.round;
+        let (round, most) = (self.round, self.most_films());
         let states = self.films.states.iter();
         let old = states.filter_map(|(name, state)| match state {
             State::Here(show) if show.seen < round => Some((show.seen, *name)),
@@ -315,12 +339,12 @@ impl Gallery {
         let mut old: Vec<_> = old.collect();
         old.sort_unstable_by_key(|(seen, _)| *seen);
         for (_, name) in old {
-            if self.films.weight + weight <= MOST {
+            if self.films.weight + weight <= most {
                 break;
             }
             self.forget_film(name);
         }
-        self.films.weight + weight <= MOST
+        self.films.weight + weight <= most
     }
 
     fn forget_film(&mut self, name: Name) {
@@ -341,6 +365,9 @@ impl Gallery {
 
     /// Whether a picture moves now, or will soon. Nothing if it never can.
     pub fn is_moving(&self, mover: Mover) -> Option<bool> {
+        if self.skills.films == terminal::Films::Never {
+            return None;
+        }
         let may_move = self.films.may_move(mover);
         match self.films.states.get(&(mover.page, mover.reel)) {
             Some(State::Still) => None,
@@ -460,6 +487,36 @@ mod tests {
             let mover = Mover::of(1, print, CELL).unwrap();
             assert_eq!(gallery.is_moving(mover), None);
             assert_eq!(gallery.close(), "");
+        }
+    }
+
+    #[test]
+    fn some_terminals_need_more_room_for_the_same() {
+        // Each frame only changes one pixel, but the terminal may keep all of it.
+        let size = (512, 100);
+        let frame = |size: (u32, u32)| Frame {
+            corner: (0, 0),
+            size,
+            millis: 100,
+            pixels: crate::film::packed(&vec![7; (size.0 * size.1 * 4) as usize]),
+        };
+        let mut frames = vec![frame((1, 1)); 10];
+        frames[0] = frame(size);
+        let print = Print {
+            size: (256, 20),
+            ..PICTURE
+        };
+        for (skills, has_room) in [(Skills::KITTY, true), (Skills::GHOSTTY, false)] {
+            let mut gallery = Gallery::default();
+            gallery.skills = skills;
+            assert_eq!(ask(&mut gallery, &print, 1), (None, true));
+            let film = Film {
+                size,
+                plays: 0,
+                frames: frames.clone(),
+            };
+            gallery.take_film((1, reel(&print)), Made::Film(film), 1);
+            assert_eq!(ask(&mut gallery, &print, 1).0.is_some(), has_room);
         }
     }
 

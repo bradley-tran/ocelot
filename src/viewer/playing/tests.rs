@@ -9,6 +9,7 @@ use tokio::time::timeout;
 use super::*;
 use crate::cell_font::is_mark;
 use crate::player::StandIn;
+use crate::terminal::Skills;
 use crate::viewer::frame_tests::{is_quiet, serve_pages};
 use crate::viewer::live_tests::Session;
 use crate::viewer::tests::{arrive, page, press_key, show, viewer};
@@ -53,7 +54,7 @@ impl Theater {
         stand_in.act(act);
         viewer.player = stand_in.player();
         viewer.plays_inside = true;
-        viewer.gallery.open_with((2, 4));
+        viewer.gallery.open_with((2, 4), Skills::KITTY);
         let frames: Arc<Mutex<Vec<String>>> = Arc::default();
         let writer = frames.clone();
         viewer.out = Arc::new(move |text| lock(&writer).push(text.to_owned()));
@@ -801,7 +802,11 @@ fn a_clip_can_become_a_video() {
     theater.wait(CLIP_PAUSE * 2);
     assert_eq!(plays(&theater.session.viewer), Some("/cat-360.mp4"));
     // The whole screen needs more than that. It goes on at the same time.
-    theater.session.viewer.gallery.open_with((10, 100));
+    theater
+        .session
+        .viewer
+        .gallery
+        .open_with((10, 100), Skills::KITTY);
     theater.press("f");
     theater.screen();
     assert_eq!(plays(&theater.session.viewer), Some("/cat-1080.mp4"));

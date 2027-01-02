@@ -4,6 +4,7 @@ use image::{Rgba, RgbaImage};
 
 use super::picture_tests::{CELL, NOTHING, Show, assert_shows, picture, serve_page};
 use super::*;
+use crate::terminal::Skills;
 
 /// A picture with fine stripes, whose colors are about the same everywhere.
 fn stripes(width: u32, height: u32, light: [u8; 3], dark: [u8; 3]) -> RgbaImage {
@@ -61,10 +62,30 @@ fn is_nothing(screen: &RgbaImage, col: usize, row: usize) -> bool {
 }
 
 #[test]
+fn some_terminals_only_show_what_is_beside_a_text() {
+    let source = stripes(160, 96, [60, 20, 90], [20, 50, 10]);
+    let text = "<span style='color: white'>Words</span>";
+    let mut show = Show::like(Skills::RIO);
+    show.go(&serve_page(
+        &in_front("left: 16px; top: 32px", text),
+        &source,
+    ));
+    let screen = show.see();
+    // The letters are on blocks, and everything around them is sharp.
+    for col in 2..7 {
+        assert!(is_nothing(&screen, col, 2), "{col}");
+    }
+    assert_like(&screen, &source, (0..20, 0..2));
+    assert_like(&screen, &source, (0..2, 2..3));
+    assert_like(&screen, &source, (7..20, 2..3));
+    assert_like(&screen, &source, (0..20, 3..6));
+}
+
+#[test]
 fn texts_do_not_hide_pictures() {
     let source = stripes(160, 96, [60, 20, 90], [20, 50, 10]);
     let text = "<span style='color: white'>Some <b>words</b> <u>漢字</u></span>";
-    let mut show = Show::of(&in_front("left: 16px; top: 32px", text), &source);
+    let mut show = Show::behind(&in_front("left: 16px; top: 32px", text), &source);
     assert!(show.text().contains("Some words 漢字"));
     assert_shows(&show.see(), &source, (0, 0), 0..6);
     // It moves with them.
@@ -79,7 +100,7 @@ fn texts_can_be_read_on_any_picture() {
         // Its colors are near that of the text.
         let source = under(&picture(160, 96), over.map(|part| 255 - part), 0.6);
         let text = format!("<span style='color: {color}'>Some more words</span>");
-        let mut show = Show::of(&in_front("left: 16px; top: 32px", &text), &source);
+        let mut show = Show::behind(&in_front("left: 16px; top: 32px", &text), &source);
         let screen = show.see();
         assert_shows(&screen, &source, (0, 0), 0..2);
         assert_shows(&screen, &source, (0, 0), 3..6);
@@ -136,20 +157,20 @@ fn backgrounds_are_sharp() {
     let source = stripes(160, 96, [60, 20, 90], [20, 50, 10]);
     let text = "<p>One<p>Two";
     let large = "width: 160px; height: 96px; color: white";
-    let mut show = Show::of(
+    let mut show = Show::behind(
         &format!("<div style='background: url(/picture); {large}'>{text}</div>"),
         &source,
     );
     assert_shows(&show.see(), &source, (0, 0), 0..6);
     // With a layer, as pages do it who want people to read the text.
     let layer = "linear-gradient(rgba(0, 0, 0, .5), rgba(0, 0, 0, .5))";
-    let mut show = Show::of(
+    let mut show = Show::behind(
         &format!("<div style='background: {layer}, url(/picture); {large}'>{text}</div>"),
         &source,
     );
     assert_like(&show.see(), &under(&source, [0; 3], 0.5), (0..20, 0..6));
     // The middle of it, twice as large.
-    let mut show = Show::of(
+    let mut show = Show::behind(
         &format!(
             "<div style='background: url(/picture) center / 320px 192px; {large}'>{text}</div>"
         ),
@@ -228,12 +249,12 @@ fn layers_end_at_round_corners() {
 fn elements_that_are_a_bit_clear_do_not_hide_pictures() {
     let source = stripes(160, 96, [60, 20, 90], [20, 50, 10]);
     let text = "<p style='opacity: .8; color: white'>Some words";
-    let mut show = Show::of(&in_front("left: 16px; top: 32px", text), &source);
+    let mut show = Show::behind(&in_front("left: 16px; top: 32px", text), &source);
     assert!(show.text().contains("Some words"));
     assert_shows(&show.see(), &source, (0, 0), 0..6);
     let faded = "<body bgcolor=#c86400><img src=/picture style='opacity: .5'>";
     let expected = under(&source, [200, 100, 0], 0.5);
-    let mut show = Show::of(faded, &source);
+    let mut show = Show::behind(faded, &source);
     assert_like(&show.see(), &expected, (0..20, 0..6));
 }
 
@@ -241,7 +262,7 @@ fn elements_that_are_a_bit_clear_do_not_hide_pictures() {
 fn what_the_user_does_is_in_front_of_pictures() {
     let source = stripes(160, 96, [60, 20, 90], [20, 50, 10]);
     let text = "<a href=/x style='color: white'>Some words</a>";
-    let mut show = Show::of(&in_front("left: 16px; top: 32px", text), &source);
+    let mut show = Show::behind(&in_front("left: 16px; top: 32px", text), &source);
     let hidden = |show: &mut Show| -> Vec<usize> {
         let screen = show.see();
         (0..20).filter(|col| is_nothing(&screen, *col, 2)).collect()
@@ -282,7 +303,7 @@ fn texts_keep_their_ground_on_dark_pages() {
         Rgba([200, 40, 40, if x % 8 < 2 { 255 } else { 0 }])
     });
     let on_dark = |body: &str, picture: &RgbaImage| {
-        let mut show = Show::new();
+        let mut show = Show::that(|it| it.lays_behind);
         show.session.viewer.is_dark = true;
         show.go(&serve_page(body, picture));
         show.see()
@@ -336,7 +357,7 @@ fn charts_are_sharp_behind_their_labels() {
         %3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 160 96'%3E\
         %3Crect width='160' height='96' fill='white'/%3E%3Crect x='20' width='1' height='96'/%3E\
         %3Ctext x='16' y='44' font-size='14'%3ELabel%3C/text%3E%3C/svg%3E\">";
-    let mut show = Show::of(body, &picture(1, 1));
+    let mut show = Show::behind(body, &picture(1, 1));
     assert!(show.text().contains("Label"));
     let screen = show.see();
     let at = |x: u32, y: u32| screen.get_pixel(x, y).0[0];

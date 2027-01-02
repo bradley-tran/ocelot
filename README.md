@@ -129,6 +129,23 @@ for videos without sound.
 If you hold `Shift`, the terminal selects text itself, as in any program that uses the mouse. That takes whole
 rows, also what is beside the text. You can also turn the mouse off in the [settings](#settings).
 
+### Terminals
+
+Ocelot works in every terminal with 24-bit color. These can show more, because they know how to draw pictures
+([Kitty's protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/)):
+
+| | [Kitty](https://sw.kovidgoyal.net/kitty/) | [Ghostty](https://ghostty.org) | [Rio](https://rioterm.com) | Others |
+|---|---|---|---|---|
+| From version | 0.28 | 1.4 | 0.6 | |
+| Pictures and icons | with all of their pixels | with all of their pixels | with all of their pixels | as blocks, and icons as names |
+| A picture behind a text | as sharp | as sharp | as blocks around the letters | as blocks |
+| [PDFs](#pdfs) | as printed | as printed | as printed | as text |
+| GIFs | move | move | stand still | stand still |
+| [Videos](#videos-and-sounds) | on the page | on the page | on the page | in a window |
+| Large titles | from version 0.40 on | no | no | no |
+
+Where this file says that something needs a terminal with pictures, it means the first three.
+
 ### Areas that scroll
 
 A list of chapters beside the text, or everything between a header and a footer, often scrolls by itself. The wheel
@@ -448,9 +465,9 @@ without brackets look like powers: `in 2019^3`.
 
 ### PDFs
 
-A link to a PDF opens it in Ocelot, and so does `ocelot paper.pdf`. In Kitty, each page looks as printed and is as wide
-as the screen. Pages that are wider than high, such as slides, are as high as the screen instead. The status bar says
-`page 3 of 15`, and an address that ends with `#page=3` goes there.
+A link to a PDF opens it in Ocelot, and so does `ocelot paper.pdf`. In a [terminal with pictures](#terminals), each
+page looks as printed and is as wide as the screen. Pages that are wider than high, such as slides, are as high as the
+screen instead. The status bar says `page 3 of 15`, and an address that ends with `#page=3` goes there.
 
 | Key | Action |
 |---|---|
@@ -520,9 +537,9 @@ Files that you have moved or deleted since are faint, and say `gone`.
 ### Videos and sounds
 
 A video shows its preview picture and `▶ Video`, and a sound `▶ Audio`. Press `v` to play what is on screen, or click
-on the player, unless that is part of a link. This needs [mpv](https://mpv.io). In Kitty, the video plays in its place on
-the page. It moves along when you scroll, and menus and headers stay in front of it. While it plays, these keys belong
-to the player:
+on the player, unless that is part of a link. This needs [mpv](https://mpv.io). In a [terminal with
+pictures](#terminals), the video plays in its place on the page. It moves along when you scroll, and menus and headers
+stay in front of it. While it plays, these keys belong to the player:
 
 | Key | Action |
 |---|---|
@@ -548,8 +565,8 @@ If a page has several versions of a video, Ocelot plays the smallest one that fi
 needs less of your computer. With `f` and `w`, it goes on with a larger one if there is any. A video that its page wants to
 repeat (`loop`) starts again each time that it is over.
 
-Other terminals cannot show videos, and Kitty cannot do so over SSH, because Ocelot hands it the pictures in the memory
-that they share. A window opens for them instead, which stays when you go on browsing or quit Ocelot. If you like that
+Other terminals cannot show videos, and no terminal can do so over SSH, because Ocelot hands them over in the memory
+of the computer. A window opens for them instead, which stays when you go on browsing or quit Ocelot. If you like that
 better, write `videos = window` into the [settings](#settings). `pictures = blocks` has the same effect on videos.
 
 If nothing on screen can be played, `v` takes the only video of the page, or the one that the page tells
@@ -567,10 +584,10 @@ site does not remember how much of it you have seen. If you press its play butto
 #### Clips
 
 Lists of films or of photos to buy often have short videos without sound (`muted`), which play while the mouse is on
-them. In Kitty, they also do so here, with or without the scripts of the page. The mouse has to rest on one for 0.3
-seconds, and there is only one at a time. It ends when the mouse goes somewhere else, when it has scrolled away, or when
-you go to another window. The keys still belong to the page, a click does what the page says, and a video that you have
-started yourself is never stopped for a clip.
+them. In a [terminal with pictures](#terminals), they also do so here, with or without the scripts of the page. The
+mouse has to rest on one for 0.3 seconds, and there is only one at a time. It ends when the mouse goes somewhere else,
+when it has scrolled away, or when you go to another window. The keys still belong to the page, a click does what the
+page says, and a video that you have started yourself is never stopped for a clip.
 
 `v` makes the clip under the mouse a video like any other, with its sound if it has one. `mpv` stays for 30 seconds
 after a clip, so that the next one starts at once. If you do not want clips to play, write `motion = off` into the
@@ -725,23 +742,24 @@ generated font whose characters are exactly one or two terminal cells wide, so t
 with the terminal's grid.
 
 All text has the size of a cell, whatever size a page gives it. Text that a page hides by giving it no size at all
-stays hidden. Only Kitty can do more, from version 0.40 on: what a page makes 28 pixels large or larger has letters that
-are two rows high and twice as wide. These are mostly titles, and also prices or the first letter of a story. All other
-headings are bold. A title that is only partly on screen, or under a label or menu, has small letters there. You can
-search and copy it like any other text. If you like small titles better, write `titles = small` into the
-[settings](#settings).
+stays hidden. Only [Kitty](#terminals) can do more, from version 0.40 on: what a page makes 28 pixels large or larger
+has letters that are two rows high and twice as wide. These are mostly titles, and also prices or the first letter of
+a story. All other headings are bold. A title that is only partly on screen, or under a label or menu, has small
+letters there. You can search and copy it like any other text. If you like small titles better, write `titles = small`
+into the [settings](#settings).
 
 Icons that Ocelot cannot draw are replaced by their name, where there is room for it, or by `◆`. A name can have up to
 three rows if the icon is that high. If a page hides a text behind a small picture, such as the stars of a rating,
-Ocelot shows the text, such as “4 of 5”. Kitty shows stars without such a text as they are, also half ones. Icons from
-Google's icon fonts become a character that looks like them, such as `▾` or `★`. Kitty shows all other icons from the
-fonts of pages as they are, in the color of the text around them. They are one or two cells wide, and there is room for
-them before their font arrives. Other terminals, `--dump` and pages whose font is missing have nothing in their place.
+Ocelot shows the text, such as “4 of 5”. A [terminal with pictures](#terminals) shows stars without such a text as
+they are, also half ones. Icons from Google's icon fonts become a character that looks like them, such as `▾` or `★`.
+Terminals with pictures show all other icons from the fonts of pages as they are, in the color of the text around
+them. They are one or two cells wide, and there is room for them before their font arrives. Other terminals, `--dump`
+and pages whose font is missing have nothing in their place.
 
-Kitty can show what icons and low logos look like, even if they are only one or two cells large. It does not matter
-whether they are pictures of their own, lie behind something empty, or are cut out of a color. Blocks are too coarse for
-that, so other terminals show the name of what they are in. An icon goes away if the page writes over half of it or
-more.
+Terminals with pictures can show what icons and low logos look like, even if they are only one or two cells large. It
+does not matter whether they are pictures of their own, lie behind something empty, or are cut out of a color. Blocks
+are too coarse for that, so other terminals show the name of what they are in. An icon goes away if the page writes
+over half of it or more.
 
 Letters are wider here than in the small print that maps and drawings use for their labels. A label
 that would cover other text moves to the nearest free place.
@@ -767,10 +785,11 @@ Very long pages, such as a whole book, take a few seconds to lay out again when 
 terminal gets another size, or when you press `a`. You can go on reading and searching in the meantime, and see
 the page as it was until then.
 
-Only pictures such as GIFs move on a page, and only in Kitty. An animation that ends is shown the way it ends, so text that would fade in is there
-from the start, and scripts that wait for the end go on at once. The same goes for changes that a page wants
-to be gradual, such as a dialog that fades out before it is closed. An animation that never ends, such as a
-ticker, stays at its start. Ocelot also tells pages that you prefer less motion, and many then leave such effects out.
+Only pictures such as GIFs move on a page, and only in Kitty and Ghostty. An animation that ends is shown the way it
+ends, so text that would fade in is there from the start, and scripts that wait for the end go on at once. The same
+goes for changes that a page wants to be gradual, such as a dialog that fades out before it is closed. An animation
+that never ends, such as a ticker, stays at its start. Ocelot also tells pages that you prefer less motion, and many
+then leave such effects out.
 
 Some sites hide all of a page for up to five seconds, while a service picks a variant of it or fonts load.
 Ocelot shows the page right away. If a script changes the text later, you see that as well.
@@ -786,11 +805,11 @@ closes. You can scroll through a dialog that is taller than the screen, and get 
 closes. What opens by itself later on, such as a question about cookies, is on the first screen of the page. A
 sheet that waits below the window until it is needed is not shown before that.
 
-Nothing scrolls sideways either, unless you [want it to](#wide-code-and-tables). Long lines of code go on in the next line, rows of boxes go on below, and
-wide pictures get smaller. Tables that are too wide get less space between their columns. If that is not
-enough, they are split into parts below each other, like on paper, each with the names of the rows. What
-a page cuts off on purpose stays cut off, with `…` at the end of a line if the page wants that. Scripts do not notice any
-of this.
+Nothing scrolls sideways either, unless you [want it to](#wide-code-and-tables). Long lines of code go on in the next
+line, rows of boxes go on below, and wide pictures get smaller. Tables that are too wide get less space between their
+columns. If that is not enough, they are split into parts below each other, like on paper, each with the names of the
+rows. What a page cuts off on purpose stays cut off, with `…` at the end of a line if the page wants that. Scripts do
+not notice any of this.
 
 A page in a frame is as long as everything on it, and what comes after it moves down. If a page consists
 of nothing but frames, they are below each other. Each of them is a page of its own, with a process of its
@@ -803,28 +822,29 @@ show nothing until they have an answer. Scripts can send messages to the pages i
 if they belong to the same site. If such a page is not loaded yet, it gets its messages later. Pages can also
 give each other direct lines (message channels), which embedded logins and payment forms often use.
 
-In [Kitty](https://sw.kovidgoyal.net/kitty/), from version 0.28 on, pictures have all of their pixels. Ocelot sends it
-only what is on screen, and you see blocks until that is there. This also goes for pictures behind a text, for those that
+In a [terminal with pictures](#terminals), these have all of their pixels. Ocelot sends it only what is on screen, and you
+see blocks until that is there. This also goes for pictures behind a text, for those that
 a page has in the background, and for those with a see-through color or gradient in front of them. The terminal cannot mix
 colors like that, so Ocelot does it before it sends the picture. If a script changes such a color, the picture follows a
 moment later. The lines of a chart are faint behind its words, because these are larger here than in the chart.
 
-What lies on a picture is sharp as well, such as play signs and hearts. A picture still consists of blocks at the edges of
-masks, and where it lies on one that moves or that becomes dark with the page. What scripts draw consists of blocks as long as it moves. If you like blocks better, write `pictures = blocks` into the
-[settings](#settings).
+What lies on a picture is sharp as well, such as play signs and hearts. A picture still consists of blocks at the
+edges of masks, and where it lies on one that moves or that becomes dark with the page. What scripts draw consists of
+blocks as long as it moves. If you like blocks better, write `pictures = blocks` into the [settings](#settings).
 
-GIFs move in Kitty, and so do WebP and PNG files with several frames. Ocelot works out the frames once a picture has been
-on screen for a moment, and Kitty then plays them by itself. Press `v` to stop all that are on screen, and again to have
-them go on. If there are videos too, each of them gets a label. A picture that is over starts again. If you want pictures
-to stand still until you press `v`, write `motion = off` into the settings.
+GIFs move in Kitty and Ghostty, and so do WebP and PNG files with several frames. Ocelot works out the frames once a
+picture has been on screen for a moment, and the terminal then plays them by itself. Press `v` to stop all that are on
+screen, and again to have them go on. If there are videos too, each of them gets a label. A picture that is over
+starts again. If you want pictures to stand still until you press `v`, write `motion = off` into the settings.
 
 A picture stands still if the page has a text or a color over it, cuts off its corners, or has it in the background. The
 same goes for one with more than 500 frames, with more than 64 MB of pixels that change, or with more than 256 columns or
-rows. If those on screen need more than 256 MB together, the last ones stand still. In other terminals, all of them do.
+rows. If those on screen need more than 256 MB together, the last ones stand still. Ghostty has less room, so there it is
+144 MB, and every frame counts as a whole picture.
 
 In other terminals, images are drawn with block characters, six blocks to a cell, so they work without an
 image protocol. The terminal needs 24-bit color and a font with sextant characters, unless it draws
-those itself as Alacritty and Kitty do.
+those itself as Alacritty does.
 
 The texts in vector pictures (SVG) become real text of the terminal, so that you can read and search the
 numbers beside a chart, the names in a diagram, or the badges of a software project. If two of them need
@@ -843,8 +863,8 @@ anyway, such as the title of an article, and if it blocks the picture as an ad. 
 open such a picture, for example if its server works again later.
 
 The color gradients that pages have behind their headers, buttons and cards are drawn, each cell with the mean of the
-colors in it. Titles whose letters are colored by a gradient have a color for each letter. Lines made of a gradient are left out,
-and fine patterns become a single color.
+colors in it. Titles whose letters are colored by a gradient have a color for each letter. Lines made of a gradient
+are left out, and fine patterns become a single color.
 
 Boxes, buttons, fields and pictures have round corners if the page asks for them, so photos of people are circles and
 labels look like pills. A radius of up to about 5 pixels makes no difference, because a block is almost as large as
@@ -898,11 +918,11 @@ Color filters (`filter`) work for texts, boxes and pictures: a logo that is made
 a page that turns its colors around for a dark design. A blur and the shadows of a filter are not drawn, and neither
 are filters from an SVG picture. What a page does to the colors behind an element (`backdrop-filter`) is left out.
 
-Pages can also show only a part of an element with a mask. Ocelot draws the icons and logos that are cut out of a color
-like this under the same conditions as the pictures behind texts, and in Kitty also those that are smaller. It gives
-photos their shape. Ends that fade do so here too, but their texts stay readable. The same goes for a text behind an
-empty layer that fades, because you see the whole list that goes on there. Until its picture has arrived, a mask only
-hides the color of its element.
+Pages can also show only a part of an element with a mask. Ocelot draws the icons and logos that are cut out of a
+color like this under the same conditions as the pictures behind texts, and in terminals with pictures also those that
+are smaller. It gives photos their shape. Ends that fade do so here too, but their texts stay readable. The same goes
+for a text behind an empty layer that fades, because you see the whole list that goes on there. Until its picture has
+arrived, a mask only hides the color of its element.
 
 Pictures that a page adds before or after a text, or in the place of an element, with its styles (`content`) are drawn
 like all others. Until such a picture has arrived, you see what the element has in it.
@@ -914,9 +934,10 @@ equations are missing, because Ocelot writes the equations itself.
 
 If a page has more than 200,000 cells with gradients and such pictures, the later ones only change from row to row.
 
-If a page offers a picture in several sizes, Ocelot loads the smallest one that has enough detail for your
-terminal. Where pictures have all of their pixels, that is a larger one. When you open the picture, you get the largest. Many pages have a script that loads their pictures when
-you come near them. Ocelot also finds most of these pictures if scripts are off.
+If a page offers a picture in several sizes, Ocelot loads the smallest one that has enough detail for your terminal.
+Where pictures have all of their pixels, that is a larger one. When you open the picture, you get the largest. Many
+pages have a script that loads their pictures when you come near them. Ocelot also finds most of these pictures if
+scripts are off.
 
 Some servers send pictures in the AVIF format to every browser, even if it does not ask for them. Ocelot
 decodes each of them in a process of its own, which is locked in like the process of a page with scripts. A
@@ -997,8 +1018,8 @@ a page saves its drawing as a file.
 Scripts can open a page in a new tab, but only once each time that you click or type something, so pages
 cannot flood you with ads.
 
-Scripts can only play videos without sound, and only the one that the mouse is on, see [Clips](#clips). Ocelot tells them which formats `mpv` knows, so that their
-players choose a file that `v` can play.
+Scripts can only play videos without sound, and only the one that the mouse is on, see [Clips](#clips). Ocelot tells
+them which formats `mpv` knows, so that their players choose a file that `v` can play.
 
 Pages cannot install programs that go on without them (service workers), as in the private windows of other
 browsers. Sites work without these, but not if you are offline.

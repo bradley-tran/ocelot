@@ -28,6 +28,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use super::{End, Out, Size, State};
 use crate::net::lock;
+use crate::terminal::Frames;
 
 /// Where programs share memory. It looks like a folder with files.
 const SHARED: &str = "/dev/shm";
@@ -66,8 +67,8 @@ pub struct Inside {
 /// Where frames go.
 struct Stage {
     out: Out,
-    /// The number that the terminal has for the picture, while it can be seen.
-    picture: Option<u32>,
+    /// The number that the terminal has for the picture, while it can be seen, and how that gets new frames.
+    picture: Option<(u32, Frames)>,
     size: Size,
     /// The frames that the terminal has been told about. It removes them once it has them.
     waiting: VecDeque<(PathBuf, Instant)>,
@@ -290,7 +291,7 @@ impl Inside {
     }
 
     /// Decides which picture of the terminal gets the frames. It has to be there already, in the size of the frames.
-    pub fn show_in(&self, picture: Option<u32>) {
+    pub fn show_in(&self, picture: Option<(u32, Frames)>) {
         lock(&self.stage).picture = picture;
     }
 
@@ -529,7 +530,7 @@ impl Stage {
             }
             !is_late && frame.exists()
         });
-        let Some(picture) = self
+        let Some((picture, frames)) = self
             .picture
             .filter(|_| has_size && self.waiting.len() < MOST_WAITING && is_whole())
         else {
@@ -546,9 +547,13 @@ impl Stage {
         }
         self.waiting.push_back((own, Instant::now()));
         let name = BASE64.encode(format!("/{name}"));
-        // This changes the first frame of the picture. The hint says that it is not worth keeping.
+        let how = match frames {
+            // The hint says that it is not worth keeping.
+            Frames::Change => "a=f,r=1,N=1",
+            Frames::Replace => "a=t",
+        };
         (self.out)(&format!(
-            "\x1b_Ga=f,r=1,N=1,q=2,i={picture},f=24,t=s,s={width},v={height};{name}\x1b\\"
+            "\x1b_G{how},q=2,i={picture},f=24,t=s,s={width},v={height};{name}\x1b\\"
         ));
     }
 }

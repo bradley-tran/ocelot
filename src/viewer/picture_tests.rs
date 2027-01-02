@@ -15,6 +15,7 @@ use super::live_tests::Session;
 use super::*;
 use crate::cell_font::{char_width, is_mark};
 use crate::gallery::{MOST, number_of};
+use crate::terminal::{Films, Skills};
 use crate::tests::serve_with;
 
 /// Pixels of a cell. With this size, a pixel of the page is one of the terminal.
@@ -22,9 +23,18 @@ pub const CELL: (usize, usize) = (8, 16);
 /// The color of cells that do not show a picture of the terminal.
 pub const NOTHING: [u8; 3] = [1, 2, 3];
 
-/// Knows what Ocelot needs of Kitty, and only that.
-#[derive(Default)]
+/// Which terminal the tests use that do not say so. `tools/tests.sh` also runs them in the others.
+fn usual_terminal() -> Skills {
+    match std::env::var("OCELOT_TEST_TERMINAL").as_deref() {
+        Ok("ghostty") => Skills::GHOSTTY,
+        Ok("rio") => Skills::RIO,
+        _ => Skills::KITTY,
+    }
+}
+
+/// Knows what Ocelot needs of Kitty and of terminals that are like it, and only that.
 pub struct Kitty {
+    skills: Skills,
     pictures: HashMap<u32, Shown>,
     /// The colors that it can lay over something else, and the sizes of their pictures.
     markers: HashMap<u32, (Rgba<u8>, (u32, u32))>,
@@ -46,6 +56,15 @@ struct Shown {
 }
 
 impl Kitty {
+    pub fn new(skills: Skills) -> Self {
+        Self {
+            skills,
+            pictures: HashMap::new(),
+            markers: HashMap::new(),
+            coming: None,
+        }
+    }
+
     fn hear(&mut self, commands: &str) {
         for command in commands.split_terminator("\x1b\\") {
             let command = command.strip_prefix("\x1b_G").expect(command);
@@ -70,6 +89,7 @@ impl Kitty {
             }
             // Each part of a frame has to say that it is one.
             let is_frame = action == Some("f");
+            assert!(!is_frame || self.skills.films != Films::Never);
             assert!(text.len() <= 4096 && text.len().is_multiple_of(4));
             match &mut self.coming {
                 None => self.coming = Some((keys.clone(), text.to_owned())),
@@ -87,8 +107,12 @@ impl Kitty {
         for (is_film, most) in [(false, MOST), (true, 1 << 20)] {
             let pictures = self.pictures.values();
             let pictures = pictures.filter(|it| it.is_film == is_film);
-            // The changes in the frames are smaller, but not counted here.
-            let weight: usize = pictures.map(|it| it.frames[0].0.len()).sum();
+            // The changes in the frames are smaller, but only counted here if the terminal makes whole frames of them.
+            let count = |it: &Shown| match self.skills.films {
+                Films::Whole => it.frames.len(),
+                _ => 1,
+            };
+            let weight: usize = pictures.map(|it| it.frames[0].0.len() * count(it)).sum();
             assert!(weight <= most);
         }
     }
@@ -152,6 +176,7 @@ impl Kitty {
             return;
         }
         assert_eq!([&keys["a"], &keys["U"]], ["T", "1"]);
+        assert!(!keys.contains_key("o") || self.skills.films != Films::Never);
         let shown = Shown {
             frames: vec![(pixels, 0)],
             is_film: keys.contains_key("o"),
@@ -197,7 +222,7 @@ impl Kitty {
         let (mut fg, mut bg) = ([0; 3], [0; 3]);
         let mut grounds = HashMap::new();
         let mut behind: HashMap<_, Behind> = HashMap::new();
-        let mut marks: Vec<Marker> = Vec::new();
+        let (mut marks, mut underlays) = (Vec::new(), Vec::new());
         let mut rest = frame;
         while let Some(c) = rest.chars().next() {
             rest = &rest[c.len_utf8()..];
@@ -208,13 +233,17 @@ impl Kitty {
                     assert!(marks.is_empty());
                     continue;
                 }
-                if let Some(mark) = Marker::of(command, (row, col)) {
+                if let Some(mark) = Marker::of(command, "1", (row, col)) {
                     marks.push(mark);
                     continue;
                 }
                 if command.starts_with("a=d") {
                     assert_eq!(command, "a=d,d=z,q=2,z=-1");
                     assert!(grounds.is_empty() && behind.is_empty());
+                    continue;
+                }
+                if !self.skills.lays_behind {
+                    underlays.push(Marker::of(command, "-1", (row, col)).unwrap());
                     continue;
                 }
                 let part = Behind::of(command, (row, col));
@@ -292,6 +321,8 @@ impl Kitty {
                 self.show(&mut screen, part.id, place, at, grounds[&at]);
             }
         }
+        // Each of them costs Rio a picture that is not the same. They lie under the page, where nobody sees them.
+        assert!(self.skills.lays_behind || marks == underlays);
         for mark in marks {
             let (color, most) = self.markers[&mark.id];
             assert!(mark.cols.len() <= most.0 as usize && mark.rows.len() <= most.1 as usize);
@@ -351,6 +382,7 @@ fn clear(screen: &mut RgbaImage, (row, col): (usize, usize)) {
 }
 
 /// A color that lies over a part of the screen, in pixels.
+#[derive(PartialEq)]
 struct Marker {
     id: u32,
     cols: Range<u32>,
@@ -358,10 +390,10 @@ struct Marker {
 }
 
 impl Marker {
-    fn of(command: &str, (row, col): (usize, usize)) -> Option<Self> {
+    fn of(command: &str, height: &str, (row, col): (usize, usize)) -> Option<Self> {
         let keys = command.split(',').map(|it| it.split_once('=').unwrap());
         let keys: HashMap<_, _> = keys.collect();
-        if (keys["a"], keys["z"]) != ("p", "1") {
+        if (keys["a"], keys["z"]) != ("p", height) {
             return None;
         }
         assert_eq!([keys["q"], keys["C"]], ["2", "1"]);
@@ -420,21 +452,41 @@ pub struct Show {
 impl Show {
     /// Starts with 80x12 cells, where the page has one row less.
     pub fn new() -> Self {
+        Self::like(usual_terminal())
+    }
+
+    /// The same in the usual terminal if it can do something, or else in Kitty.
+    pub fn that(can: impl Fn(Skills) -> bool) -> Self {
+        let usual = usual_terminal();
+        Self::like(if can(usual) { usual } else { Skills::KITTY })
+    }
+
+    /// The same in a terminal that can do this.
+    pub fn like(skills: Skills) -> Self {
         let mut viewer = Viewer::new(80, 12, Loader::forgetful());
-        viewer.gallery.open_with((CELL.0 as u16, CELL.1 as u16));
+        viewer
+            .gallery
+            .open_with((CELL.0 as u16, CELL.1 as u16), skills);
         let session = Session {
             runtime: Runtime::new().unwrap(),
             viewer,
         };
         Self {
             session,
-            kitty: Kitty::default(),
+            kitty: Kitty::new(skills),
         }
     }
 
     /// A page with a body, and with a picture as `/picture`.
     pub fn of(body: &str, picture: &RgbaImage) -> Self {
         let mut show = Self::new();
+        show.go(&serve_page(body, picture));
+        show
+    }
+
+    /// The same in a terminal that can draw it behind a text.
+    pub fn behind(body: &str, picture: &RgbaImage) -> Self {
+        let mut show = Self::that(|it| it.lays_behind);
         show.go(&serve_page(body, picture));
         show
     }
@@ -451,7 +503,7 @@ impl Show {
 
     /// The same where titles have large letters.
     pub fn with_titles(body: &str, picture: &RgbaImage) -> Self {
-        let mut show = Self::new();
+        let mut show = Self::that(|it| it.lays_behind);
         show.session.viewer.has_large_titles = true;
         show.go(&serve_page(body, picture));
         show
@@ -908,7 +960,7 @@ fn low_logos_are_sharp() {
             "<a href=/x aria-label='Our shop' style='position: absolute; left: 16px; top: 16px; width: 96px; height: 32px; \
              background: url(/picture) -64px -{top}px'>{text}</a>"
         );
-        let mut show = Show::of(&body, &sprite);
+        let mut show = Show::behind(&body, &sprite);
         let screen = show.see();
         let words = show.text().replace(|c: char| !c.is_ascii(), "");
         (red(&screen), words.trim().to_owned())
@@ -1281,7 +1333,7 @@ fn pages_choose_pictures_with_enough_pixels() {
     ] {
         let mut show = Show::new();
         match cell {
-            Some(cell) => show.session.viewer.gallery.open_with(cell),
+            Some(cell) => show.session.viewer.gallery.open_with(cell, Skills::KITTY),
             None => show.session.viewer.gallery = Gallery::default(),
         }
         let (url, requests) = serve_and_tell(body, &source);

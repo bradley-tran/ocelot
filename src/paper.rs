@@ -22,6 +22,13 @@ pub const PAGE: &str = "page=";
 /// The same for how far down something is on its page, from 0 to 1.
 const PART: &str = "part=";
 
+/// How large the user can see the pages, in percent of the width of the screen.
+pub const ZOOMS: [u16; 11] = [50, 67, 80, 100, 125, 150, 200, 250, 300, 350, 400];
+/// How many rows the pages can have together. More take long to pass on, and a lot of memory.
+pub const MOST_ROWS: f64 = 1_000_000.0;
+/// The one that a file has at first.
+const NORMAL: u16 = 100;
+
 /// All letters of one page, in the order in which people read them.
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Leaf {
@@ -200,6 +207,23 @@ pub fn is_mark(c: char) -> bool {
     char_width(c) == 0
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Zoom {
+    In,
+    Out,
+    Off,
+}
+
+/// How many columns of the pages are out of sight at the left and at the right.
+pub fn out_of_sight(painting: &Painting) -> (usize, usize) {
+    let sides = painting.prints.iter().map(|print| {
+        let end = print.corner.0 + i64::from(print.size.0);
+        (-print.corner.0, end - painting.grid.cols as i64)
+    });
+    let most = sides.fold((0, 0), |most, it| (most.0.max(it.0), most.1.max(it.1)));
+    (most.0 as usize, most.1 as usize)
+}
+
 /// A PDF that the user has opened.
 pub struct Paper {
     pub name: String,
@@ -212,6 +236,7 @@ pub struct Paper {
     height: usize,
     /// The table of contents. Nothing as long as its process looks for one.
     pub chapters: Option<Rc<[Chapter]>>,
+    zoom: u16,
 }
 
 impl Paper {
@@ -223,6 +248,7 @@ impl Paper {
             starts: Vec::new(),
             height: 0,
             chapters: None,
+            zoom: NORMAL,
         }
     }
 
@@ -231,9 +257,42 @@ impl Paper {
         self.starts.len()
     }
 
-    /// Learns where the pages are in a new drawing. Gives the row in it that shows the same as another row of the last
-    /// one.
-    pub fn follow(&mut self, old: &Painting, new: &Painting, row: usize) -> usize {
+    /// How large the user wants to see the pages, in percent.
+    pub fn zoom(&self) -> u16 {
+        self.zoom
+    }
+
+    /// Takes the next larger or smaller size, or the usual one. Tells whether it is another one than before.
+    pub fn take_zoom(&mut self, zoom: Zoom) -> bool {
+        let wanted = match zoom {
+            Zoom::In => ZOOMS.into_iter().find(|it| *it > self.zoom),
+            Zoom::Out => ZOOMS.into_iter().rfind(|it| *it < self.zoom),
+            Zoom::Off => Some(NORMAL),
+        };
+        let wanted = wanted.unwrap_or(self.zoom);
+        let height = self.height as f64 * f64::from(wanted) / f64::from(self.zoom);
+        if wanted > self.zoom && height > MOST_ROWS {
+            return false;
+        }
+        std::mem::replace(&mut self.zoom, wanted) != wanted
+    }
+
+    /// Learns where the pages are in a new drawing. Gives the row in it that is at the top of the screen if the other
+    /// one is there in the last one. The screen has so many rows.
+    pub fn follow(&mut self, old: &Painting, new: &Painting, top: usize, rows: usize) -> usize {
+        // If the pages get larger, the middle of the screen stays where it is.
+        let width = |painting: &Painting| painting.prints.first().map(|print| print.size.0);
+        let is_same_screen = old.grid.cols == new.grid.cols && old.grid.height() > 0;
+        let widths = width(old).zip(width(new));
+        let middle = match widths {
+            Some((old, new)) if is_same_screen && old != new => rows / 2,
+            _ => 0,
+        };
+        let row = self.follow_row(old, new, top + middle);
+        row.saturating_sub(middle)
+    }
+
+    fn follow_row(&mut self, old: &Painting, new: &Painting, row: usize) -> usize {
         let count = new.anchors.len();
         let starts = (1..=count).map_while(|page| new.anchors.get(&format!("{PAGE}{page}")));
         let starts: Vec<usize> = starts.copied().collect();

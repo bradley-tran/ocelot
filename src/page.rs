@@ -63,7 +63,7 @@ use crate::net::{
 };
 use crate::overlays::{Lifts, Overlays};
 use crate::paint::{self, Field, Form, Ground, Painting, Playing};
-use crate::paper::Paper;
+use crate::paper::{Paper, Zoom};
 use crate::policy::{Asker, Gate, Stance, Ties};
 use crate::prints::{Negatives, Tile};
 use crate::reading::Reading;
@@ -1148,8 +1148,9 @@ impl Page {
             return top;
         }
         let has_started = top == 0 && self.painting.main_scroll() == 0;
-        let on_paper =
-            (self.paper.as_mut()).map(|paper| paper.follow(&self.painting, &view.painting, top));
+        let rows = self.as_live().map_or(0, |live| live.rows());
+        let on_paper = (self.paper.as_mut())
+            .map(|paper| paper.follow(&self.painting, &view.painting, top, rows));
         let row = view.scroll.unwrap_or_else(|| match top {
             _ if is_start => top,
             _ if let Some(row) = on_paper => row,
@@ -1176,6 +1177,26 @@ impl Page {
             }
         }
         row
+    }
+
+    /// Shows the pages of a PDF in another size. Tells whether that changes anything.
+    pub fn zoom(&mut self, zoom: Zoom) -> bool {
+        let Some(paper) = &mut self.paper else {
+            return false;
+        };
+        let has_changed = paper.take_zoom(zoom);
+        let percent = paper.zoom();
+        if let Some(live) = self.as_live().filter(|_| has_changed) {
+            live.tell(ToPage::Zoom(percent));
+        }
+        has_changed
+    }
+
+    /// Scrolls a PDF sideways.
+    pub fn shift(&mut self, cols: i32) {
+        if let Some(live) = self.as_live() {
+            live.tell(ToPage::Shift(cols));
+        }
     }
 
     /// Shows only the article of the page, or all of it again. A page without scripts needs a

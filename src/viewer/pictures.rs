@@ -6,7 +6,7 @@ use super::*;
 use crate::film::{Made, Reel};
 use crate::gallery::{Hung, Mover};
 use crate::paper::Mark;
-use crate::prints::{TILE, Tile};
+use crate::prints::{Tile, tile_of};
 
 impl Viewer {
     /// Finds out which of the pictures on screen the terminal has, and asks the page for the pixels of the
@@ -67,7 +67,8 @@ impl Viewer {
             let Some((col, row)) = print.place(col, row) else {
                 continue;
             };
-            let place = (col / TILE.0, row / TILE.1);
+            let (cols, rows) = tile_of(print.size);
+            let place = (col / cols, row / rows);
             if !seen.insert((id, place)) {
                 continue;
             }
@@ -117,6 +118,9 @@ impl Viewer {
         let mut write = |mark: Mark, color| {
             let (own, cols) = mark.cells();
             if own.start >= rows.end || own.end <= rows.start {
+                return;
+            }
+            if mark.cols.1 <= 0.0 || mark.cols.0 >= self.cols as f32 {
                 return;
             }
             let is_covered = covered.iter().any(|(row, its)| {

@@ -28,7 +28,8 @@ many times slower.
 | `g` `G` | Go to the top or bottom | `top`, `bottom` |
 | `e` | Let the keys scroll the next [area](#areas-that-scroll) on screen. `Esc` goes back to the page | `next area` |
 | `W` | Show code or a table that wraps in its [original width](#wide-code-and-tables), or as before. If there are several on screen, type a label | `width` |
-| `<` `>` | Scroll what has its original width sideways | `left`, `right` |
+| `<` `>` | Scroll what has its original width sideways, and [PDFs](#pdfs) that are wider than the screen | `left`, `right` |
+| `+` `-` `=` | Make the pages of a [PDF](#pdfs) larger or smaller, or as they were | `zoom in`, `zoom out`, `zoom off` |
 | `/` | Search for text on the page | `find` |
 | `n` `N` | Go to the next or previous place that has the text | `find next`, `find previous` |
 | `a` | Show [only the article](#reading-view) of the page or [the text of a PDF](#pdfs), or all of it again | `article` |
@@ -474,6 +475,8 @@ screen instead. The status bar says `page 3 of 15`, and an address that ends wit
 |---|---|
 | `a` | Show only the text, or the pages again |
 | `p` | Show the table of contents. `Enter` goes to a chapter, and typing searches for one |
+| `+` `-` `=` | Make the pages larger or smaller, from 50% to 400%, or as they were |
+| `<` `>` | Scroll sideways in large pages. A touchpad does the same |
 | `/` | Search. This also finds words that are split at the end of a line |
 | `V` | [Select text](#selecting-text) to copy it, letter by letter. Dragging the mouse does the same |
 | `f` `F` `C` | Pick a link to a site or to another page of the file |
@@ -482,6 +485,10 @@ screen instead. The status bar says `page 3 of 15`, and an address that ends wit
 | `w` | Show it in light or in dark colors |
 
 In a dark terminal the paper is dark and the letters are light. Photos stay as they are.
+
+What is in the middle of the screen stays there when you zoom, and the status bar says `page 3 of 15, 150%`. Searching and
+selecting text scroll sideways by themselves. Ocelot forgets the size when you leave the file. The text that `a` shows
+always has the size of your terminal.
 
 A PDF only says which letter goes where on the paper. What belongs together is a guess: Ocelot makes paragraphs for the
 width of your window out of the lines, one column after the other. So the text that `a` shows can be wrong in tables and
@@ -492,8 +499,7 @@ If a file has a password, Ocelot asks for it in the status bar. It keeps the pas
 back to the file, and never writes it down. `Esc` offers to save the file as it is.
 
 If a server wants a PDF to be saved, Ocelot asks for that. `v` shows it here instead. Files over 64 MB can only be saved.
-If a file is broken or takes too long, only its page stops working. Notes, forms that you can fill in and zooming are
-missing.
+If a file is broken or takes too long, only its page stops working. Notes and forms that you can fill in are missing.
 
 The library [hayro](https://github.com/LaurenzV/hayro) draws the pages, in a process that can neither read files nor
 use the network, just like the [scripts](#scripts) of a page.

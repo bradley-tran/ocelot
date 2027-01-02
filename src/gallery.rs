@@ -19,7 +19,7 @@ use crate::cell_font::{CELL_H, CELL_W};
 use crate::grid::{Id, Rgb};
 use crate::page::PageId;
 use crate::paper::Mark;
-use crate::prints::{Print, Tile};
+use crate::prints::{Print, Tile, tile_of};
 use crate::terminal::{self, Skills};
 use crate::wash::Washes;
 
@@ -315,12 +315,12 @@ impl Hung {
         Some(rows.collect())
     }
 
-    /// What to write for a column and row of a picture, if the terminal has it.
-    pub fn seat(&self, print: Id, (col, row): (u32, u32)) -> Option<Seat> {
+    /// What to write for a column and row of a picture of this size, if the terminal has it.
+    pub fn seat(&self, print: Id, size: (u32, u32), (col, row): (u32, u32)) -> Option<Seat> {
         if let Some(id) = self.films.get(&print) {
             return Some(self.seat_in(*id, col, row));
         }
-        let (cols, rows) = crate::prints::TILE;
+        let (cols, rows) = tile_of(size);
         let id = *self.ids.get(&(print, (col / cols, row / rows)))?;
         Some(self.seat_in(id, col % cols, row % rows))
     }
@@ -374,8 +374,9 @@ pub struct Gallery {
     films: Films,
     /// The pictures of one color that mark something in a PDF.
     markers: FxHashMap<Rgb, u32>,
-    /// How many bytes of tiles the terminal has.
+    /// How many bytes of tiles the terminal has, and how many it can have.
     weight: usize,
+    room: usize,
     last_id: u32,
     /// Counts how often something was shown.
     round: u64,
@@ -397,6 +398,7 @@ impl Default for Gallery {
             films: Films::default(),
             markers: FxHashMap::default(),
             weight: 0,
+            room: MOST,
             last_id: 0,
             round: 0,
             news: String::new(),
@@ -429,6 +431,12 @@ impl Gallery {
     #[cfg(test)]
     pub fn open_with(&mut self, cell: (u16, u16), skills: Skills) {
         (self.cell, self.skills) = (Some(cell), skills);
+    }
+
+    /// Lets the terminal keep so many bytes of pictures.
+    #[cfg(test)]
+    pub fn set_room(&mut self, room: usize) {
+        self.room = room;
     }
 
     pub fn cell(&self) -> Option<(u16, u16)> {
@@ -496,7 +504,7 @@ impl Gallery {
         }
         // What does not fit at all stays as it is.
         let size = print.size;
-        if name.1.weight(size) <= MOST {
+        if name.1.weight(size) <= self.room {
             let asked = State::Asked {
                 at: now,
                 size,
@@ -570,7 +578,7 @@ impl Gallery {
     /// Has the terminal forget what was not on screen for the longest time, until there is enough room. Tells
     /// whether there is.
     fn make_room(&mut self, weight: usize) -> bool {
-        if self.weight + weight <= MOST {
+        if self.weight + weight <= self.room {
             return true;
         }
         let round = self.round;
@@ -581,12 +589,12 @@ impl Gallery {
         let mut old: Vec<_> = here.collect();
         old.sort_unstable_by_key(|(seen, _)| *seen);
         for (_, name) in old {
-            if self.weight + weight <= MOST {
+            if self.weight + weight <= self.room {
                 break;
             }
             self.forget(name);
         }
-        self.weight + weight <= MOST
+        self.weight + weight <= self.room
     }
 
     fn forget(&mut self, name: Name) {

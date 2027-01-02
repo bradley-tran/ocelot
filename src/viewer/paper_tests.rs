@@ -532,3 +532,162 @@ fn the_table_of_contents_leads_to_the_chapters() {
     show.session.press("p");
     assert!(show.status().contains("Only a PDF can have"));
 }
+
+/// How many columns the first page has, and how many of them are out of sight at each side.
+fn sides(viewer: &Viewer) -> (u32, (usize, usize)) {
+    let page = viewer.page().unwrap();
+    let page = page.borrow();
+    let width = page.painting.prints[0].size.0;
+    (width, crate::paper::out_of_sight(&page.painting))
+}
+
+#[test]
+fn pages_can_be_larger_and_smaller() {
+    // A red square in the middle of the first page, and a blue one in its corner.
+    let file = made(
+        &[
+            Made::new("1 0 0 rg 270 370 60 60 re f 0 0 1 rg 0 740 60 60 re f"),
+            Made::new(
+                &("0 1 0 rg 0 0 600 800 re f ".to_owned() + &write(90.0, 300.0, 20.0, "word")),
+            ),
+        ],
+        &["<< >>"],
+    );
+    let mut show = narrow();
+    show.set_room(8 << 20);
+    show.go(&serve_paper(file, ""));
+    show.until_read();
+    assert_eq!(sides(&show.session.viewer), (36, (0, 0)));
+    // The red square is in the middle of the screen.
+    show.session.viewer.scroll_to(7);
+    let middle = (36 * 8 / 2, 11 * 16 / 2);
+    let at = |show: &mut Show, (x, y): (u32, u32)| -> [u8; 3] {
+        let Rgba([r, g, b, _]) = *show.see().get_pixel(x, y);
+        [r, g, b]
+    };
+    assert_eq!(at(&mut show, middle), [255, 0, 0]);
+    let mut expected = 36;
+    for (zoom, left) in [
+        (125, 5),
+        (150, 9),
+        (200, 18),
+        (250, 27),
+        (300, 36),
+        (350, 45),
+        (400, 54),
+    ] {
+        show.session.press("+");
+        expected = expected.max(36 * zoom / 100);
+        let width = expected;
+        show.session
+            .until("the next size", |viewer| sides(viewer).0 == width);
+        let (_, (before, after)) = sides(&show.session.viewer);
+        assert!(
+            before.abs_diff(left) <= 1 && after.abs_diff(left) <= 1,
+            "{zoom}: {before}, {after}"
+        );
+        assert_eq!(at(&mut show, middle), [255, 0, 0], "{zoom}");
+        assert!(
+            show.status().contains(&format!("page 1 of 2, {zoom}%")),
+            "{}",
+            show.status()
+        );
+    }
+    show.session.press("+");
+    let said = |show: &Show| show.session.viewer.message.clone().unwrap_or_default();
+    assert_eq!(said(&show), "It cannot get larger");
+
+    // To the corner. Nothing has to be drawn again for that if it is on the same tiles.
+    show.session.press("gg");
+    for _ in 0..4 {
+        show.session.press("<");
+    }
+    show.session
+        .until("the left side", |viewer| sides(viewer).1.0 == 0);
+    assert_eq!(at(&mut show, (100, 100)), [0, 0, 255]);
+    show.session.press("<");
+    assert!(said(&show).contains("nothing more on that side"));
+    let count = show.session.viewer.gallery.arrived();
+    show.session.press(">");
+    show.session
+        .until("half a screen", |viewer| sides(viewer).1.0 == 18);
+    assert_eq!(at(&mut show, (100, 100)), [255; 3]);
+    assert_eq!(show.session.viewer.gallery.arrived(), count);
+
+    show.session.press("=");
+    show.session
+        .until("the usual size", |viewer| sides(viewer) == (36, (0, 0)));
+    show.session.press("-");
+    show.session.press("-");
+    show.session
+        .until("a small size", |viewer| sides(viewer) == (24, (0, 0)));
+    assert!(show.status().contains(", 67%"));
+    show.session.press("gg");
+    // It is in the middle, with something else beside it.
+    let desk = at(&mut show, (10, 60));
+    assert!(desk != [255; 3] && at(&mut show, (100, 60)) == [255; 3]);
+    show.session.press("-");
+    show.session.press("-");
+    assert_eq!(said(&show), "It cannot get smaller");
+
+    // The text has no size, but the pages keep theirs.
+    show.session.press("=++");
+    show.session
+        .until("large pages", |viewer| sides(viewer).0 == 54);
+    show.session.press("a");
+    show.session
+        .until("the text", |viewer| viewer.shows_article());
+    show.session.press("+");
+    assert_eq!(said(&show), "Text always has the size of the terminal");
+    show.session.press("a");
+    show.session
+        .until("the pages", |viewer| !viewer.shows_article());
+    assert_eq!(sides(&show.session.viewer).0, 54);
+}
+
+#[test]
+fn what_is_found_or_picked_comes_on_screen_in_large_pages() {
+    let content = write(20.0, 740.0, 20.0, "start") + &write(500.0, 740.0, 20.0, "finish");
+    let links = "/Annots [ << /Type /Annot /Subtype /Link /Rect [500 735 560 760] \
+        /A << /S /URI /URI (https://example.org/) >> >> ]";
+    let mut show = narrow();
+    show.go(&serve_paper(
+        made(&[Made::new(content).with(links)], &["<< >>"]),
+        "",
+    ));
+    show.until_read();
+    for _ in 0..6 {
+        show.session.press("+");
+    }
+    show.session
+        .until("the largest size", |viewer| sides(viewer).0 == 126);
+    show.session.press("gg");
+    for (word, is_right) in [("finish", true), ("start", false)] {
+        show.session.press(&format!("/{word}\n"));
+        show.session.until(word, |viewer| {
+            let (left, right) = sides(viewer).1;
+            if is_right { right < 20 } else { left < 10 }
+        });
+        let plain = {
+            let find = show.session.viewer.tab.find.take();
+            let plain = show.see();
+            show.session.viewer.tab.find = find;
+            plain
+        };
+        let (cols, _) = marked(&mut show, &plain);
+        assert!(!cols.is_empty() && cols.end <= 36 * 8, "{word}: {cols:?}");
+        show.session.press("\x1b");
+    }
+    // The link is out of sight at the right.
+    show.session.press("f");
+    assert!(show.status().contains("No links"), "{}", show.status());
+    // The cursor takes the page along.
+    show.session.press("VG$");
+    show.session
+        .until("the end", |viewer| sides(viewer).1.1 < 20);
+    show.session.press("\x1bf");
+    let Mode::Hints(hints) = &show.session.viewer.mode else {
+        panic!("no links");
+    };
+    assert_eq!(hints.labels.len(), 1);
+}

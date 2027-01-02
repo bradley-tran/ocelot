@@ -105,6 +105,10 @@ pub enum ToPage {
     Develop(Tile),
     /// Wants to have all frames of a picture that moves, as a [`FromPage::Filmed`].
     Film(Reel),
+    /// How large the user wants to see the pages of a PDF, in percent of the width of the screen.
+    Zoom(u16),
+    /// The user has scrolled a PDF by so many columns to the right, or to the left if that is less than zero.
+    Shift(i32),
     /// The user has scrolled, so that this row is the first one on screen.
     Scroll(usize),
     /// The user has scrolled an area that does so by itself.

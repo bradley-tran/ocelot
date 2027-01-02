@@ -22,6 +22,16 @@ use crate::wash::{Wash, Washes};
 
 /// How many columns and rows a tile has. Kitty can tell 297 of each apart. Fewer rows arrive sooner.
 pub const TILE: (u32, u32) = (256, 32);
+
+/// How many a tile of a picture of this size has. Of one that is much wider than the screen, such as a page of a PDF
+/// that is zoomed in, less has to be drawn that nobody sees.
+pub fn tile_of(size: (u32, u32)) -> (u32, u32) {
+    match size.0 > TILE.0 {
+        true => (TILE.0 / 2, TILE.1),
+        false => TILE,
+    }
+}
+
 /// How wide and high a cell can be, in pixels. No terminal has larger ones.
 const LARGEST_CELL: u16 = 256;
 
@@ -105,9 +115,10 @@ impl Tile {
             let start = place.saturating_mul(most).min(size);
             start..start.saturating_add(most).min(size)
         };
+        let (cols, rows) = tile_of(size);
         (
-            range(self.place.0, TILE.0, size.0),
-            range(self.place.1, TILE.1, size.1),
+            range(self.place.0, cols, size.0),
+            range(self.place.1, rows, size.1),
         )
     }
 

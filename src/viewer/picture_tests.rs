@@ -35,6 +35,8 @@ fn usual_terminal() -> Skills {
 /// Knows what Ocelot needs of Kitty and of terminals that are like it, and only that.
 pub struct Kitty {
     skills: Skills,
+    /// How many bytes of pictures it can have.
+    room: usize,
     pictures: HashMap<u32, Shown>,
     /// The colors that it can lay over something else, and the sizes of their pictures.
     markers: HashMap<u32, (Rgba<u8>, (u32, u32))>,
@@ -59,6 +61,7 @@ impl Kitty {
     pub fn new(skills: Skills) -> Self {
         Self {
             skills,
+            room: MOST,
             pictures: HashMap::new(),
             markers: HashMap::new(),
             coming: None,
@@ -104,7 +107,7 @@ impl Kitty {
                 self.take(&keys, &text);
             }
         }
-        for (is_film, most) in [(false, MOST), (true, 1 << 20)] {
+        for (is_film, most) in [(false, self.room), (true, 1 << 20)] {
             let pictures = self.pictures.values();
             let pictures = pictures.filter(|it| it.is_film == is_film);
             // The changes in the frames are smaller, but only counted here if the terminal makes whole frames of them.
@@ -475,6 +478,12 @@ impl Show {
             session,
             kitty: Kitty::new(skills),
         }
+    }
+
+    /// Lets the terminal keep so many bytes of pictures.
+    pub fn set_room(&mut self, room: usize) {
+        self.session.viewer.gallery.set_room(room);
+        self.kitty.room = room;
     }
 
     /// A page with a body, and with a picture as `/picture`.

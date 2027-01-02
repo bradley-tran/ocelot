@@ -39,6 +39,7 @@ use crate::page::frames::{Element, FrameId, FramePlace, Goal, News};
 use crate::page::{Allow, Caller, Loader, Manner, Page, Visit};
 use crate::paint::{Action, Area};
 use crate::palette::Palette;
+use crate::paper::Zoom;
 use crate::picker::{Picker, Row, Step};
 use crate::player::{Inside, Out, Player};
 use crate::prompt::Prompt;
@@ -1000,6 +1001,9 @@ impl Viewer {
             Command::Width => self.switch_width(),
             Command::Left => self.slide(false),
             Command::Right => self.slide(true),
+            Command::ZoomIn => self.zoom(Zoom::In),
+            Command::ZoomOut => self.zoom(Zoom::Out),
+            Command::ZoomOff => self.zoom(Zoom::Off),
             Command::Back => self.go(-1),
             Command::Forward => self.go(1),
             Command::Reload => self.reload(Reuse::Allowed),
@@ -1654,7 +1658,11 @@ impl Viewer {
         };
         find.current = Some(next);
         let beside = find.found[next].beside.clone();
+        let mark = find.found[next].marks.first().copied();
         drop(page);
+        if let Some(mark) = mark {
+            self.shift_to(&mark);
+        }
         if let Some(beside) = beside {
             self.slide_to(&beside);
         }
@@ -3109,7 +3117,7 @@ impl Viewer {
                         .grid
                         .write_row_with(&mut out, row, &marks, |id, col| {
                             let (_, print) = painting.print(id)?;
-                            hung.seat(id, print.place(col, row)?)
+                            hung.seat(id, print.size, print.place(col, row)?)
                         });
                 }
                 _ => out.push_str("\x1b[K"),
@@ -3444,7 +3452,15 @@ impl Viewer {
             (row, last) if row == last => usize::MAX,
             (row, _) => row + self.rows / 2,
         };
-        Some(format!("page {} of {}", paper.page_at(row), paper.len()))
+        let zoom = match paper.zoom() {
+            100 => String::new(),
+            zoom => format!(", {zoom}%"),
+        };
+        Some(format!(
+            "page {} of {}{zoom}",
+            paper.page_at(row),
+            paper.len()
+        ))
     }
 
     fn status(&self) -> Status {

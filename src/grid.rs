@@ -164,7 +164,7 @@ const PAD: char = '\u{2}';
 const SHADE: u8 = 16;
 
 /// Cells next to each other that look the same.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 struct Run {
     /// The column after the last one. The first one is where the run before this one ends.
     end: u32,
@@ -173,7 +173,7 @@ struct Run {
 
 /// The cells of a row. Most of them look like those next to them, and most rows end with empty cells, so
 /// none of that is stored for each cell. A long page has millions of them.
-#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 struct Row {
     /// The cells after these show a space.
     #[serde(with = "text")]
@@ -194,6 +194,34 @@ mod text {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<char>, D::Error> {
         Ok(String::deserialize(from)?.chars().collect())
+    }
+}
+
+/// Sends rows that are equal to the one above only once. A PDF has thousands of them.
+mod rows {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::Row;
+
+    /// A page that is taken over by somebody could say that it has far more than there is memory for.
+    const MOST: usize = 1 << 22;
+
+    pub fn serialize<S: Serializer>(rows: &[Row], to: S) -> Result<S::Ok, S::Error> {
+        let parts: Vec<_> = rows.chunk_by(|a, b| a == b).collect();
+        to.collect_seq(parts.iter().map(|part| (part.len(), &part[0])))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Row>, D::Error> {
+        let parts = Vec::<(usize, Row)>::deserialize(from)?;
+        let mut rows = Vec::new();
+        for (count, row) in parts {
+            if count > MOST - rows.len() {
+                return Err(D::Error::custom("the page is too long"));
+            }
+            rows.extend(std::iter::repeat_n(row, count));
+        }
+        Ok(rows)
     }
 }
 
@@ -633,6 +661,7 @@ pub struct Grid {
     pub cols: usize,
     /// What cells look like where nothing has been drawn.
     blank: Look,
+    #[serde(with = "rows")]
     rows: Vec<Row>,
     /// Characters drawn over other characters, which means the page's layout did not fit the grid.
     pub collisions: usize,
@@ -1878,7 +1907,14 @@ impl Grid {
         darken(&mut self.blank.style, false);
         // The terminal does the same to its own picture of a sheet.
         let sheet = Filter::default().turned();
+        // The last row without letters, before and after. In a PDF, most rows are like the one above.
+        let mut last: Option<(Row, Row)> = None;
         for row in &mut self.rows {
+            if let Some((_, after)) = last.as_ref().filter(|(before, _)| before == row) {
+                row.clone_from(after);
+                continue;
+            }
+            let before = row.letters.is_empty().then(|| row.clone());
             let runs = std::mem::take(&mut row.runs);
             let mut start = 0;
             for Run { end, mut look } in runs {
@@ -1933,6 +1969,9 @@ impl Grid {
                     row.add_run(from..from + part.len(), self.blank, look);
                     from += part.len();
                 }
+            }
+            if let Some(before) = before {
+                last = Some((before, row.clone()));
             }
         }
     }

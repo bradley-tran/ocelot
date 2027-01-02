@@ -33,7 +33,7 @@ use crate::filters::Filter;
 use crate::grid::{Grid, Rgb};
 use crate::page::{guarded, lay_out_text};
 use crate::paint::{Action, Ground, Painting, WHITE};
-use crate::paper::{Leaf, PAGE};
+use crate::paper::{Leaf, MOST_ROWS, PAGE, ZOOMS};
 use crate::prints::{Print, TILE, Tile};
 use crate::sheets;
 use crate::wire::{self, Extent, Focus, FromPage, Start, ToPage, View};
@@ -179,6 +179,7 @@ fn read_text(bytes: &[u8]) -> String {
 /// Where a page is in the drawing.
 #[derive(Clone, Copy)]
 struct Place {
+    /// Its first column, if nothing is out of sight at the left.
     col: usize,
     row: usize,
     cols: usize,
@@ -194,6 +195,14 @@ struct Dark {
     turns: bool,
     /// What does not change on it, in its own units.
     photos: Vec<Rect>,
+}
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Change {
+    Nothing,
+    /// Other columns are on screen, but everything has the same pixels.
+    Shifted,
+    Zoomed,
 }
 
 struct Running<'a> {
@@ -218,6 +227,13 @@ struct Running<'a> {
     /// How many of them to send at once.
     batch: usize,
     places: Vec<Place>,
+    /// How large the user wants to see the pages, where 1 is as wide as the screen.
+    zoom: f64,
+    /// How many columns the widest page needs, and how many of them are out of sight at the left.
+    widest: usize,
+    left: usize,
+    /// What the user has changed about that since the last drawing.
+    change: Change,
     /// Counts the layouts, because a page can have other pixels in each of them.
     layout: u32,
     darks: HashMap<usize, Dark>,
@@ -269,6 +285,10 @@ impl<'a> Running<'a> {
             unsent: Vec::new(),
             batch: 4,
             places: Vec::new(),
+            zoom: 1.0,
+            widest: cols.max(1),
+            left: 0,
+            change: Change::Nothing,
             layout: 0,
             darks: HashMap::new(),
             wanted: Vec::new(),
@@ -332,6 +352,19 @@ impl<'a> Running<'a> {
                 self.wants_text = is_wanted;
                 self.show_again();
             }
+            ToPage::Zoom(percent) => {
+                let most = f64::from(ZOOMS[ZOOMS.len() - 1]);
+                self.zoom = f64::from(percent).clamp(ZOOMS[0].into(), most) / 100.0;
+                self.change = Change::Zoomed;
+            }
+            ToPage::Shift(cols) => {
+                let left = self.left.saturating_add_signed(cols as isize);
+                let left = left.min(self.widest - self.cols);
+                if left != self.left && self.change != Change::Zoomed {
+                    self.change = Change::Shifted;
+                }
+                self.left = left;
+            }
             ToPage::Scroll(row) => self.top = row,
             ToPage::Shown(is_shown) => self.is_shown = is_shown,
             _ => {}
@@ -349,11 +382,27 @@ impl<'a> Running<'a> {
     }
 
     fn has_work(&self) -> bool {
-        !self.wanted.is_empty() || (self.is_shown && !self.is_settled) || !self.next.is_empty()
+        self.has_changed()
+            || !self.wanted.is_empty()
+            || (self.is_shown && !self.is_settled)
+            || !self.next.is_empty()
+    }
+
+    /// Whether the user has to see the pages in another way. That makes no difference to the text.
+    fn has_changed(&self) -> bool {
+        self.change != Change::Nothing && !self.is_text()
     }
 
     /// Does the most important thing that is left, and not more than that.
     fn work(&mut self) {
+        // The user can have done more than one thing in the meantime.
+        if self.has_changed() {
+            if self.change == Change::Zoomed {
+                self.lay_out();
+            }
+            self.change = Change::Nothing;
+            return self.show_pages();
+        }
         if let Some(tile) = self.wanted.pop() {
             return self.answer(tile);
         }
@@ -442,13 +491,15 @@ impl<'a> Running<'a> {
         }
     }
 
-    /// Gives each page its place. They are as wide as the screen, but those that are wider than high fit in it.
+    /// Gives each page its place. They are as wide as the screen, but those that are wider than high fit in it. The
+    /// user can have all of them larger or smaller than that.
     fn lay_out(&mut self) {
         let Some((cell_width, cell_height)) = self.cell else {
             return;
         };
         let (cell_width, cell_height) = (f64::from(cell_width), f64::from(cell_height));
         let mut row = 0;
+        let before = self.widest as f64;
         self.places.clear();
         for page in self.pdf.pages().iter() {
             let (width, height) = page.render_dimensions();
@@ -460,9 +511,10 @@ impl<'a> Running<'a> {
                 let most = self.rows as f64 * cell_height / ratio / cell_width;
                 cols = (most as usize).clamp(1, self.cols);
             }
+            let cols = ((cols as f64 * self.zoom).round() as usize).max(1);
             let high = (rows(cols).round() as usize).max(1);
             self.places.push(Place {
-                col: (self.cols - cols) / 2,
+                col: 0,
                 row,
                 cols,
                 rows: high.min(LARGEST as usize / cell_height as usize),
@@ -470,6 +522,20 @@ impl<'a> Running<'a> {
             });
             row += high + GAP;
         }
+        // The viewer does not ask for this, unless it is too quick to know how long the last size was.
+        if row as f64 > MOST_ROWS && self.zoom > 1.0 {
+            self.zoom = (self.zoom * MOST_ROWS / row as f64 * 0.99).max(1.0);
+            return self.lay_out();
+        }
+        let widest = self.places.iter().map(|place| place.cols).max();
+        self.widest = widest.unwrap_or(0).max(self.cols);
+        for place in &mut self.places {
+            place.col = (self.widest - place.cols) / 2;
+        }
+        // What is in the middle of the screen stays there.
+        let half = self.cols as f64 / 2.0;
+        let middle = (self.left as f64 + half) / before.max(1.0) * self.widest as f64;
+        self.left = ((middle - half).round().max(0.0) as usize).min(self.widest - self.cols);
         self.layout = self.layout.wrapping_add(1);
         self.next.clear();
         self.ready.clear();
@@ -509,15 +575,16 @@ impl<'a> Running<'a> {
         let (mut prints, mut actions) = (Vec::new(), Vec::new());
         let mut anchors = HashMap::new();
         for (index, place) in self.places.iter().enumerate() {
-            let cols = place.col..place.col + place.cols;
+            let col = place.col as i64 - self.left as i64;
+            let on_screen = |col: i64| col.clamp(0, self.cols as i64) as usize;
             grid.put_sheet(
-                cols.clone(),
+                on_screen(col)..on_screen(col + place.cols as i64),
                 place.row..place.row + place.rows,
                 index as u32,
             );
             prints.push(Print {
                 key: self.key(index, false),
-                corner: (place.col as i64, place.row as i64),
+                corner: (col, place.row as i64),
                 size: (place.cols as u32, place.rows as u32),
                 is_lively: false,
                 is_dark: false,
@@ -561,16 +628,22 @@ impl<'a> Running<'a> {
     /// The cells of a page that are in a place on it.
     fn cells(&self, place: &Place, on_page: &Rect) -> (Range<i64>, Range<i64>) {
         let (width, height) = self.cell.unwrap_or((1, 1));
-        let range = |from: f64, to: f64, cell: u16, most: usize, start: usize| {
+        let range = |from: f64, to: f64, cell: u16, most: usize, start: i64| {
             let in_cells = |it: f64| it * place.scale / f64::from(cell);
             let (from, to) = (in_cells(from), in_cells(to));
             let first = (from + 0.3).floor().clamp(0.0, most as f64 - 1.0);
             let end = (to - 0.3).ceil().clamp(first + 1.0, most as f64);
-            (start as i64 + first as i64)..(start as i64 + end as i64)
+            (start + first as i64)..(start + end as i64)
         };
         (
-            range(on_page.x0, on_page.x1, width, place.cols, place.col),
-            range(on_page.y0, on_page.y1, height, place.rows, place.row),
+            range(
+                on_page.x0,
+                on_page.x1,
+                width,
+                place.cols,
+                place.col as i64 - self.left as i64,
+            ),
+            range(on_page.y0, on_page.y1, height, place.rows, place.row as i64),
         )
     }
 
@@ -918,17 +991,24 @@ fn is_in(places: &[Rect], col: usize, row: usize) -> bool {
 /// Makes light pixels dark and the other way around, except for those of photos.
 fn turn(pixels: &mut [u8], width: usize, photos: &[Rect]) {
     let filter = Filter::default().turned();
-    // Most of a page is white, and most of the rest has the same few colors.
-    let (mut last, mut known) = ([0; 3], filter.rgb([0; 3]));
+    // Most of a page is white, and the edges of black letters are gray. Few other colors come only once in a row.
+    let grays: [Rgb; 256] = std::array::from_fn(|gray| filter.rgb([gray as u8; 3]));
+    let (mut last, mut known) = ([0; 3], grays[0]);
     for (at, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         if !photos.is_empty() && is_in(photos, at % width, at / width) {
             continue;
         }
-        let color = [pixel[0], pixel[1], pixel[2]];
-        if color != last {
-            (last, known) = (color, filter.rgb(color));
-        }
-        pixel[..3].copy_from_slice(&known);
+        let [red, green, blue, alpha] = *pixel;
+        let color = [red, green, blue];
+        let [red, green, blue] = if red == green && green == blue {
+            grays[usize::from(red)]
+        } else {
+            if color != last {
+                (last, known) = (color, filter.rgb(color));
+            }
+            known
+        };
+        *pixel = [red, green, blue, alpha];
     }
 }
 

@@ -765,3 +765,26 @@ fn lines_are_nothing_to_read() {
     grid.put(2, 1, '─', grid.blank.style, None, piece);
     assert!(!grid.is_blank(0..6, 0..3));
 }
+
+#[test]
+fn equal_rows_travel_only_once() {
+    let mut grid = Grid::new(80, 100_000, [255; 3]);
+    grid.put_sheet(2..70, 10..90_000, 0);
+    let bytes = wire::encode(&grid);
+    assert!(bytes.len() < 400, "{}", bytes.len());
+    let mut other: Grid = wire::decode(&bytes[4..]).unwrap();
+    assert!(grid.rows == other.rows);
+    // They all get dark colors, too.
+    other.darken(|_| InTheDark::Turns);
+    let mut single = Grid::new(80, 12, [255; 3]);
+    single.put_sheet(2..70, 10..12, 0);
+    single.darken(|_| InTheDark::Turns);
+    assert!(other.rows[9] == single.rows[9] && other.rows[10] == single.rows[10]);
+    assert!(other.rows[89_999] == single.rows[10] && other.rows[90_000] == single.rows[9]);
+    assert!(single.rows[9] != single.rows[10]);
+
+    // Nobody can fill the memory with a short message.
+    let mut more = Grid::new(80, 0, [255; 3]);
+    more.rows = vec![grid.rows[20].clone(); (1 << 22) + 1];
+    assert!(wire::decode::<Grid>(&wire::encode(&more)[4..]).is_err());
+}

@@ -252,6 +252,10 @@ impl Viewer {
             return;
         };
         let rows = selection.reading.rows(selection.cursor);
+        let (mark, _) = selection.marks(rows.clone());
+        if let Some(mark) = mark {
+            self.shift_to(&mark);
+        }
         let Some(page) = self.page() else { return };
         let start = page.borrow_mut().painting.reveal(rows.clone());
         let end = start + rows.len();

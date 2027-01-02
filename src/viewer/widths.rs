@@ -5,6 +5,7 @@ use blitz_dom::NodeId;
 use super::mouse::Place;
 use super::*;
 use crate::find::Beside;
+use crate::paper::{Mark, Zoom, out_of_sight};
 use crate::sliders::Slider;
 
 /// How many columns the wheel scrolls at once. Touchpads turn it often.
@@ -87,9 +88,67 @@ impl Viewer {
         self.show_refit(self.patience);
     }
 
+    /// Shows a PDF larger or smaller.
+    pub(super) fn zoom(&mut self, zoom: Zoom) {
+        let Some(page) = self.page() else { return };
+        let (is_paper, is_printed) = {
+            let page = page.borrow();
+            (page.paper.is_some(), page.is_printed())
+        };
+        if !is_printed {
+            self.message = Some(match is_paper {
+                true => "Text always has the size of the terminal".into(),
+                false => "Only a PDF can be larger or smaller here".into(),
+            });
+            return;
+        }
+        if !page.borrow_mut().zoom(zoom) {
+            self.message = Some(match zoom {
+                Zoom::In => "It cannot get larger".into(),
+                Zoom::Out => "It cannot get smaller".into(),
+                Zoom::Off => "It is as wide as the screen".into(),
+            });
+        }
+    }
+
+    /// Scrolls a PDF by some columns to the right or left. Gives nothing if there is none, or else whether there is
+    /// more on that side.
+    fn shift(&mut self, cols: isize) -> Option<bool> {
+        let page = self.page()?;
+        let page = &mut *page.borrow_mut();
+        if !page.is_printed() {
+            return None;
+        }
+        let (left, right) = out_of_sight(&page.painting);
+        let has_more = if cols < 0 { left > 0 } else { right > 0 };
+        if has_more {
+            page.shift(cols as i32);
+        }
+        Some(has_more)
+    }
+
+    /// Scrolls a PDF sideways until some of its letters can be seen.
+    pub(super) fn shift_to(&mut self, mark: &Mark) {
+        let (start, end) = mark.cols;
+        let screen = self.cols as f32;
+        if start < 0.0 || end > screen {
+            // The start counts more if not all of it fits.
+            let middle = f32::midpoint(start, end.min(start + screen));
+            self.shift((middle - screen / 2.0).round() as isize);
+        }
+    }
+
     /// Scrolls a box sideways that has its original width: the last one that the user has chosen, or the first one on
     /// screen.
     pub(super) fn slide(&mut self, is_right: bool) {
+        let half = (self.cols / 2).max(1) as isize;
+        match self.shift(if is_right { half } else { -half }) {
+            Some(true) => return,
+            Some(false) => {
+                return self.message = Some("There is nothing more on that side".into());
+            }
+            None => {}
+        }
         let sliders = self.sliders();
         let page = self.page();
         let is_chosen = |slider: &Slider| {
@@ -157,6 +216,9 @@ impl Viewer {
     /// Scrolls the box under the mouse sideways, if it has its original width.
     pub(super) fn wheel_sideways(&mut self, place: Place, is_right: bool) {
         if !matches!(self.mode, Mode::Normal | Mode::Edit { .. } | Mode::Play) {
+            return;
+        }
+        if place.row < self.rows && self.shift(if is_right { WHEEL } else { -WHEEL }).is_some() {
             return;
         }
         let row = self.top() + place.row;

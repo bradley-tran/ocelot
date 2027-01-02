@@ -399,6 +399,11 @@ impl Live {
         self.office.tell(message);
     }
 
+    /// How many rows of it are on screen.
+    pub fn rows(&self) -> usize {
+        self.size.1
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
         if self.size != (cols, rows) {
             self.size = (cols, rows);

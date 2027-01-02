@@ -579,6 +579,8 @@ impl Running {
             | ToPage::Socket { .. }
             | ToPage::Broadcast(_)
             | ToPage::Start(_)
+            | ToPage::Zoom(_)
+            | ToPage::Shift(_)
             | ToPage::Database { .. }
             | ToPage::Cookies(_)
             | ToPage::Reply(_) => return,

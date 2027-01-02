@@ -1,7 +1,8 @@
 #!/bin/bash
 # kitty.sh <program> <folder> <address> <step>…: uses Ocelot in a real Kitty that nobody sees. A step is keys for xdotool,
 # "wait SECONDS", "shot NAME", "type TEXT", "wheel X Y STEPS", "click X Y" or "move X Y".
-# TERMINAL=ghostty or TERMINAL=rio uses one of these instead. Rio also needs KWin and Xwayland.
+# TERMINAL=ghostty or TERMINAL=rio uses one of these instead. Rio also needs KWin and Xwayland, and only its first "shot" can
+# be trusted: later ones may still show the same as that.
 # OCELOT_HOME is a folder with data to start with, and SETTINGS has lines for the settings.
 bin=$1; D=$2; url=$3; shift 3; mkdir -p "$D"
 n=$((90 + RANDOM % 800)); T=$(mktemp -d /tmp/kitty-XXXX); mkdir -m 700 "$T/run"; [ -n "$OCELOT_HOME" ] && cp -r "$OCELOT_HOME/." "$T/"

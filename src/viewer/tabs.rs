@@ -12,7 +12,7 @@ use tokio::time::timeout;
 
 use super::ties::Opening;
 use super::*;
-use crate::page::{Caller, MAX_FORWARDS};
+use crate::page::{Caller, Locked, MAX_FORWARDS};
 use crate::policy::Stance;
 use crate::session::{Saved, SavedPlace, SavedTab};
 use crate::storage::Memory;
@@ -66,6 +66,8 @@ pub struct Tab {
     /// Position in the history, which is empty until the first page has loaded.
     pub current: usize,
     pub loading: Option<Loading>,
+    /// A PDF that has arrived, but needs a password.
+    pub locked: Option<(Box<Locked>, Target)>,
     pub find: Option<Find>,
     /// When something last arrived in a frame.
     pub frame_came: Option<Instant>,
@@ -96,6 +98,7 @@ impl Tab {
             history: Vec::new(),
             current: 0,
             loading: None,
+            locked: None,
             find: None,
             frame_came: None,
             came: None,
@@ -196,7 +199,7 @@ impl Tab {
 
     /// Whether there is nothing in it, and nothing on its way.
     fn is_empty(&self) -> bool {
-        self.history.is_empty() && self.loading.is_none()
+        self.history.is_empty() && self.loading.is_none() && self.locked.is_none()
     }
 
     /// Notes where the frames and areas of the current page are, so that the user can come back to that.
@@ -455,9 +458,10 @@ impl Tab {
     fn name(&self) -> (String, bool) {
         let title = Some(self.title()).filter(|title| !title.trim().is_empty());
         let loading = self.loading.as_ref().map(|loading| &loading.url);
+        let locked = self.locked.as_ref().map(|(locked, _)| locked.url());
         let entry = self.history.get(self.current).map(|entry| &entry.url);
         let address = || {
-            let address = address::readable(entry.or(loading)?);
+            let address = address::readable(entry.or(loading).or(locked)?);
             let start = address.find("://").map_or(0, |scheme| scheme + 3);
             let short = address[start..].trim_start_matches("www.");
             Some(short.trim_end_matches('/').to_owned())
@@ -872,6 +876,7 @@ impl Viewer {
         tab.visit(tab.current);
         tab.forget_pages();
         (tab.loading, tab.find, tab.opener) = (None, None, None);
+        tab.locked = None;
         self.closed.push((place, tab));
         let extra = self.closed.len().saturating_sub(MOST_CLOSED);
         self.closed.drain(..extra);
@@ -914,6 +919,7 @@ impl Viewer {
                 self.save_memory();
             }
             Ok(Visit::File(offer)) => self.offers.push_back(offer),
+            Ok(Visit::Locked(locked)) => self.others[index].locked = Some((locked, loading.target)),
             Err(message) => self.unread = Some(message),
         }
         if self.others[index].is_empty() {

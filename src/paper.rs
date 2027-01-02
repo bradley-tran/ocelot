@@ -2,6 +2,7 @@
 //! sharp pictures, which its process draws. See `pdf.rs` for that side.
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -18,6 +19,8 @@ pub const COARSE: f32 = 8.0;
 
 /// The start of the name that the address of a page in the file ends with, as in `#page=3`.
 pub const PAGE: &str = "page=";
+/// The same for how far down something is on its page, from 0 to 1.
+const PART: &str = "part=";
 
 /// All letters of one page, in the order in which people read them.
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
@@ -69,6 +72,32 @@ impl Leaf {
                 && line.places.iter().all(|(start, end)| start <= end)
                 && line.sides.0 <= line.sides.1
         })
+    }
+}
+
+/// A line in the table of contents.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Chapter {
+    pub title: String,
+    /// How many others it is in.
+    pub depth: u8,
+    /// The number of the page where it starts, beginning with zero.
+    pub page: u32,
+    /// How far down it is on that page, from 0 to 1.
+    pub down: f32,
+}
+
+impl Chapter {
+    pub fn is_valid(&self) -> bool {
+        !self.title.chars().any(char::is_control) && (0.0..=1.0).contains(&self.down)
+    }
+
+    /// The end of an address that leads there.
+    pub fn address(&self) -> String {
+        match self.down {
+            0.0 => format!("{PAGE}{}", self.page + 1),
+            down => format!("{PAGE}{}&{PART}{down:.3}", self.page + 1),
+        }
     }
 }
 
@@ -179,6 +208,10 @@ pub struct Paper {
     leaves: Arc<Vec<Option<Leaf>>>,
     /// The row where each page starts, in the drawing that the user sees.
     starts: Vec<usize>,
+    /// How many rows the drawing has.
+    height: usize,
+    /// The table of contents. Nothing as long as its process looks for one.
+    pub chapters: Option<Rc<[Chapter]>>,
 }
 
 impl Paper {
@@ -188,6 +221,8 @@ impl Paper {
             bytes,
             leaves: Arc::default(),
             starts: Vec::new(),
+            height: 0,
+            chapters: None,
         }
     }
 
@@ -203,6 +238,7 @@ impl Paper {
         let starts = (1..=count).map_while(|page| new.anchors.get(&format!("{PAGE}{page}")));
         let starts: Vec<usize> = starts.copied().collect();
         let before = std::mem::replace(&mut self.starts, starts);
+        self.height = new.grid.height();
         if self.leaves.len() != self.starts.len() {
             self.leaves = Arc::new(vec![None; self.starts.len()]);
         }
@@ -242,12 +278,27 @@ impl Paper {
         self.starts.partition_point(|start| *start <= row).max(1)
     }
 
-    /// The row where a page starts, by the end of an address such as `page=3&zoom=100`.
+    /// The row where a page starts, or something on it, by the end of an address such as `page=3&zoom=100`.
     pub fn row_of(&self, part: &str) -> Option<usize> {
-        let mut parts = part.split('&');
-        let page = parts.find_map(|part| part.strip_prefix(PAGE))?;
-        let page = page.parse::<usize>().ok()?.clamp(1, self.len().max(1));
-        self.starts.get(page - 1).copied()
+        let find = |name: &str| part.split('&').find_map(|part| part.strip_prefix(name));
+        let page = find(PAGE)?.parse::<usize>().ok()?;
+        let index = page.clamp(1, self.len().max(1)) - 1;
+        let start = *self.starts.get(index)?;
+        let end = self.starts.get(index + 1).copied().unwrap_or(self.height);
+        let down = find(PART).and_then(|down| down.parse::<f32>().ok());
+        let down = down.unwrap_or(0.0).clamp(0.0, 1.0);
+        let rows = (down * end.saturating_sub(start) as f32) as usize;
+        // A bit of what is above makes it easier to read.
+        Some(start + rows.saturating_sub(1))
+    }
+
+    /// The last chapter that starts before a row. The numbers are those in the list.
+    pub fn chapter_at(&self, row: usize) -> Option<usize> {
+        let chapters = self.chapters.as_ref()?;
+        let starts = |chapter: &Chapter| self.row_of(&chapter.address());
+        chapters
+            .iter()
+            .rposition(|chapter| starts(chapter).is_some_and(|start| start <= row))
     }
 
     /// The letters with their places in a drawing that shows the pages as they are printed. A cell has the given size,

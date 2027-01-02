@@ -6,6 +6,7 @@ mod workshop;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
+use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
@@ -27,6 +28,7 @@ use parley::GenericFamily;
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use reqwest::Method;
 use reqwest::header::{ACCEPT, CACHE_CONTROL, HeaderValue};
+use rustc_hash::FxHasher;
 use serde::{Deserialize, Serialize};
 use stylo_dom::ElementState;
 use tokio::task::JoinSet;
@@ -1833,6 +1835,15 @@ pub struct Loader {
     pub light_sites: Arc<Mutex<Sites>>,
     /// The PDFs that the user wants to see here although their servers want them to be saved.
     shown_files: Arc<Mutex<HashSet<Url>>>,
+    /// Those of PDFs, by their [`fingerprint`]. They are only kept until Ocelot quits.
+    passwords: Arc<Mutex<HashMap<u64, String>>>,
+}
+
+/// Tells files apart.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = FxHasher::default();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Which pages may run scripts.
@@ -1928,6 +1939,8 @@ pub enum Visit {
     Page(Box<Page>),
     /// Something that is not shown.
     File(Box<Offer>),
+    /// A PDF that needs a password.
+    Locked(Box<Locked>),
 }
 
 /// The same before a page is laid out.
@@ -1951,6 +1964,32 @@ impl PaperFile {
         let mut response = self.about;
         response.body = self.bytes.into();
         Offer::new(response, self.origin)
+    }
+}
+
+/// A PDF that can only be read with a password.
+pub struct Locked {
+    file: PaperFile,
+    manner: Manner,
+    /// Whether the user has typed one that is wrong.
+    pub is_again: bool,
+}
+
+impl Locked {
+    pub fn name(&self) -> String {
+        downloads::file_name(&self.file.about)
+    }
+
+    /// Where it is from.
+    pub fn url(&self) -> &Url {
+        &self.file.about.url
+    }
+
+    /// Lets the user save it as it is.
+    pub fn into_offer(self) -> Offer {
+        let mut offer = self.file.into_offer();
+        offer.note = "it has a password".into();
+        offer
     }
 }
 
@@ -2067,6 +2106,7 @@ impl Loader {
             session: Arc::default(),
             light_sites: Arc::new(Mutex::new(Sites::open(None))),
             shown_files: Arc::default(),
+            passwords: Arc::default(),
         }
     }
 
@@ -2207,6 +2247,10 @@ impl Loader {
                 Err(format!("Could not show {}: {}", readable(&url), offer.note))
             }
             Visit::File(_) => Err(not_a_page(&url)),
+            Visit::Locked(_) => Err(format!(
+                "Could not show {}: it has a password",
+                readable(&url)
+            )),
         }
     }
 
@@ -2245,7 +2289,13 @@ impl Loader {
     }
 
     /// Shows a PDF, or offers to save it if that does not work.
-    async fn open_paper(&self, file: PaperFile, mut manner: Manner) -> Result<Visit, String> {
+    /// The user may have typed a password for it just now.
+    async fn open_paper(
+        &self,
+        file: PaperFile,
+        mut manner: Manner,
+        typed: Option<String>,
+    ) -> Result<Visit, String> {
         let PaperFile {
             about,
             bytes,
@@ -2255,6 +2305,9 @@ impl Loader {
         if lock(&self.light_sites).contains(&url) {
             (manner.is_dark, manner.darkens) = (false, false);
         }
+        let print = fingerprint(&bytes);
+        let known = || lock(&self.passwords).get(&print).cloned();
+        let password = typed.clone().or_else(known).unwrap_or_default();
         let asker = Asker::new(url.clone(), about.is_local, manner.reuse);
         let source = live::Source {
             markup: String::new().into(),
@@ -2272,6 +2325,7 @@ impl Loader {
             referrer: String::new(),
             paper: Some(wire::Paper {
                 file: bytes.clone(),
+                password,
                 cell: manner.cell,
             }),
         };
@@ -2282,6 +2336,18 @@ impl Loader {
             match poll_fn(|cx| live.poll_message(cx)).await {
                 Some(FromPage::View(view)) => break Ok(view),
                 Some(FromPage::Unfit(reason)) => break Err(reason),
+                Some(FromPage::Locked) => {
+                    let file = PaperFile {
+                        about,
+                        bytes,
+                        origin,
+                    };
+                    return Ok(Visit::Locked(Box::new(Locked {
+                        file,
+                        manner,
+                        is_again: typed.is_some(),
+                    })));
+                }
                 Some(message) => early.push(message),
                 None => break Err("it is broken, or too hard to draw".into()),
             }
@@ -2304,12 +2370,21 @@ impl Loader {
                 return Ok(Visit::File(Box::new(offer)));
             }
         };
+        if let Some(password) = typed {
+            lock(&self.passwords).insert(print, password);
+        }
         live.keep(early);
         let mut page = Page::live(url, live, manner.cols);
         page.paper = Some(Paper::new(downloads::file_name(&about), bytes));
         page.settle_in(World::new(self.clone(), asker, manner, None));
         page.show(*view, 0);
         Ok(Visit::Page(Box::new(page)))
+    }
+
+    /// Shows a PDF with the password that the user has typed.
+    pub async fn unlock(self, locked: Box<Locked>, password: String) -> Result<Visit, String> {
+        let Locked { file, manner, .. } = *locked;
+        self.open_paper(file, manner, Some(password)).await
     }
 
     /// Loads a page, or finds a file that the user can save.
@@ -2330,7 +2405,7 @@ impl Loader {
             let html = match self.load_html(request, &manner).await? {
                 Loaded::Html(html) => *html,
                 Loaded::File(offer) => return Ok(Visit::File(offer)),
-                Loaded::Paper(file) => return self.open_paper(*file, manner).await,
+                Loaded::Paper(file) => return self.open_paper(*file, manner, None).await,
             };
             if !html.asker.is_local {
                 self.gate.blocker.keep_up();

@@ -57,6 +57,7 @@ many times slower.
 | `M` | Show the bookmarks | `bookmarks` |
 | `h` | Show the [pages that you have been to](#pages-you-have-been-to) | `history` |
 | `l` | Show the [files that you have saved](#files-you-have-saved) | `files` |
+| `p` | Show the [table of contents](#pdfs) of a PDF | `contents` |
 | `D` | Forget which pages you have been to, and which files you have saved | `forget` |
 | `Esc` | Stop loading, stay on a page that wants to go on by itself, end the search, or stop saving files | |
 | `q` | Quit. Your tabs come back the next time | `quit` |
@@ -472,6 +473,7 @@ screen instead. The status bar says `page 3 of 15`, and an address that ends wit
 | Key | Action |
 |---|---|
 | `a` | Show only the text, or the pages again |
+| `p` | Show the table of contents. `Enter` goes to a chapter, and typing searches for one |
 | `/` | Search. This also finds words that are split at the end of a line |
 | `V` | [Select text](#selecting-text) to copy it, letter by letter. Dragging the mouse does the same |
 | `f` `F` `C` | Pick a link to a site or to another page of the file |
@@ -486,9 +488,12 @@ width of your window out of the lines, one column after the other. So the text t
 formulas. `ocelot --dump paper.pdf` prints the same text, and terminals that cannot show sharp pictures have nothing
 else. Scans consist of pictures without any text, and Ocelot says so.
 
-If a server wants a PDF to be saved, Ocelot asks for that. `v` shows it here instead. Files with a password and those
-over 64 MB can only be saved. If a file is broken or takes too long, only its page stops working. Tables of contents,
-notes, forms that you can fill in and zooming are missing.
+If a file has a password, Ocelot asks for it in the status bar. It keeps the password until you quit, so that you can come
+back to the file, and never writes it down. `Esc` offers to save the file as it is.
+
+If a server wants a PDF to be saved, Ocelot asks for that. `v` shows it here instead. Files over 64 MB can only be saved.
+If a file is broken or takes too long, only its page stops working. Notes, forms that you can fill in and zooming are
+missing.
 
 The library [hayro](https://github.com/LaurenzV/hayro) draws the pages, in a process that can neither read files nor
 use the network, just like the [scripts](#scripts) of a page.

@@ -2,10 +2,11 @@
 
 use image::{Rgba, RgbaImage};
 
+use super::frame_tests::open_plain;
 use super::live_tests::{Session, screen};
 use super::picture_tests::{CELL, Show};
 use super::*;
-use crate::pdf::tests::{Made, endless, made, write, write_lines};
+use crate::pdf::tests::{Made, endless, made, made_with, write, write_lines};
 use crate::tests::serve_with;
 
 /// Serves a file, with something more in the head of the answer.
@@ -350,4 +351,184 @@ fn files_that_take_forever_only_lose_themselves() {
         let message = viewer.message.as_ref();
         message.is_some_and(|message| message.starts_with(STOPPED))
     });
+}
+
+/// The files in `src/pdf/locked` all say the same, and each is encrypted in another way.
+const LOCKED: &[(&[u8], &str)] = &[
+    (include_bytes!("../pdf/locked/rc4-40.pdf"), "sesame"),
+    (include_bytes!("../pdf/locked/rc4-128.pdf"), "sesame"),
+    (include_bytes!("../pdf/locked/aes-128.pdf"), "sesame"),
+    (include_bytes!("../pdf/locked/aes-256-r5.pdf"), "sesame"),
+    (include_bytes!("../pdf/locked/aes-256.pdf"), "mật khẩu"),
+];
+
+fn is_locked(viewer: &Viewer) -> bool {
+    matches!(viewer.mode, Mode::Unlock(_))
+}
+
+fn shows_treasure(viewer: &Viewer) -> bool {
+    viewer.tab.loading.is_none() && screen(viewer).contains("The treasure is under the tree")
+}
+
+#[test]
+fn some_need_a_password() {
+    for (file, password) in LOCKED {
+        // Without pictures, the text says what is there.
+        let mut session = open_plain(&serve_paper(file.to_vec(), ""));
+        session.until("it asks", is_locked);
+        session.press("wrong");
+        let asks = screen(&session.viewer);
+        assert!(
+            asks.contains("•••••") && asks.contains("Enter to open it"),
+            "{asks}"
+        );
+        session.press("\n");
+        assert!(!is_locked(&session.viewer));
+        session.until("it asks again", is_locked);
+        let again = screen(&session.viewer);
+        assert!(again.contains("That is not the password"), "{again}");
+        session.press(password);
+        session.press("\n");
+        session.until("the text", shows_treasure);
+        assert_eq!(session.viewer.tab.history.len(), 1);
+        // It is only asked for once.
+        session.press("r");
+        session.until("it is there again", shows_treasure);
+        // The one of the author opens it as well.
+        let mut session = open_plain(&serve_paper(file.to_vec(), ""));
+        session.until("it asks", is_locked);
+        session.press("owner\n");
+        session.until("the text", shows_treasure);
+    }
+    let free = include_bytes!("../pdf/locked/no-password.pdf");
+    let mut session = open_plain(&serve_paper(free.to_vec(), ""));
+    session.until("the text", shows_treasure);
+}
+
+#[test]
+fn locked_files_can_be_saved_or_wait_in_their_tab() {
+    let url = serve_paper(LOCKED[0].0.to_vec(), "");
+    let mut session = open_plain(&url);
+    session.viewer.folder = Some(PathBuf::from("/nowhere"));
+    session.until("it asks", is_locked);
+    session.press("\x1b");
+    session.viewer.give_news();
+    let text = screen(&session.viewer);
+    assert!(text.contains("It has a password. Save "), "{text}");
+    session.press("n");
+    assert!(matches!(session.viewer.mode, Mode::Normal));
+
+    // One in another tab does not disturb the user before they go there.
+    let here = serve_with(|_| b"200 OK\r\nContent-Type: text/html\r\n\r\n<p>Something".to_vec()).0;
+    let mut session = open_plain(&here);
+    let guard = session.runtime.enter();
+    session.viewer.open_tab(Request::get(url), false, None);
+    drop(guard);
+    session.until("the file", |viewer| viewer.others[0].locked.is_some());
+    assert!(!is_locked(&session.viewer));
+    session.press("J");
+    session.until("it asks", is_locked);
+    session.press("sesame\n");
+    session.until("the text", shows_treasure);
+    assert_eq!(session.viewer.tab.history.len(), 1);
+}
+
+/// Three pages with chapters, where the last one leads back to the first.
+fn book() -> Vec<u8> {
+    let pages = ["One", "Two", "Three"].map(|text| Made::new(write(50.0, 380.0, 20.0, text)));
+    made_with(
+        "/Outlines 11 0 R /Dests << /end [105 0 R /XYZ 0 400 0] >>",
+        &pages,
+        &[
+            "<< >>",
+            "<< /First 12 0 R >>",
+            "<< /Title (Part I) /First 13 0 R /Next 15 0 R >>",
+            "<< /Title (The  beginning\n) /Dest [101 0 R /XYZ 0 800 0] /Next 14 0 R >>",
+            "<< /Title <FEFF01100069002000740069 1EBF0070> /A << /S /GoTo /D [103 0 R /XYZ 0 400 0] >> >>",
+            "<< /Title (The end) /Dest (end) /Next 16 0 R >>",
+            "<< /Title (A site) /A << /S /URI /URI (https://example.org/) >> /First 12 0 R /Next 12 0 R >>",
+        ],
+    )
+}
+
+#[test]
+fn the_table_of_contents_leads_to_the_chapters() {
+    let mut show = open(book());
+    show.session.until("the chapters", |viewer| {
+        let page = viewer.page().unwrap();
+        let page = page.borrow();
+        page.paper.as_ref().unwrap().chapters.is_some()
+    });
+    show.session.press("p");
+    let rows = |show: &Show| -> Vec<String> {
+        let screen = screen(&show.session.viewer);
+        let rows = screen.lines().map(|row| row.trim_end().to_owned());
+        rows.filter(|row| !row.is_empty() && !row.starts_with('\x1b'))
+            .collect()
+    };
+    let seen = rows(&show);
+    assert!(
+        seen[0].starts_with(" Part I ") && seen[0].ends_with(" 1"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[1].starts_with("   The beginning ") && seen[1].ends_with(" 1"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[2].starts_with("   Đi tiếp ") && seen[2].ends_with(" 2"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[3].starts_with(" The end ") && seen[3].ends_with(" 3"),
+        "{seen:?}"
+    );
+    // The last one only leads to a site, and then around in a circle.
+    assert!(
+        seen.len() == 5 && seen[4].starts_with(" Contents: "),
+        "{seen:?}"
+    );
+    let picked = |show: &Show| match &show.session.viewer.mode {
+        Mode::List(listing) => listing.picked,
+        _ => panic!("no list"),
+    };
+    // Both are at the top of the page.
+    assert_eq!(picked(&show), 1);
+
+    show.session.press("di tiep");
+    assert_eq!(rows(&show).len(), 2);
+    show.session.press("\n");
+    let viewer = &show.session.viewer;
+    let page = viewer.page().unwrap();
+    let start = page.borrow().painting.anchors["page=2"];
+    // It is in the middle of that page, which has 53 rows.
+    assert_eq!(viewer.top(), start + 26);
+    assert!(
+        viewer.tab.history[1]
+            .url
+            .as_str()
+            .ends_with("#page=2&part=0.500")
+    );
+    show.session.press("p");
+    assert_eq!(picked(&show), 2);
+    // This is not a list where something can be removed.
+    show.session
+        .viewer
+        .event(Event::Key(KeyCode::Delete.into()));
+    assert_eq!(rows(&show).len(), 5);
+    show.session.press("\x1bH");
+    assert_eq!(show.session.viewer.top(), 0);
+    // The address leads there again, also after a restart.
+    let url = show.session.viewer.tab.history[1].url.clone();
+    show.session.press("x");
+    show.go(&url);
+    assert_eq!(show.session.viewer.top(), start + 26);
+
+    let mut show = open(paper());
+    show.until_read();
+    show.session.press("p");
+    assert!(show.status().contains("This PDF has no table of contents"));
+    let mut show = Show::of("<p>Hi", &RgbaImage::new(1, 1));
+    show.session.press("p");
+    assert!(show.status().contains("Only a PDF can have"));
 }

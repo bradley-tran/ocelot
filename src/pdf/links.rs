@@ -77,16 +77,23 @@ impl<'a> Guide<'a> {
         };
         let place = Rect::from_points((x0, y0), (x1, y1));
         let place = (page.initial_transform(true).to_kurbo()).transform_rect_bbox(place);
-        let action = note.get::<Dict<'_>>("A");
-        let goal = match action.as_ref() {
-            None => self.goal(note.get::<Object<'_>>("Dest")?)?,
-            Some(action) => match action.get::<Name<'_>>("S")?.as_str() {
-                "URI" => Goal::Address(read_address(action.get::<Text<'_>>("URI")?.as_bytes())),
-                "GoTo" => self.goal(action.get::<Object<'_>>("D")?)?,
-                _ => return None,
-            },
-        };
+        let goal = self.goal_of(note)?;
         Some(Link { place, goal })
+    }
+
+    /// Where a link or a chapter leads.
+    pub fn goal_of(&mut self, from: &Dict<'a>) -> Option<Goal> {
+        let Some(action) = from.get::<Dict<'_>>("A") else {
+            return self.goal(from.get::<Object<'_>>("Dest")?);
+        };
+        match action.get::<Name<'_>>("S")?.as_str() {
+            "URI" => {
+                let address = read_address(action.get::<Text<'_>>("URI")?.as_bytes());
+                Some(Goal::Address(address))
+            }
+            "GoTo" => self.goal(action.get::<Object<'_>>("D")?),
+            _ => None,
+        }
     }
 
     fn goal(&mut self, goal: Object<'a>) -> Option<Goal> {

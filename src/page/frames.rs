@@ -499,6 +499,9 @@ impl Frame {
                 Some(News::Arrived)
             }
             Ok(Visit::File(offer)) if is_wanted => Some(News::File(offer)),
+            Ok(Visit::Locked(locked)) if is_wanted => {
+                Some(News::File(Box::new(locked.into_offer())))
+            }
             Err(problem) if is_wanted => {
                 let address = address.map(readable).unwrap_or_default();
                 Some(News::Failed(format!("Could not load {address}: {problem}")))
@@ -652,6 +655,7 @@ impl Loader {
             session: Arc::default(),
             light_sites: self.light_sites.clone(),
             shown_files: self.shown_files.clone(),
+            passwords: self.passwords.clone(),
         }
     }
 
@@ -1269,6 +1273,11 @@ impl Page {
                 if let Some(paper) = &mut page.paper {
                     paper.learn(leaves);
                     page.drawings += 1;
+                }
+            }
+            News::Message(FromPage::Chapters(chapters)) => {
+                if let Some(paper) = &mut self.part_mut(frame)?.paper {
+                    paper.chapters = Some(chapters.into());
                 }
             }
             News::Message(FromPage::Loaded) => {

@@ -1,11 +1,12 @@
-//! Lists that the user can see instead of the page: their bookmarks, the pages that they have been to, and the
-//! files that they have saved.
+//! Lists that the user can see instead of the page: their bookmarks, the pages that they have been to, the files that
+//! they have saved, and the chapters of a PDF.
 
 use jiff::tz::TimeZone;
 
 use super::*;
 use crate::bookmarks::Bookmark;
 use crate::find::{Letters, has_words};
+use crate::paper::Chapter;
 use crate::saved::{SavedFile, name_of};
 use crate::times::{WIDEST, when};
 use crate::visited::{Known, now};
@@ -16,6 +17,8 @@ pub enum List {
     Bookmarks,
     History,
     Files,
+    /// The chapters of the PDF on screen.
+    Contents,
 }
 
 /// A list that is on screen.
@@ -38,6 +41,8 @@ enum Item<'a> {
     /// A file that nobody is getting the rest of.
     Start(&'a Unfinished),
     File(&'a SavedFile),
+    /// A chapter with the address of the file.
+    Chapter(Rc<[Chapter]>, usize, &'a Url),
 }
 
 /// The same, for doing something with it.
@@ -56,12 +61,17 @@ impl Item<'_> {
             Self::Download(download) => Thing::Download(download.path()),
             Self::Start(start) => Thing::Start(Box::new((*start).clone())),
             Self::File(file) => Thing::File(file.path.clone()),
+            Self::Chapter(all, index, file) => {
+                let mut url = (*file).clone();
+                url.set_fragment(Some(&all[*index].address()));
+                Thing::Page(url)
+            }
         })
     }
 
     fn file(&self) -> Option<PathBuf> {
         match self {
-            Self::Bookmark(_) | Self::Page(_) => None,
+            Self::Bookmark(_) | Self::Page(_) | Self::Chapter(..) => None,
             Self::Download(download) => Some(download.path()),
             Self::Start(start) => Some(start.path()),
             Self::File(file) => Some(file.path.clone()),
@@ -90,6 +100,7 @@ impl Viewer {
                 self.starts = self.shelf.free();
                 self.saved_files.refresh()
             }
+            List::Contents => Ok(()),
         };
         if let Err(message) = result {
             self.message = Some(message);
@@ -101,9 +112,30 @@ impl Viewer {
                 }
                 List::History => "You have not been to any page yet".into(),
                 List::Files => "No file has been saved yet".into(),
+                List::Contents => "This PDF has no table of contents".into(),
             });
         } else {
             self.show_listing(list, Prompt::default(), 0);
+        }
+    }
+
+    /// Shows the chapters of a PDF, where the one is picked that the user is in.
+    pub(super) fn show_contents(&mut self) {
+        let chapter = {
+            let page = self.page();
+            let page = page.as_ref().map(|page| page.borrow());
+            let Some(paper) = page.as_ref().and_then(|page| page.paper.as_ref()) else {
+                return self.message = Some("Only a PDF can have a table of contents here".into());
+            };
+            if paper.chapters.is_none() {
+                return self.message = Some("The table of contents is not there yet".into());
+            }
+            // Going to a chapter leaves a row above it.
+            paper.chapter_at(self.top() + 2)
+        };
+        self.show_list(List::Contents);
+        if let Mode::List(listing) = &mut self.mode {
+            listing.picked = chapter.unwrap_or(0);
         }
     }
 
@@ -148,6 +180,20 @@ impl Viewer {
                 })
                 .collect()
             }
+            List::Contents => {
+                let chapters = self.page().and_then(|page| {
+                    let page = page.borrow();
+                    page.paper.as_ref()?.chapters.clone()
+                });
+                let entry = self.tab.history.get(self.tab.current);
+                let (Some(all), Some(entry)) = (chapters, entry) else {
+                    return Vec::new();
+                };
+                let found = (0..all.len()).filter(|index| has_words(&all[*index].title, words));
+                found
+                    .map(|index| Item::Chapter(all.clone(), index, &entry.url))
+                    .collect()
+            }
         }
     }
 
@@ -174,7 +220,7 @@ impl Viewer {
                 let name = shorten_middle(&name_of(&file), saving::LONGEST_NAME);
                 self.message = Some(format!("{name} is not saved yet"));
             }
-            (KeyCode::Delete, Some(thing)) => {
+            (KeyCode::Delete, Some(thing)) if list != List::Contents => {
                 self.remove(list, thing);
                 picked = picked.min(count.saturating_sub(2));
                 if self.items(list, "").is_empty() {
@@ -182,6 +228,7 @@ impl Viewer {
                 }
             }
             (KeyCode::Enter | KeyCode::Delete, None) => {}
+            (KeyCode::Delete, _) if list == List::Contents => {}
             _ => self.list_key(key, &mut filter, &mut picked, count),
         }
         self.show_listing(list, filter, picked);
@@ -273,6 +320,11 @@ impl Viewer {
                 let names: Vec<_> = items.iter().map(|item| self.entry(item).name).collect();
                 title_cols(names.iter().map(String::as_str), self.cols)
             }
+            // There is nothing else but the numbers of the pages.
+            List::Contents => {
+                let titles = items.iter().map(|item| width(&self.entry(item).name));
+                titles.max().unwrap_or(0).min(self.cols.saturating_sub(12))
+            }
         };
         let shown = items.iter().enumerate().skip(first).take(self.rows);
         let entries: Vec<_> = shown
@@ -352,6 +404,15 @@ impl Viewer {
                 },
                 is_faint: file.is_gone,
             },
+            Item::Chapter(all, index, _) => {
+                let chapter = &all[*index];
+                Entry {
+                    name: "  ".repeat(chapter.depth.into()) + &chapter.title,
+                    more: String::new(),
+                    end: (chapter.page + 1).to_string(),
+                    is_faint: false,
+                }
+            }
         }
     }
 }

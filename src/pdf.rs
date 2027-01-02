@@ -5,6 +5,7 @@
 //! for other sharp pictures. The letters follow on their own, because several of them can be in one cell.
 
 mod links;
+mod outline;
 mod plain;
 mod text;
 
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{Context, InterpreterCache, InterpreterSettings, interpret_page};
 use hayro::hayro_syntax::page::Page;
-use hayro::hayro_syntax::{LoadPdfError, Pdf};
+use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::kurbo::{Affine, Rect};
 use hayro::vello_cpu::color::palette::css::WHITE as PAPER;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
@@ -87,12 +88,18 @@ pub fn run(
     };
     let pdf = {
         let _work = watch.work();
-        guarded(|| Pdf::new(paper.file))
+        guarded(|| Pdf::new_with_password(paper.file, &paper.password))
     };
+    if let Ok(Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected))) = pdf {
+        desk.send(&FromPage::Locked);
+        return Ok(());
+    }
     let problem = match &pdf {
         Ok(Ok(pdf)) if pdf.pages().is_empty() => "it has no pages",
         Ok(Ok(_)) => "",
-        Ok(Err(LoadPdfError::Decryption(_))) => "it has a password",
+        Ok(Err(LoadPdfError::Decryption(_))) => {
+            "it is encrypted in a way that Ocelot does not know"
+        }
         Ok(Err(LoadPdfError::Invalid)) | Err(_) => "it is broken",
     };
     let (Ok(Ok(pdf)), "") = (pdf, problem) else {
@@ -228,6 +235,8 @@ struct Running<'a> {
     written: usize,
     /// Whether the links of the last drawing with the pages are complete.
     has_links: bool,
+    /// Whether Ocelot has the table of contents.
+    has_chapters: bool,
     handled: Cell<u32>,
     is_settled: bool,
 }
@@ -271,6 +280,7 @@ impl<'a> Running<'a> {
             asked_at: Instant::now(),
             written: 0,
             has_links: false,
+            has_chapters: false,
             handled: Cell::new(0),
             is_settled: false,
         }
@@ -361,6 +371,14 @@ impl<'a> Running<'a> {
         }
         if !self.is_text() && !self.has_links {
             return self.show_pages();
+        }
+        if !self.has_chapters {
+            self.has_chapters = true;
+            let _work = self.watch.work();
+            let chapters = guarded(|| outline::read(self.pdf, &mut self.guide));
+            return self
+                .desk
+                .send(&FromPage::Chapters(chapters.unwrap_or_default()));
         }
         if let Some(page) = self.unread() {
             self.read(page);

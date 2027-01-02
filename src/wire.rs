@@ -11,7 +11,7 @@ use crate::film::{Made, Reel};
 use crate::grid::Rgb;
 use crate::page::Markup;
 use crate::paint::Painting;
-use crate::paper::Leaf;
+use crate::paper::{Chapter, Leaf};
 use crate::prints::Tile;
 use crate::refresh::Refresh;
 
@@ -368,6 +368,8 @@ pub struct Start {
 pub struct Paper {
     #[serde(with = "bytes")]
     pub file: Vec<u8>,
+    /// What the user has typed for it. Most files need none.
+    pub password: String,
     /// How wide and high a cell is, in pixels. Nothing if the terminal cannot draw pictures.
     pub cell: Option<(u16, u16)>,
 }
@@ -515,8 +517,12 @@ pub enum FromPage {
     },
     /// The letters of some pages of a PDF, with the numbers of these pages. They start with zero.
     Leaves(Vec<(u32, Leaf)>),
+    /// The table of contents of a PDF, which has nothing in it if the file has none.
+    Chapters(Vec<Chapter>),
     /// A PDF cannot be shown, for this reason.
     Unfit(String),
+    /// A PDF has another password.
+    Locked,
     /// Something went wrong in a script. Only people who write pages want to know.
     Report(String),
     /// Everything that keeps the page from coming to rest.
@@ -530,6 +536,7 @@ impl FromPage {
             Self::View(view) => view.painting.is_valid(),
             Self::Filmed { made, .. } => made.is_valid(),
             Self::Leaves(leaves) => leaves.iter().all(|(_, leaf)| leaf.is_valid()),
+            Self::Chapters(chapters) => chapters.iter().all(Chapter::is_valid),
             _ => true,
         }
     }
@@ -542,7 +549,9 @@ impl FromPage {
                 | Self::Settled(_)
                 | Self::Developed { .. }
                 | Self::Leaves(_)
+                | Self::Chapters(_)
                 | Self::Unfit(_)
+                | Self::Locked
         )
     }
 }

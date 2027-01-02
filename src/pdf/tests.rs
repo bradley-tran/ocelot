@@ -37,13 +37,18 @@ pub fn write_lines(x: f64, y: f64, size: f64, lines: &[&str]) -> String {
 
 /// A file with these pages. `more` has further objects, from number 10 on. The pages have the odd numbers from 101 on.
 pub fn made(pages: &[Made], more: &[&str]) -> Vec<u8> {
+    made_with("", pages, more)
+}
+
+/// The same with something more in the object that leads to everything else.
+pub fn made_with(root: &str, pages: &[Made], more: &[&str]) -> Vec<u8> {
     let numbers = (0..pages.len()).map(|index| 101 + 2 * index);
     let kids: String = numbers
         .clone()
         .map(|number| format!("{number} 0 R "))
         .collect();
     let mut objects = vec![
-        (1, "<< /Type /Catalog /Pages 2 0 R >>".to_owned()),
+        (1, format!("<< /Type /Catalog /Pages 2 0 R {root} >>")),
         (
             2,
             format!("<< /Type /Pages /Count {} /Kids [{kids}] >>", pages.len()),

@@ -105,6 +105,7 @@ const PICTURE_KEYS: KeyList = &[
 ];
 /// The same for a PDF.
 const PAPER_KEYS: KeyList = &[
+    (&[Command::Contents], "contents"),
     (&[Command::Article], "only text"),
     (&[Command::Find], "find"),
     (&[Command::SavePicture], "save"),
@@ -318,6 +319,8 @@ enum Mode {
         /// Whether the server did not accept what they have typed before.
         is_again: bool,
     },
+    /// Typing the password of a PDF that the tab has got.
+    Unlock(Prompt),
     /// Answering something that Ocelot wants to know.
     Confirm(Confirm),
 }
@@ -888,6 +891,7 @@ impl Viewer {
             | Mode::List(Listing { filter: prompt, .. })
             | Mode::Edit { prompt, .. }
             | Mode::Login { prompt, .. }
+            | Mode::Unlock(prompt)
             | Mode::Question {
                 reply: Some(prompt),
                 ..
@@ -929,6 +933,7 @@ impl Viewer {
                 prompt,
                 is_again,
             } => self.login_key(key, name, prompt, is_again),
+            Mode::Unlock(prompt) => self.unlock_key(key, prompt),
             Mode::Confirm(what) => return self.confirm_key(key, what),
         }
         Flow::Continue
@@ -1023,6 +1028,7 @@ impl Viewer {
             Command::Bookmarks => self.show_list(List::Bookmarks),
             Command::History => self.show_list(List::History),
             Command::Files => self.show_list(List::Files),
+            Command::Contents => self.show_contents(),
             Command::Forget => self.ask_to_forget(),
             Command::Find => {
                 if let Some(start) = self.start_of_find() {
@@ -2386,6 +2392,13 @@ impl Viewer {
                 prompt: Prompt::new(wish.refused.unwrap_or_default()),
             };
         }
+        if let Mode::Normal = self.mode
+            && self.tab.loading.is_none()
+            && self.tab.locked.is_some()
+        {
+            self.message = None;
+            self.mode = Mode::Unlock(Prompt::default());
+        }
         // These have time, so the user can read everything else first.
         if let Mode::Normal = self.mode
             && self.message.is_none()
@@ -2480,6 +2493,48 @@ impl Viewer {
             prompt,
             is_again,
         };
+    }
+
+    fn unlock_key(&mut self, key: KeyEvent, mut prompt: Prompt) {
+        match key.code {
+            KeyCode::Esc => {
+                if let Some((locked, _)) = self.tab.locked.take() {
+                    self.offer_from_page(Box::new(locked.into_offer()));
+                    self.drop_empty_tab();
+                }
+            }
+            KeyCode::Enter => {
+                let Some((locked, target)) = self.tab.locked.take() else {
+                    return;
+                };
+                let loader = self.loader.in_tab(&self.tab.session);
+                self.tab.loading = Some(Loading {
+                    url: locked.url().clone(),
+                    label: "Opening",
+                    target,
+                    page: Box::pin(loader.unlock(locked, prompt.text().to_owned())),
+                    wanted: None,
+                    caller: None,
+                });
+            }
+            _ => {
+                prompt.key(key);
+                self.mode = Mode::Unlock(prompt);
+            }
+        }
+    }
+
+    /// What the password is for, and whether the last one was wrong.
+    fn unlock_text(&self) -> (String, &'static str) {
+        let Some((locked, _)) = &self.tab.locked else {
+            return (" Password: ".into(), "");
+        };
+        let name = shorten_middle(&locked.name(), (self.cols / 3).max(saving::SHORTEST_NAME));
+        let help = match locked.is_again {
+            false => "Enter to open it, Esc: cancel ",
+            true => "That is not the password. Esc: cancel ",
+        };
+        (format!(" Password for {name}: "), help)
     }
 
     /// Whom the user is about to tell something, and what they should know before that.
@@ -2633,6 +2688,10 @@ impl Viewer {
             Ok(Visit::File(offer)) => {
                 self.offer_from_page(offer);
                 return self.drop_empty_tab();
+            }
+            Ok(Visit::Locked(locked)) => {
+                self.tab.locked = Some((locked, loading.target));
+                return;
             }
             Err(message) => {
                 self.message = Some(message);
@@ -3313,6 +3372,10 @@ impl Viewer {
                 let (label, help) = self.login_text(name.is_some(), *is_again);
                 (label, prompt, help)
             }
+            Mode::Unlock(prompt) => {
+                let (label, help) = self.unlock_text();
+                (label, prompt, help)
+            }
             Mode::Choose(menu) => {
                 let help = if self.takes_several(menu.select) {
                     "Type to search, Enter to add or remove, Esc: done "
@@ -3343,6 +3406,10 @@ impl Viewer {
                         " Saved files: ",
                         "Type to search, Enter to open, Delete to remove, Esc: close ",
                     ),
+                    List::Contents => (
+                        " Contents: ",
+                        "Type to search, Enter to go there, Esc: close ",
+                    ),
                 };
                 (label.into(), filter, help)
             }
@@ -3360,7 +3427,10 @@ impl Viewer {
             help: help.into(),
             label,
             prompt,
-            is_masked: matches!(self.mode, Mode::Login { name: Some(_), .. }),
+            is_masked: matches!(
+                self.mode,
+                Mode::Login { name: Some(_), .. } | Mode::Unlock(_)
+            ),
         })
     }
 
@@ -3412,7 +3482,7 @@ impl Viewer {
         let selection = self.selection_text();
         let (keys, enough) = match self.opened_file(|_, _| ()) {
             Some(()) if is_article => (PAPER_TEXT_KEYS, 100),
-            Some(()) if is_paper => (PAPER_KEYS, 100),
+            Some(()) if is_paper => (PAPER_KEYS, 110),
             Some(()) => (PICTURE_KEYS, 80),
             None if is_article => (ARTICLE_KEYS, 110),
             None if self.has_bar() => (TAB_KEYS, 110),

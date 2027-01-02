@@ -158,6 +158,9 @@ pub enum ToPage {
         field: NodeId,
         files: Vec<Upload>,
     },
+    /// The font that a PDF has asked for with [`FromPage::Font`], and the number of it in its file. Nothing if there is
+    /// none.
+    Font(Option<Font>),
     /// The user went back or forward to an address that the page itself added to the history.
     Visit {
         entry: u32,
@@ -193,6 +196,39 @@ impl ToPage {
                 | Self::Port(_)
         )
     }
+}
+
+/// A font of the computer.
+#[derive(Serialize, Deserialize)]
+pub struct Font {
+    #[serde(with = "bytes")]
+    pub data: Vec<u8>,
+    /// Some files have several fonts.
+    pub index: u32,
+}
+
+/// What kind of font a PDF needs. That is all it can say, so that it does not find out which ones there are.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct FontWish {
+    pub style: FontStyle,
+    /// What it is needed for.
+    pub letters: String,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub struct FontStyle {
+    pub class: FontClass,
+    pub is_bold: bool,
+    pub is_italic: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub enum FontClass {
+    #[default]
+    Sans,
+    Serif,
+    /// All letters have the same width.
+    Fixed,
 }
 
 /// What the mouse is on.
@@ -525,6 +561,18 @@ pub enum FromPage {
     Chapters(Vec<Chapter>),
     /// The notes on a page of a PDF with this number.
     Notes(u32, Vec<Note>),
+    /// A PDF needs a font for what the user fills in.
+    Font(FontWish),
+    /// A PDF has dealt with what the user has done to its fields.
+    Filled {
+        /// How many things these are so far, as in [`View::handled`].
+        handled: u32,
+        /// Whether the next one is another one than before.
+        is_changed: bool,
+        /// What to write after the end of the file to have it with everything that is filled in.
+        #[serde(with = "bytes")]
+        more: Vec<u8>,
+    },
     /// A PDF cannot be shown, for this reason.
     Unfit(String),
     /// A PDF has another password.
@@ -560,6 +608,9 @@ impl FromPage {
                 | Self::Leaves(_)
                 | Self::Chapters(_)
                 | Self::Notes(..)
+                | Self::Say(_)
+                | Self::Font(_)
+                | Self::Filled { .. }
                 | Self::Unfit(_)
                 | Self::Locked
         )

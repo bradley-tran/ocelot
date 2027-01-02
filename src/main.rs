@@ -79,6 +79,7 @@ mod terminal;
 mod tests;
 mod times;
 mod toggles;
+mod typefaces;
 mod unfold;
 mod uploads;
 mod vector;

@@ -1121,6 +1121,24 @@ impl Page {
 
     /// Whether the user has entered something.
     pub fn is_used(&self) -> bool {
+        self.is_unsaved() || self.has_entries()
+    }
+
+    /// Whether this is a PDF with something filled in that the user has not saved.
+    pub fn is_unsaved(&self) -> bool {
+        let is_unsaved = self.paper.as_ref().is_some_and(Paper::is_unsaved);
+        is_unsaved || self.is_filling() && self.has_entries()
+    }
+
+    /// Whether the process of a PDF has yet to deal with what the user has filled in.
+    pub fn is_filling(&self) -> bool {
+        match (&self.paper, &self.source) {
+            (Some(paper), Source::Live(live)) => live.told != paper.filled && !live.is_over(),
+            _ => false,
+        }
+    }
+
+    fn has_entries(&self) -> bool {
         match &self.source {
             Source::Still(still) => still.is_used,
             Source::Live(live) => live.is_used,
@@ -1629,6 +1647,11 @@ impl Page {
     pub fn text(&self, field: NodeId) -> String {
         self.field(field)
             .map_or(String::new(), |field| field.text.clone())
+    }
+
+    /// How many letters fit in a field, if that is not the business of the page itself.
+    pub fn longest_text(&self, field: NodeId) -> Option<usize> {
+        self.field(field)?.longest
     }
 
     /// Stores what the user has typed in a field and is done with.
@@ -3324,6 +3347,7 @@ fn turn_dark(painting: &mut Painting) {
     for print in prints.iter_mut().filter(|print| print.is_sheet) {
         if let Some(light) = print.light {
             (print.key, print.is_dark) = (light, false);
+            print.before = print.before.map(|[light, dark]| [dark, light]);
         }
     }
     grid.darken(|print| match prints.get(print as usize) {

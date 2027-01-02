@@ -51,6 +51,9 @@ pub struct Print {
     /// The key of the same picture with light and dark the other way around, if it is an icon or a sheet that can have
     /// that.
     pub light: Option<u64>,
+    /// The keys of both if this takes the place of something that has looked almost the same. That stays on screen until
+    /// the new one is there.
+    pub before: Option<[u64; 2]>,
     /// Whether it is on a light sheet, which becomes dark with the page.
     pub is_sheet: bool,
     /// Stands for its file if the picture can move.
@@ -69,6 +72,7 @@ impl Print {
             is_lively: false,
             is_dark: true,
             light: None,
+            before: None,
             is_sheet: false,
             film: None,
             is_screen: true,

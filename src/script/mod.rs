@@ -581,6 +581,7 @@ impl Running {
             | ToPage::Start(_)
             | ToPage::Zoom(_)
             | ToPage::Shift(_)
+            | ToPage::Font(_)
             | ToPage::Database { .. }
             | ToPage::Cookies(_)
             | ToPage::Reply(_) => return,

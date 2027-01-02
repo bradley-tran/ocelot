@@ -56,6 +56,8 @@ rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 # How mpv talks to other programs.
 serde_json = "1"
+# Reads the shapes of letters for what is filled in on PDFs. What draws text needs it anyway.
+skrifa = "0.50"
 stylo = "0.26"
 stylo_dom = "0.26"
 stylo_static_prefs = "0.26"
@@ -106,3 +108,5 @@ blitz-dom = { path = "vendor/blitz-dom" }
 stylo = { path = "vendor/stylo" }
 # A copy of the script engine that is built for the work that pages give it, see its README.md.
 rquickjs-sys = { path = "vendor/rquickjs-sys" }
+# A copy of the library that reads the objects in PDFs, which also tells what is needed to add some, see its README.md.
+hayro-syntax = { path = "vendor/hayro-syntax" }

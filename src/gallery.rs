@@ -487,7 +487,11 @@ impl Gallery {
             _ => {}
         }
         let now = Instant::now();
-        let earlier = self.earlier(name);
+        let mut earlier = self.earlier(name);
+        let has_other_colors = earlier.is_some();
+        if let (None, Some([key, _])) = (earlier, print.before) {
+            earlier = self.earlier((name.0, Tile { key, ..name.1 }));
+        }
         match self.tiles.get(&name) {
             Some(State::Asked { at, .. }) if at.elapsed() < PATIENCE => return earlier,
             Some(State::Fresh { since }) if since.elapsed() < CALM => {
@@ -495,7 +499,7 @@ impl Gallery {
                 return earlier;
             }
             // Colors can move as well, when something fades.
-            None if print.is_lively || earlier.is_some() => {
+            None if print.is_lively || has_other_colors => {
                 self.tiles.insert(name, State::Fresh { since: now });
                 self.wait(CALM);
                 return earlier;
@@ -717,6 +721,7 @@ mod tests {
         is_lively: false,
         is_dark: false,
         light: None,
+        before: None,
         is_sheet: false,
         film: None,
         is_screen: false,

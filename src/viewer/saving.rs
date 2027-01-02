@@ -44,6 +44,7 @@ impl Viewer {
         self.message = Some(match result {
             Ok(file) => {
                 let text = self.saved_text(&file.path);
+                self.note_filled(&name_of(&file.path));
                 self.saved_file = Some(file.path.clone());
                 if let Err(problem) = self.saved_files.add(file) {
                     self.unread.get_or_insert(problem);
@@ -59,6 +60,18 @@ impl Viewer {
         if sees_files && is_saved {
             // The user sees it there.
             self.message = None;
+        }
+    }
+
+    /// Notes that a PDF is saved with what the user has filled in.
+    fn note_filled(&mut self, name: &str) {
+        let is_it = |file: &mut (String, _, _)| file.0 == name;
+        for (_, page, edition) in self.filled_files.extract_if(.., is_it) {
+            if let Some(page) = page.upgrade()
+                && let Some(paper) = &mut page.borrow_mut().paper
+            {
+                paper.note_saved(edition);
+            }
         }
     }
 
@@ -154,6 +167,11 @@ impl Viewer {
                 " can go on the next time. Quit?".into()
             }
             None if count > 0 => format!(" {are} not saved yet. Quit anyway?"),
+            None if let Some(name) = self.unsaved_paper() => {
+                let rest = " is filled in but not saved. Quit?";
+                let space = cols.saturating_sub(width(rest) + width(YES_OR_NO));
+                shorten_middle(&name, space.max(SHORTEST_NAME)) + rest
+            }
             None if forgets && !self.others.is_empty() => {
                 format!("Quit and forget {} tabs?", self.others.len() + 1)
             }

@@ -39,7 +39,7 @@ use crate::page::frames::{Element, FrameId, FramePlace, Goal, News};
 use crate::page::{Allow, Caller, Loader, Manner, Page, Visit};
 use crate::paint::{Action, Area};
 use crate::palette::Palette;
-use crate::paper::Zoom;
+use crate::paper::{Paper, Zoom};
 use crate::picker::{Picker, Row, Step};
 use crate::player::{Inside, Out, Player};
 use crate::prompt::Prompt;
@@ -236,6 +236,10 @@ pub struct Viewer {
     copied: Option<(Clip, String)>,
     /// A message that has to wait until the user is done with what they are typing.
     unread: Option<String>,
+    /// What to do with a PDF as soon as the last thing that the user has filled in is in there.
+    until_filled: Option<Command>,
+    /// PDFs that are being saved: the name of each new file, and which edition of which page it has.
+    filled_files: Vec<(String, Weak<RefCell<Page>>, usize)>,
     /// What the user has been asked since they last did something else than answer.
     questions: usize,
     /// How long to wait for a new layout of a page. Without a limit, nothing else happens until it is there.
@@ -341,6 +345,16 @@ enum Confirm {
         /// Whether to forget the tabs.
         forgets: bool,
     },
+    /// Loses what the user has filled in on the PDF with this name.
+    Lose(String, Loss),
+}
+
+/// What the user wants although something is lost then.
+#[derive(Clone, Copy)]
+pub enum Loss {
+    Tab(tabs::TabId),
+    Reload(Reuse),
+    Switch(Switch),
 }
 
 /// Where everything was on the page before the user has typed what to search for.
@@ -780,7 +794,7 @@ fn read_events() -> UnboundedReceiver<Event> {
 
 /// What the user can decide for each site.
 #[derive(Clone, Copy)]
-enum Switch {
+pub enum Switch {
     Scripts,
     Trackers,
     Light,
@@ -836,6 +850,8 @@ impl Viewer {
             has_entered: false,
             unread: None,
             questions: 0,
+            until_filled: None,
+            filled_files: Vec::new(),
             patience: None,
             is_dark: false,
             keys: Keys::default(),
@@ -982,12 +998,15 @@ impl Viewer {
         match command {
             Command::Quit => {
                 self.remember();
-                if !self.is_busy() && self.lost_with_tabs().is_none() {
+                let is_safe = self.lost_with_tabs().is_none() && self.unsaved_paper().is_none();
+                if !self.is_busy() && is_safe {
                     return Flow::Quit;
                 }
                 self.mode = Mode::Confirm(Confirm::Quit { forgets: false });
             }
-            Command::QuitAndForget if !self.is_busy() && self.others.is_empty() => {
+            Command::QuitAndForget
+                if !self.is_busy() && self.others.is_empty() && self.unsaved_paper().is_none() =>
+            {
                 self.session.forget();
                 return Flow::Quit;
             }
@@ -1010,11 +1029,11 @@ impl Viewer {
             Command::ZoomOff => self.zoom(Zoom::Off),
             Command::Back => self.go(-1),
             Command::Forward => self.go(1),
-            Command::Reload => self.reload(Reuse::Allowed),
-            Command::ReloadAll => self.reload(Reuse::Renewed),
-            Command::Scripts => self.toggle(Switch::Scripts),
-            Command::Trackers => self.toggle(Switch::Trackers),
-            Command::Light if self.is_dark => self.toggle(Switch::Light),
+            Command::Reload => self.ask_to_reload(Loss::Reload(Reuse::Allowed)),
+            Command::ReloadAll => self.ask_to_reload(Loss::Reload(Reuse::Renewed)),
+            Command::Scripts => self.ask_to_reload(Loss::Switch(Switch::Scripts)),
+            Command::Trackers => self.ask_to_reload(Loss::Switch(Switch::Trackers)),
+            Command::Light if self.is_dark => self.ask_to_reload(Loss::Switch(Switch::Light)),
             Command::Light => {
                 self.message = Some("Pages are light everywhere. Settings can change that".into());
             }
@@ -1062,7 +1081,7 @@ impl Viewer {
             },
             Command::CopyLink => self.show_hints(Hint::Copy),
             Command::Select => self.start_selecting(),
-            Command::Image if self.opened_file(|_, _| ()).is_some() => self.export_file(),
+            Command::Image if self.shows_file() => self.export_file(),
             Command::Image => self.show_hints(Hint::Image),
             Command::Play => self.play_here(),
             Command::SavePicture => self.save_opened_file(),
@@ -1084,6 +1103,7 @@ impl Viewer {
             })
         );
         let is_live = self.look(field.frame, Page::is_live).unwrap_or(false);
+        let is_paper = self.shows_paper();
         let cols = page
             .borrow()
             .field_area(field)
@@ -1092,7 +1112,7 @@ impl Viewer {
             KeyCode::Up => prompt.move_line(-1, cols),
             KeyCode::Down => prompt.move_line(1, cols),
             // The page decides what this does, and the user may go on typing.
-            KeyCode::Enter if !is_multiline && is_live => {}
+            KeyCode::Enter if !is_multiline && is_live && !is_paper => {}
             KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => {
                 self.keep_text(field, &prompt);
                 if key.code != KeyCode::Esc {
@@ -1102,9 +1122,24 @@ impl Viewer {
             }
             KeyCode::Enter if !is_multiline => {
                 self.keep_text(field, &prompt);
-                return self.submit(field);
+                if !is_paper {
+                    self.submit(field);
+                }
+                return;
             }
             _ => prompt.key(key),
+        }
+        let most = self.look(field.frame, |page| page.longest_text(field.node));
+        if let Some(most) = most.flatten()
+            && prompt.text().chars().count() > most
+        {
+            self.message = Some(format!("Only {most} letters fit here"));
+            // What was there already can be longer.
+            let text = match before.chars().count() >= most {
+                true => before.clone(),
+                false => prompt.text().chars().take(most).collect(),
+            };
+            prompt.set_text(text);
         }
         self.mode = Mode::Edit { field, prompt };
         self.has_entered = key.code == KeyCode::Enter;
@@ -1874,9 +1909,17 @@ impl Viewer {
         let page = page.borrow();
         match (&page.picture, &page.paper) {
             (Some(picture), _) => Some(look(&picture.name, &picture.bytes)),
-            (_, Some(paper)) => Some(look(&paper.name, &paper.bytes)),
+            (_, Some(paper)) => Some(look(&paper.file_name(), &paper.content())),
             _ => None,
         }
+    }
+
+    /// Whether what is on screen is a file that the user has opened by itself.
+    fn shows_file(&self) -> bool {
+        self.page().is_some_and(|page| {
+            let page = page.borrow();
+            page.picture.is_some() || page.paper.is_some()
+        })
     }
 
     fn shows_paper(&self) -> bool {
@@ -1884,20 +1927,50 @@ impl Viewer {
             .is_some_and(|page| page.borrow().paper.is_some())
     }
 
+    /// Waits if the user has just filled in something on a PDF that is not in there yet, to do something then.
+    fn waits_for_paper(&mut self, command: Command) -> bool {
+        let is_filling = self.page().is_some_and(|page| page.borrow().is_filling());
+        self.until_filled = is_filling.then_some(command);
+        is_filling
+    }
+
+    /// Does what had to wait for that.
+    fn go_on_with_paper(&mut self) {
+        let is_ready = self.page().is_some_and(|page| !page.borrow().is_filling());
+        match self.until_filled.take_if(|_| is_ready) {
+            Some(Command::SavePicture) => self.save_opened_file(),
+            Some(_) => self.export_file(),
+            None => {}
+        }
+    }
+
     fn export_file(&mut self) {
+        if self.waits_for_paper(Command::Image) {
+            return;
+        }
         if let Some(bytes) = self.opened_file(|_, bytes| bytes.to_vec()) {
             self.export(async { Ok(bytes) });
         }
     }
 
     fn save_opened_file(&mut self) {
-        let Some(url) = self.page().map(|page| page.borrow().url.clone()) else {
+        let Some(page) = self.page() else { return };
+        if self.waits_for_paper(Command::SavePicture) {
             return;
-        };
+        }
+        let url = page.borrow().url.clone();
         let offer =
             |name: &str, bytes: &[u8]| Offer::of(url.clone(), name.to_owned(), bytes.to_vec());
         match self.opened_file(offer) {
-            Some(offer) if self.folder.is_some() => self.save(offer),
+            Some(offer) if self.folder.is_some() => {
+                let count = self.downloads.len();
+                self.save(offer);
+                let edition = page.borrow().paper.as_ref().map(Paper::edition);
+                if let (Some(download), Some(edition)) = (self.downloads.get(count), edition) {
+                    let file = (download.name.clone(), Rc::downgrade(&page), edition);
+                    self.filled_files.push(file);
+                }
+            }
             Some(_) => self.message = Some(NO_FOLDER.into()),
             None => {}
         }
@@ -2036,7 +2109,29 @@ impl Viewer {
         }
     }
 
-    /// Loads the current page again.
+    /// Loads the current page again, which everything does that changes how pages of its site are loaded. This asks first if
+    /// a form would be lost.
+    fn ask_to_reload(&mut self, loss: Loss) {
+        let page = self.page().filter(|page| page.borrow().is_unsaved());
+        let name = page.and_then(|page| Some(page.borrow().paper.as_ref()?.name.clone()));
+        match name {
+            Some(name) => self.ask_to_lose(name, loss),
+            None => self.lose(loss),
+        }
+    }
+
+    fn lose(&mut self, loss: Loss) {
+        match loss {
+            Loss::Tab(id) => self.close_anyway(id),
+            Loss::Reload(reuse) => self.reload(reuse),
+            Loss::Switch(switch) => self.toggle(switch),
+        }
+    }
+
+    fn ask_to_lose(&mut self, name: String, loss: Loss) {
+        self.mode = Mode::Confirm(Confirm::Lose(name, loss));
+    }
+
     fn reload(&mut self, reuse: Reuse) {
         match self.tab.history.get(self.tab.current) {
             Some(entry) if entry.is_answer => {
@@ -2177,6 +2272,7 @@ impl Viewer {
             Some(News::Arrived | News::Next(_)) | None => self.scroll_by(0),
         }
         self.check_article();
+        self.go_on_with_paper();
         let is_here = |now| Rc::ptr_eq(&page, &now);
         if self.page().is_some_and(is_here) && page.borrow().is_finished() {
             self.tab.came = None;
@@ -2458,6 +2554,7 @@ impl Viewer {
                 }
             }
             (Confirm::Forget, _) => self.forget_visits(),
+            (Confirm::Lose(_, loss), _) => self.lose(loss),
             (Confirm::Quit { forgets }, _) => {
                 if forgets {
                     self.session.forget();
@@ -2590,6 +2687,15 @@ impl Viewer {
                 return format!("Forget {}?{KEYS}", self.forgettable());
             }
             Confirm::Quit { forgets } => return self.quit_text(*forgets, cols),
+            Confirm::Lose(name, loss) => {
+                let what = match loss {
+                    Loss::Tab(_) => "Close it?",
+                    Loss::Reload(_) | Loss::Switch(_) => "Reload it?",
+                };
+                let rest = format!(" is filled in but not saved. {what}{KEYS}");
+                let space = cols.saturating_sub(width(&rest)).max(saving::SHORTEST_NAME);
+                return shorten_middle(name, space) + &rest;
+            }
         };
         let here = offer.start.as_ref().map_or(String::new(), |start| {
             format!(
@@ -2731,6 +2837,7 @@ impl Viewer {
     /// Shows a page that has loaded.
     fn take_in(&mut self, page: Page, target: Target) {
         self.tab.take_in(page, target);
+        self.keep_forms();
         // Its article may be on its way already.
         self.catch_up(self.patience);
         self.fit_page();
@@ -2779,6 +2886,7 @@ impl Viewer {
 
     fn push(&mut self, entry: Entry) {
         self.tab.push(entry);
+        self.keep_forms();
         self.restore_areas();
         self.fit_page();
     }
@@ -3467,8 +3575,13 @@ impl Viewer {
             100 => String::new(),
             zoom => format!(", {zoom}%"),
         };
+        let unsaved = if paper.is_unsaved() {
+            ", not saved"
+        } else {
+            ""
+        };
         Some(format!(
-            "page {} of {}{zoom}",
+            "page {} of {}{zoom}{unsaved}",
             paper.page_at(row),
             paper.len()
         ))
@@ -3485,6 +3598,8 @@ impl Viewer {
         }
         let entry = self.tab.history.get(self.tab.current);
         let position = match (entry, self.progress()) {
+            // This is long, and a question is more important.
+            _ if matches!(self.mode, Mode::Confirm(_)) && self.shows_paper() => String::new(),
             _ if let Some(pages) = self.paper_pages() => pages,
             (None, _) => String::new(),
             (_, (_, 0)) => "All".into(),
@@ -3507,15 +3622,15 @@ impl Viewer {
         let mut right = format!("{show} {count}{progress}{article}{scripts} {position:>4} ");
         let is_asking = matches!(self.mode, Mode::Question { .. } | Mode::Confirm(_));
         let selection = self.selection_text();
-        let (keys, enough) = match self.opened_file(|_, _| ()) {
-            Some(()) if is_article => (PAPER_TEXT_KEYS, 100),
-            Some(()) if is_paper => (PAPER_KEYS, 110),
-            Some(()) => (PICTURE_KEYS, 80),
-            None if is_article => (ARTICLE_KEYS, 110),
-            None if self.has_bar() => (TAB_KEYS, 110),
-            None => (KEYS, 110),
+        let (keys, enough) = match self.shows_file() {
+            true if is_article => (PAPER_TEXT_KEYS, 100),
+            true if is_paper => (PAPER_KEYS, 110),
+            true => (PICTURE_KEYS, 80),
+            false if is_article => (ARTICLE_KEYS, 110),
+            false if self.has_bar() => (TAB_KEYS, 110),
+            false => (KEYS, 110),
         };
-        // They only do something else while there are labels.
+        // They only do something else while there are labels. The hint for a form needs the room.
         let area = self
             .area_text()
             .filter(|_| matches!(self.mode, Mode::Normal));
@@ -3524,7 +3639,8 @@ impl Viewer {
         let has_keys = self.cols >= enough
             && has_room
             && !is_asking
-            && !matches!(self.mode, Mode::Hints(_) | Mode::Note(_));
+            && !matches!(self.mode, Mode::Hints(_) | Mode::Note(_))
+            && !(is_paper && matches!(self.mode, Mode::Edit { .. }));
         let keys = match has_keys {
             true => self.keys.list(keys),
             false => String::new(),
@@ -3561,6 +3677,7 @@ impl Viewer {
                 Some(Control::Text {
                     multiline: true, ..
                 }) => "Type your text  (Tab: next field, Esc: done)",
+                _ if self.shows_paper() => "Type your text  (Tab: next field, Enter: done)",
                 _ => "Enter to send  (Tab: next field, Esc: done)",
             }
             .into()

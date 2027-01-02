@@ -4,7 +4,11 @@
 //! The drawing that it sends is only an empty place for each page. The pixels are worked out for what is on screen, as
 //! for other sharp pictures. The letters follow on their own, because several of them can be in one cell.
 
+mod changes;
+mod fields;
+mod letters;
 mod links;
+mod looks;
 mod notes;
 mod outline;
 mod plain;
@@ -13,17 +17,20 @@ mod text;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use blitz_dom::NodeId;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{Context, InterpreterCache, InterpreterSettings, interpret_page};
+use hayro::hayro_syntax::object::Dict;
 use hayro::hayro_syntax::page::Page;
-use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
+use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 use hayro::kurbo::{Affine, Rect};
 use hayro::vello_cpu::color::palette::css::WHITE as PAPER;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
@@ -31,13 +38,16 @@ use hayro::{RenderCache, RenderSettings, render_into};
 use resvg::tiny_skia::{IntSize, Pixmap as Look};
 
 use crate::filters::Filter;
+use crate::forms::{Choice, Control};
 use crate::grid::{Grid, Rgb};
 use crate::page::{guarded, lay_out_text};
-use crate::paint::{Action, Ground, Painting, WHITE};
+use crate::paint::{Action, Area, Field, Ground, Painting, WHITE};
 use crate::paper::{Leaf, MOST_ROWS, PAGE, ZOOMS};
 use crate::prints::{Print, TILE, Tile};
 use crate::sheets;
 use crate::wire::{self, Extent, Focus, FromPage, Start, ToPage, View};
+use changes::Book;
+use fields::{Deed, Form, Input, Kind, Named, Press};
 use links::{Goal, Guide, Link, Spot};
 use notes::OnPage;
 use text::Reader;
@@ -62,6 +72,8 @@ const LARGEST: u32 = 1 << 24;
 const SMALL: f64 = 500.0;
 /// Pictures that are smaller than this in there are part of the page.
 const SMALLEST_PHOTO: f64 = 12.0;
+/// How many fields there can be on a page, so that each has a number of its own.
+const MOST_FIELDS: u64 = 1 << 20;
 
 /// Shows a file until Ocelot closes it.
 pub fn run(
@@ -84,7 +96,7 @@ pub fn run(
         std::process::exit(0);
     };
     thread::Builder::new().spawn(listen).map_err(explain)?;
-    let watch = Watch::start().map_err(explain)?;
+    let watch = Rc::new(Watch::start().map_err(explain)?);
     let desk = Desk {
         output: std::cell::RefCell::new(output),
     };
@@ -110,7 +122,12 @@ pub fn run(
     };
     let size = (start.cols, start.rows);
     let cell = paper.cell.filter(|cell| cell.0 > 0 && cell.1 > 0);
-    Running::new(&pdf, &start, cell, size, desk, watch).run(&inbox);
+    let mut kept = Kept::new(&pdf, start, paper.password, cell, size, desk, watch);
+    let mut pdf = pdf;
+    // Whenever something is filled in, there is another file.
+    while let Some((same, changed)) = Running::new(&pdf, kept).run(&inbox) {
+        (kept, pdf) = (same, changed);
+    }
     Ok(())
 }
 
@@ -207,20 +224,67 @@ enum Change {
     Zoomed,
 }
 
+/// What the user does to a field. The number of it says which page it is on, and where in the list of that.
+#[derive(Clone)]
+enum Act {
+    Write(NodeId, String),
+    Click(NodeId),
+    Choose(NodeId, usize),
+    Reset(Vec<Named>, bool),
+    /// Not something of the user: draws what the file only has as a value.
+    Show(Vec<Input>),
+}
+
+/// The file as it is now, and what the library knows about it.
 struct Running<'a> {
     pdf: &'a Pdf,
-    start: &'a Start,
+    cache: RenderCache<'a>,
+    guide: Guide<'a>,
+    kept: Kept,
+}
+
+impl Deref for Running<'_> {
+    type Target = Kept;
+
+    fn deref(&self) -> &Kept {
+        &self.kept
+    }
+}
+
+impl DerefMut for Running<'_> {
+    fn deref_mut(&mut self) -> &mut Kept {
+        &mut self.kept
+    }
+}
+
+/// Everything that stays when the file changes.
+struct Kept {
+    /// The file as it came, and the password for it.
+    file: PdfData,
+    password: String,
+    start: Box<Start>,
+    form: Option<Form>,
+    /// The fields on the pages that it has looked at, with their places from the upper left corner.
+    inputs: Vec<Vec<(Rect, Input)>>,
+    /// What the user is typing at the moment, and in which field.
+    typing: Option<(NodeId, String)>,
+    /// What is still to do, in this order.
+    due: VecDeque<Act>,
+    /// The file after the last change, if nobody has looked at it yet.
+    changed: Option<Pdf>,
+    /// How much of what the user has done is in the last [`FromPage::Filled`].
+    filled: u32,
+    /// How often each page has changed.
+    editions: Vec<u16>,
     desk: Desk,
-    watch: Watch,
+    watch: Rc<Watch>,
     title: String,
     /// How wide and high a cell is, in pixels. Nothing if the terminal draws no pictures, so that there is only text.
     cell: Option<(u16, u16)>,
     cols: usize,
     rows: usize,
-    cache: RenderCache<'a>,
-    /// How many tiles were drawn with it.
+    /// How many tiles were drawn with the same cache.
     drawn: usize,
-    guide: Guide<'a>,
     /// Nothing for the pages that it has not looked at.
     links: Vec<Option<Vec<Link>>>,
     /// The notes on these pages.
@@ -261,29 +325,40 @@ struct Running<'a> {
     is_settled: bool,
 }
 
-impl<'a> Running<'a> {
+impl Kept {
     fn new(
-        pdf: &'a Pdf,
-        start: &'a Start,
+        pdf: &Pdf,
+        start: Box<Start>,
+        password: String,
         cell: Option<(u16, u16)>,
         (cols, rows): (usize, usize),
         desk: Desk,
-        watch: Watch,
+        watch: Rc<Watch>,
     ) -> Self {
         let count = pdf.pages().len();
         let title = pdf.metadata().title.as_deref().map(read_text);
+        let form = {
+            let _work = watch.work();
+            guarded(|| read_form(pdf)).ok().flatten()
+        };
         Self {
-            pdf,
+            file: pdf.data().clone(),
+            password,
             start,
+            form,
+            inputs: vec![Vec::new(); count],
+            typing: None,
+            due: VecDeque::new(),
+            changed: None,
+            filled: 0,
+            editions: vec![0; count],
             desk,
             watch,
             title: title.unwrap_or_default().trim().to_owned(),
             cell,
             cols: cols.max(1),
             rows: rows.max(1),
-            cache: RenderCache::new(),
             drawn: 0,
-            guide: Guide::new(pdf),
             links: vec![None; count],
             notes: vec![OnPage::default(); count],
             leaves: vec![None; count],
@@ -310,22 +385,40 @@ impl<'a> Running<'a> {
             is_settled: false,
         }
     }
+}
 
-    fn run(mut self, inbox: &Receiver<ToPage>) {
-        self.lay_out();
+impl<'a> Running<'a> {
+    fn new(pdf: &'a Pdf, kept: Kept) -> Self {
+        Self {
+            pdf,
+            cache: RenderCache::new(),
+            guide: Guide::new(pdf),
+            kept,
+        }
+    }
+
+    /// Does everything that Ocelot asks for, until that changes the file. Gives the new one then.
+    fn run(mut self, inbox: &Receiver<ToPage>) -> Option<(Kept, Pdf)> {
+        if self.places.is_empty() {
+            self.lay_out();
+        }
         if !self.is_text() {
             self.show_pages();
         }
         loop {
+            if let Some(pdf) = self.changed.take() {
+                self.drawn = 0;
+                return Some((self.kept, pdf));
+            }
             let message = match self.has_work() {
                 true => match inbox.try_recv() {
                     Ok(message) => Some(message),
                     Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => return,
+                    Err(TryRecvError::Disconnected) => return None,
                 },
                 false => match inbox.recv() {
                     Ok(message) => Some(message),
-                    Err(_) => return,
+                    Err(_) => return None,
                 },
             };
             match message {
@@ -371,6 +464,19 @@ impl<'a> Running<'a> {
                 self.left = left;
             }
             ToPage::Scroll(row) => self.top = row,
+            ToPage::Click(field) => self.click(field),
+            ToPage::Type(typed) => self.take_text(typed.field, typed.text),
+            ToPage::Leave(_) => self.finish_typing(),
+            ToPage::Choose { select, option } => {
+                self.finish_typing();
+                let index = (option.as_u64() as usize).wrapping_sub(1);
+                self.due.push_back(Act::Choose(select, index));
+            }
+            ToPage::Font(font) => {
+                if let Some(form) = &mut self.form {
+                    form.take_font(font.map(|font| (font.data, font.index)));
+                }
+            }
             ToPage::Shown(is_shown) => self.is_shown = is_shown,
             _ => {}
         }
@@ -387,7 +493,8 @@ impl<'a> Running<'a> {
     }
 
     fn has_work(&self) -> bool {
-        self.has_changed()
+        self.can_act()
+            || self.has_changed()
             || !self.wanted.is_empty()
             || (self.is_shown && !self.is_settled)
             || !self.next.is_empty()
@@ -400,6 +507,9 @@ impl<'a> Running<'a> {
 
     /// Does the most important thing that is left, and not more than that.
     fn work(&mut self) {
+        if self.can_act() {
+            return self.act();
+        }
         // The user can have done more than one thing in the meantime.
         if self.has_changed() {
             if self.change == Change::Zoomed {
@@ -415,8 +525,8 @@ impl<'a> Running<'a> {
             if self.ready.iter().all(|(other, _)| *other != tile) {
                 let pixels = self.pixels(tile);
                 self.ready.push_back((tile, pixels));
-                self.ready
-                    .drain(..self.ready.len().saturating_sub(MOST_READY));
+                let rest = self.ready.len().saturating_sub(MOST_READY);
+                self.ready.drain(..rest);
             }
             return;
         }
@@ -428,7 +538,8 @@ impl<'a> Running<'a> {
         }
         if !self.has_chapters {
             self.has_chapters = true;
-            let _work = self.watch.work();
+            let watch = self.watch.clone();
+            let _work = watch.work();
             let chapters = guarded(|| outline::read(self.pdf, &mut self.guide));
             return self
                 .desk
@@ -469,7 +580,8 @@ impl<'a> Running<'a> {
 
     /// Finds the letters of a page.
     fn read(&mut self, page: usize) {
-        let work = self.watch.work();
+        let watch = self.watch.clone();
+        let work = watch.work();
         let found = guarded(|| {
             let (reader, width) = look_through(&self.pdf.pages()[page]);
             reader.leaf(width as f32)
@@ -534,8 +646,9 @@ impl<'a> Running<'a> {
         }
         let widest = self.places.iter().map(|place| place.cols).max();
         self.widest = widest.unwrap_or(0).max(self.cols);
+        let widest = self.widest;
         for place in &mut self.places {
-            place.col = (self.widest - place.cols) / 2;
+            place.col = (widest - place.cols) / 2;
         }
         // What is in the middle of the screen stays there.
         let half = self.cols as f64 / 2.0;
@@ -548,7 +661,12 @@ impl<'a> Running<'a> {
 
     /// What stands for a page in this layout, in its own colors or in dark ones.
     fn key(&self, page: usize, is_dark: bool) -> u64 {
-        u64::from(self.layout) << 32 | (page as u64) << 1 | u64::from(is_dark)
+        self.key_of(page, self.editions[page], is_dark)
+    }
+
+    fn key_of(&self, page: usize, edition: u16, is_dark: bool) -> u64 {
+        let layout = u64::from(self.layout) & 0xFF_FFFF;
+        layout << 40 | u64::from(edition) << 24 | (page as u64) << 1 | u64::from(is_dark)
     }
 
     /// Sends the places of all pages. If it takes long to find the links, this does not wait for all of them.
@@ -560,8 +678,13 @@ impl<'a> Running<'a> {
                 break;
             }
         }
-        let was_drawn =
-            std::mem::replace(&mut self.has_links, self.links.iter().all(Option::is_some));
+        let was_drawn = std::mem::replace(
+            &mut self.kept.has_links,
+            self.kept.links.iter().all(Option::is_some),
+        );
+        if self.has_links && !was_drawn {
+            self.check_form();
+        }
         // The first one comes soon, and after that only the whole.
         if self.has_links || !was_drawn {
             let painting = self.pages();
@@ -574,11 +697,13 @@ impl<'a> Running<'a> {
         if self.links[index].is_some() {
             return;
         }
-        let _work = self.watch.work();
+        let watch = self.watch.clone();
+        let _work = watch.work();
         let page = &self.pdf.pages()[index];
         let links = guarded(|| self.guide.links(page));
         self.links[index] = Some(links.unwrap_or_default());
         self.notes[index] = guarded(|| notes::read(page, index)).unwrap_or_default();
+        self.inputs[index] = guarded(|| self.inputs_on(index)).unwrap_or_default();
         let notes = self.notes[index].notes.iter();
         let notes: Vec<_> = notes.map(|(_, note)| note.clone()).collect();
         if !notes.is_empty() {
@@ -589,7 +714,7 @@ impl<'a> Running<'a> {
     fn pages(&mut self) -> Painting {
         let height = self.places.last().map_or(0, |place| place.row + place.rows);
         let mut grid = Grid::new(self.cols, height, DESK);
-        let (mut prints, mut actions) = (Vec::new(), Vec::new());
+        let (mut prints, mut actions, mut fields) = (Vec::new(), Vec::new(), Vec::new());
         let mut anchors = HashMap::new();
         for (index, place) in self.places.iter().enumerate() {
             let col = place.col as i64 - self.left as i64;
@@ -606,6 +731,9 @@ impl<'a> Running<'a> {
                 is_lively: false,
                 is_dark: false,
                 light: Some(self.key(index, true)),
+                before: self.editions[index].checked_sub(1).map(|edition| {
+                    [false, true].map(|is_dark| self.key_of(index, edition, is_dark))
+                }),
                 is_sheet: true,
                 film: None,
                 is_screen: false,
@@ -616,6 +744,18 @@ impl<'a> Running<'a> {
                 // Links in a text that somebody has marked still work.
                 grid.set_action(cols, rows, actions.len() as u32);
                 actions.push(Action::Read(index as u32, number as u32));
+            }
+            for (number, (at, input)) in self.inputs[index].iter().enumerate() {
+                let number = index as u64 * MOST_FIELDS + number as u64 + 1;
+                let id = NodeId::from_u64(number);
+                if input.is_read_only {
+                    continue;
+                }
+                let (cols, rows) = self.cells(place, at);
+                grid.set_action(cols.clone(), rows.clone(), actions.len() as u32);
+                actions.push(Action::Use(id));
+                let field = self.field(id, input, on_screen(cols.start)..on_screen(cols.end), rows);
+                fields.extend(field);
             }
             let mut last: Option<&Goal> = None;
             for link in self.links[index].iter().flatten() {
@@ -645,7 +785,267 @@ impl<'a> Running<'a> {
         painting.prints = prints;
         painting.actions = actions;
         painting.anchors = anchors;
+        painting.fields = fields;
         painting
+    }
+
+    /// A field as Ocelot knows those of other pages. Nothing if one can only click it.
+    fn field(
+        &self,
+        id: NodeId,
+        input: &Input,
+        cols: Range<usize>,
+        rows: Range<i64>,
+    ) -> Option<Field> {
+        if self.form.as_ref().is_none_or(|form| form.problem.is_some()) || cols.is_empty() {
+            return None;
+        }
+        let (control, longest) = match &input.kind {
+            Kind::Text {
+                has_lines,
+                is_secret,
+                longest,
+                ..
+            } => {
+                let control = Control::Text {
+                    multiline: *has_lines,
+                    masked: *is_secret,
+                };
+                (control, *longest)
+            }
+            Kind::Menu { .. } => (Control::Select, None),
+            Kind::Check | Kind::Radio | Kind::Button(_) => return None,
+        };
+        let (choices, takes_several) = match &input.kind {
+            Kind::Menu {
+                choices, several, ..
+            } => {
+                let choices = choices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, label))| Choice {
+                        id: NodeId::from_u64(index as u64 + 1),
+                        label: label.chars().filter(|c| !c.is_control()).collect(),
+                    });
+                (choices.collect(), *several)
+            }
+            _ => (Vec::new(), false),
+        };
+        let typed = self.typing.as_ref().filter(|(field, _)| *field == id);
+        let chosen = input.chosen.iter();
+        Some(Field {
+            id,
+            area: Area {
+                cols,
+                rows: rows.start as usize..rows.end as usize,
+            },
+            control,
+            is_usable: true,
+            text: typed.map_or_else(|| input.text.clone(), |(_, text)| text.clone()),
+            choices,
+            chosen: chosen
+                .map(|index| NodeId::from_u64(*index as u64 + 1))
+                .collect(),
+            takes_several,
+            longest,
+        })
+    }
+
+    /// Finds a field by its number.
+    fn input(&self, field: NodeId) -> Option<&Input> {
+        let number = field.as_u64().checked_sub(1)?;
+        let page = self.inputs.get((number / MOST_FIELDS) as usize)?;
+        page.get((number % MOST_FIELDS) as usize)
+            .map(|(_, input)| input)
+    }
+
+    fn say(&self, text: &str) {
+        self.desk.send(&FromPage::Say(text.to_owned()));
+    }
+
+    /// Tells the user if they can see a form that nobody can fill in, and shows what the file only has as a value.
+    fn check_form(&mut self) {
+        let inputs = self.inputs.iter().flatten().map(|(_, input)| input);
+        let unseen = Form::without_look(inputs);
+        if !unseen.is_empty() {
+            self.due.push_back(Act::Show(unseen));
+        }
+        if self.form.as_ref().is_some_and(Form::is_foreign) {
+            self.say("This form is in an old format that only Adobe's programs know (XFA)");
+        }
+    }
+
+    fn click(&mut self, field: NodeId) {
+        self.finish_typing();
+        let Some(form) = &self.form else { return };
+        if let Some(problem) = form.problem {
+            return self.say(problem);
+        }
+        let Some(input) = self.input(field) else {
+            return;
+        };
+        match input.kind.clone() {
+            Kind::Check | Kind::Radio => self.due.push_back(Act::Click(field)),
+            Kind::Button(Press::Reset(named, are_others)) => {
+                self.due.push_back(Act::Reset(named, are_others));
+            }
+            Kind::Button(Press::Unable(reason)) => self.say(reason),
+            Kind::Text { .. } | Kind::Menu { .. } => self.ask_for_font(field, String::new()),
+        }
+    }
+
+    /// Keeps what the user is typing. This only gets into the file when they are done with the field.
+    fn take_text(&mut self, field: NodeId, text: String) {
+        if self
+            .typing
+            .as_ref()
+            .is_some_and(|(other, _)| *other != field)
+        {
+            self.finish_typing();
+        }
+        if self.input(field).is_some() {
+            self.ask_for_font(field, text.clone());
+            self.typing = Some((field, text));
+        }
+    }
+
+    fn finish_typing(&mut self) {
+        let Some((field, text)) = self.typing.take() else {
+            return;
+        };
+        if self.input(field).is_some_and(|input| input.text != text) {
+            self.due.push_back(Act::Write(field, text));
+        }
+    }
+
+    /// Has Ocelot look for a font before it is needed.
+    fn ask_for_font(&mut self, field: NodeId, text: String) {
+        let Some(input) = self.input(field).cloned() else {
+            return;
+        };
+        let Kept { form, desk, .. } = &mut self.kept;
+        if let Some(form) = form {
+            form.ask(&Deed::Write(input, text), |wish| {
+                desk.send(&FromPage::Font(wish))
+            });
+        }
+    }
+
+    /// Whether there is something to do for a form, or to say about it.
+    fn can_act(&self) -> bool {
+        let waits = self.form.as_ref().is_some_and(Form::waits);
+        match self.due.is_empty() {
+            true => self.filled != self.handled.get(),
+            false => !waits,
+        }
+    }
+
+    /// What is to do, for the form as it is now.
+    fn deed(&self, act: Act) -> Option<Deed> {
+        Some(match act {
+            Act::Write(field, text) => Deed::Write(self.input(field)?.clone(), text),
+            Act::Click(field) => Deed::Click(self.input(field)?.clone()),
+            Act::Choose(field, index) => Deed::Choose(self.input(field)?.clone(), index),
+            Act::Reset(named, are_others) => Deed::Reset(named, are_others),
+            Act::Show(inputs) => Deed::Show(inputs),
+        })
+    }
+
+    /// Does the next thing to the form, and tells Ocelot what has become of it.
+    fn act(&mut self) {
+        let Some(act) = self.due.front().cloned() else {
+            let handled = self.handled.get();
+            self.filled = handled;
+            return self.desk.send(&FromPage::Filled {
+                handled,
+                is_changed: false,
+                more: Vec::new(),
+            });
+        };
+        let deed = self.deed(act);
+        let watch = self.watch.clone();
+        let Kept {
+            form,
+            desk,
+            due,
+            file,
+            password,
+            ..
+        } = &mut self.kept;
+        let (Some(form), Some(deed)) = (form, deed) else {
+            due.pop_front();
+            return;
+        };
+        if form.ask(&deed, |wish| desk.send(&FromPage::Font(wish))) {
+            return;
+        }
+        due.pop_front();
+        let _work = watch.work();
+        let before = form.book().copy();
+        let file: &[u8] = file.as_ref();
+        let done = guarded(|| {
+            let done = form.perform(&deed);
+            let more = form.book().write(file)?;
+            let whole = [file, &more].concat();
+            let pdf = Pdf::new_with_password(whole, password);
+            let pdf = pdf.map_err(|error| error.to_string())?;
+            match pdf.pages().len() == self.pdf.pages().len() && form.agrees(pdf.xref(), &deed) {
+                true => Ok((done, more, pdf)),
+                false => Err("the file would be broken".to_owned()),
+            }
+        });
+        let (done, more, pdf) = match done.unwrap_or_else(|_| Err("it is broken".into())) {
+            Ok(done) => done,
+            Err(reason) => {
+                form.book().go_back(before);
+                return self.say(&format!("Ocelot could not fill this in: {reason}"));
+            }
+        };
+        if !matches!(deed, Deed::Show(_)) {
+            self.kept.desk.send(&FromPage::Filled {
+                // The rest is for the next one.
+                handled: self.kept.filled,
+                is_changed: true,
+                more,
+            });
+        }
+        if !done.warnings.is_empty() {
+            self.kept
+                .desk
+                .send(&FromPage::Say(done.warnings.join(". ")));
+        }
+        for page in 0..self.kept.inputs.len() {
+            if self.kept.inputs[page]
+                .iter()
+                .any(|(_, input)| done.has(input))
+            {
+                self.reread(page);
+            }
+        }
+        self.changed = Some(pdf);
+    }
+
+    /// Forgets what a page was like before something has changed on it.
+    fn reread(&mut self, page: usize) {
+        self.inputs[page] = self.inputs_on(page);
+        self.editions[page] = self.editions[page].wrapping_add(1);
+        self.leaves[page] = None;
+        (self.is_settled, self.written) = (false, 0);
+        self.ready.clear();
+        self.next.clear();
+    }
+
+    fn inputs_on(&self, page: usize) -> Vec<(Rect, Input)> {
+        let Some(form) = &self.form else {
+            return Vec::new();
+        };
+        let upright = self.pdf.pages()[page].initial_transform(true).to_kurbo();
+        let inputs = form.inputs(page).into_iter().map(|input| {
+            let [x0, y0, x1, y1] = input.corners;
+            let place = Rect::from_points((x0, y0), (x1, y1));
+            (upright.transform_rect_bbox(place), input)
+        });
+        inputs.collect()
     }
 
     /// The cells of a page that are in a place on it.
@@ -685,7 +1085,7 @@ impl<'a> Running<'a> {
 
     /// The place that the address of the file names at its end.
     fn named_part(&mut self) -> Option<(String, usize)> {
-        let (_, part) = self.start.url.split_once('#')?;
+        let (_, part) = self.kept.start.url.split_once('#')?;
         let name = part.strip_prefix("nameddest=").unwrap_or(part);
         let name = crate::address::percent_decode(name);
         let spot = guarded(|| self.guide.named(&name)).ok().flatten()?;
@@ -696,10 +1096,10 @@ impl<'a> Running<'a> {
     fn show_text(&mut self) {
         let count = self.leaves.iter().take_while(|leaf| leaf.is_some()).count();
         (0..count).for_each(|page| self.look_around(page));
+        self.written = count;
         let known = self.leaves[..count].iter().flatten();
         let has_text = known.clone().any(|leaf| !leaf.passages.is_empty())
             || self.notes[..count].iter().any(|its| !its.notes.is_empty());
-        self.written = count;
         if !has_text {
             if count < self.leaves.len() {
                 return;
@@ -777,9 +1177,9 @@ impl<'a> Running<'a> {
 
     /// The page and its colors that a tile is from.
     fn page_of(&self, tile: &Tile) -> Option<(usize, bool)> {
-        let (page, is_dark) = ((tile.key as u32 >> 1) as usize, tile.key & 1 == 1);
-        let is_right = (tile.key >> 32) as u32 == self.layout && self.cell == Some(tile.cell);
-        (is_right && page < self.places.len()).then_some((page, is_dark))
+        let (page, is_dark) = ((tile.key as usize & 0xFF_FFFF) >> 1, tile.key & 1 == 1);
+        let is_right = page < self.places.len() && tile.key == self.key(page, is_dark);
+        (is_right && self.cell == Some(tile.cell)).then_some((page, is_dark))
     }
 
     /// The tiles below another one and above it.
@@ -939,6 +1339,17 @@ impl<'a> Running<'a> {
             photos,
         })
     }
+}
+
+/// The form of a file. Most have none.
+fn read_form(pdf: &Pdf) -> Option<Form> {
+    let xref = pdf.xref();
+    let root: Dict<'_> = xref.get(xref.root_id())?;
+    if !root.contains_key("AcroForm") {
+        return None;
+    }
+    let pages = pdf.pages().iter().map(|page| page.raw().obj_id());
+    Form::read(Book::new(xref), pages.collect())
 }
 
 /// Notes where the letters and pictures of a page are, in its own units. Also gives its width.

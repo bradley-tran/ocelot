@@ -460,6 +460,8 @@ pub struct Field {
     #[serde(with = "crate::dom::ids")]
     pub chosen: Vec<NodeId>,
     pub takes_several: bool,
+    /// How many letters fit in a text field of a PDF. Other pages see to that themselves.
+    pub longest: Option<usize>,
 }
 
 /// What only pages with scripts have.
@@ -1832,6 +1834,7 @@ impl<'a> Painter<'a> {
                 Vec::new()
             },
             takes_several: forms::takes_several(node),
+            longest: None,
         })
     }
 
@@ -2993,6 +2996,7 @@ impl<'a> Painter<'a> {
             is_lively: self.scripted.is_some() && original.is_drawn(),
             is_dark: original.is_dark,
             light,
+            before: None,
             is_sheet: original.is_sheet,
             film,
             is_screen: false,

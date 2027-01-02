@@ -876,3 +876,279 @@ fn notes_can_be_clicked() {
     click(&mut show, 3, 1);
     assert!(!is_open(&show));
 }
+
+/// A form with a text field, a longer one, a box to tick and a menu. Further down, there is a second page.
+fn form(more: &str) -> Vec<u8> {
+    let field = |lower: u32, about: &str| {
+        let upper = lower + 30;
+        format!("<< /Type /Annot /Subtype /Widget /Rect [100 {lower} 400 {upper}] {about} >>")
+    };
+    let fields = [
+        field(700, "/FT /Tx /T (name)"),
+        field(650, "/FT /Tx /T (code) /MaxLen 4"),
+        "<< /Type /Annot /Subtype /Widget /Rect [100 600 130 630] /FT /Btn /T (box) /MK << /BC [0] >> >>"
+            .to_owned(),
+        field(
+            550,
+            "/FT /Ch /Ff 131072 /T (land) /Opt [(Germany) [(vn) (Vietnam)]]",
+        ),
+    ];
+    let root = format!(
+        "/AcroForm << /Fields [11 0 R 12 0 R 13 0 R 14 0 R] /DA (/F 20 Tf 1 0 0 rg) {more} >>"
+    );
+    let first = Made::new(write(50.0, 750.0, 20.0, "A form"));
+    let fields = ["<< >>".to_owned()].into_iter().chain(fields);
+    let fields: Vec<String> = fields.collect();
+    let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+    made_with(
+        &root,
+        &[
+            first.with("/Annots [11 0 R 12 0 R 13 0 R 14 0 R]"),
+            Made::new(write(50.0, 750.0, 20.0, "The end")),
+        ],
+        &fields,
+    )
+}
+
+impl Show {
+    /// Waits until everything that was filled in is in the file.
+    fn until_filled(&mut self) {
+        self.session.until("the file", |viewer| {
+            viewer
+                .page()
+                .is_some_and(|page| !page.borrow().is_filling())
+        });
+        self.until_read();
+    }
+
+    fn message(&self) -> &str {
+        self.session.viewer.message.as_deref().unwrap_or("")
+    }
+}
+
+/// How many pixels in a place are of this kind.
+fn count(
+    screen: &RgbaImage,
+    (x, y): ((f64, f64), (f64, f64)),
+    above: usize,
+    is_it: impl Fn([u8; 3]) -> bool,
+) -> usize {
+    let steps = |(start, end): (f64, f64)| {
+        (0..)
+            .map(move |step| start + 2.0 * f64::from(step))
+            .take_while(move |at| *at < end)
+    };
+    let points = steps(x).flat_map(|x| steps(y).map(move |y| (x, y)));
+    points
+        .filter(|point| is_it(color_at(screen, *point, above)))
+        .count()
+}
+
+#[test]
+fn forms_can_be_filled_in_and_saved() {
+    let folder = files::Temp::new("forms");
+    let mut show = Show::new();
+    show.set_room(8 << 20);
+    show.session.viewer.folder = Some(folder.0.clone());
+    show.go(&serve_paper(
+        form(""),
+        "Content-Disposition: inline; filename=\"a.pdf\"\r\n",
+    ));
+    show.until_read();
+    let is_red = |[r, g, b]: [u8; 3]| r > 150 && g < 120 && b < 120;
+    let name = ((100.0, 400.0), (700.0, 730.0));
+    assert_eq!(count(&show.see(), name, 0, is_red), 0);
+
+    // The first field that is on screen, and the next one.
+    show.session.press("i");
+    assert!(
+        matches!(show.session.viewer.mode, Mode::Normal) || show.session.viewer.export.is_some()
+    );
+    show.session.viewer.export = None;
+    show.session.press("\t");
+    assert!(matches!(show.session.viewer.mode, Mode::Edit { .. }));
+    assert!(show.status().contains("Enter: done"), "{}", show.status());
+    show.session.press("Ngọc\tabcdef");
+    assert!(
+        show.message().contains("Only 4 letters"),
+        "{}",
+        show.message()
+    );
+    assert_eq!(show.session.viewer.typed_text(), "abcd");
+    show.session.press("\n");
+    assert!(matches!(show.session.viewer.mode, Mode::Normal));
+    show.until_filled();
+    let above = show.session.viewer.top() * CELL.1;
+    assert!(count(&show.see(), name, above, is_red) > 20);
+    assert!(show.status().ends_with(", not saved "), "{}", show.status());
+
+    // It is a part of the text now.
+    show.session.until("the new letters", |viewer| {
+        let page = viewer.page().unwrap();
+        let page = page.borrow();
+        let paper = page.paper.as_ref().unwrap();
+        let letters = paper.letters(&page.painting, (CELL.0 as u16, CELL.1 as u16));
+        letters.is_some_and(|it| it.lines().any(|(_, _, line)| line.text.contains("Ngọc")))
+    });
+    show.session.press("/Ngọc\n");
+    assert!(!show.message().contains("not"), "{}", show.message());
+    show.session.press("\x1b");
+
+    // Nothing is lost without a question.
+    show.session.press("q");
+    let status = show.status();
+    assert!(
+        status.contains("a.pdf is filled in but not saved. Quit?"),
+        "{status}"
+    );
+    show.session.press("nr");
+    assert!(show.status().contains("Reload it?"), "{}", show.status());
+    show.session.press("n");
+
+    // The last field is in the file, even if the user is quick.
+    show.session.press("\t\x1b");
+    show.session.press("\x1b");
+    show.session.press("y");
+    show.session.until_shown("Saved a-filled.pdf");
+    let saved = std::fs::read(folder.0.join("a-filled.pdf")).unwrap();
+    assert!(saved.starts_with(&form("")) && saved.len() > form("").len());
+    assert!(!show.status().contains("not saved"));
+    let quit = show
+        .session
+        .viewer
+        .event(Event::Key(KeyCode::Char('q').into()));
+    assert_eq!(quit, Flow::Quit);
+
+    // The copy has everything in it, and one can go on with it.
+    show.go(&serve_paper(saved, ""));
+    show.until_read();
+    show.session.press("\t");
+    assert_eq!(show.session.viewer.typed_text(), "Ngọc");
+}
+
+#[test]
+fn boxes_and_menus_of_forms_work() {
+    let mut show = Show::new();
+    show.set_room(8 << 20);
+    show.go(&serve_paper(form(""), ""));
+    show.until_read();
+    let is_dark = |[r, _, _]: [u8; 3]| r < 100;
+    let inside = ((105.0, 125.0), (605.0, 625.0));
+    // The file does not say how the box looks, so Ocelot does.
+    show.session.until("the box", |viewer| {
+        let page = viewer.page().unwrap();
+        let prints = &page.borrow().painting.prints;
+        prints[0].before.is_some()
+    });
+    show.session.press("d");
+    let above = show.session.viewer.top() * CELL.1;
+    assert_eq!(count(&show.see(), inside, above, is_dark), 0);
+    assert!(!show.session.viewer.page().unwrap().borrow().is_used());
+    show.session.press("f");
+    let Mode::Hints(hints) = &show.session.viewer.mode else {
+        panic!("no labels");
+    };
+    let labels: Vec<String> = hints.shown().map(|(_, label)| label.text.clone()).collect();
+    assert_eq!(labels.len(), 4);
+    show.session.press(&labels[2]);
+    show.until_filled();
+    assert!(count(&show.see(), inside, above, is_dark) > 5);
+    assert!(show.session.viewer.page().unwrap().borrow().is_unsaved());
+
+    show.session.press("f");
+    show.session.press(&labels[3]);
+    assert!(matches!(show.session.viewer.mode, Mode::Choose(_)));
+    show.session.press("viet\n");
+    show.until_filled();
+    let is_red = |[r, g, b]: [u8; 3]| r > 150 && g < 120 && b < 120;
+    let menu = ((100.0, 400.0), (550.0, 580.0));
+    // The menu may have scrolled the page.
+    let above = show.session.viewer.top() * CELL.1;
+    assert!(count(&show.see(), menu, above, is_red) > 20);
+}
+
+#[test]
+fn closing_a_tab_with_a_form_asks_first() {
+    let here = serve_with(|_| b"200 OK\r\nContent-Type: text/html\r\n\r\n<p>Something".to_vec()).0;
+    let mut show = Show::new();
+    show.go(&here);
+    let guard = show.session.runtime.enter();
+    show.session.viewer.open_tab(Request::get(here), true, None);
+    drop(guard);
+    show.go(&serve_paper(form(""), ""));
+    show.until_read();
+    show.session.press("\tName\n");
+    show.until_filled();
+    show.session.press("x");
+    assert!(show.status().contains("Close it?"), "{}", show.status());
+    show.session.press("n");
+    assert_eq!(show.session.viewer.others.len(), 1);
+    show.session.press("x");
+    show.session.press("y");
+    assert!(show.session.viewer.others.is_empty());
+}
+
+#[test]
+fn switches_that_load_a_form_again_ask_first() {
+    let mut show = Show::new();
+    show.session.viewer.is_dark = true;
+    show.go(&serve_paper(form(""), ""));
+    show.until_read();
+    show.session.press("\tName\n");
+    show.until_filled();
+    show.session.press("w");
+    assert!(show.status().contains("Reload it?"), "{}", show.status());
+    show.session.press("n");
+    assert!(show.session.viewer.tab.loading.is_none());
+    assert!(show.session.viewer.page().unwrap().borrow().is_unsaved());
+    show.session.press("w");
+    show.session.press("y");
+    assert!(show.session.viewer.tab.loading.is_some());
+}
+
+/// Who goes back and follows another link could not go forward to the form anymore.
+#[test]
+fn forms_that_nobody_could_go_back_to_get_a_tab() {
+    let here = serve_with(|_| b"200 OK\r\nContent-Type: text/html\r\n\r\n<p>Something".to_vec()).0;
+    let mut show = Show::new();
+    show.go(&here);
+    show.go(&serve_paper(form(""), ""));
+    show.until_read();
+    show.session.press("\tName\n");
+    show.until_filled();
+    show.session.press("H");
+    show.go(&here.join("other").unwrap());
+    assert!(show.message().contains("its own tab"), "{}", show.message());
+    let viewer = &mut show.session.viewer;
+    assert_eq!((viewer.others.len(), viewer.place), (1, 0));
+    assert_eq!(viewer.tab.history.len(), 2);
+    viewer.switch_tab(1);
+    assert!(viewer.page().unwrap().borrow().is_unsaved());
+}
+
+#[test]
+fn people_learn_why_a_form_cannot_be_filled_in() {
+    // The author allows nothing. The password is empty.
+    let mut show = Show::new();
+    show.set_room(8 << 20);
+    show.go(&serve_paper(
+        include_bytes!("../pdf/locked/form-forbidden.pdf").to_vec(),
+        "",
+    ));
+    show.until_read();
+    show.session.press("fs");
+    show.session
+        .until("a reason", |viewer| viewer.message.is_some());
+    assert!(
+        show.message().contains("does not allow"),
+        "{}",
+        show.message()
+    );
+    assert!(matches!(show.session.viewer.mode, Mode::Normal));
+    show.session.press("\t");
+    assert!(
+        show.message().contains("No text fields"),
+        "{}",
+        show.message()
+    );
+}

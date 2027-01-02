@@ -296,6 +296,13 @@ pub struct Paper {
     /// The notes that are known so far, by the numbers of their pages.
     pub notes: BTreeMap<u32, Rc<[Note]>>,
     zoom: u16,
+    /// What comes after the end of the file with what the user has filled in.
+    more: Vec<u8>,
+    /// How much of what the user has done its process has dealt with.
+    pub filled: u32,
+    /// How often something has been filled in, and how often that was so when the user has saved it.
+    edition: usize,
+    saved: usize,
 }
 
 impl Paper {
@@ -309,7 +316,49 @@ impl Paper {
             chapters: None,
             notes: BTreeMap::new(),
             zoom: NORMAL,
+            more: Vec::new(),
+            filled: 0,
+            edition: 0,
+            saved: 0,
         }
+    }
+
+    /// The file with everything that the user has filled in. The original is always at its start.
+    pub fn content(&self) -> Vec<u8> {
+        [&self.bytes[..], &self.more].concat()
+    }
+
+    /// What to call the file when it is saved.
+    pub fn file_name(&self) -> String {
+        if self.edition == 0 {
+            return self.name.clone();
+        }
+        let end = self.name.len().saturating_sub(4);
+        let stem = match self.name.get(end..) {
+            Some(kind) if kind.eq_ignore_ascii_case(".pdf") => &self.name[..end],
+            _ => &self.name,
+        };
+        format!("{stem}-filled.pdf")
+    }
+
+    /// Takes what the user has filled in since.
+    pub fn fill_in(&mut self, more: Vec<u8>) {
+        self.more = more;
+        self.edition += 1;
+    }
+
+    pub fn edition(&self) -> usize {
+        self.edition
+    }
+
+    /// Notes that the user has saved this edition.
+    pub fn note_saved(&mut self, edition: usize) {
+        self.saved = self.saved.max(edition);
+    }
+
+    /// Whether something would be lost if the file was closed now.
+    pub fn is_unsaved(&self) -> bool {
+        self.edition > self.saved
     }
 
     /// How many pages it has. This is not known before the first drawing.

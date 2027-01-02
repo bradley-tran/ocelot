@@ -1285,6 +1285,18 @@ impl Page {
                     paper.notes.insert(number, notes.into());
                 }
             }
+            News::Message(FromPage::Filled {
+                handled,
+                is_changed,
+                more,
+            }) => {
+                if let Some(paper) = &mut self.part_mut(frame)?.paper {
+                    paper.filled = handled;
+                    if is_changed {
+                        paper.fill_in(more);
+                    }
+                }
+            }
             News::Message(FromPage::Loaded) => {
                 self.hand_over_mail(frame);
                 self.tell_loaded(frame);

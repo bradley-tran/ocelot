@@ -87,6 +87,8 @@ pub struct Tab {
     pub session: Arc<Memory>,
     /// When the user was here, or when it was opened.
     seen: Instant,
+    /// Forms that are not saved, from the part of the history that is gone. They get a tab of their own.
+    forms: Vec<Entry>,
 }
 
 impl Tab {
@@ -109,6 +111,7 @@ impl Tab {
             stance: None,
             session: Arc::default(),
             seen: Instant::now(),
+            forms: Vec::new(),
         }
     }
 
@@ -375,8 +378,24 @@ impl Tab {
     /// Adds an entry after the current one, replacing everything that came after it.
     pub fn push(&mut self, entry: Entry) {
         self.note_places();
-        self.history.truncate(self.current + 1);
+        let gone = self
+            .history
+            .split_off((self.current + 1).min(self.history.len()));
         self.history.push(entry);
+        for entry in gone {
+            let Some(page) = entry
+                .page
+                .as_ref()
+                .filter(|page| page.borrow().is_unsaved())
+            else {
+                continue;
+            };
+            // A page can have several entries, such as one for each chapter.
+            let is_it = |other: &Entry| other.page.as_ref().is_some_and(|it| Rc::ptr_eq(it, page));
+            if !self.history.iter().chain(&self.forms).any(is_it) {
+                self.forms.push(entry);
+            }
+        }
         self.visit(self.history.len() - 1);
     }
 
@@ -396,7 +415,9 @@ impl Tab {
                 false => KEPT_PAGES,
             };
             // The answer to a form could only be loaded again by sending the form again.
-            if other.abs_diff(index) <= distance || entry.is_answer {
+            // What somebody has filled in would be gone.
+            let is_needed = entry.is_answer || page.borrow().is_unsaved();
+            if other.abs_diff(index) <= distance || is_needed {
                 kept.push(page.clone());
             }
         }
@@ -406,6 +427,15 @@ impl Tab {
                 .page
                 .take_if(|page| !kept.iter().any(|kept| Rc::ptr_eq(kept, page)));
         }
+    }
+
+    /// The name of a PDF in its history with something filled in that is not saved.
+    pub fn unsaved_paper(&self) -> Option<String> {
+        self.history.iter().find_map(|entry| {
+            let page = entry.page.as_ref()?.borrow();
+            let paper = page.paper.as_ref().filter(|_| page.is_unsaved())?;
+            Some(paper.name.clone())
+        })
     }
 
     /// Gives up the pages that can be loaded again without losing anything.
@@ -707,6 +737,12 @@ impl Viewer {
         }
     }
 
+    /// The name of a PDF with something filled in that is not saved, in any tab.
+    pub(super) fn unsaved_paper(&self) -> Option<String> {
+        let mut tabs = std::iter::once(&self.tab).chain(&self.others);
+        tabs.find_map(Tab::unsaved_paper)
+    }
+
     /// How many tabs there are, and which one comes first.
     pub(super) fn count(&self) -> usize {
         self.others.len() + 1
@@ -750,6 +786,22 @@ impl Viewer {
             self.rest_others();
             self.fit_rows();
             self.fit_page();
+        }
+    }
+
+    /// Opens a tab for each form that is not saved and that nobody could go back to anymore.
+    pub(super) fn keep_forms(&mut self) {
+        let tabs = self.others.iter_mut().chain([&mut self.tab]);
+        let forms: Vec<Entry> = tabs.flat_map(|tab| tab.forms.drain(..)).collect();
+        for entry in forms {
+            let mut tab = Tab::new();
+            tab.history.push(entry);
+            tab.visit(0);
+            let name = tab.unsaved_paper().unwrap_or_default();
+            self.message = Some(format!("{name} is not saved, so it has its own tab now"));
+            self.opened += 1;
+            self.others.insert(self.place + self.opened - 1, tab);
+            self.fit_rows();
         }
     }
 
@@ -842,6 +894,14 @@ impl Viewer {
             self.message = Some(format!("This is the only tab. {press} to quit"));
             return;
         }
+        if let Some(name) = self.tab.unsaved_paper() {
+            return self.ask_to_lose(name, Loss::Tab(self.tab.id));
+        }
+        self.drop_tab();
+    }
+
+    /// Closes the current tab without asking.
+    fn drop_tab(&mut self) {
         self.cut_ties(self.tab.id);
         let opener = self.tab.opener;
         let mut tabs = self.others.iter();
@@ -860,10 +920,34 @@ impl Viewer {
             return self.close_tab();
         }
         let index = if place > self.place { place - 1 } else { place };
+        if let Some(name) = self.others[index].unsaved_paper() {
+            let id = self.others[index].id;
+            return self.ask_to_lose(name, Loss::Tab(id));
+        }
+        self.drop_other(index);
+    }
+
+    fn drop_other(&mut self, index: usize) {
+        let place = if index >= self.place {
+            index + 1
+        } else {
+            index
+        };
         self.cut_ties(self.others[index].id);
         let tab = self.remove_other(index);
         self.put_away(tab, place);
         self.fit_page();
+    }
+
+    /// Closes a tab although something in it is lost then.
+    pub(super) fn close_anyway(&mut self, id: TabId) {
+        if self.tab.id == id {
+            if !self.others.is_empty() {
+                self.drop_tab();
+            }
+        } else if let Some(index) = self.others.iter().position(|tab| tab.id == id) {
+            self.drop_other(index);
+        }
     }
 
     /// Keeps a closed tab in case the user wants it back.
@@ -916,6 +1000,7 @@ impl Viewer {
                 let tab = &mut self.others[index];
                 tab.take_in(*page, loading.target);
                 tab.note = note;
+                self.keep_forms();
                 self.save_memory();
             }
             Ok(Visit::File(offer)) => self.offers.push_back(offer),

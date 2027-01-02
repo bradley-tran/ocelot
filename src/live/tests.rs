@@ -146,6 +146,7 @@ fn drawings_that_would_harm_the_terminal_are_refused() {
                 choices: Vec::new(),
                 chosen: Vec::new(),
                 takes_several: false,
+                longest: None,
             });
         },
     ];

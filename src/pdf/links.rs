@@ -68,7 +68,8 @@ impl<'a> Guide<'a> {
 
     fn link(&mut self, page: &Page<'a>, note: &Dict<'a>) -> Option<Link> {
         let kind = note.get::<Name<'_>>("Subtype")?;
-        if kind.as_str() != "Link" {
+        // Some buttons of forms lead somewhere as well.
+        if !matches!(kind.as_str(), "Link" | "Widget") {
             return None;
         }
         let sides: Vec<f64> = note.get::<Array<'_>>("Rect")?.iter::<f64>().collect();

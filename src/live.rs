@@ -36,6 +36,7 @@ use crate::sandbox;
 use crate::script;
 use crate::sockets::{Backlog, Sockets};
 use crate::storage::{Memory, Sites, Storage};
+use crate::typefaces;
 use crate::uploads::Sent;
 use crate::wire::{
     self, Answer, DatabaseWish, Fetch, Framing, FromPage, Glimpse, MOST_UNREAD, More, Open, Opener,
@@ -343,6 +344,11 @@ impl Live {
         message
     }
 
+    /// Whether its process has ended.
+    pub fn is_over(&self) -> bool {
+        self.is_over
+    }
+
     /// Puts messages back that will be of use later.
     pub fn keep(&mut self, messages: impl IntoIterator<Item = FromPage>) {
         self.kept.extend(messages);
@@ -586,6 +592,10 @@ impl Office {
                 FromPage::Store(store) => self.scripts.peers.store(&self.peer, &page, store),
                 FromPage::Broadcast(said) => self.scripts.peers.broadcast(&self.peer, &said),
                 FromPage::Port(message) => self.berth.say(message),
+                // Which fonts there are is none of a page's business.
+                FromPage::Font(wish) if self.is_paper => {
+                    self.tell(ToPage::Font(typefaces::find(&wish)))
+                }
                 FromPage::ClosePort(port) => self.berth.close(port),
                 FromPage::Database { asker, wish } => {
                     if readers.len() >= MAX_READERS && !readers.contains_key(&asker) {

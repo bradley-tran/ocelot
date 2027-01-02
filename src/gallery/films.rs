@@ -400,6 +400,7 @@ mod tests {
         is_lively: false,
         is_dark: false,
         light: None,
+        before: None,
         is_sheet: false,
         film: Some(5),
         is_screen: false,
@@ -507,8 +508,10 @@ mod tests {
             ..PICTURE
         };
         for (skills, has_room) in [(Skills::KITTY, true), (Skills::GHOSTTY, false)] {
-            let mut gallery = Gallery::default();
-            gallery.skills = skills;
+            let mut gallery = Gallery {
+                skills,
+                ..Gallery::default()
+            };
             assert_eq!(ask(&mut gallery, &print, 1), (None, true));
             let film = Film {
                 size,

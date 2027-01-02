@@ -504,7 +504,27 @@ If a file has a password, Ocelot asks for it in the status bar. It keeps the pas
 back to the file, and never writes it down. `Esc` offers to save the file as it is.
 
 If a server wants a PDF to be saved, Ocelot asks for that. `v` shows it here instead. Files over 64 MB can only be saved.
-If a file is broken or takes too long, only its page stops working. Forms that you can fill in are missing.
+If a file is broken or takes too long, only its page stops working.
+
+#### Forms
+
+You can fill in the forms of PDFs like those of web pages: `Tab` goes to the next field, `f` and the mouse pick one, and
+`Enter` is done with it. Then the page shows exactly what the saved file will contain. Check boxes, choices, lists, menus
+and the button that empties a form work too.
+
+`y` saves the form as a new file, such as `form-filled.pdf`, which other programs can read and change as well. `i` opens
+the filled copy. The original file never changes. The status bar says `not saved` as long as you would lose something, and
+Ocelot asks before you quit, close the tab or load the file again, which `w` also does. If you go back from a form and
+follow another link, the form gets a tab of its own.
+
+- **Letters that are not in the file:** Many forms only contain fonts for English. Ocelot adds the letters that are
+  missing, such as the `ễ` of Nguyễn, from a font of your computer, which it finds with `fc-match` (fontconfig). Letters
+  that change their shape with their neighbors, as in Arabic, look wrong.
+- **What does not work:** signing, buttons that send the form or run a script, forms in Adobe's old format XFA, and sums
+  that a script in the file would calculate. Ocelot says so. In menus where you could also type something
+  else, you can only pick.
+- **Signed files:** Ocelot warns you that a change can make the signature invalid.
+- **Forbidden:** Some authors do not allow anybody to fill in their file. Ocelot keeps to that and tells you.
 
 The library [hayro](https://github.com/LaurenzV/hayro) draws the pages, in a process that can neither read files nor
 use the network, just like the [scripts](#scripts) of a page.

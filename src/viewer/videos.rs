@@ -255,7 +255,8 @@ impl Viewer {
         let mut hidden = (page.painting.all_media()).filter(|(_, media)| media.seen().is_none());
         let hidden = hidden.find_map(|(frame, media)| {
             let video = video_of(part(frame), media)?;
-            let player = Some((frame, media)).filter(|_| media.node.is_some() || media.is_sound);
+            let has_player = media.node.is_some() || media.is_sound;
+            let player = has_player.then_some((frame, media));
             Some((video, player.or_else(any_player).and_then(element)))
         });
         if shown.is_none() {
